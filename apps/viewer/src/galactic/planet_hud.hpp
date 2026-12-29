@@ -46,6 +46,23 @@ enum class CommandMenuAction { none, story_summary, options, cinematic_camera };
     return authored_disabled || (action == CommandMenuAction::story_summary && !has_goals);
 }
 
+// HCB-67a: the control that requested the art or anchor supplies the diagnostic's source.
+[[nodiscard]] inline core::LoadNote command_control_note(const data::ui::CommandBarComponent& component,
+    std::string tag, std::string value, std::string message) {
+    core::LoadNote note;
+    note.code = command_menu_action(component.name) == CommandMenuAction::none
+        ? "EAWR-LOAD-UI-FILTER" : "EAWR-LOAD-UI-COMMAND";
+    note.file = component.logical_path;
+    if (!component.layer_id.empty()) note.layer.mod_id = component.layer_id;
+    note.line = component.line;
+    note.object = component.name;
+    note.tag = std::move(tag);
+    note.authored_value = std::move(value);
+    note.action = core::LoadAction::runtime_degraded;
+    note.message = std::move(message);
+    return note;
+}
+
 [[nodiscard]] inline std::vector<std::string> command_menu_names(const data::ui::CommandBarCatalog& catalog) {
     std::vector<std::string> names;
     for (const auto& component : catalog.components())

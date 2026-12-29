@@ -76,6 +76,12 @@
   notes are still published once at build time for a missing anchor or an unresolved texture. A filter's
   pressed state is not reset on planet change, as for the stock `b_filters` toggles.
   Evidence: mod command-bar XML, synthetic contract in `galactic_planet_hud_contracts`.
+- **HCB-67a.** Command and filter build warnings use the effective component's source
+  layer, file and line. A mounted mod's unresolved filter texture produced a texture
+  warning for the mod and a filter warning for stock, both from the same component.
+  The synthetic `galactic_planet_hud_contracts` case checks a mod filter, a stock command
+  and an unspecified source. Layer attribution is a viewer diagnostic policy. Retail
+  warning behavior is unverified.
 - **HCB-68 (legacy EAWR-5857):** Story clicks and forced clicks, generic over any authored control (WST-37/75). A click on
   any command-bar control, stock or authored, is sent as a `GuiClick` when a `STORY_CLICK_GUI` event of the loaded plots
   names the component (any sub-plot, owner or state; a campaign whose plots name no control sends no click command). A
