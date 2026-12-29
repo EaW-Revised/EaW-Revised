@@ -586,7 +586,7 @@ struct ProductionOffer {
     bool affiliated{}, cinematic{}, initially_locked{}, initially_placed{}, requires_initial_placement{};
     // Named producer/prerequisite seams; unknown content is never admitted by default.
     bool direct_build_allowed{}, surface_exception{}, slicer_unlockable{};
-    std::vector<std::vector<TypeId>> required_structures; // AND of OR groups, WGEP-21
+    std::vector<std::vector<TypeId>> required_structures; // AND of OR groups, WGEP-21. See StructureRequirement for GPF-01.
     std::vector<TypeId> required_orbiting_units;
     // GHUD-S57: the type's authored Build_Cost_Credits before every multiplier; presentation compares `price` with it.
     math::Fixed authored_price;

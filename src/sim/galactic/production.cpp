@@ -1,4 +1,5 @@
 #include "eawr/sim/galactic/production.hpp"
+#include "eawr/sim/galactic/structure_requirement.hpp"
 #include "eawr/sim/galactic/income.hpp"
 #include "session_impl.hpp"
 #include "eawr/core/gc_profile.hpp"
@@ -33,13 +34,18 @@ Fixed remaining(const ProductionEntry& entry, std::uint64_t frame) {
     return Fixed::from_ratio(static_cast<std::int64_t>(elapsed >= entry.duration_frames ? 0 : entry.duration_frames - elapsed), galactic_frames_per_second).value();
 }
 Fixed paid(const ProductionEntry& entry) { return session_detail::native_production_paid(entry); }
-bool prerequisites(const PlanetProduction& planet, const ProductionOffer& type, std::span<const Fleet> fleets,
-    bool servicing = true) {
+bool prerequisites(const ProductionSetup& state, const PlanetProduction& planet, const ProductionOffer& type,
+    std::span<const Fleet> fleets, const ProductionEntry* servicing = nullptr) {
     // LSA-09: required levels retain signed parser bits but compare unsigned.
     if (servicing && (type.domain == ProductionDomain::ground ? static_cast<std::uint32_t>(type.required_ground_level) > planet.ground_level
             : static_cast<std::uint32_t>(type.required_space_level) > planet.space_level)) return false;
     for (const auto& group : type.required_structures) {
-        if (std::none_of(group.begin(), group.end(), [&](auto wanted) {
+        const auto requirement = StructureRequirement::read(group);
+        // GPF-01: a player changing menus can remove the filter after purchase.
+        // Require it at admission and for AI, and always check the other groups.
+        if (servicing && requirement.menu_filter && std::any_of(state.players.begin(), state.players.end(),
+            [&](const auto& row) { return row.player == servicing->builder && row.human; })) continue;
+        if (std::none_of(requirement.alternatives.begin(), requirement.alternatives.end(), [&](auto wanted) {
             return std::any_of(planet.objects.begin(), planet.objects.end(), [&](const auto& object) { return object.type == wanted && object.kind == ProductionKind::structure; });
         })) return false;
     }
@@ -543,7 +549,7 @@ ProductionAdmission queried_admission(const ProductionAdmissionInputs& inputs,
         || (type->initially_locked && !std::binary_search(player.unlocked.begin(), player.unlocked.end(), type->type)
             && !std::binary_search(inputs.local_unlocks.begin(), inputs.local_unlocks.end(), type->type))) return (ProductionAdmission::locked);
     if (planet.target_owner != player.player || (type->domain == ProductionDomain::space && planet.starbase_owner != 0 && planet.starbase_owner != player.player)) return (ProductionAdmission::ownership);
-    if (!prerequisites(planet, *type, inputs.fleets, false)) return (ProductionAdmission::prerequisites);
+    if (!prerequisites(state, planet, *type, inputs.fleets)) return (ProductionAdmission::prerequisites);
     if (account.current_tech < type->tech) return (ProductionAdmission::tech);
     if (static_cast<std::uint32_t>(type->required_ground_level) > planet.ground_level
         || static_cast<std::uint32_t>(type->required_space_level) > planet.space_level) return (ProductionAdmission::prerequisites);
@@ -736,7 +742,13 @@ core::Result<void> validate_production(const GalacticSetup& setup) {
                     + ", tech " + std::to_string(type.tech) + ", target tech " + std::to_string(type.target_tech)
                     + ", levels " + std::to_string(type.required_ground_level) + "/" + std::to_string(type.required_space_level)
                     + "/" + std::to_string(type.base_level) + ")");
-            for (const auto& group : type.required_structures) if (group.empty() || std::any_of(group.begin(), group.end(), [](auto id) { return id == 0; })) return invalid("empty prerequisite group");
+            for (const auto& group : type.required_structures) {
+                const auto requirement = StructureRequirement::read(group);
+                const auto alternatives = requirement.alternatives;
+                if ((requirement.menu_filter && type.domain != ProductionDomain::space) || alternatives.empty()
+                    || std::find(alternatives.begin(), alternatives.end(), TypeId{}) != alternatives.end())
+                    return invalid("invalid structure prerequisite group");
+            }
             if (std::any_of(type.required_orbiting_units.begin(), type.required_orbiting_units.end(), [](auto id) { return id == 0; })) return invalid("invalid orbit prerequisite identity");
             // WGEP-18/27/41: atomic orbital results require leaf traits;
             // a sourced nested template supplies its own commissioned children.
@@ -2042,7 +2054,7 @@ core::Result<void> GalacticSession::Impl::service_production(const PartitionExec
             for (auto& queue : staged[i]) for (std::size_t n = queue.size(); n > 0; --n) {
                 ++notices[i].visited;
                 const auto index = n - 1; const auto* type = offer(planet, queue[index].type);
-                if (!prerequisites(planet, *type, fleet_inputs)) {
+                if (!prerequisites(*production, planet, *type, fleet_inputs, &queue[index])) {
                     notices[i].cancelled.push_back(queue[index]); queue.erase(queue.begin() + static_cast<std::ptrdiff_t>(index));
                     if (index == 0 && !queue.empty()) session_detail::native_production_start_next(queue, production->players, clock.galactic_frame);
                 }

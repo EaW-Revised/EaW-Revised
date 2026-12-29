@@ -1,4 +1,5 @@
 #include "eawr/campaign/live_setup.hpp"
+#include "production_filter.hpp"
 #include "eawr/assets/asset_name_resolver.hpp"
 #include "eawr/assets/assets.hpp"
 #include "eawr/core/text.hpp"
@@ -456,6 +457,7 @@ core::Result<gc::ProductionSetup> complete_production(const Prepared& p, const C
     if (!setup.production || !setup.control || !setup.player_economy) return refuse<gc::ProductionSetup>("missing post-placement production state");
     auto production = *setup.production;
     production.technology_types.clear();
+    std::set<gc::TypeId> filter_markers;
     // WGEP-147: use every registered original, not the reachable build graph.
     for (const auto& binding : plan.type_bindings()) {
         const auto* type = plan.original_type(binding.id);
@@ -464,6 +466,7 @@ core::Result<gc::ProductionSetup> complete_production(const Prepared& p, const C
         row.type = binding.id; row.tech = type->tech_level.value_or(0);
         row.initially_locked = type->build_initially_locked.value_or(false);
         const auto original = layers(p.catalog, type->name, data::Category::game_object);
+        if (production_filter_marker(*type, original)) filter_markers.insert(binding.id);
         if (const auto* node = data::retail::single(original, "Build_Can_Be_Unlocked_By_Slicer")) {
             data::tag_trace::used(node); const auto flag = data::retail::boolean(node->raw_text);
             if (!flag) return refuse<gc::ProductionSetup>("invalid registered slicer flag");
@@ -514,6 +517,7 @@ core::Result<gc::ProductionSetup> complete_production(const Prepared& p, const C
                 if (member || behaves(*type, "TRANSPORT")) alone.direct_build_allowed = false; // WGEP-20, as above.
                 rows_built.emplace(binding.id, row_block(*type, alone, member));
             }
+            classify_production_filters(value, filter_markers); // GPF-01, after normal price and time calculation
             location.offers.push_back(std::move(value));
         }
     }
