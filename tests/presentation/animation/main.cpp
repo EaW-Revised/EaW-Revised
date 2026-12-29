@@ -1,4 +1,5 @@
 #include "../../support/check.hpp"
+#include "../../../src/presentation/animation/rigid_vertex.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "../../support/self_test.hpp"
 #include "eawr/presentation/animation/animation.hpp"
@@ -589,6 +590,20 @@ void test_rigid_vertex_to_bind() {
     facing.normal = {1.0F, 0.0F, 0.0F};
     const assets::Vertex mirrored = playback::Player::rigid_vertex_to_bind(mirror, facing);
     expect(close(mirrored.normal.x, -1.0F) && close(mirrored.normal.y, 0.0F), "a mirrored bind keeps the normal outward");
+
+    const Matrix shear{-2, 0, 0, 0, 1, 3, 0, 0, 0, 2, 4, 0, 5, -1, 9, 1};
+    const playback::detail::RigidBasis surface(shear);
+    const auto point = surface.point({1, 2, -1});
+    const auto direction = surface.direction({1, 2, -1});
+    const auto normal = surface.normal({1, 2, -1});
+    expect(point.x == 5 && point.y == 3 && point.z == 5 && direction.x == 0 && direction.y == 4 && direction.z == -4,
+        "one rigid basis applies translation only to positions");
+    expect(normal.x == -12 && normal.y == 20 && normal.z == -16,
+        "mirrored shear keeps the signed cofactor normal");
+    const Matrix singular{0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 3, 0, 0, 0, 0, 1};
+    const auto collapsed = playback::detail::RigidBasis(singular).normal({1, 2, 3});
+    expect(collapsed.x == 6 && collapsed.y == 0 && collapsed.z == 0,
+        "a collapsed axis keeps the finite cofactor without dividing by the determinant");
 
     // Through the player: the hand bone binds at x = 2 and the clip moves the
     // root, so a rigid vertex near the hand's origin must stay on the hand.

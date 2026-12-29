@@ -1,4 +1,5 @@
 #include "eawr/presentation/animation/animation.hpp"
+#include "rigid_vertex.hpp"
 #include "eawr/diagnostics/owner_census.hpp"
 
 #include <algorithm>
@@ -291,32 +292,12 @@ Matrix Player::multiply(const Matrix& left, const Matrix& right) noexcept {
 }
 
 assets::Vertex Player::rigid_vertex_to_bind(const Matrix& bind_model, const assets::Vertex& vertex) noexcept {
-    const Vec3 x{bind_model[0], bind_model[1], bind_model[2]};
-    const Vec3 y{bind_model[4], bind_model[5], bind_model[6]};
-    const Vec3 z{bind_model[8], bind_model[9], bind_model[10]};
-    const auto linear = [&](const Vec3 value) {
-        return Vec3{x.x * value.x + y.x * value.y + z.x * value.z,
-                    x.y * value.x + y.y * value.y + z.y * value.z,
-                    x.z * value.x + y.z * value.y + z.z * value.z};
-    };
-    const auto cross = [](const Vec3 left, const Vec3 right) {
-        return Vec3{left.y * right.z - left.z * right.y, left.z * right.x - left.x * right.z,
-                    left.x * right.y - left.y * right.x};
-    };
-    // The cofactor matrix (columns y*z, z*x, x*y) is det * inverse transpose;
-    // its sign is undone so a mirrored basis keeps outward normals outward.
-    const Vec3 cx = cross(y, z), cy = cross(z, x), cz = cross(x, y);
-    const float determinant = x.x * cx.x + x.y * cx.y + x.z * cx.z;
-    const float sign = determinant < 0.0F ? -1.0F : 1.0F;
+    const detail::RigidBasis basis(bind_model);
     assets::Vertex result = vertex;
-    const Vec3 position = linear(vertex.position);
-    result.position = {position.x + bind_model[12], position.y + bind_model[13], position.z + bind_model[14]};
-    const Vec3& n = vertex.normal;
-    result.normal = {sign * (cx.x * n.x + cy.x * n.y + cz.x * n.z),
-                     sign * (cx.y * n.x + cy.y * n.y + cz.y * n.z),
-                     sign * (cx.z * n.x + cy.z * n.y + cz.z * n.z)};
-    result.tangent = linear(vertex.tangent);
-    result.binormal = linear(vertex.binormal);
+    result.position = basis.point(vertex.position);
+    result.normal = basis.normal(vertex.normal);
+    result.tangent = basis.direction(vertex.tangent);
+    result.binormal = basis.direction(vertex.binormal);
     return result;
 }
 

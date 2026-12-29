@@ -11,6 +11,7 @@
 #include "device_memory_probe.hpp"
 #include "resource_residency.hpp"
 #include "mesh_rest_pose.hpp"
+#include "mesh_hidden_geometry.hpp"
 #include <algorithm>
 #include <span>
 #include <sstream>
@@ -1207,6 +1208,52 @@ void texture_budget_contracts() {
         model.bones[1].parent = 0;
         check(upload_rest(true) && upload_rest(false),
             "GM-05: parent-first rigid upload validates in both residency modes");
+
+        detail::RigidRestCache cache;
+        std::optional<presentation::animation::Pose> scratch;
+        auto owner = std::make_shared<const assets::Model>(model);
+        const std::weak_ptr<const assets::Model> weak = owner;
+        auto& first = cache.select(*owner, owner, scratch);
+        check(detail::prepare_rigid_rest_pose(*owner, true, first), "rigid surface samples a valid bind pose");
+        std::optional<presentation::animation::Pose> next;
+        auto& second = cache.select(*owner, owner, next);
+        check(&first == &second && &second != &next && second.has_value(),
+            "adjacent surfaces of one immutable model reuse its validated pose");
+        check(&cache.select(model, owner, next) == &next && !next,
+            "a derived view cannot borrow the owner's cached pose");
+        check(&cache.select(*owner, {}, next) == &next,
+            "a reloaded model without a retained snapshot uses upload-local storage");
+        owner.reset();
+        check(weak.expired(), "a cached pose cannot pin the model or its geometry");
+        model.bones[0].parent = 1;
+        owner = std::make_shared<const assets::Model>(model);
+        auto& invalid = cache.select(*owner, owner, next);
+        check(!invalid && !detail::prepare_rigid_rest_pose(*owner, true, invalid),
+            "GM-05: switching models validates the new hierarchy even after a successful upload");
+        model.bones.resize(4097);
+        owner = std::make_shared<const assets::Model>(model);
+        check(&cache.select(*owner, owner, next) == &next, "large hierarchies stay local to one upload");
+    }
+    {
+        assets::Mesh mesh;
+        mesh.bone = 0;
+        assets::Submesh surface;
+        surface.vertices.resize(4);
+        surface.indices = {0, 1, 2, 2, 1, 0};
+        const auto collapsed = [&] { return detail::hidden_surface_collapses(mesh, surface, 1); };
+        check(collapsed(), "UA-C6: a rigid indexed surface collapses to one bone origin");
+        surface.vertices[3].position.x = std::numeric_limits<float>::infinity();
+        check(collapsed(), "an unused non-finite vertex must not change the referenced triangles");
+        surface.indices.back() = 3;
+        check(!collapsed(), "a referenced non-finite vertex prevents the hidden shortcut");
+        surface.vertices[3].position.x = 1.0F;
+        surface.indices.back() = 4;
+        check(!collapsed(), "rigid triangles reject out-of-range indices even with all finite positions");
+        surface.indices.pop_back();
+        check(!collapsed(), "an incomplete rigid triangle cannot collapse");
+        surface.indices.clear();
+        surface.vertices.resize(3);
+        check(collapsed(), "a complete unindexed rigid triangle collapses");
     }
     {
         detail::ResourceResidency residency;

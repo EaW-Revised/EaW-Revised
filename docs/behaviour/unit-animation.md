@@ -266,6 +266,26 @@ headless replay hashes do not change.
   bone i (from 1) takes clip track i-1, by position. Neither step compares bone names, and bone 0 takes no
   track. (debug build, set-animation and posing steps, read 2026-12-10)
 
+### Rigid surface uploads
+
+The viewer validates a rigid model's bind pose before choosing eager or
+dormant upload (GM-05). Adjacent surfaces of the same immutable model
+can reuse that pose. The renderer remembers one model weakly and keeps
+at most 4,096 bones in this cache. A different snapshot, a reloaded or
+derived model, or a larger hierarchy still runs the normal validation.
+
+All vertices of a rigid surface share the same bind transform and
+cofactor matrix. Positions include translation, directions use the
+linear part and mirrored normals keep the existing determinant sign.
+The stored normal remains available to materials that read it directly.
+
+A single rigid surface uses its complete batch bounds as its one moving
+texture box. Its triangles share a bone origin when hidden (UA-C6).
+Only referenced vertices affect the collapse test, even if an unused
+position is non-finite. These are project optimizations. Local upload
+traces showed many surfaces sampling the same model in one frame.
+Renderer resource contracts exercise the reuse and refusal paths.
+
 ## The M2 roster
 
 The FoC archives hold these clips for the pinned types (UA-01; the live-session report's

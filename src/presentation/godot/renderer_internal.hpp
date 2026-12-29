@@ -28,6 +28,7 @@
 #include "upload_identity_pool.hpp"
 #include "texture_budget.hpp"
 #include "model_digest_memo.hpp"
+#include "mesh_rest_pose.hpp"
 #include "model_recipe.hpp"
 #include "texture_recipe.hpp"
 #include "texture_census.hpp"
@@ -1106,6 +1107,7 @@ private:
     static void release_instance_skeleton(RenderingServer* rendering, Instance& instance);
     static void retire_replaced_skeleton(RenderingServer& rendering, Instance& instance);
     BillboardPoseScratch<Transform3D> billboard_pose_;
+    detail::RigidRestCache rigid_rest_;
     // Per-entity light scale RGB (set_light_scale); absent means (1, 1, 1).
     std::unordered_map<sim::EntityId, std::array<float, 3>> light_scales_;
     std::unordered_map<sim::EntityId, std::array<float, 2>> tread_offsets_;
