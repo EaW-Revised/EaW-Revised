@@ -263,9 +263,7 @@ void GalacticMode::State::update_hud() {
     service_story_hud();
     service_story_movie();
     service_tutorial_arrows(); // WST-124
-    { const auto measured = measure_frame(FramePhase::hud_commands); update_command_bar(); }
-    if (!build_tray) build_tray = std::make_unique<GalacticBuildTray>();
-    build_tray->service(*this);
+    update_command_bar();
     { const auto measured = measure_frame(FramePhase::hud_fleets); update_fleet_hud(); }
     { const auto measured = measure_frame(FramePhase::hud_ground); update_ground_hud(); }
     { const auto measured = measure_frame(FramePhase::hud_orbit); update_orbit_hud(); }
@@ -3752,8 +3750,9 @@ galactic_view::ClockGates GalacticMode::State::clock_gates() const {
     return gates;
 }
 
-void GalacticMode::State::update_command_bar() {
-    if (!command_bar || !displayed_snapshot) return;
+std::optional<GalacticMode::State::CommandBarFingerprint> GalacticMode::State::refresh_command_bar() {
+    const auto measured = measure_frame(FramePhase::hud_commands);
+    if (!command_bar || !displayed_snapshot) return std::nullopt;
     // WGUI-36: presentation goals can change without moving the retained economy/selection key.
     // Refresh their admission before that cache can return; authored Disabled always takes precedence.
     for (const auto& [name, button] : command_buttons) {
@@ -3819,10 +3818,10 @@ void GalacticMode::State::update_command_bar() {
             selected == hud_facts.end() ? std::nullopt : selected->second.observed_owner, native_toggles()};
     };
     const bool unchanged = hud_command_key == current_key();
-    if (unchanged && !options.hud_verify) return;
-    // Verification: an unchanged key still runs the whole update, and it must leave every control as it was.
-    const auto drawn = unchanged ? command_bar_fingerprint() : std::map<std::string, std::uint64_t>{};
-    if (!unchanged) ++hud_command_updates;
+    if (unchanged && !options.hud_verify) return std::nullopt;
+    std::optional<CommandBarFingerprint> retained;
+    if (unchanged) retained = command_bar_fingerprint();
+    else ++hud_command_updates;
     // WGUI-79: missing tutorial/MP profile admission (#1979) stays an explicit seam.
     clock_controls_enabled = clock_enabled;
     fast_forward_controls_enabled = fast_forward_enabled;
@@ -3836,7 +3835,16 @@ void GalacticMode::State::update_command_bar() {
     update_command_bar_pips(placement, clock, fiscal_available);
     // Admission may force the space tab or clamp the page during this refresh.
     hud_command_key = current_key();
-    if (unchanged) {
+    return retained;
+}
+
+void GalacticMode::State::update_command_bar() {
+    const auto retained = refresh_command_bar();
+    if (!build_tray) build_tray = std::make_unique<GalacticBuildTray>();
+    build_tray->service(*this);
+    // GBV-01: the tray moves slots and nearby controls. Compare finished layouts on both sides of the redraw.
+    if (retained) {
+        const auto& drawn = *retained;
         ++hud_verify_checks;
         if (const auto now = command_bar_fingerprint(); now != drawn) {
             ++hud_verify_mismatches;
@@ -3881,8 +3889,8 @@ void digest_text(galactic_view::HudDigest& digest, const EawrHudText* label) {
 
 // What the command bar's controls hold, for the verification run: the text, colour, place, visibility, enabled state,
 // pressed state, tooltip and textures of every control the update writes.
-std::map<std::string, std::uint64_t> GalacticMode::State::command_bar_fingerprint() const {
-    std::map<std::string, std::uint64_t> parts;
+GalacticMode::State::CommandBarFingerprint GalacticMode::State::command_bar_fingerprint() const {
+    CommandBarFingerprint parts;
     for (const auto& [name, label] : command_labels) {
         galactic_view::HudDigest digest; digest_text(digest, label); parts.emplace("label " + name, digest.value());
     }

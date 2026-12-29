@@ -331,7 +331,8 @@ class GalacticBuildTrayRuntime(unittest.TestCase):
         return self.tab_point("b_space_tab")
 
     def run_viewer(self, name, *, overflow, space, open_tray=False, clicks=(), switch=None, layer=None, tray_key=None,
-                   mod=None, size="1280x720", probe=False, extra=(), plan=False, press_handle=True, default=False):
+                   mod=None, size="1280x720", probe=False, extra=(), plan=False, press_handle=True, default=False,
+                   campaign=CAMPAIGN):
         settings = self.directory / (name + ".cfg")
         lines = ["eawr-settings 1", "revised_layer_enabled=1", "revised_layer_path=" + (layer or self.layer).as_posix()]
         # The add-on tray unless a case asks for the layer's own default (the replacing tray) or switches it off.
@@ -348,7 +349,7 @@ class GalacticBuildTrayRuntime(unittest.TestCase):
             "capture": json.dumps(capture.as_posix()), "probe": "true" if probe else "false", "plan": "true" if plan else "false",
             "press": "true" if press_handle else "false"},
             encoding="utf-8")
-        arguments = ["--eawr-galactic", CAMPAIGN, "--eawr-game-root", GAME_ROOT, "--eawr-galactic-paused", "yes",
+        arguments = ["--eawr-galactic", campaign, "--eawr-game-root", GAME_ROOT, "--eawr-galactic-paused", "yes",
                      "--eawr-galactic-dismiss-story", "yes", "--eawr-settings-file", str(settings), "--eawr-report", str(report),
                      "--eawr-environment", "map", "--eawr-lighting", "sh", "--eawr-shadows", "on"]
         if overflow:
@@ -790,6 +791,22 @@ class GalacticBuildTrayRuntime(unittest.TestCase):
     def replaced(self, name, *, overflow, space, **options):
         return self.run_viewer(name, overflow=overflow, space=space, default=True, open_tray=True, press_handle=False,
                                **options)
+
+    def test_verification_compares_the_bar_after_tray_layout(self):
+        """GBV-01: the paused fixture redraws the same bar under the replacing tray."""
+        data, _ = self.run_viewer("verify-replaced", overflow=False, space=False, default=True, campaign="synthetic",
+                                  extra=("--eawr-galactic-hud-fixture", "production", "--eawr-galactic-hud-verify", "yes",
+                                         "--eawr-galactic-queue", "E_Ground_Barracks", "--eawr-galactic-queue-planet", "101"))
+        self.assertTrue(data["build_tray"]["replacing"])
+        self.assertGreater(data["build_tray"]["entries"], 0)
+        order, = data["production_queues"]
+        slot, = data["command_bar"]["queue_slots"]
+        self.assertFalse(slot["space"])
+        self.assertEqual(slot["build_id"], order["build_id"])
+        work = data["hud_work"]
+        self.assertGreater(work["updates"], work["command_updates"] + 1)
+        self.assertGreater(work["verify_checks"], 0)
+        self.assertEqual(work["verify_mismatches"], 0, work["verify_detail"])
 
     def test_the_replacing_tray_is_two_rows_in_the_slots_place_and_buys_like_the_bar(self):
         """GBT-15: with the shipped layer untouched the tray takes the slots' place, collapsed to two rows with the

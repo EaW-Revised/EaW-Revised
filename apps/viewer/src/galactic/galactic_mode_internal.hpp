@@ -987,6 +987,8 @@ struct GalacticMode::State final {
     void update_command_bar_pips(const presentation::ui::ShellPlacement& placement,
         const sim::galactic::GalacticClock& clock, bool fiscal_available);
     [[nodiscard]] bool build_command_bar();
+    using CommandBarFingerprint = std::map<std::string, std::uint64_t>;
+    [[nodiscard]] std::optional<CommandBarFingerprint> refresh_command_bar();
     void update_command_bar();
     [[nodiscard]] galactic_view::ClockGates clock_gates() const;
     [[nodiscard]] bool build_fleet_hud();
@@ -1405,7 +1407,7 @@ struct GalacticMode::State final {
     // --eawr-galactic-hud-verify: a pass that ignores every retained fact, and the counters of the comparison.
     bool hud_facts_cold{};
     std::uint64_t hud_verify_checks{}, hud_verify_mismatches{}, hud_fact_changes{};
-    [[nodiscard]] std::map<std::string, std::uint64_t> command_bar_fingerprint() const;
+    [[nodiscard]] CommandBarFingerprint command_bar_fingerprint() const;
     std::string hud_verify_detail; // the first difference a verification run found
     [[nodiscard]] std::uint64_t weapon_action_fingerprint() const;
     // #9774: the build choices are built for the selected planet only, from that planet's rows of the publication
