@@ -345,7 +345,7 @@ struct Placement final {
     bool capture_point{};
     bool decoration{};  // Is_Decoration; see merged_into_one_mesh
     bool reinforcement_point{};  // A station may have a faction model without capture behaviour.
-    bool marker{};               // UDE-05: a land object with the MARKER behaviour; the scene gives it no model.
+    bool marker{};               // UDE-05, #13635: the scene gives a marker no model.
     CaptureState capture_state{CaptureState::uncaptured};
     std::string capture_owner_faction;
     std::optional<std::array<std::uint8_t, 3>> team_colour;

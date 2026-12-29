@@ -440,6 +440,35 @@ void scene_contracts() {
         }
     }
     {
+        const std::vector<Record> targets{
+            {"EAWR_SCENE_AIM", std::array<float, 3>{7, 8, 9}},
+            {"EAWR_SCENE_PROJECTILE", std::array<float, 3>{1, 2, 3}},
+        };
+        const auto target_bytes = ted(targets);
+        auto target_source = source;
+        target_source.stored_size = target_bytes.size();
+        auto target_map = eawr::assets::load_map(target_bytes, target_source, types);
+        expect(static_cast<bool>(target_map), "#13635 space marker fixture loads");
+        if (target_map) {
+            target_map.value().kind = eawr::assets::MapKind::space;
+            auto target_input = input;
+            target_input.map = &target_map.value();
+            target_input.live_objects = true;
+            expect(eawr::scene::placement_model_path(catalog, input.access, "EAWR_SCENE_AIM", target_map.value().kind).empty(),
+                   "#13635 read-ahead skips the space marker's collision model");
+            const auto placed = eawr::scene::build_placements(target_input);
+            expect(placed.size() == 2, "#13635 both live placements remain");
+            if (placed.size() == 2) {
+                const auto& aim = placed[0];
+                expect(aim.marker && aim.resolved() && aim.transform && aim.transform->scale_raw == 100 * eawr::sim::math::Fixed::scale
+                           && aim.model_path.empty() && aim.surfaces.empty() && aim.effects.empty() && !aim.composable(),
+                       "#13635 the barrage marker keeps its transform without showing its collision model");
+                expect(!placed[1].marker && placed[1].drawable(),
+                       "#13635 the same model stays visible for a projectile with only a land marker behaviour");
+            }
+        }
+    }
+    {
         // ML-24 (#3631): a blank or TBD variant LandBehavior inherits the parent's list, a real one replaces it.
         const std::vector<Record> lands{
             {"EAWR_SCENE_LAND_BASE", std::array<float, 3>{1, 2, 3}},
