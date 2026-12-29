@@ -758,6 +758,20 @@ type (DEV-4). Dead/delete-pending records
 leave on the next publication. The existing hero-selection path (WGUI-49/50) resolves
 the planet again at click time and moves the camera; hovering names the hero and class.
 
+**WGUI-89-T (project adapter, transit).** WGUI-89 requires a parent for a live
+portrait. WGUI-49/50 require a planet for navigation. A player reported that
+this viewer dropped portraits between departure and arrival. The original
+game's precise in-flight click behaviour is **unverified**. Keep a local hero
+whose live parent chain ends at a travelling local fleet, including through a
+transport. Give that portrait no planet and no camera or selection action.
+Never use the last orbit, a route endpoint or a cached actor location.
+
+Synthetic checks cover departure, a changed route and arrival at a discovered
+planet. Keep one full portrait through travel, prefer an existing parked
+duplicate and let live actors precede scheduled returns. Recheck ownership,
+death, deletion, missing parents and cycles on each publication. An undiscovered
+arrival must not move the camera.
+
 A retail debug-build capture (2026-10-20, 1280 by 720) places the local bar at the
 upper right, with circular portraits about 38 pixels wide at about 40-pixel pitch.
 A single click selects and centres the hero's planet. Three foreign heroes sharing

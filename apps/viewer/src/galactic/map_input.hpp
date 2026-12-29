@@ -202,9 +202,13 @@ struct DroppedAbilities {
     return sim::galactic::DeployGroundAbility{drop.supplied ? drop.supplied : drop.actor, drop.planet};
 }
 
-// WGUI-49/50: resolve the live identity's parents, rather than accepting a
-// widget's cached planet. Fleet shells need not have census rows; their orbit is authoritative.
-[[nodiscard]] inline ObjectId actor_containing_planet(const sim::galactic::GalacticSnapshot& snapshot,
+// WGUI-49/50, WGUI-89-T: a travelling fleet is valid containment but supplies
+// no planet. Both fields are zero for an unresolved chain.
+struct ActorLocation {
+    ObjectId planet{};
+    PlayerId transit_owner{};
+};
+[[nodiscard]] inline ActorLocation actor_location(const sim::galactic::GalacticSnapshot& snapshot,
     ObjectId actor_id) {
     const auto actors = snapshot.actor_records();
     const auto planets = snapshot.planets();
@@ -212,23 +216,27 @@ struct DroppedAbilities {
     for (std::size_t remaining = actors.size() + 1; actor_id && remaining; --remaining) {
         const auto fleet = std::lower_bound(fleets.begin(), fleets.end(), actor_id,
             [](const auto& row, auto id) { return row.id < id; });
-        if (fleet != fleets.end() && fleet->id == actor_id) {
-            const auto record = std::lower_bound(actors.begin(), actors.end(), actor_id,
-                [](const auto& row, auto id) { return row.id < id; });
-            if (record != actors.end() && record->id == actor_id && (record->dead || record->delete_pending)) return 0;
-            if (fleet->motion.transit) return 0;
-            return std::any_of(planets.begin(), planets.end(), [&](const auto& row) { return row.id == fleet->orbit; })
-                ? fleet->orbit : 0;
-        }
         const auto actor = std::lower_bound(actors.begin(), actors.end(), actor_id,
             [](const auto& row, auto id) { return row.id < id; });
-        if (actor == actors.end() || actor->id != actor_id || actor->dead || actor->delete_pending)
-            return 0;
+        const bool recorded = actor != actors.end() && actor->id == actor_id;
+        if (recorded && (actor->dead || actor->delete_pending)) return {};
+        // Fleet shells need not have census rows. Their motion and orbit are authoritative.
+        if (fleet != fleets.end() && fleet->id == actor_id) {
+            if (fleet->motion.transit) return {0, fleet->owner};
+            if (std::any_of(planets.begin(), planets.end(), [&](const auto& row) { return row.id == fleet->orbit; }))
+                return {fleet->orbit};
+            return {};
+        }
+        if (!recorded) return {};
         if (std::any_of(planets.begin(), planets.end(), [&](const auto& row) { return row.id == actor->container; }))
-            return actor->container;
+            return {actor->container};
         actor_id = actor->container;
     }
-    return 0;
+    return {};
+}
+[[nodiscard]] inline ObjectId actor_containing_planet(const sim::galactic::GalacticSnapshot& snapshot,
+    ObjectId actor_id) {
+    return actor_location(snapshot, actor_id).planet;
 }
 [[nodiscard]] inline ObjectId first_hero_planet(const sim::galactic::GalacticSnapshot& snapshot,
     sim::galactic::TypeId type) {
@@ -725,7 +733,7 @@ public:
         ObjectId containing_planet, CameraState camera, bool twice) {
         if (gates.selection_locked || !nonnull_type || inactive || !planet(planets, containing_planet)) return {};
         auto effect = select(planets, containing_planet, camera);
-        effect.position = true; effect.zoom = twice && effect.accepted; return effect;
+        effect.position = effect.accepted; effect.zoom = twice && effect.accepted; return effect;
     }
     void cancel_pointer() {
         held_scroll = held_rotate = hyperspace = double_release = tooltip = false;

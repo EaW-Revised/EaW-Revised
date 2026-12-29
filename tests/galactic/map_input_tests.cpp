@@ -1337,6 +1337,69 @@ void hero_map_collection_is_local_stable_and_live() {
     const auto transit = collect_map_heroes(*gc::GalacticSnapshot::native_view(base, std::move(travelling)), 1, names, art);
     assert((transit == std::vector<HeroMapEntry>{{7, 23, 1}})); // Parked duplicate remains; no transit destination invented.
 }
+void hero_map_follows_fleet_transit() {
+    namespace gc = eawr::sim::galactic;
+    struct Look { bool named_hero{true}; std::string icon{"pilot.tga"}; bool hero{true}; std::int64_t hero_rank{25}; };
+    const std::map<gc::TypeId, std::string> names{{7, "pilot"}};
+    const std::map<std::string, Look> art{{"pilot", {}}};
+    const auto base = std::make_shared<const gc::GalacticSnapshot>(0, gc::GalacticClock{},
+        std::vector<gc::GalacticPlayer>{}, std::vector<gc::Planet>{{1, {}, 1}, {2, {}, 2}, {3, {}, 1}},
+        std::vector<gc::Route>{}, std::vector<gc::Fleet>{}, std::vector<gc::GalacticEvent>{});
+    gc::Fleet fleet{10, 1, 1, {{30, 8}}};
+    std::vector<gc::CensusObject> actors{{10, 0, 1, 1, 1}, {21, 7, 1, 1, 30, false, false, 7},
+        {30, 8, 1, 1, 10, false, false, 8}};
+    const auto snapshot = [&] {
+        gc::NativeSnapshotChanges changes;
+        changes.fleets = std::vector{fleet};
+        changes.actors = std::make_shared<const std::vector<gc::CensusObject>>(actors);
+        return gc::GalacticSnapshot::native_view(base, std::move(changes));
+    };
+    const auto collect = [&] { return collect_map_heroes(*snapshot(), 1, names, art); };
+    MapInput input;
+    const auto click = [&] {
+        return input.hero(planets, true, false, first_hero_planet(*snapshot(), 7), CameraState::overview, false);
+    };
+    assert((collect() == std::vector<HeroMapEntry>{{7, 21, 1}}));
+    assert(click().position && input.selected == 1);
+
+    // WGUI-89-T: departure clears the orbit and planet fields, retaining the nested parents.
+    fleet.orbit = actors[0].container = 0;
+    for (auto& actor : actors) actor.planet = 0;
+    fleet.motion.transit.emplace().path = {1, 2};
+    const std::vector<HeroMapEntry> travelling{{7, 21, 0}};
+    assert(collect() == travelling);
+    const std::array pending{gc::HeroReturnView{7, 1, 2, 0, 100}};
+    assert(collect_map_heroes(*snapshot(), 1, names, art, pending) == travelling);
+    fleet.motion.transit->path = {1, 3};
+    actors[1].planet = 1; // A stale cache cannot turn a reroute into an arrival.
+    assert(collect() == travelling);
+    const auto moving = click();
+    assert(!moving.accepted && !moving.position && !moving.target && input.selected == 1);
+    actors[1].owner = 2; assert(collect().empty()); actors[1].owner = 1;
+    fleet.owner = 2; assert(collect().empty()); fleet.owner = 1;
+    actors[1].dead = true; assert(collect().empty());
+    const auto scheduled = collect_map_heroes(*snapshot(), 1, names, art, pending);
+    assert(scheduled.size() == 1 && scheduled.front().scheduled && !scheduled.front().actor);
+    actors[1].dead = false;
+    actors[0].delete_pending = true; assert(collect().empty()); actors[0].delete_pending = false;
+    actors[2].container = 21; assert(collect().empty());
+    actors[2].container = 99; assert(collect().empty());
+    actors[2].container = 10;
+    actors.erase(actors.begin()); // Fleet shells need not have a census row.
+    assert(collect() == travelling);
+    actors.front().container = 10; // The hero can also travel as a direct fleet member.
+    fleet.members = {{21, 7}, {30, 8}};
+    assert(collect() == travelling);
+    fleet.motion.transit.reset();
+    assert(collect().empty()); // No orbit and no journey.
+    fleet.orbit = 2;
+    const auto hidden = click();
+    assert(!hidden.accepted && !hidden.position && input.selected == 1);
+    fleet.orbit = 3;
+    assert((collect() == std::vector<HeroMapEntry>{{7, 21, 3}}));
+    const auto arrived = click();
+    assert(arrived.accepted && arrived.position && arrived.target == 3 && input.selected == 3);
+}
 void hero_map_order_follows_retail_slots() {
     namespace gc = eawr::sim::galactic;
     static_assert(hero_name_crc("hero") == 0x675b8332U && hero_name_crc("Second_Hero") == 0x994b6bc4U);
@@ -1850,6 +1913,7 @@ int main() {
     space_proof_selects_reachable_authored_defenders();
     scheduled_hero_map_uses_published_frames();
     hero_map_collection_is_local_stable_and_live();
+    hero_map_follows_fleet_transit();
     hero_map_order_follows_retail_slots();
     hero_strip_shows_every_hero_in_rows();
     hero_bar_frame_art_variant_follows_the_count();

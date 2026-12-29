@@ -98,7 +98,9 @@ void GalacticMode::State::ensure_hero_map_buttons(const std::size_t count) {
         button->set_action([this, index] {
             if (index >= hero_map_entries.size() || !map_input.hud_event() || !map_input.gates.world_allowed()) return;
             const auto entry = hero_map_entries[index];
-            if (entry.scheduled) return; // No fabricated live actor or unqualified scheduled click action.
+            // WGUI-89-T: a transit portrait has no navigation target, even if a
+            // different instance of this type is parked. Ignore stale buttons too.
+            if (entry.scheduled || !entry.planet || hero_map_publication != published_snapshot) return;
             // Share the existing select_hero API path and re-resolve live containment.
             select_hero(entry.type, false, false);
             if (map_input.selected == entry.planet) {
