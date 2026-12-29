@@ -1049,6 +1049,12 @@ void add_galactic_owner_rule(GalacticWorldImmediateRules& rules) {
             return Values::failure(staged.error());
         return Values::success({});
     });
+    rules.queries.emplace("galactic.story_starbase_level", [](const GalacticWorldBatch& batch, const auth::ValueList& args) -> Values {
+        const auto* planet = args.size() == 1 ? std::get_if<auth::Handle>(&args[0].data) : nullptr;
+        const auto level = planet ? batch.shadow().script_starbase_level(planet->id) : std::nullopt;
+        if (!level) return Values::success({});
+        return Values::success({auth::Value::number(script::numeric::LuaNumber(static_cast<int>(*level)))});
+    });
     rules.queries.emplace("galactic.story_planet_owner", [](const GalacticWorldBatch& batch, const auth::ValueList& args) -> Values {
         const auto* planet = args.size() == 1 ? std::get_if<auth::Handle>(&args[0].data) : nullptr;
         const auto owner = planet ? batch.shadow().script_planet_owner(planet->id) : std::nullopt;
@@ -1387,7 +1393,7 @@ void add_galactic_object_world_rules(GalacticWorldImmediateRules& rules, std::sh
             std::string why;
             std::uint64_t visited = 0;
             std::optional<GalacticScriptView> general;
-            if (script_world) general.emplace(*script_world, snapshot, nullptr);
+            if (script_world) general.emplace(*script_world, snapshot);
             const auto value = perception->evaluate(*name, static_cast<sim::galactic::PlayerId>(player->id), target, *snapshot,
                 batch.world().setup().seed, why, visited, nullptr, &shared_catalog->names, logical_fps, &planet_types,
                 general ? &*general : nullptr);
@@ -2441,6 +2447,20 @@ static std::optional<ScoringCallFact> scoring_call_fact(const auth::BindingConte
     return std::nullopt;
 }
 
+// GOL-23: consult the ordered batch only for a current-level read. Without a batch or a staged site,
+// the script uses the completed world, including in hosts without immediate effects.
+static core::Result<std::optional<script::numeric::LuaNumber>> staged_starbase_level(
+    const auth::BindingContext& context, sim::galactic::PlanetId planet) {
+    using Answer = core::Result<std::optional<script::numeric::LuaNumber>>;
+    const auto result = context.query_immediate("galactic.story_starbase_level",
+        {auth::Value{auth::Handle{script::foc::handle_game_object, planet}}});
+    if (!result && result.error().code != auth::codes::missing_api) return Answer::failure(result.error());
+    if (!result || result.value().empty()) return Answer::success(std::nullopt);
+    const auto* level = std::get_if<script::numeric::LuaNumber>(&result.value().front().data);
+    if (!level) return Answer::failure(problem("invalid staged starbase level"));
+    return Answer::success(*level);
+}
+
 static core::Result<void> register_story_world_reads(auth::ScriptScheduler& scheduler, const GalacticStoryPlayers& players,
     const auth::GalacticSnapshotReader& reader) {
     using Values = core::Result<auth::ValueList>;
@@ -2637,21 +2657,19 @@ static core::Result<void> register_story_world_reads(auth::ScriptScheduler& sche
         return Values::success({auth::Value::number(story_distance(*self.value(), other.value().value_or(story_origin())))});
     }); !added) return added;
     // GA-27: planet Get_Starbase_Level and type Get_Base_Level (SSU-01).
-    const auto planet_production = [reader](const auth::ValueList& args) -> std::optional<sim::galactic::PlanetProduction> {
-        const auto* planet = args.size() >= 1 ? std::get_if<auth::Handle>(&args[0].data) : nullptr;
-        const auto snapshot = reader ? reader() : nullptr;
-        if (!planet || !snapshot || !snapshot->production()) return std::nullopt;
-        for (const auto& row : snapshot->production()->planets) if (row.planet == planet->id) return row;
-        return std::nullopt;
-    };
     if (auto added = scheduler.register_method(script::foc::handle_game_object, "Get_Starbase_Level",
-            [planet_production](auth::BindingContext& context, const auth::ValueList& args) -> Values {
-        const auto row = planet_production(args);
-        if (!row) {
-            context.report(auth::codes::script_warning, "Get_Starbase_Level -- This object is not a planet.");
-            return Values::success({});
+            [reader, handle_at](auth::BindingContext& context, const auth::ValueList& args) -> Values {
+        const auto* planet = handle_at(args, 0, script::foc::handle_game_object);
+        const auto snapshot = reader ? reader() : nullptr;
+        if (planet && snapshot && snapshot->production()) {
+            const auto level = staged_starbase_level(context, planet->id);
+            if (!level) return Values::failure(level.error());
+            if (level.value()) return Values::success({auth::Value::number(*level.value())});
+            for (const auto& row : snapshot->production()->planets) if (row.planet == planet->id)
+                return Values::success({auth::Value::number(script::numeric::LuaNumber(static_cast<int>(row.space_level)))});
         }
-        return Values::success({auth::Value::number(script::numeric::LuaNumber(static_cast<int>(row->space_level)))});
+        context.report(auth::codes::script_warning, "Get_Starbase_Level -- This object is not a planet.");
+        return Values::success({});
     }); !added) return added;
     if (auto added = scheduler.register_method(script::foc::handle_type, "Get_Base_Level",
             [bases = players.type_base_levels, handle_at](auth::BindingContext&, const auth::ValueList& args) -> Values {
@@ -2962,7 +2980,7 @@ static core::Result<void> register_story_world_reads(auth::ScriptScheduler& sche
             if (const auto* text = std::get_if<std::string>(&result.value().front().data)) context.report(auth::codes::script_warning, *text);
         return Values::success({});
     }); !added) return added;
-    // GA-13: EvaluatePerception(name, player[, object]) as for object scripts (GOL-17), over the completed world. A planet
+    // GA-13: EvaluatePerception(name, player[, object]) uses the completed world plus staged story reads (GOL-23). A planet
     // is itself; another object stands for the planet it is on. A wrong argument or a name no equation defines is a script error
     // of the original (WGA-422, L-61): no value, the thread runs on, then the script ends. A lookup this host cannot answer ends
     // the asking thread only, since the original would have answered it.
@@ -3047,14 +3065,17 @@ static core::Result<void> register_story_world_reads(auth::ScriptScheduler& sche
         struct Staged final : GalacticScriptStaged {
             auth::BindingContext& context;
             explicit Staged(auth::BindingContext& caller) : context(caller) {}
-            std::optional<std::optional<auth::Value>> staged(const std::string& key) const override {
+            std::optional<std::optional<auth::Value>> global_value(const std::string& key) const override {
                 return context.staged_global_value(key);
+            }
+            core::Result<std::optional<script::numeric::LuaNumber>> starbase_level(sim::galactic::PlanetId planet) const override {
+                return staged_starbase_level(context, planet);
             }
         };
         const Staged own(context);
-        if (script_world) general.emplace(*script_world, snapshot, &own);
+        if (script_world) general.emplace(*script_world, snapshot);
         const auto value = perception->evaluate(*name, static_cast<sim::galactic::PlayerId>(player->id), target, *snapshot,
-            seed, why, visited, &incomes, &type_ids, logical_fps, &planet_types, general ? &*general : nullptr);
+            seed, why, visited, &incomes, &type_ids, logical_fps, &planet_types, general ? &*general : nullptr, &own);
         if (!value) {
             auto error = problem("EvaluatePerception(" + *name + "): " + why);
             error.code = std::string(auth::codes::unsupported_api);

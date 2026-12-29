@@ -881,6 +881,8 @@ public:
             std::vector<std::uint8_t> payload, std::vector<std::uint8_t> departure);
         // The owner the batch's last staged change gave the planet; empty when it staged none.
         [[nodiscard]] std::optional<PlayerId> script_planet_owner(PlanetId) const;
+        // GOL-23: the level a later creation in this story batch would see. No staged site means use the completed world.
+        [[nodiscard]] std::optional<std::int64_t> script_starbase_level(PlanetId) const;
         [[nodiscard]] bool script_removed(EntityId) const noexcept;
         [[nodiscard]] bool has_script_removals() const noexcept;
         void stage_script_journal(NativeEffectKind, std::vector<std::uint8_t>);

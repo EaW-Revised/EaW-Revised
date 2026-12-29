@@ -2,8 +2,8 @@
 
 // EvaluatePerception for galactic object and story scripts (#6473, GOL-17). A script may ask any data-authored perception
 // equation for a player and a planet. The equations are the mounted data's own (data/xml/ai/perceptualequations); their
-// token lookups are answered from the completed world, so the answer does not depend on whether the galactic AI runs, on
-// how many workers the step uses, or on any AI lane.
+// lookups read the completed world and the calling story's staged values (L-55, GOL-23). They do not depend on whether
+// the galactic AI runs, how many workers the step uses, or any AI lane.
 
 #include "eawr/core/result.hpp"
 #include "eawr/script/authoritative/scheduler.hpp"
@@ -92,17 +92,17 @@ private:
     mutable std::vector<sim::galactic::PlayerId> budget_players_;
 };
 
-// The calling script's own GlobalValue writes of this call, which its evaluators see before they are committed (L-55).
+// A story's staged GlobalValue writes (L-55) and the level visible to the next placement (GOL-23).
 struct GalacticScriptStaged {
     virtual ~GalacticScriptStaged() = default;
-    [[nodiscard]] virtual std::optional<std::optional<script::authoritative::Value>> staged(const std::string&) const = 0;
+    [[nodiscard]] virtual std::optional<std::optional<script::authoritative::Value>> global_value(const std::string&) const = 0;
+    [[nodiscard]] virtual core::Result<std::optional<script::numeric::LuaNumber>> starbase_level(sim::galactic::PlanetId) const = 0;
 };
 
 // The script world and the completed snapshot one call reads.
 struct GalacticScriptView {
     const GalacticScriptWorld& world;
     std::shared_ptr<const sim::galactic::GalacticSnapshot> snapshot;
-    const GalacticScriptStaged* staged{};
 };
 
 class GalacticObjectPerception final {
@@ -114,11 +114,11 @@ public:
     [[nodiscard]] bool has_equation(std::string_view name) const { return equations_.find(name) != nullptr; }
     // Identity of the loaded equation text, for the content fingerprint of a saved game.
     [[nodiscard]] const std::string& digest() const noexcept { return digest_; }
-    // The equation's value for `player` with `target` as the planet under evaluation, read from the completed world.
+    // The equation's value for `player` with `target` as the planet under evaluation.
     // nullopt: no value; `why` then says which equation or lookup could not be answered. `base_income` holds the
     // campaign's normalized authored planet incomes (Variable_Target.BaseIncome); without it that lookup is unanswered.
     // `type_ids` maps an upper-case type name to its original type identity (Variable_Self.HasUnit, WGA-288); without it that
-    // lookup is unanswered. `script` answers every other lookup; without it they are unanswered.
+    // lookup is unanswered. The story's staged reads are independent of `script`, the optional general AI lookup provider.
     [[nodiscard]] std::optional<script::foc::ai::Real> evaluate(std::string_view name, sim::galactic::PlayerId player,
         std::optional<sim::galactic::PlanetId> target, const sim::galactic::GalacticSnapshot&, std::uint64_t seed,
         std::string& why, std::uint64_t& visited,
@@ -126,7 +126,7 @@ public:
         const std::map<std::string, sim::galactic::TypeId, std::less<>>* type_ids = nullptr,
         std::uint32_t logical_fps = sim::galactic::galactic_frames_per_second,
         const std::map<sim::galactic::PlanetId, std::string>* planet_types = nullptr,
-        const GalacticScriptView* script = nullptr) const;
+        const GalacticScriptView* script = nullptr, const GalacticScriptStaged* staged = nullptr) const;
 
 private:
     script::foc::ai::EquationSet equations_;

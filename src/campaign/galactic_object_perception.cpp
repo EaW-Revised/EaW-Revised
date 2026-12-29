@@ -54,6 +54,7 @@ struct WorldResolver final : ai::LookupResolver {
     std::uint32_t logical_fps;
     const std::map<gc::PlanetId, std::string>* planet_types;
     const GalacticScriptView* script;
+    const GalacticScriptStaged* staged;
     unsigned depth;
     // One evaluation reads one completed world for one player and planet, so a function shares what its caller already asked.
     LookupAnswers own_answers;
@@ -61,10 +62,10 @@ struct WorldResolver final : ai::LookupResolver {
     WorldResolver(const ai::EquationSet& set, const gc::GalacticSnapshot& world, gc::PlayerId who, std::optional<gc::PlanetId> at,
         std::uint64_t world_seed, std::string& reason, std::uint64_t& work, const std::map<gc::PlanetId, ai::Real>* incomes,
         const std::map<std::string, gc::TypeId, std::less<>>* types, std::uint32_t fps,
-        const std::map<gc::PlanetId, std::string>* names, const GalacticScriptView* general, unsigned nesting = 0,
-        LookupAnswers* shared = nullptr)
+        const std::map<gc::PlanetId, std::string>* names, const GalacticScriptView* general, const GalacticScriptStaged* own,
+        unsigned nesting = 0, LookupAnswers* shared = nullptr)
         : equations(set), snapshot(world), player(who), target(at), seed(world_seed), why(reason), visited(work),
-          base_income(incomes), type_ids(types), logical_fps(fps), planet_types(names), script(general), depth(nesting),
+          base_income(incomes), type_ids(types), logical_fps(fps), planet_types(names), script(general), staged(own), depth(nesting),
           answers(shared ? *shared : own_answers) {}
 
     // WGA-288: Variable_Self.HasUnit counts the player's original owned object identities throughout the galaxy; a positive
@@ -140,12 +141,12 @@ struct WorldResolver final : ai::LookupResolver {
         return ai::real(0);
     }
     // GOL-22: what an evaluator script of this evaluation asks back: the campaign's GlobalValue registry and perceptions
-    // of the same completed world.
+    // of the same world, including the story's staged changes.
     struct ScriptReads final : script::foc::detail::WorldScriptReads {
         const WorldResolver& caller;
         explicit ScriptReads(const WorldResolver& from) : caller(from) {}
         std::optional<script::authoritative::Value> global_value(const std::string& name) const override {
-            if (caller.script->staged) if (auto own = caller.script->staged->staged(name)) return *own;
+            if (caller.staged) if (auto own = caller.staged->global_value(name)) return *own;
             return caller.script->world.global_value(name);
         }
         std::optional<ai::Real> perception(const std::string& equation, gc::PlayerId who, std::uint64_t object) const override {
@@ -162,7 +163,7 @@ struct WorldResolver final : ai::LookupResolver {
                 + (at ? static_cast<std::uint32_t>(*at) : 0U));
             std::string reason;
             WorldResolver inner(caller.equations, caller.snapshot, who, at, caller.seed, reason, caller.visited, caller.base_income,
-                caller.type_ids, caller.logical_fps, caller.planet_types, caller.script, caller.depth + 1);
+                caller.type_ids, caller.logical_fps, caller.planet_types, caller.script, caller.staged, caller.depth + 1);
             return ai::run(*found, inner, random);
         }
     };
@@ -174,7 +175,7 @@ struct WorldResolver final : ai::LookupResolver {
             ai::AiRandom random;
             random.set_seed(static_cast<std::uint32_t>(seed) + (player + 1U) * 0x83U + 0x12345678U + ai::crc32(nested->name));
             WorldResolver inner(equations, snapshot, player, target, seed, why, visited, base_income, type_ids, logical_fps,
-                planet_types, script, depth + 1, &answers);
+                planet_types, script, staged, depth + 1, &answers);
             return ai::run(*nested, inner, random);
         }
         if (tokens.size() == 2 && tokens[0] == "VARIABLE_SELF" && tokens[1] == "HASUNIT") return has_unit(bindings);
@@ -197,6 +198,12 @@ struct WorldResolver final : ai::LookupResolver {
         }
         if (targeted && tokens.size() == 2
             && (tokens[1] == "STARBASELEVELUNNORMALIZED" || tokens[1] == "MAXSTARBASELEVELUNNORMALIZED")) {
+            // GOL-23: the current level can change during a story call. The authored maximum cannot.
+            if (tokens[1] == "STARBASELEVELUNNORMALIZED" && staged) {
+                const auto level = staged->starbase_level(*target);
+                if (!level) { why = level.error().message; return {}; }
+                if (level.value()) return *level.value();
+            }
             const auto& production = snapshot.production();
             if (!production) { why = "lookup " + join(tokens) + " has no production data"; return {}; }
             for (const auto& row : production->planets)
@@ -432,7 +439,7 @@ std::optional<ai::Real> GalacticObjectPerception::evaluate(std::string_view name
     std::optional<gc::PlanetId> target, const gc::GalacticSnapshot& snapshot, std::uint64_t seed, std::string& why,
     std::uint64_t& visited, const std::map<gc::PlanetId, ai::Real>* base_income,
     const std::map<std::string, gc::TypeId, std::less<>>* type_ids, std::uint32_t logical_fps,
-    const std::map<gc::PlanetId, std::string>* planet_types, const GalacticScriptView* script) const {
+    const std::map<gc::PlanetId, std::string>* planet_types, const GalacticScriptView* script, const GalacticScriptStaged* staged) const {
     const auto* equation = equations_.find(name);
     if (!equation) { why = "no perception equation is named " + std::string(name); return {}; }
     if (target) {
@@ -446,7 +453,7 @@ std::optional<ai::Real> GalacticObjectPerception::evaluate(std::string_view name
     random.set_seed(static_cast<std::uint32_t>(seed) + (player + 1U) * 0x83U + 0x12345678U + ai::crc32(equation->name)
         + (target ? static_cast<std::uint32_t>(*target) : 0U));
     WorldResolver resolver(equations_, snapshot, player, target, seed, why, visited, base_income, type_ids, logical_fps,
-        planet_types, script);
+        planet_types, script, staged);
     auto value = ai::run(*equation, resolver, random);
     if (!value && why.empty()) why = "equation " + equation->name + " did not evaluate";
     return value;

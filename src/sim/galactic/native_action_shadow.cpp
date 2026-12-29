@@ -920,6 +920,14 @@ std::optional<PlayerId> GalacticSession::NativeActionShadow::script_planet_owner
     const auto found = data_->script_owners.find(id);
     return found == data_->script_owners.end() ? std::nullopt : std::optional(found->second);
 }
+std::optional<std::int64_t> GalacticSession::NativeActionShadow::script_starbase_level(const PlanetId id) const {
+    if (data_->player) return std::nullopt;
+    if (const auto site = data_->locations.find(id); site != data_->locations.end())
+        return site->second->production.space_level;
+    // WST-42: a change of owner clears the site even before the first local creation materialises it.
+    if (data_->script_owners.contains(id)) return 0;
+    return std::nullopt;
+}
 bool GalacticSession::NativeActionShadow::script_removed(EntityId id) const noexcept {
     if (data_->script_removed.empty() && data_->script_destroyed.empty()) return false;
     std::size_t remaining = data_->base->actor_records().size() + data_->actor_changes.size() + 1;
