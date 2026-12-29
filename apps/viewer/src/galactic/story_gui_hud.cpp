@@ -45,7 +45,8 @@ bool GalacticMode::State::build_story_dialog(const data::ui::CommandBarComponent
         presentation::ui::alt_variant(command_faction), presentation::ui::vfs_shell_masks(*filesystem),
         presentation::ui::ShellOrigin::centre);
     const auto look = presentation::ui::hud_shell(surface.anchors, command_catalog, command_faction);
-    for (const auto& mesh : look.meshes) setup.meshes.push_back({mesh.blend, shell_texture(mesh.texture), mesh.triangles, {}});
+    for (const auto& mesh : look.meshes)
+        setup.meshes.push_back({mesh.blend, shell_texture(mesh.texture, true, look.model), mesh.triangles, {}});
     surface.panel->setup(std::move(setup), nullptr);
     // A selector shell authors enabled_/disabled_ overlay components on the real button's bone: the same rectangle, at the same
     // or a lower depth, listed after it. Retail picks one component per pointer ray (debug build: a single hit name, no

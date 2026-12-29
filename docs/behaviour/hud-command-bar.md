@@ -62,6 +62,14 @@
   may author a disc with buttons around its rim; the disc's bounding square covered most of each of them, and the
   radar took their clicks. Where a mesh of the radar and one of a button do overlap, the button built first stays below
   the radar as before; the original's order there is not read.
+- **HCB-66a.** When a decorative galactic shell mesh needs a placeholder, the viewer's
+  load note identifies the model that supplied its `BaseTexture` and the model's layer.
+  It distinguishes missing art from a selected texture that failed to load. A shared
+  texture reports its first requester. Unknown model sources keep the general lookup.
+  In a mounted mod the market and corruption backdrops both named unavailable textures
+  in their models. The viewer reported both as stock. The `galactic_planet_hud_contracts`
+  fixture also checks a filename shared with an unrelated XML control. These diagnostics
+  are project policy. Retail handling of missing art is unverified.
 - **HCB-67:** The galactic command bar also builds mod-authored filter buttons: a
   `Button` component in a `Filter_*` group other than `Filter_Tab_*`. The control is placed
   from its shell anchor and takes its textures, tooltip, `Toggle`, `Disabled` and `Hidden`

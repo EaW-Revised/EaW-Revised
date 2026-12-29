@@ -999,7 +999,8 @@ Ref<Texture2D> GalacticMode::State::missing_shell_texture() {
     return shell_placeholder;
 }
 
-Ref<Texture2D> GalacticMode::State::shell_texture(const std::string_view name, const bool standalone_first) {
+Ref<Texture2D> GalacticMode::State::shell_texture(const std::string_view name, const bool standalone_first,
+    const std::string_view model) {
     const auto key = std::make_pair(std::string(name), standalone_first);
     if (const auto found = shell_texture_cache.find(key); found != shell_texture_cache.end()) return found->second;
     const auto slot = presentation::ui::resolve_ui_texture(name, command_atlas ? &command_atlas->directory : nullptr,
@@ -1007,7 +1008,15 @@ Ref<Texture2D> GalacticMode::State::shell_texture(const std::string_view name, c
     auto texture = command_textures->texture(slot, 1.0, 1.0);
     if (texture.is_null()) {
         UtilityFunctions::push_warning(String::utf8(("unresolved mounted UI texture: " + std::string(name)).c_str()));
-        pending_texture_notes.push_back(galactic_view::unresolved_ui_texture_note(name, command_catalog));
+        const auto note = [&] {
+            if (!model.empty()) {
+                if (const auto source = filesystem->stat(model))
+                    return galactic_view::unresolved_shell_texture_note(name, source.value(),
+                        slot.origin != presentation::ui::TextureOrigin::missing);
+            }
+            return galactic_view::unresolved_ui_texture_note(name, command_catalog);
+        };
+        pending_texture_notes.push_back(note());
         texture = missing_shell_texture();
     }
     shell_texture_cache.emplace(key, texture);
@@ -1984,7 +1993,7 @@ bool GalacticMode::State::build_command_bar_shell() {
         UtilityFunctions::push_warning(String::utf8(summary.c_str()));
     }
     for (const auto& mesh : look.meshes) {
-        setup.meshes.push_back({mesh.blend, shell_texture(mesh.texture), mesh.triangles, {}, mesh.uv_scroll_rate});
+        setup.meshes.push_back({mesh.blend, shell_texture(mesh.texture, true, look.model), mesh.triangles, {}, mesh.uv_scroll_rate});
     }
     command_meshes = setup.meshes.size();
     command_mesh_names.clear();

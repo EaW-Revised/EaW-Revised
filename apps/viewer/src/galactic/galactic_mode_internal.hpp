@@ -945,7 +945,8 @@ struct GalacticMode::State final {
     galactic_view::ObjectId choice_planet{};
     [[nodiscard]] godot::Ref<godot::Texture2D> command_texture(std::string_view name);
     [[nodiscard]] godot::Ref<godot::Texture2D> missing_shell_texture();
-    [[nodiscard]] godot::Ref<godot::Texture2D> shell_texture(std::string_view name, bool standalone_first = true);
+    [[nodiscard]] godot::Ref<godot::Texture2D> shell_texture(std::string_view name, bool standalone_first = true,
+        std::string_view model = {});
     [[nodiscard]] godot::Ref<godot::Texture2D> radar_view_texture(std::string_view name);
     // Same lookup for a probe whose miss is an expected, handled fallback (no unresolved-texture warning).
     [[nodiscard]] godot::Ref<godot::Texture2D> command_texture_optional(std::string_view name);

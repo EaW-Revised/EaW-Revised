@@ -219,6 +219,16 @@ int case_galactic_planet_hud_tests() {
         const auto from_mod = unresolved_ui_texture_note("mod_scroll.TGA", catalog);
         assert(from_mod.layer.mod_id == "synthetic_mod" && from_mod.file == "data/xml/mod_bar.xml" && from_mod.line == 5
             && from_mod.tag == "Icon_Texture_Name" && from_mod.object == "mod_scroll.TGA" && from_mod.code == missing.code);
+        // HCB-66a: a model can use the same filename as an unrelated XML control.
+        eawr::vfs::AssetRecord mesh;
+        mesh.canonical_path = "data/art/models/console.alo";
+        mesh.layer_id = "synthetic_mesh";
+        const auto absent = unresolved_shell_texture_note("mod_scroll.TGA", mesh, false);
+        assert(absent.file == mesh.canonical_path && absent.layer.mod_id == mesh.layer_id && !absent.line
+            && absent.tag == "BaseTexture" && absent.authored_value == "mod_scroll.TGA"
+            && absent.effective_value == "placeholder" && absent.code == missing.code);
+        const auto unreadable = unresolved_shell_texture_note("mod_scroll.TGA", mesh, true);
+        assert(unreadable.message != absent.message && unreadable.effective_value == absent.effective_value);
         assert(unresolved_ui_texture_note("i_radar_view.tga", catalog) == missing); // no component lists it
         assert(unresolved_ui_texture_note("mod_scroll.tga", catalog, "b_Create_00").layer.mod_id == "stock");
         assert(unresolved_ui_texture_note("mod_scroll.tga", catalog, "SYNTHETIC_scroll").layer.mod_id == "synthetic_mod");

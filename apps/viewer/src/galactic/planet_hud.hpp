@@ -115,6 +115,20 @@ enum class CommandMenuAction { none, story_summary, options, cinematic_camera };
     return note;
 }
 
+// HCB-66a: a decorative mesh names its own BaseTexture. The component XML may have
+// no such entry, or a different control may happen to use the same name.
+[[nodiscard]] inline core::LoadNote unresolved_shell_texture_note(const std::string_view texture,
+    const vfs::AssetRecord& model, const bool found) {
+    auto note = unresolved_ui_texture_note(texture);
+    note.file = model.canonical_path;
+    if (!model.layer_id.empty()) note.layer.mod_id = model.layer_id;
+    note.tag = "BaseTexture";
+    note.effective_value = "placeholder";
+    note.message = found ? "The selected shell texture could not be loaded"
+                         : "The shell texture is missing from the mounted atlas and standalone files";
+    return note;
+}
+
 // A production tab group draws every tab. Stock authors one composite art per tab that already depicts the
 // other tab as selected, with no Selected_Texture_Name, so the selected tab is hidden there. A mod that authors
 // Selected_Texture_Name (RaW) gets its selected tab drawn with that art instead (#5490).
