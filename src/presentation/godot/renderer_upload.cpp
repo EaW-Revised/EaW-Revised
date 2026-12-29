@@ -756,9 +756,10 @@ void GodotRenderer::Impl::reconcile_residency(RenderingServer& rendering,
 
 
 GodotRenderer::Impl::Stream::Job GodotRenderer::Impl::stream_job(RenderingServer& rendering,
-    const detail::TextureRecipe& recipe) {
+    const detail::TextureRecipe& recipe, const bool arrival) {
     // The file is read first: the drop counts from when the texture is made.
-    return [server = &rendering, read = recipe.reader(), item = recipe.item()]() -> std::optional<PooledTexture> {
+    return [server = &rendering, read = arrival ? recipe.arrival_reader() : recipe.reader(), item = recipe.item()]()
+            -> std::optional<PooledTexture> {
         const auto texture = read ? read() : nullptr;
         if (!texture) return std::nullopt;
         return detail::at_current_drop(detail::texture_budget(), [&](const std::uint32_t drop) {
@@ -841,15 +842,17 @@ void GodotRenderer::Impl::chain_install(RenderingServer& rendering) {
     }
 }
 
-void GodotRenderer::Impl::stream_request(RenderingServer& rendering, const Resource& resource, const bool urgent) {
+void GodotRenderer::Impl::stream_request(RenderingServer& rendering, const Resource& resource, const bool urgent,
+    const bool arrival) {
     const auto one = [&](const detail::TextureRecipe& recipe) {
         const Stream::Key key{recipe.item().key, recipe.item().check};
         if (texture_pool_.contains(key)) return;
         if (!stream_) stream_ = std::make_unique<Stream>();
         const auto found = stream_->find(key);
         if (found == Stream::Found::absent) {
+            if (arrival && !arrival_textures_.admit(recipe.item().bytes)) return;
             ++stream_requested_;
-            stream_->request(key, stream_job(rendering, recipe), urgent);
+            stream_->request(key, stream_job(rendering, recipe, arrival), urgent);
         } else if (found == Stream::Found::queued && urgent) {
             stream_->request(key, {}, true);
         }

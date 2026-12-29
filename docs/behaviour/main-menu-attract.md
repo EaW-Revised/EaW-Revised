@@ -59,6 +59,20 @@ stock, and the camera, forces and AI of every map come from the map file itself 
 | MAT-22 | While an opaque screen covers the battle (the LAN and Internet lobby/chat screens, and the single-player staging screen with its LAN connection selected) the attract is held: it is not simulated (the battle clock is paused), not processed or drawn, and the cycle and idle clocks do not run. On return the clocks move forward by the held time and the battle continues where it was, with no restart and no map advance. Screens that let the battle show (menus, settings, load, campaign and skirmish staging) never hold it. | project rule (owner 2026-11-18); the opacity is MAT-14's | Presentation and clocks only; sim hashes unchanged. The attract plays no battle sound (MAT-18) and the menu music is not part of the battle, so it keeps playing. Unverified: whether the original game holds its demo battle there; this is a deviation that saves CPU/GPU/RAM during a host, load or restore. |
 | MAT-23 | A demo map may leave its ships to the object scripts of its markers: the script of a marker placed on the map runs on that marker, finds the other markers by their hint strings, spawns the fleets there and orders them (a mod's menu battle does this and places no ship). | effective Lua and XML; map census; the original with such a mod shows the ships | the attract attaches the `Lua_Script` of every map object that is no unit and has a position. Other tactical modes do not (gap). `Set_Importance(number)` is accepted and changes nothing here. The original keeps the number on the object and lets it decay (FC-33). No caller was found for the getter that adds it to the type's `Importance`, and the battle camera ranks its subjects without it (BCAM-05); whether other code reads the field directly is **unverified**. A wrong argument count, and on a live object a non-number, is a script error (lua-script-model L-61); a dead object with the right count answers nothing (debug build) |
 
+For MAT-23 the renderer can start work while composing a synchronous arrival.
+A local trace of a scripted fleet showed the first visible hull waiting on
+textures that no worker had requested. The same launch-slot path handles live
+battles. It examines at most the first two hull surfaces, skipping conditional
+art and dormant slots. Across all arriving hulls, at most eight new jobs
+and 128 MiB of full-size texture payload are requested early per submit.
+If reload verification is pending, the worker borrows
+the immutable upload. Only that request can use the borrowed pixels. Later
+reads after release still check the file against the verified identity, as
+covered by `texture_recipe_async_contracts`. The ordinary stream keeps its installation order and
+handles any miss before the draw. Demand residency (GM-05) disables
+the early request. The synthetic `compose_texture_cache_contracts` check covers
+the limit, order, empty hulls, conditional pieces and excluded slots.
+
 ## Stock map content (census)
 
 MAT-08 player admission: the observed debug-build attract load path (MAT-E04) creates default

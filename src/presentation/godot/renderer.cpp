@@ -769,9 +769,11 @@ void GodotRenderer::stream_uploads(const bool units) noexcept { impl_->stream_up
 void GodotRenderer::prefetch_textures(const std::span<const sim::AssetId> assets) {
     auto* rendering = RenderingServer::get_singleton();
     if (!rendering || !texture_stream_enabled()) return;
+    // GM-05: demand residency decides which live arrivals can stay on the device.
+    if (impl_->play_uploads_ && impl_->residency_.active()) return;
     for (const sim::AssetId asset : assets) {
         if (!impl_->stream_pending_.contains(asset)) continue;
-        impl_->stream_request(*rendering, impl_->resources_.at(asset), false);
+        impl_->stream_request(*rendering, impl_->resources_.at(asset), false, impl_->play_uploads_);
     }
 }
 
@@ -1209,6 +1211,7 @@ bool GodotRenderer::submit_timing_enabled() const noexcept { return impl_->measu
 GodotRenderer::SubmitTimings GodotRenderer::submit_timings() const noexcept { return impl_->submit_timings_; }
 
 void GodotRenderer::submit(std::shared_ptr<const sim::RenderSnapshot> snapshot) {
+    impl_->arrival_textures_ = {};
     if (snapshot && impl_->stream_ && impl_->stream_->warming()) {
         if (impl_->residency_.active()) {
             impl_->stream_->release_optional_textures();

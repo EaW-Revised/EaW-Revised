@@ -12,6 +12,7 @@
 #include "space_populate_internal.hpp"
 #include "shield_shell.hpp"
 #include "compose_texture_cache.hpp"
+#include "texture_prefetch_policy.hpp"
 #include "eawr/scene/model_prefetch.hpp"
 #include "eawr/scene/shader_routes.hpp"
 #include "eawr/scene/texture_prefetch.hpp"
@@ -1686,6 +1687,10 @@ void SpacePopulation::compose_draw_pieces(ComposeContext& context, ComposeBatch&
                 core::load_profile::ModelField::compose);
             core::load_profile::detail_composed(placement.model_path);
             compose_hull_pieces(context, batch, decision, decision_index, placement, model, live_ship, colour, cloak_ship);
+        }
+        if (appending && live_ship && renderer.play_uploads()) {
+            prefetch_arrival_hull(options_.placed_ships[*live_ship], std::span(std::as_const(pieces)).subspan(first_piece),
+                [&](const sim::AssetId asset) { renderer.prefetch_textures(std::span(&asset, 1)); });
         }
         {
             core::load_profile::Scope scope(core::load_profile::Phase::compose_shell);

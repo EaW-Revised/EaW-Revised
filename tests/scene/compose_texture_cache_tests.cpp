@@ -758,7 +758,46 @@ void every_live_session_gets_the_read_ahead_on_the_separate_render_thread() {
     expect(!population_uses_texture_prefetch(true, false), "and nothing runs when the choice is off");
 }
 
+void live_launch_prefetch_stays_on_the_first_unconditional_surfaces() {
+    using eawr::presentation::godot_backend::prefetch_arrival_hull;
+    struct Slot {
+        bool launch_slot{true}, death_clone{}, projectile_slot{}, placement_preview{}, construction{};
+    };
+    struct Upload {
+        std::uint64_t renderer_asset{};
+    };
+    struct Piece {
+        const Upload* upload{};
+        bool gate{}, cloak_hidden{}, cloak_shown{};
+        std::optional<unsigned> alternate{};
+        std::optional<bool> blast_charged{};
+    };
+    const Upload first{41}, second{23}, late{75};
+    std::array<Piece, 3> hull{{{&first}, {&second}, {&late}}};
+    using Ids = std::vector<std::uint64_t>;
+    const auto requested = [&](const Slot slot, std::size_t size = 3) {
+        Ids ids;
+        prefetch_arrival_hull(slot, std::span<const Piece>(hull).first(size), [&](const auto id) { ids.push_back(id); });
+        return ids;
+    };
+    expect(requested({}) == Ids{41, 23}, "an arriving hull requests only the first two surfaces in authored order");
+    expect(requested({}, 1) == Ids{41} && requested({}, 0).empty(), "short and empty hulls stay in bounds");
+    expect(requested({.launch_slot = false}).empty() && requested({.death_clone = true}).empty()
+        && requested({.projectile_slot = true}).empty() && requested({.placement_preview = true}).empty()
+        && requested({.construction = true}).empty(), "dormant and conditional slots start no hull requests");
+    hull[0].gate = true;
+    hull[1].alternate = 0;
+    expect(requested({}).empty(), "conditional art does not widen the look-ahead to a later surface");
+    hull[0] = {&first, false, true};
+    hull[1] = {&second, false, false, true};
+    expect(requested({}).empty(), "both sides of a cloak switch wait for demand");
+    hull[0] = {};
+    hull[1] = {&second, false, false, false, {}, false};
+    expect(requested({}).empty(), "an absent upload or charge-dependent surface is skipped");
+}
+
 int main() {
+    live_launch_prefetch_stays_on_the_first_unconditional_surfaces();
     every_live_session_gets_the_read_ahead_on_the_separate_render_thread();
     ship_materials_choose_their_chain();
     other_bindings_and_alpha_blended_textures_choose_their_chain();

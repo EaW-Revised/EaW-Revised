@@ -1031,8 +1031,9 @@ private:
     [[nodiscard]] static std::optional<PooledTexture> make_pooled(RenderingServer& rendering,
         const assets::Texture& source, const detail::GpuItem& item, std::uint32_t drop);
     void commit_pooled(RenderingServer& rendering, PooledTexture pooled);
-    [[nodiscard]] static Stream::Job stream_job(RenderingServer& rendering, const detail::TextureRecipe& recipe);
-    void stream_request(RenderingServer& rendering, const Resource& resource, bool urgent);
+    [[nodiscard]] static Stream::Job stream_job(RenderingServer& rendering, const detail::TextureRecipe& recipe,
+        bool arrival = false);
+    void stream_request(RenderingServer& rendering, const Resource& resource, bool urgent, bool arrival = false);
     void stream_install(RenderingServer& rendering, sim::AssetId asset);
     void stream_service(RenderingServer& rendering, std::uint64_t tick);
     // An asset starts to wait for its textures, and stops: served, released or evicted.
@@ -1045,6 +1046,7 @@ private:
     void chain_install(RenderingServer& rendering);
     detail::WantedChains chains_;
     detail::TextureWaiters stream_waiters_;
+    detail::ArrivalTextureWindow arrival_textures_;
     StreamPlaces stream_places_; // where the pieces of the waiting assets are
     std::set<sim::AssetId> stream_pending_; // Resource::stream_pending says the same of one asset
     detail::PendingTextureGate stream_gate_;
