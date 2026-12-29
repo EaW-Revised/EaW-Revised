@@ -24,6 +24,7 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <string_view>
@@ -568,6 +569,53 @@ int stock_faction_colours() {
     return 0;
 }
 
+void stationary_layer_submission() {
+    presentation::FixedCamera camera;
+    std::optional<presentation::FixedCamera> world, background;
+    assert(change_camera(world, camera));
+    assert(change_camera(background, camera)); // Each layer owns its camera.
+    for (int frame = 0; frame < 600; ++frame) assert(!change_camera(world, camera));
+
+    const auto changed = [&](const presentation::FixedCamera& next) {
+        assert(change_camera(world, next));
+        assert(!change_camera(world, next));
+        assert(!change_camera(background, camera));
+        assert(change_camera(world, camera));
+    };
+    auto next = camera;
+    next.eye[1] = std::nextafter(next.eye[1], 0.0F);
+    changed(next);
+    next = camera; next.target[1] += 1; changed(next);
+    next = camera; next.up[0] += 0.01F; changed(next);
+    next = camera; next.near_plane += 1; changed(next);
+    next = camera; next.far_plane += 1; changed(next);
+    next = camera; next.vertical_fov_degrees += 1; changed(next);
+    next = camera; ++next.width; changed(next);
+    next = camera; ++next.height; changed(next);
+
+    // A waiting layer catches up one resize later, with no world camera change.
+    auto resized = camera;
+    resized.width = 1920;
+    resized.height = 1080;
+    assert(change_camera(world, resized));
+    assert(!change_camera(background, camera));
+    assert(!change_camera(world, resized));
+    assert(change_camera(background, resized));
+
+    // WGUI-05/60/62: all of these can change the visible surfaces without
+    // advancing the simulation. A moved camera need not change the surface set.
+    const SurfaceSelection overview{4, 3, 9, 42, 0};
+    std::optional<SurfaceSelection> applied;
+    assert(applied != overview);
+    applied = overview;
+    assert(applied == overview);
+    auto selection = overview; ++selection.publication; assert(applied != selection);
+    selection = overview; ++selection.orders_built; assert(applied != selection);
+    selection = overview; ++selection.transforms_sent; assert(applied != selection);
+    selection = overview; ++selection.target; assert(applied != selection);
+    selection = overview; selection.alternate = 1; assert(applied != selection);
+}
+
 void retained_layer_refresh_work() {
     SceneRefresh refresh;
     const std::array<bool, 4> all{true, true, true, true};
@@ -878,6 +926,7 @@ int main(int argc, char** argv) {
     effect_sampler_anisotropy();
     galactic_distance_fade_rule();
     atmosphere_bindings_pair_up();
+    stationary_layer_submission();
     retained_layer_refresh_work();
     if (argc > 1 && std::string_view(argv[1]) == "--stock-colours") {
         try { return stock_faction_colours(); }

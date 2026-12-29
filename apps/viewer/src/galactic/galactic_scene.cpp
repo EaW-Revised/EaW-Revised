@@ -1042,7 +1042,10 @@ bool GalacticMode::State::refresh_model_instances() {
     fleet_model_colours.clear();
     galaxy_planet_ids.clear();
     for (const auto& planet : galaxy->planets) galaxy_planet_ids.insert(planet.id);
-    for (auto& scene : scenes) scene.instances.clear();
+    for (auto& scene : scenes) {
+        scene.instances.clear();
+        scene.applied_surfaces.reset();
+    }
     const auto objects = render_objects();
     // Explicit before/after GPU control: reproduce the former planet matrix
     // in a synthetic overview only, never in an authored campaign.

@@ -54,6 +54,20 @@ These neighbours own the inside of their subjects; this walk links them:
 | WGP-01a | Shared rendering draws background, midground, midforeground, then world, clearing depth between scenes. Each nonworld scene temporarily uses camera depth interval **10..100000**, then restores the previous world interval. | debug build EGP-19: shared object-manager render; private receipt `out/research/gc-scene-boundaries-2/decompile/index.json` |
 | WGP-01b | Object scene selection tests `In_Background`, `In_Midground`, then `In_Midforeground`: the first true flag selects that layer; no true flag selects world. Model insertion uses that selected scene. | debug build EGP-20: object scene selection and model insertion; private receipt `out/research/gc-scene-boundaries-4/decompile/index.json` |
 
+### Reusing a layer's camera and visible surfaces
+
+WGP-01a and WGP-03 still apply while the simulation tick stands still. Each
+layer needs its own projection during a staggered resize. A stationary camera
+does not stop animation, and a new observer view or a zoom can change which
+planet surfaces draw at the same tick (WGP-04, WGUI-05, WGUI-60, WGUI-62).
+
+**Implementation evidence.** In a paused EaW Revised viewer run, submitting
+the same camera repeatedly recalculated billboard poses even when their
+transforms were unchanged. The synthetic `galactic_scene_contracts` test
+checks repeated projections, one-step camera motion, layers resizing on
+different frames and changes to the observer view, renderer bindings, target
+or alternate. These are checks on our viewer's reuse of its own render state.
+
 ## Planets
 
 | ID | Rule | Source |

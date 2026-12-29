@@ -1571,6 +1571,8 @@ struct GalacticMode::State final {
         std::unique_ptr<GodotRenderer> renderer;
         std::vector<sim::RenderInstance> instances;
         std::size_t submitted_instances{};
+        std::optional<FixedCamera> applied_camera;
+        std::optional<galactic_view::SurfaceSelection> applied_surfaces;
         std::unordered_map<sim::EntityId, bool> applied_visibility;
         std::unordered_set<sim::AssetId> timed_assets;
         std::unordered_set<sim::AssetId> visible_timed_assets;

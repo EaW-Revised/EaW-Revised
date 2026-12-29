@@ -1261,12 +1261,8 @@ void GalacticMode::State::apply_camera() {
     if (tour && tour_allowed()) seat_camera() = tour_camera(); // #6291: the galactic tour owns the camera while it plays (the flight is untouched)
     camera = galactic_view::fixed_camera(seat_camera(), camera.width, camera.height,
         galactic_view::galactic_vertical_fov(camera.width, camera.height));
-    if (!cached_camera || cached_camera->width != camera.width || cached_camera->height != camera.height
-        || cached_camera->vertical_fov_degrees != camera.vertical_fov_degrees
-        || cached_camera->near_plane != camera.near_plane || cached_camera->far_plane != camera.far_plane
-        || cached_camera->eye != camera.eye || cached_camera->target != camera.target || cached_camera->up != camera.up) {
+    if (galactic_view::change_camera(cached_camera, camera)) {
         scene_refresh.invalidate_all();
-        cached_camera = camera;
         apply_distance_fade(); // WGP-02b: the fade follows the eye.
     }
     const Vector2i viewport_size(static_cast<int32_t>(camera.width), static_cast<int32_t>(camera.height));
@@ -1313,15 +1309,15 @@ void GalacticMode::State::apply_camera() {
         layer.image->set_position(canvas * (Vector2(1.0F, 1.0F) - scale) * 0.5F);
         // The earlier pictures kept beside it are drawn only when every layer has one size (apply_layer_bypass).
         for (auto* picture : layer.bypass_images) if (picture) picture->set_size(Vector2(own));
-        if (index == 0) {
-            renderer->set_camera(layer_camera);
-            continue;
+        if (index != 0) {
+            // WGP-01a: the nonworld layers use a different depth interval.
+            layer_camera.near_plane = 10.0F;
+            layer_camera.far_plane = 100000.0F;
         }
-        // WGP-01a in gc-presentation.md: the
-        // shared nonworld render temporarily uses this depth interval.
-        layer_camera.near_plane = 10.0F;
-        layer_camera.far_plane = 100000.0F;
-        layer.renderer->set_camera(layer_camera);
+        // set_camera turns every billboard. Pose changes turn their own pieces
+        // and submit still handles new instances, placement and light changes.
+        if (galactic_view::change_camera(layer.applied_camera, layer_camera))
+            (index == 0 ? *renderer : *layer.renderer).set_camera(layer_camera);
     }
     capture_renderer->set_camera(camera);
     update_hud();
@@ -1418,6 +1414,18 @@ void GalacticMode::State::submit() {
         const auto after = target.submit_work();
         if (before.orders_built != after.orders_built || before.transforms_sent != after.transforms_sent)
             scene_refresh.invalidate(index);
+        // Only reuse the surface pass with immutable observer data. Without
+        // it, discovery can fall back to mutable HUD facts. The renderer and
+        // its pending pose/batch changes still run on every submission.
+        auto& applied = scenes[index].applied_surfaces;
+        const galactic_view::SurfaceSelection selection{snapshots_presented, after.orders_built,
+            after.transforms_sent, seat_flight().planet(), active_planet_alternate};
+        const bool observed = displayed_snapshot && displayed_snapshot->observer() && before.submits != after.submits;
+        if (observed && applied == selection) {
+            target.flush_instance_changes();
+            continue;
+        }
+        applied.reset();
         scenes[index].submitted_instances = 0;
         std::unordered_set<sim::AssetId> visible_timed_assets;
         const FramePhaseMeasure visibility_timer(options.zoom_timing ? &frame_phase_costs[static_cast<std::size_t>(FramePhase::visibility)] : nullptr);
@@ -1457,6 +1465,7 @@ void GalacticMode::State::submit() {
             scene_refresh.invalidate(index);
         }
         scenes[index].visible_timed_assets = std::move(visible_timed_assets);
+        if (observed) applied = selection;
         target.flush_instance_changes();
     }
 }
