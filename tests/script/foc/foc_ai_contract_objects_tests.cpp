@@ -3121,6 +3121,45 @@ end
     }
     // Dynamic completed-world queries must diagnose rather than silently read t-1.
     const sim::InlineExecutor executor;
+    // CSQ-02: a carrier can ask its campaign parent for the region and influence before deploying a wing.
+    // The callback must run exactly once per query and only in the turn's ordered round.
+    std::string carrier_hash;
+    for (const unsigned workers : {1U, 2U, 4U, 8U, 0U}) {
+        const bool protected_call = workers == 0;
+        const eawr::platform::ThreadWorkerAdapter pool(protected_call ? 1U : workers);
+        auto carrier = config;
+        carrier.perception.campaign_game = true;
+        std::vector<std::string> queried;
+        carrier.evaluate_in_galactic_context = [&](std::string_view equation, tactical::PlayerId owner) -> std::optional<Real> {
+            queried.emplace_back(equation);
+            if (owner != 1) return {};
+            return Real(equation == "Region" ? 2 : 7);
+        };
+        auto scripts = modules;
+        scripts["Data/Scripts/GameObject/RENAMED_TURN_PROBE.lua"] =
+            std::string("function Base_Definitions() ServiceRate=0 end\nfunction main() local p=Object.Get_Owner()\n")
+            + (protected_call ? "assert(pcall(Evaluate_In_Galactic_Context,'Region',p))\n"
+                              : "if Evaluate_In_Galactic_Context('Region',p)~=2 or "
+                                "Evaluate_In_Galactic_Context('Influence',p)~=7 then return end\n")
+            + "Object.Activate_Ability('INVULNERABILITY',true) end";
+        auto session = foc::create_session(std::move(fresh_world()).value(), carrier, scripts);
+        expect(session && session.value().step(pool), "carrier parent query: object script initializes");
+        if (!session) return;
+        auto tick = session.value().step(pool);
+        if (protected_call) {
+            expect(tick && !tick.value().scripts.diagnostics.empty() && queried.empty()
+                && session.value().record().object_turns.empty(),
+                "carrier parent query: a protected call cannot read the parent in a worker");
+        } else {
+            expect(tick && tick.value().scripts.diagnostics.empty()
+                && queried == std::vector<std::string>{"Region", "Influence"}
+                && !session.value().record().object_turns.empty(),
+                "carrier parent query: both answers reach the caller in order in the same turn");
+            if (!tick) return;
+            if (carrier_hash.empty()) carrier_hash = tick.value().state_sha256;
+            else expect(carrier_hash == tick.value().state_sha256, "carrier parent query: worker counts agree");
+        }
+    }
     // A protected call cannot suspend into the serial round, so the player-filtered search still trips there.
     for (const auto* query : {"assert(pcall(Find_Nearest,Object,Object.Get_Owner(),false))"}) {
         auto guarded_modules = modules;

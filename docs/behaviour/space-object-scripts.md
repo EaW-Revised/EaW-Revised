@@ -471,8 +471,12 @@ turn (FS-29), so here the other scripts of the same turn still read the tick-sta
 including a second script that pays in the same tick. Unverified: object-script credit write
 order (legacy EAWR-9571); see also UFS-27. A positive object-turn grant still takes effect at the later command barrier.
 
-Completed-world dynamic-read audit (`EvaluatePerception` and `Get_Build_Pad_Contents` are the exceptions: SOS-48 runs them in the turn's serial round, and only a call
-that cannot be suspended trips): `Evaluate_In_Galactic_Context`,
+The [campaign squadron rules](campaign-squadron-scripts.md) cover the limited
+human fighter bay exception to SOS-48 and the use of the same serial round for
+`Evaluate_In_Galactic_Context`. As with `EvaluatePerception` and
+`Get_Build_Pad_Contents`, a query that cannot suspend retains the guard.
+
+The following completed-world reads also retain the guard.
 `FindTarget` (including the reachable form), `Fire_Special_Weapon`,
 player-filtered `Find_Nearest` (raw fog; a direct call waits for the serial round like SOS-48, only a protected call trips), and the plan-only
 `Withdraw_Units` fail with an object-turn

@@ -3925,6 +3925,64 @@ local built = prefix .. "_Built"
 }
 
 void script_named_lookup_types() {
+    // CSQ-01: a carrier selects names in a data module, then looks them up in its spawn callback.
+    // The ordinary fleet, literal lookup scan and spawner's local strings contain none of these wings.
+    {
+        TempTree tree;
+        auto xml = units_xml("3600", "Unit_Select_Test");
+        for (const auto* name : {"Patrol", "Patrol_Half", "Patrol_Double", "Escort", "Commented", "StoryWing"}) {
+            xml.insert(xml.rfind("</Objects>"), std::string("<Squadron Name=\"") + name
+                + "\"><Variant_Of_Existing_Type>Test_Squadron</Variant_Of_Existing_Type></Squadron>\n");
+        }
+        write_fixture(tree.root, xml);
+        write(tree.root / "Scripts" / "Library" / "loadout.lua",
+            "return {standard='patrol', groups={['ESCORT']=1}, other='Test_Frigate'} -- 'Commented'\n");
+        write(tree.root / "Scripts" / "Story" / "unused.lua", "return 'StoryWing'\n");
+        const auto run = [&](const bool campaign) -> std::optional<eawr::units::UnitTables> {
+            const std::array mounts{eawr::vfs::MountSpec{"base", tree.root, "data", {}}};
+            auto mounted = eawr::vfs::Vfs::mount(mounts);
+            if (!mounted) return {};
+            auto catalog = eawr::data::load_catalog(mounted.value(), eawr::data::Profile::foc);
+            if (!catalog) return {};
+            const auto assets = models(-40.0F);
+            eawr::units::LoadInput input;
+            input.catalog = &catalog.value().catalog;
+            input.filesystem = &mounted.value();
+            input.campaign_scene = campaign;
+            input.types = {"Test_Squadron"};
+            input.model = [&](std::string_view path) -> const eawr::assets::Model* {
+                const auto found = assets.find(std::string(path));
+                return found == assets.end() ? nullptr : &found->second;
+            };
+            auto loaded = eawr::units::load_unit_tables(input);
+            if (!loaded) return {};
+            return std::move(loaded).value();
+        };
+        const auto plain = run(true);
+        expect(plain && !plain->find("Patrol"), "carrier lookup: data alone never registers a squadron");
+        write(tree.root / "Scripts" / "GameObject" / "carrier.lua",
+            "local size = '_half'\nfunction launch(name, p, owner)\n"
+            "  return Spawn_Unit(Find_Object_Type(name), p, owner)\nend\n");
+        const auto skirmish = run(false);
+        expect(skirmish && !skirmish->find("Patrol") && !skirmish->find("Escort"),
+            "carrier lookup: the same scripts keep the skirmish roster unchanged");
+        const auto battle = run(true);
+        expect(battle && battle->is_script_named("Patrol") && battle->is_script_named("Patrol_Half")
+            && battle->is_script_named("Escort") && !battle->is_script_named("Test_Squadron"),
+            "carrier lookup: loadout name, assembled variant and group are lookup-only, existing wing stays ordinary");
+        expect(battle && !battle->find("Test_Frigate") && !battle->find("Patrol_Double")
+            && !battle->find("Commented") && !battle->find("StoryWing"),
+            "carrier lookup excludes non-squadrons, unauthored suffixes, comments and unrelated script roots");
+        if (battle) {
+            const auto setup = eawr::skirmish::ai_setup({}, {}, *battle);
+            const auto motion = eawr::units::motion_table(*battle);
+            const auto wing = std::find_if(setup.content.types.begin(), setup.content.types.end(),
+                [](const auto& type) { return type.name == "PATROL_HALF"; });
+            expect(wing != setup.content.types.end() && wing->lookup_only && wing->squadron
+                && motion && motion.value().squadrons.find_squadron(wing->type_id),
+                "carrier lookup: the scripted variant has a type handle and a flyable profile");
+        }
+    }
     // SSU-09: the scan sees string-literal arguments only, outside comments and other strings.
     {
         eawr::units::ScriptTypeNames scan;
