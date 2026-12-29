@@ -1,5 +1,6 @@
 #include "eawr/assets/assets.hpp"
 #include "eawr/assets/asset_name_resolver.hpp"
+#include "../../apps/viewer/src/galactic/corruption_hover.hpp"
 #include "../../apps/viewer/src/galactic/radar_texture_lookup.hpp"
 #include "../ui/ui_test_support.hpp"
 
@@ -227,6 +228,101 @@ void shadowed_atlas_entries() {
     expect(missing && !missing.value(), "missing entry remains missing");
 }
 
+void corruption_hover() {
+    namespace ui = eawr::presentation::ui;
+    eawr::test::ui::TempTree tree("choice-hover");
+    const auto top = tree.root / "top";
+    const auto base = tree.root / "base";
+    const auto path = "data/art/textures/panel.mtd";
+    const auto sheet = [](const std::string_view first, const std::string_view second) {
+        auto bytes = directory(16, 8);
+        for (const auto& [name, offset] : {std::pair{first, 4U}, std::pair{second, 85U}})
+            for (std::size_t i = 0; i < name.size(); ++i) bytes.at(offset + i) = static_cast<std::byte>(name[i]);
+        return bytes;
+    };
+    write_bytes(top / "art/textures/panel.mtd", sheet("frame.tga", "glow.dds"));
+    write_bytes(top / "art/textures/panel.tga", rle_tga(16, 8));
+    write_bytes(base / "art/textures/panel.mtd", sheet("glow.tga", "SHINE.TGA"));
+    auto page = bmp();
+    // Bottom-up BMP: the bottom-right texel is the last in the first stored row.
+    page.at(54 + 15 * 4) = std::byte{0x65};
+    write_bytes(base / "art/textures/panel.tga", page);
+    const std::array mounts{
+        eawr::vfs::MountSpec{"top", top, "data", {}},
+        eawr::vfs::MountSpec{"base", base, "data", {}}};
+    auto mounted = eawr::vfs::Vfs::mount(mounts);
+    expect(bool(mounted), "choice hover layers mount");
+    if (!mounted) return;
+    auto& files = mounted.value();
+    auto atlas = load_mega_texture_atlas(files, path);
+    expect(bool(atlas), "choice hover effective atlas loads");
+    if (!atlas) return;
+    const auto* effective = &atlas.value().directory;
+    const auto standalone = ui::vfs_standalone_textures(files, false);
+    const auto ordinary = [&](const std::string_view name) {
+        return ui::resolve_ui_texture(name, effective, standalone).origin != ui::TextureOrigin::missing;
+    };
+    reset_name_misses();
+    expect(!ordinary("shine.tga"), "ordinary controls do not inherit omitted atlas entries");
+    using eawr::viewer::galactic::corruption_hover_fallback;
+    const auto lower = corruption_hover_fallback(files, effective, "shine.tga");
+    expect(lower && lower->directory.source.layer_id == "base" && lower->page.source.layer_id == "base",
+           "WGCH-218: a choice can use its omitted hover art from a lower page");
+    if (lower) {
+        const auto slot = ui::resolve_ui_texture("shine.tga", &lower->directory, {});
+        expect(slot.origin == ui::TextureOrigin::atlas && slot.rectangle.x == 15 && slot.rectangle.y == 7
+                   && lower->page.source_origin == ImageOrigin::bottom_left
+                   && lower->page.mips.front().bytes.at(15 * 4) == std::byte{0x65},
+               "the hover uses its own region and pixels");
+    }
+    expect(!ordinary("shine.tga"), "choice fallback leaves the effective atlas alone");
+    expect(!corruption_hover_fallback(files, effective, "glow.tga") && ordinary("glow.tga"),
+           "active atlas sibling wins over a lower exact name");
+    expect(!corruption_hover_fallback(files, effective, "GLOW.DDS") && ordinary("GLOW.DDS"),
+           "active exact name wins over a lower sibling");
+    expect(!corruption_hover_fallback(files, nullptr, "shine.tga")
+               && !corruption_hover_fallback(files, effective, "unknown.tga"),
+           "a failed active sheet or genuinely absent art stays missing");
+    const auto sibling = corruption_hover_fallback(files, effective, "shine.dds");
+    expect(sibling && ui::resolve_ui_texture("shine.dds", &sibling->directory, {}).rectangle.x == 15,
+           "DEV-10 also resolves the requested sibling within the matching lower page");
+    // The effective page would fit these rectangles. It must never back
+    // another layer's directory if its own page is absent or too small.
+    const auto partial = tree.root / "partial";
+    write_bytes(partial / "art/textures/panel.mtd", sheet("unused.tga", "shine.tga"));
+    const std::array broken{mounts.front(), eawr::vfs::MountSpec{"partial", partial, "data", {}}};
+    const auto refuses_bad_page = [&] {
+        auto view = eawr::vfs::Vfs::mount(broken);
+        expect(view && !corruption_hover_fallback(view.value(), effective, "shine.tga"),
+               "unusable lower page does not borrow effective pixels");
+    };
+    refuses_bad_page();
+    write_bytes(partial / "art/textures/panel.tga", rle_tga(1, 1));
+    refuses_bad_page();
+    // Each remount builds its own icon list. A broken standalone is still
+    // the selected asset (RGC-123), not permission to show lower artwork.
+    const auto keeps_override = [&](const std::string_view expected) {
+        auto view = eawr::vfs::Vfs::mount(mounts);
+        expect(bool(view), "choice override mounts");
+        if (!view) return;
+        auto directory = load_mega_texture(view.value(), path);
+        expect(bool(directory), "choice override has a directory");
+        if (!directory) return;
+        const auto normal = ui::resolve_ui_texture("shine.tga", &directory.value(),
+            ui::vfs_standalone_textures(view.value(), false));
+        expect(normal.logical_path == expected && normal.origin == ui::TextureOrigin::standalone
+                   && !corruption_hover_fallback(view.value(), &directory.value(), "shine.tga"),
+               "the selected standalone or submod icon blocks fallback");
+    };
+    write_bytes(top / "art/textures/shine.dds", stale_dds());
+    keeps_override("data/art/textures/shine.dds");
+    write_bytes(top / "art/textures/shine.tga", Bytes{std::byte{1}});
+    keeps_override("data/art/textures/shine.tga");
+    write_bytes(top / "eawr/icons/shine.tga", rle_tga(2, 2));
+    keeps_override("data/eawr/icons/shine.tga");
+    expect(name_miss_lines().empty(), "choice hover lookup leaves no speculative texture misses");
+}
+
 void corpus() {
     const auto check = [](const eawr::vfs::Vfs& filesystem, const std::string& name) {
         auto atlas = load_mega_texture_atlas(filesystem, "data/art/textures/mt_commandbar.mtd");
@@ -248,6 +344,7 @@ int main() {
     malformed_bmp();
     fixtures();
     shadowed_atlas_entries();
+    corruption_hover();
     corpus();
     return eawr::test::ui::failures() == 0 ? 0 : 1;
 }
