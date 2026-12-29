@@ -143,6 +143,24 @@ int main() {
             "a piece that left by pose stays blocked for the sticky window, then is alone or joins");
     }
     {
+        // Offscreen joins can grow CPU storage without invalidating a still-current compact buffer.
+        const auto hidden = plan_buffer(0, 0, 0, false);
+        expect(hidden.capacity == 0 && hidden.flush == Flush::nothing && !hidden.count_changed,
+            "an unseen group needs no MultiMesh storage");
+        const auto pair = plan_buffer(0, 0, 2, false);
+        expect(pair.capacity == 2 && pair.flush == Flush::upload && pair.count_changed,
+            "a visible pair uses two buffer rows");
+        const auto unchanged = plan_buffer(pair.capacity, 2, 2, true);
+        expect(unchanged.capacity == 2 && unchanged.flush == Flush::nothing && !unchanged.count_changed,
+            "joining offscreen keeps the uploaded pair");
+        const auto more = plan_buffer(pair.capacity, 2, 17, false);
+        expect(more.capacity == 32 && more.flush == Flush::upload && more.count_changed,
+            "a single submit grows directly to fit the newly visible group");
+        const auto fewer = plan_buffer(more.capacity, 17, 1, false);
+        expect(fewer.capacity == 32 && fewer.flush == Flush::upload && fewer.count_changed,
+            "panning back does not shrink and reallocate storage");
+    }
+    {
         // What a flush sends, against a stand-in of the engine's group: a buffer that keeps its rows, and a drawn count.
         // After every flush the engine must draw exactly the members in view with their current transforms.
         expect(flush_of(0, 0, true) == Flush::nothing && flush_of(0, 0, false) == Flush::nothing, "a group that stays out of view sends nothing");
@@ -153,16 +171,24 @@ int main() {
             "a moved member, another drawn set and a return into view are uploaded");
         struct Engine final { std::vector<float> rows; std::uint32_t drawn{}; } engine;
         std::vector<float> uploaded;
-        std::uint32_t before = 0, uploads = 0, hides = 0, silent = 0;
+        std::uint32_t before = 0, uploads = 0, hides = 0, silent = 0, count_changes = 0, buffer_rows = 0;
         const auto flush = [&](const std::vector<float>& members, const std::vector<bool>& in_view) {
             std::vector<float> rows;
             for (std::size_t i = 0; i < members.size(); ++i) if (in_view[i]) rows.push_back(members[i]);
             const auto now = static_cast<std::uint32_t>(rows.size());
-            const Flush step = flush_of(before, now, rows == uploaded);
+            const auto plan = plan_buffer(static_cast<std::uint32_t>(engine.rows.size()), before, now, rows == uploaded);
             before = now;
-            if (step == Flush::upload) { engine.rows = rows; uploaded = rows; ++uploads; }
-            if (step == Flush::nothing) ++silent; else engine.drawn = now;
-            if (step == Flush::hide) ++hides;
+            if (plan.flush == Flush::upload) {
+                if (plan.capacity < now) return false;
+                if (plan.capacity != engine.rows.size()) engine.rows.assign(plan.capacity, 0.0F);
+                std::copy(rows.begin(), rows.end(), engine.rows.begin());
+                uploaded = rows;
+                buffer_rows += plan.capacity;
+                ++uploads;
+            }
+            if (plan.count_changed) { engine.drawn = now; ++count_changes; }
+            if (plan.flush == Flush::nothing) ++silent;
+            if (plan.flush == Flush::hide) ++hides;
             return engine.drawn == now && std::equal(rows.begin(), rows.end(), engine.rows.begin());
         };
         const std::vector<bool> all{true, true, true}, none{false, false, false}, first{true, false, false}, last{false, false, true};
@@ -177,6 +203,7 @@ int main() {
         right = right && flush(members, none) && flush(members, last);
         expect(right, "the engine draws the members in view with their current transforms after every flush");
         expect(uploads == 18 && hides == 4 && silent == 3, "only frames that change the drawn rows upload");
+        expect(buffer_rows == 72 && count_changes == 11, "18 four-row buffers and only 11 visible count changes");
     }
     return eawr::test::ui::failures() == 0 ? 0 : 1;
 }
