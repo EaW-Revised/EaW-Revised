@@ -486,8 +486,8 @@ void beacon_placement_gate() {
     const auto land_beacon = ui::beacon_display_scale(authored, true, BattleDomain::land);
     expect(space_beacon && space_beacon->raw() == authored.raw() * 3, "a space beacon model draws at 3 times its authored scale");
     expect(land_beacon && land_beacon->raw() == ui::beacon_land_model_scale.raw() * 2
-            && ui::beacon_land_model_scale.raw() == sim::math::Fixed::scale * 21 / 10,
-        "a land beacon model draws at 2.1 times its authored scale, 30% smaller than in space");
+            && ui::beacon_land_model_scale.raw() == sim::math::Fixed::scale * 12 / 10,
+        "a land beacon model draws at 1.2 times its authored scale, 40% of its size in space");
     for (const auto domain : {BattleDomain::space, BattleDomain::land}) {
         const auto ordinary_scale = ui::beacon_display_scale(authored, false, domain);
         expect(ordinary_scale && *ordinary_scale == authored, "ordinary models retain the authored scale");
@@ -1607,7 +1607,13 @@ struct LinearSelection {
             }
         };
         transfer(selected);
-        for (auto& members : groups) transfer(members);
+        numbers.clear();
+        for (std::size_t group = 0; group < groups.size(); ++group) {
+            transfer(groups[group]);
+            std::erase_if(groups[group], [this, group](const sim::EntityId entity) {
+                return !numbers.emplace(entity, group).second;
+            });
+        }
     }
     void owner_changed(const sim::EntityId entity, const tactical::PlayerId previous, const tactical::PlayerId current,
                        const tactical::PlayerId observer) {
@@ -2116,17 +2122,29 @@ int main() {
         selected.assign_group(2);
         selected.clear();
         selected.replace_entity(1, 7);
+        expect(selected.group_of(7) == 1 && !selected.group_of(1),
+            "WPR-52: the first upgrade transfers the station's displayed number");
         selected.replace_entity(7, 9); // two replacement events in one presentation frame
         selected.retain_sorted(std::array<sim::EntityId, 3>{2, 3, 9});
         expect(selected.empty() && selected.group(1) == std::vector<sim::EntityId>({9, 2}),
             "WPR-52: unselected station transfers its group through batched replacements");
-        expect(selected.group(2) == std::vector<sim::EntityId>({3}), "WPR-52: other group membership survives");
+        expect(selected.group_of(9) == 1 && !selected.group_of(7) && !selected.group_of(1),
+            "WPR-52: only the final station shows the number after batched upgrades");
+        expect(selected.group(2) == std::vector<sim::EntityId>({3}) && selected.group_of(3) == 2,
+            "WPR-52: other group membership survives");
         const std::vector<ui::BattleUnit> alive{unit(9, 40, true, {}, std::nullopt), unit(2, 10, true, {}, std::nullopt)};
         selected.recall_group(1, false, 5.0, alive);
         expect(selected.units() == std::vector<sim::EntityId>({9, 2}), "WPR-52: recall selects the replacement");
         selected.replace_entity(9, 10);
         expect(selected.units() == std::vector<sim::EntityId>({10, 2}) && selected.group(1) == selected.units(),
             "WPR-52: selected station and group transfer together");
+        expect(selected.group_of(10) == 1 && !selected.group_of(9),
+            "WPR-52: a selected station keeps its number after upgrade");
+
+        selected.replace_entity(3, 10);
+        expect(selected.group(2).empty() && selected.group(1) == selected.units()
+               && selected.group_of(10) == 1 && !selected.group_of(3),
+            "a replacement already in a lower group keeps its first membership as on load");
     }
     cooperative_control();
     tether_camera();

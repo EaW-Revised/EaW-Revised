@@ -1,4 +1,5 @@
 #include "eawr/assets/model_facts.hpp"
+#include "eawr/core/text.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -73,6 +74,10 @@ private:
 
 } // namespace
 
+bool keeps_geometry(const Mesh& mesh) noexcept {
+    return mesh.collidable || core::iequals(mesh.name, "shield");
+}
+
 Model simulation_projection(const Model& full) {
     Model result;
     result.source = full.source;
@@ -93,7 +98,7 @@ Model simulation_projection(const Model& full) {
         kept.bounds_max = mesh.bounds_max;
         kept.collidable = mesh.collidable;
         kept.bone = mesh.bone;
-        if (!mesh.collidable) {
+        if (!keeps_geometry(mesh)) {
             result.meshes.push_back(std::move(kept));
             continue; // Noncollidable: only its bounds and placement are read (FD-10, DG-41).
         }
@@ -150,8 +155,8 @@ std::optional<std::vector<std::uint8_t>> encode_model_facts(const Model& model, 
         put_u8(out, mesh.collidable ? 1 : 0);
         for (const float value : {mesh.bounds_min.x, mesh.bounds_min.y, mesh.bounds_min.z, mesh.bounds_max.x, mesh.bounds_max.y,
                                   mesh.bounds_max.z}) put_float(out, value);
-        put_u32(out, mesh.collidable ? static_cast<std::uint32_t>(mesh.submeshes.size()) : 0U);
-        if (!mesh.collidable) continue;
+        put_u32(out, keeps_geometry(mesh) ? static_cast<std::uint32_t>(mesh.submeshes.size()) : 0U);
+        if (!keeps_geometry(mesh)) continue;
         for (const auto& submesh : mesh.submeshes) {
             put_u32(out, static_cast<std::uint32_t>(submesh.vertices.size()));
             for (const auto& vertex : submesh.vertices) {
@@ -206,7 +211,7 @@ std::optional<DecodedModelFacts> decode_model_facts(const std::span<const std::u
         mesh.bounds_min = {in.f32(), in.f32(), in.f32()};
         mesh.bounds_max = {in.f32(), in.f32(), in.f32()};
         const auto parts = in.count(12);
-        if (!mesh.collidable && parts != 0) return std::nullopt;
+        if (!keeps_geometry(mesh) && parts != 0) return std::nullopt;
         for (std::uint32_t s = 0; s < parts && in.ok(); ++s) {
             Submesh part;
             const auto vertices = in.count(16);

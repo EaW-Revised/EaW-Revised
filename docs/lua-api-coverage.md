@@ -245,14 +245,13 @@ Remake 4.0 + Holdouts + French Fried Taters (`remake-chain`): severity first, th
 | `_ProduceObject` | global | not-registered | high | recurring | 1 | 1/1 |  |  |  |  |  |  |  |  |  |  |
 | `Set_Reward_Parameter` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 4/2 |  |  |  |
 
-## tactical_object: unbound (32)
+## tactical_object: unbound (31)
 
 | Function | Kind | Status | Severity | Timing | Mods | remake-chain | bfc | raw | aaw | tr | fotr | stargate | aotr | remake5 | hr | stock |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
 | `Give_Random_Sliceable_Tech` | member | not-registered | high | recurring | 10 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 |
 | `Find_Path` | global | not-registered | high | recurring | 5 |  | 2/1 |  |  | 1/12 | 1/16 | 2/10 |  |  | 2/1 |  |
 | `Mark_Parent_Mode_Object_For_Death` | member | not-registered | high | recurring | 4 | 1/137 | 1/57 |  |  |  |  |  | 1/106 | 1/211 |  |  |
-| `Enable_As_Actor` | member | not-registered | high | recurring | 3 | 8/8 |  |  |  |  |  |  | 14/12 | 9/5 |  |  |
 | `Set_Importance` | member | not-registered | high | recurring | 3 |  |  |  |  | 9/4 | 2/2 | 1/1 |  |  |  |  |
 | `FogOfWar.Temporary_Reveal` | global | not-registered | high | recurring | 3 | 1/1 |  |  |  |  |  |  | 1/1 | 1/1 |  |  |
 | `Create_Cinematic_Transport` | global | not-registered | high | recurring | 3 |  |  |  |  | 1/12 | 1/16 |  | 1/1 |  |  |  |
@@ -346,7 +345,7 @@ Remake 4.0 + Holdouts + French Fried Taters (`remake-chain`): severity first, th
 | `Remove_Planet_Highlight` | global | not-registered | high | recurring | 1 |  |  |  |  |  |  |  | 1/3 |  |  |  |
 | `Set` | member | not-registered | high | recurring | 1 |  |  |  |  |  |  |  |  |  | 1/1 |  |
 
-## tactical_story: unbound (65)
+## tactical_story: unbound (63)
 
 | Function | Kind | Status | Severity | Timing | Mods | remake-chain | bfc | raw | aaw | tr | fotr | stargate | aotr | remake5 | hr | stock |
 |---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
@@ -374,12 +373,10 @@ Remake 4.0 + Holdouts + French Fried Taters (`remake-chain`): severity first, th
 | `Promote_To_Space_Cinematic_Layer` | global | not-registered | high | recurring | 10 | 6/2 | 6/2 | 6/2 | 6/2 | 6/2 | 84/13 | 6/2 | 6/2 | 12/4 | 6/2 | 6/2 |
 | `Set_Black_Market_Tutorial` | member | not-registered | high | recurring | 10 | 4/3 | 4/3 | 4/3 | 4/3 | 4/3 | 4/3 | 4/3 | 4/3 | 4/3 | 4/3 | 4/3 |
 | `Make_Enemy` | member | not-registered | high | recurring | 10 | 2/1 | 2/1 | 2/1 | 2/1 | 2/1 | 76/18 | 16/4 | 4/2 | 2/1 | 2/1 | 2/1 |
-| `Enable_As_Actor` | member | not-registered | high | recurring | 10 | 3/2 | 3/2 | 3/2 | 3/2 | 3/2 | 3/2 | 7/6 | 5/3 | 4/3 | 4/3 | 3/2 |
 | `Enable_Behavior` | member | not-registered | high | recurring | 10 | 3/2 | 3/2 | 3/2 | 3/2 | 3/2 | 15/5 | 3/2 | 3/2 | 5/3 | 3/2 | 3/2 |
 | `Mark_Parent_Mode_Object_For_Death` | member | not-registered | high | recurring | 10 | 19/142 | 19/114 | 18/2 | 18/2 | 18/2 | 19/3 | 18/2 | 19/193 | 37/195 | 18/2 | 18/2 |
 | `Zoom_Camera` | global | not-registered | high | recurring | 10 | 2/2 | 2/2 | 2/2 | 2/2 | 2/2 | 2/2 | 3/3 | 2/2 | 4/4 | 2/2 | 2/2 |
 | `Scroll_Camera_To` | global | not-registered | high | recurring | 10 | 5/2 | 5/2 | 5/2 | 5/2 | 5/2 | 5/2 | 5/2 | 5/2 | 10/4 | 5/2 | 5/2 |
-| `Is_Under_Effects_Of_Ability` | member | not-registered | high | recurring | 10 | 4/2 | 4/2 | 4/2 | 4/2 | 4/2 | 4/2 | 4/2 | 4/2 | 8/4 | 4/2 | 4/2 |
 | `Play_Lightning_Effect` | global | not-registered | high | recurring | 10 | 2/2 | 2/2 | 2/2 | 2/2 | 2/2 | 2/2 | 2/2 | 2/2 | 3/3 | 2/2 | 2/2 |
 | `ThreadValue.Get` | global | not-registered | high | recurring | 10 | 6/2 | 6/2 | 6/2 | 6/2 | 6/2 | 6/2 | 6/2 | 6/2 | 6/2 | 6/2 | 6/2 |
 | `Find_Path` | global | not-registered | high | recurring | 10 | 1/1 | 1/1 | 1/1 | 1/1 | 10/5 | 11/62 | 4/12 | 5/2 | 2/2 | 5/4 | 1/1 |

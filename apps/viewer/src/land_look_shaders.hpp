@@ -17,19 +17,36 @@ namespace eawr::presentation::godot_backend::land_look {
 // (tile size, rotation, tilt; terrain::retail_texgen) dotted with the source
 // position, on flat and steep ground alike; explicit gradients keep the mip
 // level continuous across cell edges where a corner's layer changes.
-constexpr std::string_view blend_declarations = R"GODOT(
+constexpr std::string_view blend_inputs = R"GODOT(
 uniform sampler2DArray eawr_layers : filter_linear_mipmap_anisotropic, repeat_enable;
 uniform sampler2D eawr_cell_layers : filter_nearest, repeat_disable;
-uniform sampler2D eawr_layer_params : filter_nearest, repeat_disable;
 uniform vec4 eawr_grid = vec4(2.0, 2.0, 20.0, 0.0);
 varying vec3 eawr_source_position;
 float eawr_u16(vec2 bytes) {
     vec2 value = floor(bytes * 255.0 + 0.5);
     return value.x * 256.0 + value.y;
 }
+)GODOT";
+
+// The rows of one layer's values: a texture of their own, or for the relief below the grid's rows in the table of corner normals.
+// The live fog of war is one more texture, and a material may have five (portable_material_samplers).
+constexpr std::string_view layer_table = R"GODOT(
+uniform sampler2D eawr_layer_params : filter_nearest, repeat_disable;
+vec4 eawr_layer_value(int layer, int row) {
+    return texelFetch(eawr_layer_params, ivec2(layer, row), 0);
+}
+)GODOT";
+constexpr std::string_view relief_layer_table = R"GODOT(
+uniform sampler2D eawr_corner_normals : filter_nearest, repeat_disable;
+vec4 eawr_layer_value(int layer, int row) {
+    return texelFetch(eawr_corner_normals, ivec2(layer, int(eawr_grid.y) + row), 0);
+}
+)GODOT";
+
+constexpr std::string_view blend_functions = R"GODOT(
 void eawr_layer_axes(int layer, out vec3 u_axis, out vec3 v_axis) {
-    vec4 packed = texelFetch(eawr_layer_params, ivec2(layer, 0), 0);
-    vec4 extra = texelFetch(eawr_layer_params, ivec2(layer, 1), 0);
+    vec4 packed = eawr_layer_value(layer, 0);
+    vec4 extra = eawr_layer_value(layer, 1);
     float tile = max(eawr_u16(packed.rg) / 16.0, 1.0);
     float angle = eawr_u16(packed.ba) / 65535.0 * 6.28318530718;
     float tilt = eawr_u16(extra.rg) / 65535.0 * 6.28318530718;
@@ -39,7 +56,7 @@ void eawr_layer_axes(int layer, out vec3 u_axis, out vec3 v_axis) {
 vec3 eawr_layer_texel(int layer, vec3 dx, vec3 dy) {
     vec3 u_axis, v_axis;
     eawr_layer_axes(layer, u_axis, v_axis);
-    vec3 tint = texelFetch(eawr_layer_params, ivec2(layer, 2), 0).rgb;
+    vec3 tint = eawr_layer_value(layer, 2).rgb;
     vec2 uv = vec2(dot(u_axis, eawr_source_position), dot(v_axis, eawr_source_position));
     vec2 gradient_x = vec2(dot(u_axis, dx), dot(v_axis, dx));
     vec2 gradient_y = vec2(dot(u_axis, dy), dot(v_axis, dy));
@@ -82,7 +99,7 @@ vec3 eawr_terrain_albedo() {
 )GODOT";
 
 // The ground with its relief textures and the sun's highlight (GRL-01..GRL-07 of docs/behaviour/land-ground-relief.md),
-// after blend_declarations. Every layer is lit on its own, darkened by the clouds and held to 0..1, then blended. The cloud
+// after blend_functions. Every layer is lit on its own, darkened by the clouds and held to 0..1, then blended. The cloud
 // shadow's function comes from cloud_layer_source::clouded. The relief leans the sun
 // and the mirror direction in the frame of the layer's own U and V directions laid on the ground; the fill light
 // takes the ground's normal alone. The two directions are made at the three corners of the triangle and blended without
@@ -96,7 +113,6 @@ uniform mat4 eawr_sph_fill_b;
 uniform vec3 eawr_light_direction = vec3(0.0, 1.0, 0.0);
 uniform vec3 eawr_light_diffuse = vec3(0.0);
 uniform vec3 eawr_light_specular = vec3(0.0);
-uniform sampler2D eawr_corner_normals : filter_nearest, repeat_disable;
 varying vec3 eawr_fill;
 vec3 eawr_corner_normal(ivec2 corner) {
     vec4 packed = texelFetch(eawr_corner_normals, corner, 0);
@@ -138,9 +154,9 @@ vec3 eawr_leaned(vec3 toward, vec2 u_direction, vec2 v_direction, EawrCorners co
 vec3 eawr_lit_layer(int layer, vec3 dx, vec3 dy, EawrCorners corners, vec3 light, vec3 half_vector, vec3 cloud) {
     vec3 u_axis, v_axis;
     eawr_layer_axes(layer, u_axis, v_axis);
-    vec3 tint = texelFetch(eawr_layer_params, ivec2(layer, 2), 0).rgb;
-    vec4 relief_row = texelFetch(eawr_layer_params, ivec2(layer, 3), 0);
-    vec3 highlight = texelFetch(eawr_layer_params, ivec2(layer, 4), 0).rgb;
+    vec3 tint = eawr_layer_value(layer, 2).rgb;
+    vec4 relief_row = eawr_layer_value(layer, 3);
+    vec3 highlight = eawr_layer_value(layer, 4).rgb;
     vec2 uv = vec2(dot(u_axis, eawr_source_position), dot(v_axis, eawr_source_position));
     vec2 gradient_x = vec2(dot(u_axis, dx), dot(v_axis, dx));
     vec2 gradient_y = vec2(dot(u_axis, dy), dot(v_axis, dy));
@@ -406,8 +422,7 @@ void fragment() {
 // docs/behaviour/foc-river-group-selection.md). UV.x runs along the track.
 constexpr std::string_view track_uniforms = R"GODOT(uniform sampler2D eawr_diffuse : filter_linear_mipmap, repeat_enable;
 uniform vec4 eawr_track_flow = vec4(0.0); // xy: texture turns per second along and across; zw: 1 clamps that axis
-uniform float eawr_flow_time = 0.0;
-uniform float eawr_flow_animate = 0.0;
+uniform float eawr_track_time = 0.0; // TT-10: the ground's clock, never the engine's own
 uniform float eawr_track_near_shift = 0.0;
 uniform float eawr_track_cover_scale = 64.0;
 )GODOT";
@@ -424,7 +439,7 @@ constexpr std::string_view track_position = R"GODOT(    vec4 near_point = INV_PR
     float clear_ground = 1.0 - (COLOR.r * eawr_track_cover_scale + 1.5) / eye_height;
     POSITION = PROJECTION_MATRIX * vec4(view_position * max(clear_ground, near_plane / (near_plane + eawr_track_near_shift)), 1.0);
 )GODOT";
-constexpr std::string_view track_texel = R"GODOT(    vec2 track_uv = UV + fract((eawr_flow_time + TIME * eawr_flow_animate) * eawr_track_flow.xy);
+constexpr std::string_view track_texel = R"GODOT(    vec2 track_uv = UV + fract(eawr_track_time * eawr_track_flow.xy);
     vec2 half_texel = 0.5 / vec2(textureSize(eawr_diffuse, 0));
     track_uv = mix(track_uv, clamp(track_uv, half_texel, 1.0 - half_texel), eawr_track_flow.zw);
     vec4 texel = texture(eawr_diffuse, track_uv);

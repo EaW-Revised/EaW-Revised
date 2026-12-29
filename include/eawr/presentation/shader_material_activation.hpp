@@ -22,6 +22,8 @@ struct Work final {
 // The renderer implementation returns a retained real prewarm receipt. A null
 // receipt fails admission; a CPU-only descriptor can never count as resident.
 using Prewarm = std::function<std::shared_ptr<const shader_activation::Artifact>(const Program&)>;
+// SAC-42: ends a prewarm that the callback above only began. False: the program did not draw.
+using ConfirmPrewarm = std::function<bool(const shader_activation::Artifact&)>;
 // The key fields every effect of an activation shares (STC-08). It takes no technique setting, engine, renderer or graphics card:
 // the stored result does not depend on them. `platform` is the operating system's name.
 [[nodiscard]] shader_cache::Identity stored_stage_identity(const shader_runtime::CompilerIdentity& compiler, std::string platform);
@@ -48,6 +50,10 @@ public:
     [[nodiscard]] shader_activation::Admitted admit(const shader_activation::Input& input,
         const shader_activation::Prepared& prepared, shader_activation::Variant variant,
         const shader_activation::Cancellation& cancellation);
+    [[nodiscard]] std::vector<shader_activation::Diagnostic> confirm(const shader_activation::Artifact& resident,
+        const shader_activation::Cancellation& cancellation);
+    // Before operations(): Prewarm only begins a prewarm, and up to `together` admitted variants wait for their confirmation.
+    void set_confirm(ConfirmPrewarm confirm, std::size_t together) { confirm_ = std::move(confirm); together_ = together; }
     // Bind only at activation. Routes receive the published immutable generation.
     [[nodiscard]] shader_activation::Operations operations();
     [[nodiscard]] Work work() const noexcept { return work_; }
@@ -65,6 +71,8 @@ private:
     shader_runtime::CompilerSession session_;
     std::shared_ptr<const shader_cache::Cache> cache_;
     Prewarm prewarm_;
+    ConfirmPrewarm confirm_;
+    std::size_t together_{1U};
     shader_techniques::Settings settings_;
     Work work_;
     ActivationLimits limits_;

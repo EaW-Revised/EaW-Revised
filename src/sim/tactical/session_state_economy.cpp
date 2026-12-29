@@ -32,7 +32,7 @@ void TacticalSession::Impl::append_canonical_arrivals_state(std::vector<std::uin
             for (const auto& [id, arrival] : arrivals) {
                 sim::detail::append_u64(bytes, id);
                 sim::detail::append_u32(bytes, arrival.frame);
-                sim::detail::append_u32(bytes, 0);
+                sim::detail::append_u32(bytes, arrival.hold);
                 append_vec3(bytes, arrival.exit);
                 append_vec3(bytes, arrival.direction);
             }

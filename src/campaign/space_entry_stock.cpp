@@ -18,6 +18,7 @@
 #include "eawr/platform/model_facts.hpp"
 #include "eawr/data/tag_trace.hpp"
 #include "eawr/data/xml.hpp"
+#include "eawr/units/revised_fixes.hpp"
 #include "eawr/scene/scene.hpp"
 #include "eawr/scene/model_prefetch.hpp"
 #include "eawr/units/script_type_names.hpp"
@@ -54,6 +55,9 @@ std::vector<core::ContentLayerIdentity> prepared_content_layers(std::span<const 
             || input.sha256.size() != 64 || !std::all_of(input.sha256.begin(), input.sha256.end(), [](char c) {
                 return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
             })) throw std::runtime_error("prepared input receipt is unavailable: " + input.logical_path);
+        // Keep every physical receipt for local read verification. Peers compare the merged
+        // settings in the XML digest (campaign) or room digest (skirmish).
+        if (path.value() == units::revised_fixes_path) continue;
         const auto [at, inserted] = grouped[input.layer_id].emplace(path.value(), input.sha256);
         if (!inserted && at->second != input.sha256)
             throw std::runtime_error("content changed between preparation reads: " + path.value());
@@ -218,6 +222,13 @@ core::Result<std::string> map_path(std::string name) {
 void add_type_root(const units::UnitTables& raw, tt::TypeId id, std::set<std::string>& roots) {
     for (const auto& type : raw.units) if (battle::type_id(type.id) == id) { roots.insert(key(type.id)); return; }
 }
+// WGT-84: a pad child needs the construction that makes its type, also when no pad's build list names that construction any more.
+void add_construction_roots(const units::UnitTables& raw, const std::set<tt::TypeId>& children, std::set<std::string>& roots) {
+    if (children.empty()) return;
+    for (const auto& type : raw.units)
+        if (type.under_construction && !type.constructed_type.empty() && children.contains(battle::type_id(type.constructed_type)))
+            roots.insert(key(type.id));
+}
 std::set<std::string> record_roots(const units::UnitTables& raw, const ConflictRecord& record,
     const std::map<std::string, std::vector<std::string>>& story_types = {}) {
     std::set<std::string> roots;
@@ -236,6 +247,10 @@ std::set<std::string> record_roots(const units::UnitTables& raw, const ConflictR
         if (unit.purchase_type) add_type_root(raw, unit.purchase_type, roots);
         carried(carried, unit.contained);
     }
+    std::set<tt::TypeId> standing;
+    for (const auto& unit : record.tactical.units) standing.insert(unit.type_id);
+    if (std::any_of(raw.units.begin(), raw.units.end(), [&](const auto& type) { return type.build_pad && standing.contains(battle::type_id(type.id)); }))
+        add_construction_roots(raw, standing, roots);
     if (record.tactical.campaign) {
         for (const auto& reserve : record.tactical.campaign->reserves) {
             add_type_root(raw, reserve.type, roots);
@@ -873,6 +888,7 @@ struct StockSpaceEntry::Impl {
     // authored; a player missing here holds no AI player.
     std::map<gc::PlayerId, std::string> battle_ai_types;
     std::set<std::string> authored_ai_types; // upper-cased
+    std::set<gc::PlayerId> ai_profiles; // players with an AI player type: an AI seat's, or the one the campaign assigns a human
     script::ScriptModules ai_modules;
     std::map<std::string, core::Diagnostic> ai_module_refusals;
     // WST-45: the object types a story battle's script names (its quoted names that are object types), by upper-cased plot
@@ -1556,10 +1572,18 @@ core::Result<std::shared_ptr<const StockSpaceEntry>> prepare_stock_space_entry(c
         if (!authored) return Result::failure(authored.error());
         for (const auto& [name, type] : authored.value().players) impl->authored_ai_types.insert(name);
         for (const auto& binding : plan.player_bindings()) {
+            const auto id = binding.player.player_id;
+            const auto assigned = campaign_assigned_ai_type(*campaign, binding.faction);
+            if (binding.active && !assigned.empty() && impl->authored_ai_types.contains(script::foc::ai::upper_case(assigned)))
+                impl->ai_profiles.insert(id);
             const auto choice = ai_controller_choice(data, *campaign, plan.rules_flavour(), binding.faction);
             if (!choice.missing.empty() || choice.type.empty()) continue;
             const auto type = authored.value().players.find(script::foc::ai::upper_case(choice.type));
-            if (type != authored.value().players.end()) impl->battle_ai_types.emplace(binding.player.player_id, type->first);
+            if (type == authored.value().players.end()) continue;
+            impl->battle_ai_types.emplace(id, type->first);
+            const auto& seats = plan.galaxy().seats;
+            if (binding.active && std::any_of(seats.begin(), seats.end(), [&](const auto& seat) {
+                    return seat.active && seat.player == id && seat.kind == gc::SeatKind::ai; })) impl->ai_profiles.insert(id);
         }
     }
     if (!difficulty.empty()) {
@@ -1779,6 +1803,7 @@ core::Result<ResolvedConflictEntry> StockSpaceEntry::resolve(const ConflictRecor
         // replacement props that retail creates in its place (Death_By_TSW_Replacements) are a later producer; a
         // destroyed planet never refuses a battle.
         if (control != snapshot.control()->planets.end() && control->destroyed) input.map.destroyed_planet_backdrop = true;
+        if (control != snapshot.control()->planets.end()) input.built_structures = control->built_structures; // WGT-84
     }
     if (snapshot.production()) for (const auto& p : snapshot.production()->planets) if (p.planet == record.planet) {
         if (p.space_level < 0) return fail<ResolvedConflictEntry>("invalid live station level");
@@ -1900,6 +1925,9 @@ core::Result<ResolvedConflictEntry> StockSpaceEntry::resolve(const ConflictRecor
     }
     std::set<std::string> upgrade_roots;
     for (const auto& upgrade : record.upgrades) add_type_root(raw, upgrade.type, upgrade_roots);
+    std::set<tt::TypeId> kept_children;
+    for (const auto& row : input.built_structures) { add_type_root(raw, row.type, upgrade_roots); kept_children.insert(row.type); }
+    add_construction_roots(raw, kept_children, upgrade_roots);
     for (const auto& planet_row : snapshot.planets()) if (planet_row.owner == record.invader || planet_row.owner == record.defender) {
         const auto at = impl_->global_upgrades.find(planet_row.id);
         if (at != impl_->global_upgrades.end()) for (const auto& name : at->second) upgrade_roots.insert(key(name));
@@ -2001,6 +2029,9 @@ core::Result<ResolvedConflictEntry> StockSpaceEntry::resolve(const ConflictRecor
         player.tech = static_cast<std::uint32_t>(account->current_tech); player.max_tech = static_cast<std::uint32_t>(account->maximum_tech);
         player.owned_planets = static_cast<std::uint32_t>(std::count_if(snapshot.planets().begin(), snapshot.planets().end(), [&](const auto& p) { return p.owner == side.player; }));
         player.ai = !side.human;
+        if (const auto& control = snapshot.control())
+            player.tutorial = std::any_of(control->players.begin(), control->players.end(),
+                [&](const auto& row) { return row.player == side.player && row.tutorial; });
         if (const auto adjustment = adjustment_of(side.player, side.human)) {
             constexpr auto economy_limit = (std::int64_t{1} << 32) * Fixed::scale;
             player.credit_multiplier = bounded(adjustment->credit, 0, economy_limit);
@@ -2071,6 +2102,7 @@ core::Result<ResolvedConflictEntry> StockSpaceEntry::resolve(const ConflictRecor
     // a battle that permits debug commands also binds the types a debug creation may name when the game wants them (an online game:
     // the agreed flag, the same on every peer; a local game: the console switch the plan carries); the content identity below
     // records the choice.
+    entry.value().conflict.tactical.space_fleet_grouping = impl_->plan.galaxy().space_fleet_grouping;
     entry.value().conflict.tactical.debug_permitted = sim::galactic::debug_console_permitted(impl_->plan.galaxy());
     const bool debug_types = impl_->wants_debug_types(entry.value().conflict);
     auto exact_roots = record_roots(raw, entry.value().conflict, impl_->story_types);
@@ -2229,6 +2261,14 @@ core::Result<void> StockSpaceEntry::decorate_result(const ConflictRecord& record
     result.upgrades.erase(std::unique(result.upgrades.begin(), result.upgrades.end()), result.upgrades.end());
     return core::Result<void>::success();
 }
+core::Result<TacticalBuiltChanges> StockSpaceEntry::built_changes(const ConflictRecord& record, const tt::TacticalSession& battle,
+    const std::span<const tt::StandingPadChild> before, const std::span<const std::pair<sim::EntityId, tt::PlayerId>> gone) const {
+    if (!record.tactical.skirmish) return fail<TacticalBuiltChanges>("unresolved battle scene");
+    const auto map = impl_->maps.find(record.tactical.skirmish->map);
+    if (map == impl_->maps.end()) return fail<TacticalBuiltChanges>("battle map was not prepared");
+    return core::Result<TacticalBuiltChanges>::success(
+        tactical_built_changes(*map->second.tables, map->second.inputs.placements, battle, before, gone));
+}
 std::optional<core::Diagnostic> space_entry_ai_module_refusal(
     const std::map<std::string, core::Diagnostic>& refusals, const script::foc::AiSetup& setup) {
     const auto object_roots = script::foc::object_script_modules(setup);
@@ -2330,6 +2370,9 @@ core::Result<script::foc::PreparedAiSession> StockSpaceEntry::prepare_ai(const C
                 setup.switch_players.push_back(entry.player);
             }
         }
+    // SOS-48: the profile is the campaign's, not the battle's: a human side has one if the campaign assigns it a type, a side a human
+    // took over keeps its own, and the dormant Basic_AI fallback of a human side is none.
+    for (auto& entry : setup.players) entry.profile = impl_->ai_profiles.contains(entry.player);
     setup.journal = std::move(journal);
     setup.xml = impl_->ai_xml;
     setup.evaluate_in_galactic_context = std::move(parent_query);
@@ -2341,7 +2384,7 @@ core::Result<script::foc::PreparedAiSession> StockSpaceEntry::prepare_ai(const C
         if (!binding.active) continue;
         const auto id = binding.player.player_id;
         if (std::any_of(setup.players.begin(), setup.players.end(), [&](const auto& entry) { return entry.player == id; })) continue;
-        setup.campaign_players.emplace_back(script::foc::ai::upper_case(binding.faction), id);
+        setup.campaign_players.push_back({script::foc::ai::upper_case(binding.faction), id, impl_->ai_profiles.contains(id)});
     }
     configure_space_ai(setup, record);
     // #11879: every battle of a network campaign is a network battle, whichever sides fight it.

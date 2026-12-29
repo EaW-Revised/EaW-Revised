@@ -64,6 +64,10 @@ template<class PlayableFrames>
     static_assert(Fixed::scale % parts == 0);
     constexpr std::uint64_t divisor = (Fixed::scale / parts) * sim::tactical::logical_frames_per_second;
     const auto last = static_cast<std::uint64_t>(clock->stored_frames - 2) * parts;
+    if (builder == content.builders.end() && content.fire_deployments.at(member_type).automatic) {
+        const auto position = static_cast<std::uint64_t>(member.deployment_frame.raw()) / (Fixed::scale / parts);
+        return LandDeploymentPose{type, position > last ? last : position, rate};
+    }
     const auto step = static_cast<std::uint64_t>(effective.raw());
     const auto position = member.deployment_ticks >= clock->held_ticks || member.deployment_ticks > last * divisor / step
         ? last : member.deployment_ticks * step / divisor;

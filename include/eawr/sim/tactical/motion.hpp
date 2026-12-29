@@ -5,7 +5,9 @@
 #include "eawr/sim/tactical/squadron_table.hpp"
 #include "eawr/sim/tactical/types.hpp"
 
+#include <array>
 #include <cstdint>
+#include <map>
 #include <optional>
 #include <string_view>
 #include <vector>
@@ -29,6 +31,7 @@ struct MotionProfile {
     // of turn) and Bank_Turn_Angle (degrees). A zero bank angle never rolls.
     math::Fixed roll_rate{};
     math::Fixed bank_angle{};
+    math::Fixed turning_floor{}; // Battle share of top speed, zero for AV-17.
     friend constexpr bool operator==(const MotionProfile&, const MotionProfile&) noexcept = default;
 };
 
@@ -44,6 +47,9 @@ struct MotionRules {
     std::uint32_t reevaluation_frames{10};
     math::Fixed guard_range{math::Fixed::from_raw(1000 * math::Fixed::scale)};
     std::uint32_t max_waypoints{}; // HCB-58: MaxWaypointsPerPath, any 32-bit value (-1 wraps to unlimited); unset synthetic tables cannot queue.
+    // SMS-01: Object_Max_Speed_Multiplier_Space, which scales a script's speed override as it scales every type's Max_Speed
+    // in the profiles above (retail's absent-tag value is 1).
+    math::Fixed speed_multiplier{math::Fixed::from_raw(math::Fixed::scale)};
     friend constexpr bool operator==(const MotionRules&, const MotionRules&) noexcept = default;
 };
 
@@ -75,6 +81,8 @@ struct Footprint {
     math::Vec2 obstacle_offset{}; // WHZ-05: raw XY, rotated by yaw without scale
     bool asteroid_damage{}; // WHZ-10: behavior opt-in, independent of the layer
     bool locomotor{};
+    math::Fixed hull_sweep{}; // Scaled distance from pivot to hull.
+    math::Fixed parking_room{}; // Bound for this battle only. Zero selects legacy placement.
     friend constexpr bool operator==(const Footprint&, const Footprint&) noexcept = default;
 };
 
@@ -110,6 +118,63 @@ struct AvoidanceRules {
     friend constexpr bool operator==(const AvoidanceRules&, const AvoidanceRules&) noexcept = default;
 };
 
+enum class SpaceRouteBox : std::uint8_t { file, off, missing_only, always };
+
+struct SpaceMovementRules {
+    SpaceRouteBox route_box{};
+    bool parking_room{};
+    math::Fixed parking_hull_factor{};
+    math::Fixed parking_turning_factor{};
+    bool keep_formation{};
+    bool no_group_dodging{};
+    bool formation_turns{};
+    bool arrive_together{};
+    bool slow_only_while_turning{};
+    math::Fixed minimum_turning_speed{math::Fixed::from_raw((math::Fixed::scale + 5) / 10)};
+    math::Fixed scatter_factor{math::Fixed::from_raw(3 * math::Fixed::scale)};
+    friend bool operator==(const SpaceMovementRules&, const SpaceMovementRules&) = default;
+};
+
+// Only journaled movement edits use these bounds. Reset copies the exact battle entry.
+[[nodiscard]] inline std::optional<SpaceMovementRules> movement_change(SpaceMovementRules rules,
+    const SpaceMovementRules& initial, const BattleCheatPayload& edit) {
+    if (edit.kind != BattleCheatKind::movement || edit.type > 100U * math::Fixed::scale) return {};
+    const auto number = math::Fixed::from_raw(static_cast<std::int64_t>(edit.type));
+    const bool on = edit.type != 0;
+    switch (static_cast<MovementPart>(edit.value)) {
+    case MovementPart::reset: if (on) return {}; return initial;
+    case MovementPart::routebox:
+        if (edit.type > static_cast<TypeId>(SpaceRouteBox::always)) return {};
+        rules.route_box = static_cast<SpaceRouteBox>(edit.type);
+        return rules;
+    case MovementPart::hullfactor:
+        if (number.raw() > 10 * math::Fixed::scale) return {};
+        rules.parking_hull_factor = number;
+        return rules;
+    case MovementPart::turnfactor:
+        if (number.raw() > 10 * math::Fixed::scale) return {};
+        rules.parking_turning_factor = number;
+        return rules;
+    case MovementPart::minturnspeed:
+        if (number.raw() < (math::Fixed::scale + 10) / 20 || number.raw() > math::Fixed::scale) return {};
+        rules.minimum_turning_speed = number;
+        return rules;
+    case MovementPart::scatter:
+        if (number.raw() < math::Fixed::scale) return {};
+        rules.scatter_factor = number;
+        return rules;
+    case MovementPart::parking: rules.parking_room = on; break;
+    case MovementPart::formation: rules.keep_formation = on; break;
+    case MovementPart::groupdodge: rules.no_group_dodging = !on; break;
+    case MovementPart::formationturn: rules.formation_turns = on; break;
+    case MovementPart::together: rules.arrive_together = on; break;
+    case MovementPart::slowturn: rules.slow_only_while_turning = on; break;
+    default: return {};
+    }
+    if (edit.type > 1) return {};
+    return rules;
+}
+
 // An empty table binds no movement: no unit moves or turns, as before #70. A table without
 // avoidance rules plans every move without the path finder (MV-12 to MV-17), as before #71.
 struct MotionTable {
@@ -126,10 +191,21 @@ struct MotionTable {
     // PL-01: immutable content opt-in for presentation, never simulation state.
     bool prediction_paths{};
     std::vector<TypeId> hyperspace_cancel_types{}; // TL-17: fighter and simple space locomotors, sorted
+    std::vector<TypeId> special_submit_types{}; // AV-24: Use_Special_Submit_Rules, sorted
+    // Range fallbacks belong to content, outside the path search's saved footprint.
+    std::map<TypeId, math::Vec2> original_extents{};
+    // Load-time results of the shared resolver, indexed by SpaceRouteBox.
+    std::map<TypeId, std::array<math::Vec2, 4>> route_boxes{};
+    [[nodiscard]] math::Vec2 range_extents(const Footprint& box) const noexcept {
+        const auto found = original_extents.find(box.type_id);
+        return found == original_extents.end() ? math::Vec2{box.x_extent, box.y_extent} : found->second;
+    }
     [[nodiscard]] const MotionProfile* find(TypeId type_id) const noexcept;
     // A simple space or fighter locomotor (TL-17's list). A speed and a turn rate alone give a motion profile without one.
     [[nodiscard]] bool space_locomotor(TypeId type_id) const noexcept;
     [[nodiscard]] const Footprint* footprint(TypeId type_id) const noexcept;
+    // AV-24: a type the tracking system never holds in space; its own searches are unchanged.
+    [[nodiscard]] bool special_submit(TypeId type_id) const noexcept;
     friend bool operator==(const MotionTable&, const MotionTable&) = default;
 };
 
@@ -156,9 +232,15 @@ inline constexpr std::uint64_t max_avoidance_search_delay = 1024;
 // footprint type IDs strictly increase, extents and radii are in [0, max_motion_coordinate];
 // avoidance rules, when present, have 1 to 360 rotations, a wait speed in (0, 1], positive wait
 // frames and cost factors, 1 to 2^20 expansions, 1 to 16 tries, a window of 1 to 2^16 frames,
-// 1 to 1024 windows and a destination search increment in (0, max_motion_rate].
+// 1 to 1024 windows and a destination search increment in (0, max_motion_rate]; the space speed
+// multiplier is in (0, max_motion_rate].
 [[nodiscard]] core::Result<void> validate_motion(const MotionTable& table);
 void normalize_motion(MotionTable& table, core::LoadNoteBuffer& notes);
+// Fails with EAWR-SIM-0305 unless the space speed multiplier is in (0, max_motion_rate]; validate_motion, the
+// profile-empty table check and session creation all apply it.
+[[nodiscard]] core::Result<void> validate_speed_multiplier(math::Fixed multiplier);
+// A positive speed held to the planner's [1/16, max_motion_rate] interval, as normalize_motion holds a type's Max_Speed.
+[[nodiscard]] math::Fixed normalized_max_speed(math::Fixed speed) noexcept;
 [[nodiscard]] core::Result<MotionTable> prepare_motion(const MotionTable& source, core::LoadNoteBuffer& notes);
 
 enum class MotionKind : std::uint8_t {

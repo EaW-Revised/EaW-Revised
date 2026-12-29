@@ -43,6 +43,9 @@ set_tests_properties(galactic_story_tutorial_piracy_stock PROPERTIES LABELS game
 # Kessel's piracy mission through the corruption route, played to a win (BHR-09).
 eawr_add_game_data_test(NAME galactic_story_battle_stock_kessel COMMAND galactic_story_battle_stock_tests kessel 30)
 set_tests_properties(galactic_story_battle_stock_kessel PROPERTIES LABELS game-data TIMEOUT 900)
+# An ordinary space battle of the story campaign shows the battle objectives plot's objective (WGT-31).
+eawr_add_game_data_test(NAME galactic_story_sandbox_objectives_stock COMMAND galactic_story_battle_stock_tests sandbox)
+set_tests_properties(galactic_story_sandbox_objectives_stock PROPERTIES LABELS game-data TIMEOUT 900)
 # Mandalore's piracy mission, the campaign's first space battle, played to a win through the corruption route.
 eawr_add_game_data_test(NAME galactic_story_mandalore_piracy_stock COMMAND galactic_story_battle_stock_tests mandalore)
 set_tests_properties(galactic_story_mandalore_piracy_stock PROPERTIES LABELS game-data TIMEOUT 900)

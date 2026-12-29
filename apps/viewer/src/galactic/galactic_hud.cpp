@@ -16,6 +16,7 @@
 #include "eawr/core/diagnostic.hpp"
 #include "eawr/core/gc_load_trace.hpp"
 #include "eawr/core/text.hpp"
+#include "eawr/presentation/ui/cheat_notice.hpp"
 #include "eawr/presentation/ui/fonts.hpp"
 #include "eawr/presentation/ui/layout.hpp"
 #include "eawr/presentation/ui/tooltip_delay.hpp"
@@ -24,12 +25,17 @@
 #include "ui/tactical_hud_internal.hpp"
 #include "ui/input_routing.hpp"
 #include "ui/build_queue_dial.hpp"
+#include "ui/kit.hpp"
 
 #include <godot_cpp/classes/input_event_mouse_button.hpp>
 #include <godot_cpp/classes/canvas_item_material.hpp>
 #include <godot_cpp/classes/canvas_layer.hpp>
 #include <godot_cpp/variant/packed_vector4_array.hpp>
 #include <godot_cpp/variant/vector4.hpp>
+#include <array>
+#include <optional>
+#include <string_view>
+#include <utility>
 #include <numeric>
 #include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/classes/polygon2d.hpp>
@@ -223,6 +229,38 @@ bool GalacticMode::State::build_hud() {
         && timed("gc.build_hud.black_market", [&] { return build_black_market_hud(); });
 }
 
+// The label a multiplayer battle shows (MapMode::State::update_cheats_marker): same text, same kit font role and theme.
+void GalacticMode::State::service_cheats_marker() {
+    using presentation::ui::CheatNotice;
+    if (!game || !hud) return;
+    const auto notice = loading ? CheatNotice::none
+        : presentation::ui::cheat_notice(options.lan_match != nullptr, game->debug_permitted(), game->debug_used());
+    if (cheats_marker) cheats_marker->set_visible(notice == CheatNotice::used);
+    const bool allowed = notice == CheatNotice::allowed;
+    if (!allowed || !kit_theme_builder) {
+        if (cheats_allowed_label) cheats_allowed_label->hide();
+        return;
+    }
+    if (!cheats_allowed_label) {
+        const auto text = presentation::ui::cheat_label(notice);
+        auto shown = battle_text ? battle_text(text.key) : std::string{};
+        if (shown.empty() || shown == text.key) shown = text.fallback;
+        cheats_allowed_label = memnew(EawrUiLabel);
+        cheats_allowed_label->set_name("GalacticCheatsAllowed");
+        cheats_allowed_label->set_role("L_Text");
+        cheats_allowed_label->set_mouse_filter(Control::MOUSE_FILTER_IGNORE);
+        cheats_allowed_label->set_text(String::utf8(shown.c_str()));
+        hud->add_child(cheats_allowed_label);
+        cheats_allowed_label->set_position(Vector2(24, 4));
+        cheats_allowed_label->set_size(Vector2(300, 20)); // above the departure hint
+    }
+    if (const auto size = hud->get_size(); size != cheats_allowed_size && size.x >= 64 && size.y >= 64) {
+        cheats_allowed_label->set_theme(kit_theme_builder(size));
+        cheats_allowed_size = size;
+    }
+    cheats_allowed_label->show();
+}
+
 void GalacticMode::State::update_hud() {
     if (!pending_texture_notes.empty()) publish_viewer_load_notes(std::exchange(pending_texture_notes, {}), {}, true);
     const FramePhaseMeasure phase(options.zoom_timing ? &frame_phase_costs[static_cast<std::size_t>(FramePhase::hud_total)] : nullptr);
@@ -249,7 +287,7 @@ void GalacticMode::State::update_hud() {
         departure_hint->set_position(Vector2(24, 24));
         departure_hint->set_visible(ready && !tactical && !loading);
     }
-    if (cheats_marker && game) cheats_marker->set_visible(game->debug_used() && !loading);
+    service_cheats_marker();
     service_production_tooltip();
     service_hero_tooltip();
     service_reference_pages(*this);
@@ -310,12 +348,18 @@ void GalacticMode::State::submit_build_choice(const galactic_view::BuildChoiceCo
 
 // #9283: every galaxy order of this seat goes through here. A seat that stays out of a running battle may give the independent
 // orders; one that touches the battle is not sent, and the player is told why. The session applies the same rule to any order.
-void GalacticMode::State::submit_order(platform::LiveGameOrder order) {
-    if (!game) return;
-    if (const auto reason = stayout_lock_reason(order.payload)) { show_stayout_reason(*reason); return; }
+void GalacticMode::State::submit_order(platform::LiveGameOrder order, OrderDispatch* result) {
+    if (result) *result = OrderDispatch::held;
+    if (!game || battle_load_holds_orders()) return; // #12690: no order while this seat's battle loads
+    if (const auto reason = stayout_lock_reason(order.payload)) {
+        if (result) *result = OrderDispatch::refused;
+        show_stayout_reason(*reason);
+        return;
+    }
     const bool timing = OS::get_singleton() && OS::get_singleton()->get_environment("EAWR_GC_PUBLICATION_TIMING") == "1";
     const auto start = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     game->submit(std::move(order));
+    if (result) *result = OrderDispatch::sent;
     if (timing) {
         const auto end = std::chrono::steady_clock::now();
         const auto stamp = std::chrono::duration_cast<std::chrono::microseconds>(start.time_since_epoch()).count();
@@ -325,7 +369,7 @@ void GalacticMode::State::submit_order(platform::LiveGameOrder order) {
     }
 }
 void GalacticMode::State::submit_orders(std::vector<platform::LiveGameOrder> orders) {
-    if (!game) return;
+    if (!game || battle_load_holds_orders()) return; // #12690
     if (stayout_orders_open)
         for (const auto& order : orders)
             if (const auto reason = stayout_lock_reason(order.payload)) { show_stayout_reason(*reason); return; }
@@ -2199,6 +2243,7 @@ void GalacticMode::State::build_command_controls(const std::vector<std::string>&
 // from inside the frame's own refresh.
 void GalacticMode::State::press_command_control(const std::string& name) {
     if (story_hud.controls_locked() && !command_presses.forced_press()) return; // LOCK_CONTROLS (WST-75): a human press is refused; a forced one runs
+    if (battle_load_closes_input() && !command_presses.forced_press()) return; // #12690: the same for a player whose battle loads
     // WST-136: a component the story switched off takes no click of the player's, neither its action nor the story click.
     if (!command_presses.forced_press() && !story_click_gate.allows(name)) {
         hud_command_key.reset(); // the widget toggled itself: redraw what it showed
@@ -2253,8 +2298,8 @@ void GalacticMode::State::command_control_action(const std::string& name) {
         fleet_layout_dirty = true;
     }
     else if (name == "b_planet_tab" && production_tabs.press_ground()) { selected_hud.space_tab = false; authored_controls.domain_changed(); }
-    else if (sim::galactic::is_pause_control(name) && clock_controls_enabled) toggle_pause();
-    else if (name == "b_fast_forward" && galactic_view::fast_forward_available(fast_forward_controls_enabled, paused, fast_forward_factor.has_value()) && game) {
+    else if (sim::galactic::is_pause_control(name) && clock_controls_enabled && !local_tutorial_player()) toggle_pause();
+    else if (name == "b_fast_forward" && !local_tutorial_player() && galactic_view::fast_forward_available(fast_forward_controls_enabled, paused, fast_forward_factor.has_value()) && game) {
         // A press acts on what the button shows: the speed request in flight, else the current speed (owner 2026-11-17).
         const auto shown = sim::math::Fixed::from_raw(speed_guard.shown(strategic_speed_now().raw()));
         submit_strategic_speed(galactic_view::fast_forward_target(shown, *fast_forward_factor));
@@ -2339,12 +2384,29 @@ void GalacticMode::State::service_forced_clicks() {
 // loaded data does not have is reported once per name and changes nothing; never an abort. The scope of the lock beyond
 // the command bar and the pan is unread in the debug build (WST-U09).
 // WST-76: POSITION_CAMERA, SELECT_PLANET and ZOOM_OUT of a story plot, on the galaxy map only. A name that is no drawn
-// planet changes nothing. An empty POSITION_CAMERA object means the point is the event's Reward_Position (parameter 3).
+// planet changes nothing. WST-142: ZOOM_IN is the command bar's zoom-in on the selected planet: from the galaxy view it
+// flies in, at the planet it opens the planet's map. Like the button it waits on the tutorial's zoom gate, not on its
+// control lock. An empty POSITION_CAMERA object means the point is the event's Reward_Position (parameter 3).
 bool GalacticMode::State::apply_story_camera(const sim::galactic::story::ConsumerRequest& request) {
     if (request.consumer != sim::galactic::story::Consumer::camera) return false;
     const bool position = request.reward_name == "POSITION_CAMERA", select = request.reward_name == "SELECT_PLANET";
-    if (!position && !select && request.reward_name != "ZOOM_OUT") return false;
+    const bool zoom_in = request.reward_name == "ZOOM_IN";
+    if (!position && !select && !zoom_in && request.reward_name != "ZOOM_OUT") return false;
     if (tactical || loading) return true;
+    if (zoom_in) {
+        const auto selected = std::find_if(galaxy->planets.begin(), galaxy->planets.end(),
+            [this](const auto& planet) { return planet.id == selected_planet; });
+        if (selected == galaxy->planets.end()) return true;
+        const auto model = planet_models.find(selected->id);
+        const auto& gates = map_input.gates;
+        if (seat_flight().zoom_in(*selected, model != planet_models.end() && model->second,
+                {gates.tutorial_scroll, gates.selection_locked, gates.action_menu})) {
+            map_input.multiselection.clear(); map_input.dragged = 0; map_input.hyperspace = false;
+            apply_camera();
+            static_cast<void>(update_routes());
+        }
+        return true;
+    }
     if (!position && !select) {
         if (seat_flight().zoom_out()) apply_camera();
         return true;
@@ -2386,51 +2448,89 @@ bool GalacticMode::State::apply_story_camera(const sim::galactic::story::Consume
     return true;
 }
 
+// WST-145: the forced slots by planet. Two slot types forced on one planet show the one the original ranks first.
+void GalacticMode::State::force_special_slots() {
+    using sim::galactic::AbilityKind;
+    static constexpr std::array<std::pair<std::string_view, std::optional<AbilityKind>>, 7> ranked{{
+        {"SMUGGLE_SLOT", AbilityKind::credit_siphon}, {"RAID_SLOT", std::nullopt}, {"STEAL_SLOT", AbilityKind::technology_theft},
+        {"BLACK_MARKET_SLOT", AbilityKind::black_market}, {"SABOTAGE_SLOT", AbilityKind::structure_sabotage},
+        {"CORRUPTION_SLOT", AbilityKind::corruption}, {"REMOVE_CORRUPTION_SLOT", AbilityKind::remove_corruption}}};
+    destruction_hud.forced.clear();
+    if (!galaxy) return;
+    const auto& slots = story_hud.special_slots();
+    for (const auto& [name, kind] : ranked) {
+        const auto at = slots.find(std::string(name));
+        if (at == slots.end()) continue;
+        const auto planet = std::find_if(galaxy->planets.begin(), galaxy->planets.end(),
+            [&](const auto& row) { return core::iequals(row.name, at->second); });
+        if (planet != galaxy->planets.end()) destruction_hud.forced.emplace(planet->id, kind);
+    }
+}
+
+// WST-58/75/144: one pass over what the story asked for since the last read, for the summary window and the HUD state.
+void GalacticMode::State::read_story_feed() {
+    if (!game || !galaxy || !story_summary) return;
+    // The running flashes and letterbox bands move on first: what this read starts begins at its full level.
+    const auto now = Time::get_singleton()->get_ticks_msec();
+    story_hud.advance(story_hud_ticks ? static_cast<double>(now - story_hud_ticks) / 1000.0 : 0.0);
+    story_hud_ticks = now;
+    bool incomplete = false;
+    story_feed.read(story_hud, StorySummaryWidget::story_button,
+        [&](const std::uint64_t cursor) { return game->story_presentation_after(cursor, sim::SeatId{galaxy->local.seat}); },
+        [&](const platform::LiveStoryPresentations& published) {
+            incomplete = published.incomplete;
+            story_summary->feed_started(published);
+        },
+        [&](const platform::LiveStoryPresentation& row) { return story_summary->feed_row(*this, row, incomplete); },
+        [&](const sim::galactic::story::ConsumerRequest& request) {
+            std::vector<std::string> names;
+            if (request.consumer != sim::galactic::story::Consumer::gui || request.reward_name != "FLASH_PRODUCTION_CHOICE"
+                || request.parameters.empty()) return names;
+            // WST-124: the build button flashes as well as its arrow, as a FLASH_GUI flash does.
+            for (const auto& [name, choice] : displayed_choices)
+                if (core::iequals(choice.type, request.parameters.front())) names.push_back(name);
+            return names;
+        });
+}
+
 void GalacticMode::State::service_story_hud() {
     if (!game || !galaxy) return;
-    const auto published = game->story_presentation_after(story_hud_cursor, sim::SeatId{galaxy->local.seat});
-    for (const auto& row : published.events) {
-        story_hud_cursor = row.cursor;
-        const auto* request = std::get_if<sim::galactic::story::ConsumerRequest>(&row.event.payload);
-        if (request && request->consumer == sim::galactic::story::Consumer::gui && apply_tutorial_cursor(*request)) continue;
-        if (request && apply_story_camera(*request)) continue; // WST-76
-        if (request && request->consumer == sim::galactic::story::Consumer::text
-                && request->reward_name == sim::galactic::story::game_message_request && !request->parameters.empty()) {
-            enqueue_game_message(request->parameters.front());
+    for (const auto& request : story_feed.take_requests()) {
+        const bool gui = request.consumer == sim::galactic::story::Consumer::gui;
+        if (apply_tutorial_cursor(request)) continue; // WST-124: and every request that is for the arrows alone
+        if (apply_story_camera(request)) continue; // WST-76
+        if (request.consumer == sim::galactic::story::Consumer::text
+                && request.reward_name == sim::galactic::story::game_message_request && !request.parameters.empty()) {
+            enqueue_game_message(request.parameters.front());
             continue;
         }
-        if (!request || !story_hud.apply(*request)) continue;
-        if (request->reward_name != "FLASH_GUI" || find_command_button(command_buttons, request->parameters.front())) continue;
-        if (!story_hud_reported.insert(request->parameters.front()).second) continue;
-        core::LoadNote entry; entry.code = "EAWR-STORY-FLASH"; entry.object = request->parameters.front();
-        entry.tag = "FLASH_GUI"; entry.authored_value = request->parameters.front(); entry.action = core::LoadAction::runtime_degraded;
+        // The feed pass has applied the request; these follow the HUD state (WST-142, WST-147, WST-145).
+        if (request.reward_name == "ENABLE_FLEET_COMBINE")
+            map_input.combine_off_for = story_hud.fleet_combine() ? std::nullopt : std::optional(galaxy->local.player);
+        if (request.reward_name == "LOCK_PLANET_SELECTION") map_input.gates.selection_locked = story_hud.planet_selection_locked();
+        if (request.reward_name == "SHOW_SPECIAL_SLOT") force_special_slots();
+        // The flash itself started in read_story_feed; a name without a control is reported once.
+        if (!gui || request.reward_name != "FLASH_GUI" || request.parameters.empty()
+            || find_command_button(command_buttons, request.parameters.front())) continue;
+        if (!story_hud_reported.insert(request.parameters.front()).second) continue;
+        core::LoadNote entry; entry.code = "EAWR-STORY-FLASH"; entry.object = request.parameters.front();
+        entry.tag = "FLASH_GUI"; entry.authored_value = request.parameters.front(); entry.action = core::LoadAction::runtime_degraded;
         entry.phase = core::LoadPhase::runtime; entry.message = "the HUD has no control of this name; no flash";
         UtilityFunctions::push_warning(String::utf8(core::format_diagnostic(core::load_note_diagnostic(entry)).c_str()));
     }
-    story_hud_cursor = std::max(story_hud_cursor, published.through);
     if (story_hud.take_lock_started()) { // HCB-69: the lock cleans up the drag in progress, the planet view's own drags too
         drop_pointer_holds();
         detail_drag.reset(); detail_moving = false;
         tray_cancel();
     }
-    const auto now = Time::get_singleton()->get_ticks_msec();
-    const double seconds = story_hud_ticks ? static_cast<double>(now - story_hud_ticks) / 1000.0 : 0.0;
-    story_hud_ticks = now;
-    story_hud.advance(seconds);
-    for (const auto& flash : story_hud.flashes()) {
-        if (auto* button = find_command_button(command_buttons, flash.component)) {
-            // A build card or queue slot carries no flash art here: its own brightness pulses instead.
-            const auto level = static_cast<float>(story_hud.intensity(flash));
-            const float bright = button->set_flash_level(level) ? 1.0F : 1.0F + 0.8F * level;
-            button->set_modulate(Color(bright, bright, bright, 1.0F));
-        }
-    }
-    for (const auto& name : story_hud.take_finished()) {
-        if (auto* button = find_command_button(command_buttons, name)) {
-            static_cast<void>(button->set_flash_level(0.0F));
-            button->set_modulate(Color(1, 1, 1, 1));
-        }
-    }
+    story_hud.draw([&](const std::string& name, const std::optional<double> level) {
+        auto* button = find_command_button(command_buttons, name);
+        if (!button) return;
+        const auto light = static_cast<float>(level.value_or(0.0));
+        // A build card or queue slot carries no flash art here: its own brightness pulses instead.
+        const float bright = button->set_flash_level(light) ? 1.0F : 1.0F + 0.8F * light;
+        button->set_modulate(Color(bright, bright, bright, 1.0F));
+    });
     service_story_letterbox();
 }
 
@@ -2466,7 +2566,7 @@ void GalacticMode::State::service_story_movie() {
     // A galactic movie waits under a running battle; an external hologram lasts while its speech is queued or playing (SND-69).
     if (tactical || !command_bar || !galactic_movie.active()) return;
     const bool present = galactic_movie.speech().empty() || (audio && audio->contains_speech(galactic_movie.speech()));
-    galactic_movie.service(present, paused && !(story_summary && story_summary->holds_galactic_pause()), command_bar->placement());
+    galactic_movie.service(present, speech_paused(), command_bar->placement()); // the speaker moves with the voice (WST-109)
 }
 
 void GalacticMode::State::play_galactic_movie(const std::string& movie, const bool loop) {
@@ -2474,9 +2574,11 @@ void GalacticMode::State::play_galactic_movie(const std::string& movie, const bo
         galactic_movie.play(*filesystem, movie, loop, *galactic_movie_bone, *command_bar, hud_bink_factory(options.game_root), hud_bink_note);
 }
 
+// WST-109, WST-48: whether the galaxy's speech and its command-bar movie stand still. One answer for both, so the speaker's
+// hologram never waits while the voice goes on; a movie without a speech follows it too.
 bool GalacticMode::State::speech_paused() const {
-    if (!paused || !story_summary || !story_summary->holds_galactic_pause()) return paused;
-    return displayed_snapshot && displayed_snapshot->clock().pause_depth > 1; // the player's own pause is still on
+    return presentation::galactic_speech_held({displayed_snapshot ? displayed_snapshot->clock().pause_depth : 0U, published_story_pause,
+        story_summary && story_summary->holds_galactic_pause(), save_controls && save_controls->holds_galactic_pause()});
 }
 
 void GalacticMode::State::build_command_bar_choices(const pugi::xml_document& document) {
@@ -3534,10 +3636,13 @@ void GalacticMode::State::update_command_bar_buttons(const presentation::ui::She
             }
             // The state art has its own size also where the icon is as large as the blank, or absent.
             hud_button->set_special_overlay_natural_scale(layer_scale);
-            // WST-144: a flash without art of its own is the selected art (else the icon), so it has that layer's size.
-            if (command_bar_token(*component, data::ui::Field::flash_texture_name).empty())
-                hud_button->set_flash_natural_scale(layer_scale);
         }
+        // Whether the flash has a picture of its own is asked of the loaded texture, as build_command_controls chose it.
+        const auto flash_size = hud_button->flash_art_size();
+        const bool own_flash = command_texture_optional(command_bar_token(*component, data::ui::Field::flash_texture_name)).is_valid();
+        if (const auto box = galactic_view::command_flash_rect(*component, choice_buttons.size(), rect.size.x, rect.size.y,
+                own_flash, flash_size.x, flash_size.y, static_cast<float>(placement.scale)))
+            hud_button->set_flash_box(Rect2(box->x, box->y, box->width, box->height));
         // Composite tab art overlaps; only the authored shell mesh is active.
         const auto hit = command_bar_screen(placement, geometry.hit);
         hud_button->set_hit_rect(Rect2(hit.position - rect.position, hit.size));
@@ -3568,14 +3673,16 @@ void GalacticMode::State::update_command_bar_buttons(const presentation::ui::She
         else if (name == "b_filters3") button->set_pressed_no_signal(ground_hero_preference);
         else if (authored_controls.holds_selection(name)) button->set_pressed_no_signal(authored_controls.selected(name));
         else if (name == "b_play_pause") {
-            button->set_disabled(!clock_controls_enabled);
+            const bool pausable = clock_controls_enabled && !local_tutorial_player(); // WST-146
+            button->set_disabled(!pausable);
             // Retail draws the pause button lit (its selected art) and flashing for as long as the player's pause lasts, and
             // dim otherwise; the mission log's and the Escape menu's own hold does neither (HCB-73).
-            const auto look = galactic_view::pause_button_look(player_pause.shown(), clock_controls_enabled);
+            const auto look = galactic_view::pause_button_look(player_pause.shown(), pausable);
             button->set_pressed_no_signal(look.lit);
             hud_button->set_flashing(look.flashing);
         } else if (name == "b_fast_forward") {
-            button->set_disabled(!galactic_view::fast_forward_available(fast_forward_controls_enabled, paused, fast_forward_factor.has_value()));
+            button->set_disabled(local_tutorial_player()
+                || !galactic_view::fast_forward_available(fast_forward_controls_enabled, paused, fast_forward_factor.has_value()));
             button->set_pressed_no_signal(fast_forward_shown_pressed(clock));
         }
         // EawrTray.Set_Selected (docs/ui/tray-lua-api.md): a control a script set is lit as the script said.
@@ -3736,6 +3843,14 @@ void GalacticMode::State::update_command_bar_pips(const presentation::ui::ShellP
             pip->set_position(pixels.position); pip->set_size(pixels.size);
         }
     }
+}
+
+// WST-146: a story made the local player the tutorial player.
+bool GalacticMode::State::local_tutorial_player() const {
+    if (!galaxy || !displayed_snapshot) return false;
+    const auto* control = displayed_snapshot->control();
+    return control && std::any_of(control->players.begin(), control->players.end(),
+        [&](const auto& row) { return row.player == galaxy->local.player && row.tutorial; });
 }
 
 galactic_view::ClockGates GalacticMode::State::clock_gates() const {

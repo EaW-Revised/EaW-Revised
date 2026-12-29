@@ -42,6 +42,7 @@ std::string_view galactic_sound_tag(const GalacticSound cue) noexcept {
     case GalacticSound::slice_failure: return "SFXEvent_Slice_Failure";
     case GalacticSound::hack_success: return "SFXEvent_Hack_Success";
     case GalacticSound::sabotage_success: return "SFXEvent_Sabotage_Success";
+    case GalacticSound::invasion_commencing: return "SFXEvent_Land_Invasion_Commencing";
     case GalacticSound::corruption_commencing: return "SFXEvent_Tactical_Corruption_Mission_Commencing";
     }
     return {};
@@ -73,6 +74,23 @@ std::optional<sim::galactic::TypeId> galactic_hero_respawn_type(const sim::galac
     if (!local_player || notice.player != local_player || notice.kind != sim::galactic::GalacticFeedbackNotice::Kind::hero_respawned)
         return std::nullopt;
     return notice.source_type;
+}
+
+std::optional<GalacticTypeSound> galactic_type_sound(const sim::galactic::GalacticFeedbackNotice& notice,
+    const std::uint32_t local_player) noexcept {
+    using Notice = sim::galactic::GalacticFeedbackNotice;
+    using Ability = sim::galactic::AbilityKind;
+    if (!local_player || notice.player != local_player) return std::nullopt;
+    if (notice.kind == Notice::Kind::ability_effect && (notice.ability == Ability::credit_siphon || notice.ability == Ability::corruption))
+        return GalacticTypeSound{GalacticTypeSound::Source::ability_activation, notice.actor_type, notice.ability, notice.acting_player};
+    if (notice.kind != Notice::Kind::advisor_line) return std::nullopt;
+    switch (notice.advisor) {
+    case Notice::Advisor::neutralize_attacker:
+        return GalacticTypeSound{GalacticTypeSound::Source::ability_activation, notice.actor_type, notice.ability};
+    case Notice::Advisor::neutralize_victim:
+        return GalacticTypeSound{GalacticTypeSound::Source::death, notice.target_type, {}};
+    default: return std::nullopt;
+    }
 }
 
 OutcomeSuperweapon outcome_superweapon(const std::span<const OutcomePlayer> players) noexcept {
@@ -110,7 +128,8 @@ std::optional<GalacticSound> galactic_event_sound(const sim::galactic::GalacticE
     const std::uint32_t local, const std::optional<std::uint32_t> previous_owner,
     const std::optional<GalacticPendingAlert> pending, const bool new_owner_playable,
     const std::optional<std::uint32_t> construction_options_player,
-    const std::optional<sim::galactic::GalacticFeedbackNotice> feedback) noexcept {
+    const std::optional<sim::galactic::GalacticFeedbackNotice> feedback,
+    const std::optional<std::uint32_t> land_invader) noexcept {
     if (!local) return std::nullopt;
     if (feedback) {
         if (feedback->player != local) return std::nullopt;
@@ -129,8 +148,8 @@ std::optional<GalacticSound> galactic_event_sound(const sim::galactic::GalacticE
         case Kind::corruption_commencing_voiced: return std::nullopt; // speech/hologram, not a sound cue
         case Kind::planet_destroyed: return std::nullopt; // WGP-193: the source ability supplies its authored target cue.
         case Kind::hero_respawned: return std::nullopt; // WGM-136: the scheduled type supplies its own cue.
-        case Kind::advisor_line: return std::nullopt; // WGUI-187-S8: advisor text only; the ability's own cue is separate.
-        case Kind::ability_effect: return std::nullopt; // WGP-50: map effect only.
+        case Kind::advisor_line: return std::nullopt; // WGUI-187-S8: no faction cue; galactic_type_sound names a type's own.
+        case Kind::ability_effect: return std::nullopt; // WGP-50: a map effect, or a type's own sound (WGCH-128/207).
         }
         return std::nullopt;
     }
@@ -143,6 +162,7 @@ std::optional<GalacticSound> galactic_event_sound(const sim::galactic::GalacticE
     // WGUI-05: one feedback event per player/service, rather than per planet.
     if (event.kind == Kind::discovery_feedback && event.value == local)
         return GalacticSound::planet_revealed;
+    if (event.kind == Kind::planet_combat_begin && land_invader == local) return GalacticSound::invasion_commencing;
     if (event.kind == Kind::conflict_pending && pending
         && (pending->invader == local || pending->defender == local))
         return pending->land ? GalacticSound::land_battle_pending : GalacticSound::space_battle_pending;
@@ -335,11 +355,14 @@ std::optional<GalacticMusicDirector::Cue> GalacticMusicDirector::track_ended() {
         external_mode(Mode::none);
         return start(resume.mode, resume.event);
     }
-    auto& cursor = next_file_[current_];
-    if (!current_->loop && cursor >= current_->files.size()) {
-        current_ = nullptr; // Keep mode guards, but a finished event cannot be interrupted.
+    if (!current_->loop) {
+        // SND-53: one file per start; the index stays for the next start. A finished event cannot be interrupted.
+        current_ = nullptr;
+        // OPC-21: a finished script leaves no mode, so the next unforced request plays. The other modes keep their guards.
+        if (mode_ == Mode::scripted) mode_ = Mode::none;
         return std::nullopt;
     }
+    auto& cursor = next_file_[current_];
     return Cue{current_, current_->files[cursor++ % current_->files.size()], mode_};
 }
 } // namespace eawr::presentation::audio

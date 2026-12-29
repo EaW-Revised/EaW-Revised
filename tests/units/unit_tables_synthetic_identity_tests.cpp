@@ -528,6 +528,24 @@ void content_identity() {
                 "a space build pad without capture does not enable PADS-v1");
         }
     }
+    // LC-68: the bombardment card's two fields belong to a land table's identity and never to a space table's.
+    for (const auto domain : {eawr::sim::tactical::BattleDomain::space, eawr::sim::tactical::BattleDomain::land}) {
+        const bool land = domain == eawr::sim::tactical::BattleDomain::land;
+        auto plain = *first.tables;
+        plain.domain = domain;
+        eawr::units::BattlefieldBonus bonus;
+        bonus.name = "Test_Orbit";
+        plain.units.front().production.battlefield_bonuses.push_back(bonus);
+        auto consumed = plain;
+        consumed.units.front().consume_after_bombard = true;
+        auto term = plain;
+        term.units.front().production.battlefield_bonuses.front().planetary_bombardment = true;
+        for (const auto* card : {&consumed, &term})
+            expect((eawr::units::canonical_encoding(*card) != eawr::units::canonical_encoding(plain)) == land
+                    && (eawr::units::content_identity(*card) != eawr::units::content_identity(plain)) == land,
+                land ? "LC-68: a land table's identity includes the bombardment card"
+                     : "LC-68: a space table's identity is unchanged by the bombardment card");
+    }
     // PL-20: table_order is the object's place in the authored files, whatever its name hashes to.
     {
         const auto xml = units_xml("3600", "Unit_Select_Test");
@@ -619,6 +637,14 @@ void content_identity() {
     const auto retained = load(tree.root, models(-40.0F));
     expect(retained.tables && retained.tables->find("Test_Fighter")->production.removes_previous.empty(),
         "WBP-24 explicit false preserves the previous upgrade level");
+    modifier_xml.insert(fighter_offset + fighter_tag.size(),
+        "<Tactical_Destruction_Decrements_Tech_Level>Yes</Tactical_Destruction_Decrements_Tech_Level>");
+    write_fixture(tree.root, modifier_xml);
+    const auto lossy = load(tree.root, models(-40.0F));
+    expect(lossy.tables && retained.tables && lossy.tables->find("Test_Fighter")->production.loss_lowers_tech
+        && !retained.tables->find("Test_Fighter")->production.loss_lowers_tech
+        && eawr::units::content_identity(*lossy.tables) != eawr::units::content_identity(*retained.tables),
+        "WPR-87: the authored tech loss loads and binds content identity");
     auto command_xml = units_xml("3600", "Unit_Select_Test");
     command_xml.insert(command_xml.find(fighter_tag) + fighter_tag.size(), R"(
       <Unique_Space_Unit>Test_Frigate</Unique_Space_Unit>

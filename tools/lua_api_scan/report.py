@@ -109,6 +109,19 @@ def full_markdown(result: dict, config: dict) -> str:
     for row in result["unresolved"][:150]:
         lines.append(f"| {row['host']} | {row['kind']} | `{row['name']}` | "
                      + ", ".join(f"{p} {n}" for p, n in sorted(row["per_profile"].items())) + " |")
+    lines += ["", "## Skipped calls (no static name, so not checked)", "",
+              "| Host | Why | Call sites per profile |", "|---|---|---|"]
+    for row in result["skipped_calls"]:
+        lines.append(f"| {row['host']} | {row['reason']} | "
+                     + ", ".join(f"{p} {c['call_sites']}" for p, c in sorted(row["per_profile"].items())) + " |")
+    broken = [f"- {p['id']}: `{problem}`" for p in profiles for problem in p["parse_diagnostics"]]
+    lines += ["", "## Scripts with a syntax error (read by tokens only, their calls are approximate)", "", *(broken or ["None."])]
+    lines += ["", "## Files the scripts and campaigns name that no layer holds loose", ""]
+    for p in profiles:
+        if not p["campaign_registry_found"]:
+            lines.append(f"- {p['id']}: no campaign registry; every XML file was read as a campaign file")
+        lines += [f"- {p['id']}: `{name}`" for name in p["campaign_files_not_found"]]
+        lines += [f"- {p['id']}: module `{name}`" for name in p["modules_not_found"]]
     lines += ["", "## Demand on hosts whose reader belongs to another lane", "",
               "| Host | Kind | Name | Call sites per profile |", "|---|---|---|---|"]
     for row in result["demand_for_unread_hosts"][:200]:

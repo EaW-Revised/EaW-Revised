@@ -13,10 +13,12 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace eawr::presentation::ui {
@@ -116,9 +118,18 @@ struct StoryGoalRow {
 // WST-70/144: what a quiet mission tells the player besides the flashing button: the faction's transmission line, and its
 // mission-added sound when the event asks for it.
 struct StoryQuietNotice {
-    bool line{};            // post the transmission line
-    std::string line_sound; // the sound that line carries
-    std::string sound;      // the sound to play by itself
+    bool line{};
+    std::string sound; // Play immediately, independently of the advisor queue.
+
+    // WST-144: interrupt the current delay and leave the urgent cue to the advisor.
+    template<class Line>
+    void enqueue(std::deque<Line>& queue, double& delay, Line entry) const {
+        if (!line) return;
+        entry.urgent = true;
+        queue.push_front(std::move(entry));
+        delay = 0;
+    }
+
     bool operator==(const StoryQuietNotice&) const = default;
 };
 [[nodiscard]] StoryQuietNotice story_quiet_notice(std::string_view text, std::string_view mission_sound, bool sound_on);
@@ -150,7 +161,8 @@ public:
     // The open window holds that pause now.
     [[nodiscard]] bool holds_galactic_pause() const noexcept { return galaxy_pause_; }
     [[nodiscard]] bool button_flashing() const noexcept { return flashing_; }
-    void button_pressed() noexcept { flashing_ = false; } // WST-144: only the press ends a quiet mission's flash
+    void stop_button_flash() noexcept { flashing_ = false; }
+    void button_pressed() noexcept { stop_button_flash(); }
     // The goal whose chapter is shown, empty when the shown tab has no goal.
     [[nodiscard]] const std::string& tag() const noexcept { return tag_; }
     [[nodiscard]] std::int64_t chapter() const noexcept { return chapter_; }

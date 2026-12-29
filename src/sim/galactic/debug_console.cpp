@@ -9,7 +9,7 @@
 namespace eawr::sim::galactic {
 
 namespace {
-constexpr std::array<DebugVerbInfo, 8> verbs{{
+constexpr std::array<DebugVerbInfo, 9> verbs{{
     {debug_verbs::set_planet_owner, "set_planet_owner", DebugVerbKind::sim, 12},
     {debug_verbs::set_fleet_orbit, "set_fleet_orbit", DebugVerbKind::sim, 16},
     {debug_verbs::money, "money", DebugVerbKind::sim, 12},
@@ -18,6 +18,7 @@ constexpr std::array<DebugVerbInfo, 8> verbs{{
     {debug_verbs::tech, "tech", DebugVerbKind::sim, 12},
     {debug_verbs::complete, "complete", DebugVerbKind::sim, 4},
     {debug_verbs::victory, "victory", DebugVerbKind::sim, 4},
+    {debug_verbs::instant_build, "instantbuild", DebugVerbKind::sim, 5},
 }};
 } // namespace
 
@@ -99,6 +100,21 @@ DebugConsoleCommand encode_debug_verb(const DebugCompleteArgs& args) {
 }
 DebugConsoleCommand encode_debug_verb(const DebugVictoryArgs& args) {
     std::vector<std::uint8_t> bytes; put(bytes, args.player, 4); return envelope(debug_verbs::victory, std::move(bytes));
+}
+DebugConsoleCommand encode_debug_verb(const DebugInstantBuildArgs& args) {
+    std::vector<std::uint8_t> bytes; put(bytes, args.player, 4); put(bytes, args.mode, 1);
+    return envelope(debug_verbs::instant_build, std::move(bytes));
+}
+std::optional<DebugInstantBuildArgs> decode_debug_instant_build(const DebugConsoleCommand& command) {
+    if (!shaped(command, debug_verbs::instant_build)) return std::nullopt;
+    DebugInstantBuildArgs args{static_cast<PlayerId>(get(command.args, 0, 4)), static_cast<std::uint8_t>(get(command.args, 4, 1))};
+    if (args.mode > debug_switch_flip) return std::nullopt;
+    return args;
+}
+std::string_view debug_console_issuer_problem(const DebugConsoleCommand& command, const PlayerId issuer) noexcept {
+    if (!shaped(command, debug_verbs::instant_build)) return {};
+    return static_cast<PlayerId>(get(command.args, 0, 4)) == issuer ? std::string_view{}
+        : std::string_view{"instantbuild switches only the issuing player's own faction"};
 }
 std::optional<DebugCompleteArgs> decode_debug_complete(const DebugConsoleCommand& command) {
     if (!shaped(command, debug_verbs::complete)) return std::nullopt;

@@ -1,18 +1,38 @@
 #include "eawr/core/load_profile.hpp"
 #include "renderer_upload_internal.hpp"
 #include "eawr/presentation/translated_camera.hpp"
+#include "depth_band_source.hpp"
+#include "floating_depth.hpp" // include-guard: keep (holds_floating_depth)
 #include "shader_parameter_list.hpp"
 #include "legacy/battle_filters.hpp"
 #include "renderer_prewarm_arrays.hpp"
 #include "eawr/presentation/shader_activation.hpp"
+#include <array>
 #include <chrono>
+#include <cstdio>
 #include <cstring>
 
 namespace eawr::presentation::godot_backend {
 namespace {
+// The private surfaces of one trial drawing.
+struct Temporary final {
+    RenderingServer& rendering;
+    std::array<RID, 10U> rids{};
+    ~Temporary() {
+        // Instances/viewport release their references before the meshes,
+        // skeleton, camera/scenario, material and texture they depend on.
+        for (const auto index : std::array<std::size_t, 10U>{6U, 8U, 5U, 2U, 7U, 9U, 4U, 3U, 1U, 0U})
+            if (rids[index].is_valid()) rendering.free_rid(rids[index]);
+    }
+};
 struct ProgramPin final : shader_activation::Artifact {
     std::shared_ptr<const CachedShader> shader;
+    std::shared_ptr<std::unique_ptr<Temporary>> trial; // empty once it was drawn; the shader outlives it
 };
+[[nodiscard]] core::Diagnostic prewarm_refusal(std::string reason) {
+    return {.code = std::string(diagnostic_codes::shader_compile_failed), .message = "translated material prewarm: " + std::move(reason),
+        .logical_path = std::nullopt, .line = std::nullopt, .column = std::nullopt, .source_id = std::nullopt};
+}
 [[nodiscard]] Variant legacy_uniform_value(const legacy::UniformValue& value) {
     return std::visit([](const auto& item) -> Variant {
         using T = std::decay_t<decltype(item)>;
@@ -62,27 +82,18 @@ BitField<RenderingServer::ArrayFormat> prewarm_mesh_format() {
         << RenderingServer::ARRAY_FORMAT_CUSTOM0_SHIFT);
 }
 
-core::Result<std::shared_ptr<const shader_activation::Artifact>> GodotRenderer::prewarm_shader_material(
+core::Result<std::shared_ptr<const shader_activation::Artifact>> GodotRenderer::begin_shader_prewarm(
     const MaterialDescription& material) {
     using Result = core::Result<std::shared_ptr<const shader_activation::Artifact>>;
-    const auto refuse = [](std::string reason) { return Result::failure({.code = std::string(diagnostic_codes::shader_compile_failed),
-        .message = "translated material prewarm: " + std::move(reason), .logical_path = std::nullopt, .line = std::nullopt, .column = std::nullopt, .source_id = std::nullopt}); };
+    const auto refuse = [](std::string reason) { return Result::failure(prewarm_refusal(std::move(reason))); };
     auto* rendering = RenderingServer::get_singleton();
     if (!rendering || !impl_) return refuse("renderer unavailable");
     if (material.route != MaterialRoute::modern_spatial) return refuse("material route is not modern spatial");
     if (auto valid = validate_material(material); !valid) return Result::failure(valid.error());
     if (!impl_->shader_cache_) impl_->shader_cache_ = std::make_shared<GodotShaderCache>();
     Impl::Resource resource;
-    struct Temporary final {
-        RenderingServer& rendering;
-        std::array<RID, 10U> rids{};
-        ~Temporary() {
-            // Instances/viewport release their references before the meshes,
-            // skeleton, camera/scenario, material and texture they depend on.
-            for (const auto index : std::array<std::size_t, 10U>{6U, 8U, 5U, 2U, 7U, 9U, 4U, 3U, 1U, 0U})
-                if (rids[index].is_valid()) rendering.free_rid(rids[index]);
-        }
-    } temporary{*rendering, {}};
+    auto trial = std::unique_ptr<Temporary>(new Temporary{*rendering, {}});
+    auto& temporary = *trial;
     // This is an offscreen compiler exercise texture only. It is never
     // retained as an effect resource or substituted into a visible material.
     assets::Texture texture;
@@ -132,8 +143,26 @@ core::Result<std::shared_ptr<const shader_activation::Artifact>> GodotRenderer::
     rendering->instance_attach_skeleton(skinned_instance, skeleton);
     rendering->camera_set_orthogonal(camera, 2.0F, 0.01F, 10.0F);
     rendering->viewport_set_size(viewport, 16, 16); rendering->viewport_set_scenario(viewport, scenario);
-    rendering->viewport_attach_camera(viewport, camera); rendering->viewport_set_update_mode(viewport, RenderingServer::VIEWPORT_UPDATE_ALWAYS);
+    // The engine starts the pipelines of every new surface with the next 3D picture, also when the surface is not in it. A draw
+    // call would wait for them, so the first picture of this viewport stays empty (SAC-42). When a trial is finished in the same frame, its picture
+    // starts the pipelines of all begun ones.
+    rendering->instance_set_visible(instance, false); rendering->instance_set_visible(skinned_instance, false);
+    rendering->viewport_attach_camera(viewport, camera); rendering->viewport_set_update_mode(viewport, RenderingServer::VIEWPORT_UPDATE_ONCE);
     rendering->viewport_set_active(viewport, true);
+    auto pin = std::make_shared<ProgramPin>(); pin->shader = std::move(resource.shared_shader);
+    pin->trial = std::make_shared<std::unique_ptr<Temporary>>(std::move(trial));
+    return Result::success(std::move(pin));
+}
+
+core::Result<void> GodotRenderer::finish_shader_prewarm(const shader_activation::Artifact& begun) {
+    const auto refuse = [](std::string reason) { return core::Result<void>::failure(prewarm_refusal(std::move(reason))); };
+    auto* rendering = RenderingServer::get_singleton();
+    const auto* pin = dynamic_cast<const ProgramPin*>(&begun);
+    if (!rendering || !pin || !pin->trial || !*pin->trial) return refuse("no trial drawing was begun");
+    const auto trial = std::move(*pin->trial); // released at the end, whatever the answer is
+    const auto viewport = trial->rids[5U];
+    rendering->instance_set_visible(trial->rids[6U], true); rendering->instance_set_visible(trial->rids[8U], true);
+    rendering->viewport_set_update_mode(viewport, RenderingServer::VIEWPORT_UPDATE_ALWAYS);
     bool drawn{};
     int64_t draw_calls{};
     for (unsigned attempt = 0U; attempt < 2U && !drawn; ++attempt) {
@@ -144,8 +173,7 @@ core::Result<std::shared_ptr<const shader_activation::Artifact>> GodotRenderer::
     }
     rendering->viewport_set_active(viewport, false);
     if (!drawn) return refuse("offscreen rigid/skinned draw coverage incomplete; draw_calls=" + std::to_string(draw_calls));
-    auto pin = std::make_shared<ProgramPin>(); pin->shader = std::move(resource.shared_shader);
-    return Result::success(std::move(pin));
+    return core::Result<void>::success();
 }
 
 core::Result<void> GodotRenderer::set_translated_parameters(const sim::EntityId entity,
@@ -287,6 +315,18 @@ core::Result<void> GodotRenderer::set_translated_parameters(const sim::EntityId 
     return cloud_layer_source::clouded(*selected, family->cloud_terms);
 }
 
+// The engine takes a depth buffer of 32-bit floating point numbers when the card has one, and 24-bit whole numbers otherwise. Those
+// cannot hold the bands of MaterialDescription::depth_scale, so there every surface keeps its real depth.
+bool holds_floating_depth(RenderingServer& rendering) {
+    static const bool supported = [&] {
+        const auto* device = rendering.get_rendering_device();
+        BitField<RenderingDevice::TextureUsageBits> usage(RenderingDevice::TEXTURE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT);
+        usage.set_flag(RenderingDevice::TEXTURE_USAGE_SAMPLING_BIT);
+        return device && device->texture_is_format_supported_for_usage(RenderingDevice::DATA_FORMAT_D32_SFLOAT_S8_UINT, usage);
+    }();
+    return supported;
+}
+
 [[nodiscard]] GodotRenderer::Impl::MaterialUpload GodotRenderer::Impl::upload_material(
     RenderingServer& rendering,
     const MaterialDescription& source,
@@ -350,6 +390,13 @@ core::Result<void> GodotRenderer::set_translated_parameters(const sim::EntityId 
             fogged_source = std::move(*fogged);
             shader_source = fogged_source;
         }
+    }
+    std::string background_source;
+    if (source.depth_scale != 1.0F && holds_floating_depth(rendering)) {
+        auto banded = depth_band_source::banded(shader_source, source.depth_scale);
+        if (!banded) return MaterialUpload::shader_compile_failed;
+        background_source = std::move(*banded);
+        shader_source = background_source;
     }
     target.cutout = detail::cuts_holes(shader_source);
     std::string uploaded = target.shared_shader ? std::string{} : stored_output::backend_source(shader_source);

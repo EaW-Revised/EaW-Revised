@@ -114,6 +114,7 @@ struct Options final {
     // HCB-46/63: skirmish has tactical production; GC tactical children do not.
     bool tactical_production{true};
     bool observer_multiplayer{};
+    bool movement_host{};
     sim::SeatId controller_seat{};
     // #8182: a battle view of a seat that commands nothing (a spectator of the player team's perspective): it sees the battle
     // and never selects a unit or issues an order, and its HUD shows no order controls.
@@ -149,6 +150,7 @@ struct Options final {
     // `--eawr-texture-prefetch off|on` (default on there). `texture_prefetch_readers` nonzero fixes the reader count.
     bool texture_prefetch{};
     unsigned texture_prefetch_readers{};
+    bool share_ship_builds{true}, compose_digest{}; // choose_ship_builds
     bool ship_models_ahead{}; // the initial compose reads its ship models ahead (choose_ship_models_ahead)
     std::vector<std::filesystem::path> model_volumes;
     // The first stages of an attract or selected start (local_worker_stages: tables, inputs, content, scripts) run back to back

@@ -5,6 +5,7 @@
 #include "../support/check.hpp"
 #include "dogfight_support.hpp"
 #include "eawr/platform/sim_workers.hpp"
+#include "eawr/sim/tactical/combat.hpp"
 #include "eawr/sim/tactical/fighters.hpp"
 #include "eawr/sim/tactical/motion.hpp"
 #include "eawr/sim/tactical/replay.hpp"
@@ -285,9 +286,27 @@ void test_refused_member_find() {
     fixture.setup.units[3].position = at(600, -20);
     for (std::size_t index = 4; index < fixture.setup.units.size(); ++index)
         fixture.setup.units[index].position.x = units(900);
+    // FS-18 orders the acquisitions of one frame, so every craft takes its first scan (FC-06) in the same frame.
+    const auto first_scan = [](const std::uint64_t battle_seed, const EntityId id) {
+        tactical::CombatRandom draw(battle_seed, 0, id, tactical::first_scan_slot);
+        return draw.uniform(0, 15);
+    };
+    for (;; ++fixture.setup.seed) {
+        bool together = true;
+        for (const EntityId id : {12U, 13U, 21U, 22U, 23U})
+            together = together && first_scan(fixture.setup.seed, id) == first_scan(fixture.setup.seed, 11);
+        if (together) break;
+    }
+    // The enemy sets off the tick after the shared find.
+    fixture.orders.front().tick = 30 + first_scan(fixture.setup.seed, 11) + 1;
     bool found = false;
-    const auto hashes = run(fixture, 1, 2, [&](const auto& session, const auto&) {
+    // The find comes with a member's first scan (FC-06); the two ticks from it on are checked.
+    constexpr int ticks = 46 + 2;
+    std::optional<std::uint64_t> shared_at;
+    const auto hashes = run(fixture, 1, ticks, [&](const auto& session, const auto& tick) {
         const auto formation = session.squadron_state(10);
+        if (!shared_at && formation && formation->target == 20) shared_at = tick.completed_tick - 1;
+        if (!shared_at || tick.completed_tick > *shared_at + 2) return;
         expect(formation && formation->target == 20 && formation->formation
             && formation->formation->attack_target == 0 && !formation->formation->attack_override,
             "WDF-01/03: the team shares the find while the idle formation refuses diversion");
@@ -296,16 +315,18 @@ void test_refused_member_find() {
             const auto flight = session.craft_state(member);
             found = found || (combat_state && combat_state->attack_target == 20);
             const auto chased = session.craft_state(member + 10);
-            expect(flight && chased && flight->chase == 0 && flight->chase_until == 301
-                && chased->chase == member && chased->chase_until == 301,
-                "FS-18/WDF-03/WSQ-20: earlier notification reserves the reciprocal roster clocks despite refusal");
+            expect(flight && chased && flight->chase == 0 && flight->chase_until == *shared_at + 301
+                && chased->chase == member && chased->chase_until == *shared_at + 301,
+                "FS-18/WDF-03/WSQ-20: earlier notification reserves the reciprocal roster clocks despite refusal, shared at "
+                    + std::to_string(*shared_at) + ": " + std::to_string(flight ? flight->chase_until : 0) + "/"
+                    + std::to_string(chased ? chased->chase : 0) + "/" + std::to_string(chased ? chased->chase_until : 0));
         }
         const auto leader = session.combat_state(11);
         expect(leader && leader->attack_target == 0,
             "WDF-02: the refused shared target is cleared only for the out-of-reach member");
     });
-    expect(found, "WDF-02: an in-reach refused find remains a member target");
-    expect_workers(fixture, 2, hashes, "WDF-02/03 refused member find");
+    expect(shared_at && found, "WDF-02: an in-reach refused find remains a member target");
+    expect_workers(fixture, ticks, hashes, "WDF-02/03 refused member find");
 }
 
 void test_solo_fighter() {

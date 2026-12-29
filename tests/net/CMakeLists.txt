@@ -568,6 +568,8 @@ set_tests_properties(net_galactic_two_player_hold_contracts PROPERTIES TIMEOUT 9
 add_test(NAME net_galactic_down_to_two_online_contracts COMMAND net_galactic_live_driver_tests --down-to-two online)
 add_test(NAME net_galactic_down_to_two_lan_contracts COMMAND net_galactic_live_driver_tests --down-to-two lan)
 set_tests_properties(net_galactic_down_to_two_online_contracts net_galactic_down_to_two_lan_contracts PROPERTIES TIMEOUT 900)
+add_test(NAME net_galactic_excess_input_contracts COMMAND net_galactic_live_driver_tests --excess-input)
+set_tests_properties(net_galactic_excess_input_contracts PROPERTIES TIMEOUT 600)
 set_tests_properties(net_galactic_mp_arbitration_contracts PROPERTIES TIMEOUT 180)
 set_tests_properties(net_galactic_live_raid_contracts PROPERTIES TIMEOUT 120)
 set_tests_properties(net_galactic_live_driver_contracts PROPERTIES TIMEOUT 600)

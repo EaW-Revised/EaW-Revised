@@ -225,6 +225,10 @@
       "size": 1337,
       "sha256": "8b48b40d93f22e387a8214d729a0198f22137088914f188807a0851c78e75859"
     },
+    "Data/XML/RevisedFixes.xml": {
+      "size": 157,
+      "sha256": "f77833e1d7661c157007fde5a32c15293b6fa79b6b93998db74c0bc054333da3"
+    },
     "Data/XML/RevisedIncomeBreakdown.xml": {
       "size": 1508,
       "sha256": "dba5ab63ad82eac3fc19ed00471f526e181938452f085cdc90898a2f09282856"
@@ -234,8 +238,8 @@
       "sha256": "6dec921e33751c99e479d9a337627440188a2473f5b283302cf48dddd086c3c5"
     },
     "Data/XML/RevisedFeatures.xml": {
-      "size": 1839,
-      "sha256": "624a53bf6bd8e39d806da11aee852ac8f604e865c406e8a0670c4ca1461d5d13"
+      "size": 1828,
+      "sha256": "0ff6d02aff0c4e6b1a7108df45814a83e1640a2266cfaa2b244324f915c1a224"
     },
     "Data/XML/RevisedMpRoster.xml": {
       "size": 2563,

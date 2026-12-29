@@ -62,6 +62,7 @@ elseif(EAWR_GNS_PROVIDER STREQUAL "FETCH")
     eawr_gns_patch_turn_permission_refresh("${eawr_gns_source_SOURCE_DIR}")
     eawr_gns_patch_turn_diagnostics("${eawr_gns_source_SOURCE_DIR}")
     eawr_gns_patch_turn_permission_isolation("${eawr_gns_source_SOURCE_DIR}")
+    eawr_gns_patch_turn_permission_recheck("${eawr_gns_source_SOURCE_DIR}")
     eawr_gns_patch_turn_allocate_diagnostics("${eawr_gns_source_SOURCE_DIR}")
     # Upstream's native ICE transport does not count the packets it sends, so out_pps read 0 online (#7474).
     include("${CMAKE_CURRENT_LIST_DIR}/EawrGnsIceSentStats.cmake")

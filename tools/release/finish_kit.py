@@ -38,6 +38,7 @@ hidden_console.install()
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import kit_manifest  # noqa: E402  (this file's own copy only reads and writes the manifest)
+import release_version  # noqa: E402
 ROOT = Path(__file__).resolve().parents[2]
 
 # Files whose bytes (not name) carry the version, or that every kit rewrites: never reported as layout differences.
@@ -51,25 +52,65 @@ PINNED_SUFFIXES = (".pck", ".so", ".dylib")
 BINARY_PROBES = ("a.exe", "dir/a.exe", "a.dll", "project/bin/a.dll", "a.pck", "a.so", "godot/a", "godot/sub/a.exe", "launcher/a",
                  "launcher/sub/a.dll")
 ID_RE = re.compile(rb"\d+\.\d+\.\d+[0-9A-Za-z.-]*\+([0-9a-f]{40})")
+LABEL_RE = re.compile(rb"(\d+\.\d+\.\d+[0-9A-Za-z._-]*)\+[0-9a-f]{40}")
+
+
+PRODUCT_VERSION_FILES = ("EAWR.exe", "Revised Launcher.exe")  # their file properties name the version
+
+
+def product_version_problems(top: Path, label: str) -> list[str]:
+    """The launcher programs whose Windows product version is not the label (a plain 0.3.16 in the file's properties)."""
+    key = "ProductVersion\0".encode("utf-16-le")
+    problems = []
+    for name in PRODUCT_VERSION_FILES:
+        data = (Path(top) / name).read_bytes() if (Path(top) / name).is_file() else b""
+        at = data.find(key)
+        value = data[at + len(key):at + len(key) + 160].decode("utf-16-le", "replace").lstrip("\0").split("\0")[0] if at >= 0 else "nothing"
+        if value != label:
+            problems.append(f"{name} has the product version {value}, not {label}")
+    return problems
+
+
+def label_problems(mode: str, version: dict, labels: dict[str, set[str]], build_label_source: str) -> list[str]:
+    """Why the launcher would not show the label of this kit or release. `version`: the plan's version section; `labels`: the
+    labels in the identities of each program; `build_label_source`: the kit commit's build_label.hpp."""
+    label, problems = str(version.get("label")), []
+    if mode == "kit":
+        try:
+            release_version.check_kit_label(label, str(version.get("release_version")))
+        except ValueError as error:
+            problems.append(str(error))
+        if not release_version.reports_kit_labels(build_label_source):
+            problems.append(f"the kit commit's {release_version.BUILD_LABEL} reports a plain version for every kit label")
+    for name, found in sorted(labels.items()):
+        problems += [f"{name} {problem}" for one in sorted(found) if (problem := release_version.identity_problem(one, label))]
+    return problems
+
+
 # Linked without a PDB link in every kit so far (0.3.2n loadcheck too): reported, not a failure. Everything else must link one.
-# Rebuilt for every kit but embed no build identity (the launcher stubs, the Bink helper and the shader helper), so only their names can be pinned.
+# Rebuilt for every kit but embed no build identity (the start stubs), so only their names can be pinned.
 # The movie decoder package (third_party/ffmpeg/README.md) is built apart from the kit, also without a PDB link.
 MOVIE_DECODER = {f"project/bin/{name}" for name in ("eawr_movie.dll", "avcodec-eawr-62.dll", "avformat-eawr-62.dll", "avutil-eawr-60.dll")}
 # The shader translator package (docs/shader-runtime-package.md) too. Which libraries it has is read from the kit commit's lock, and only
 # for a kit whose cut named the package (shader_runtime_binaries).
 SHADER_RUNTIME_LOCK = "third_party/shader_runtime/lock.json"
-# The program that loads the package's libraries; the viewer build makes it. Without it the package does nothing.
-SHADER_HELPER = "project/common/eawr_shader_helper.exe"
+# The program that loads the package's libraries and the film library of the player's game: the launcher in its helper role
+# (docs/behaviour/shader-helper.md, SHP-10). It says so in a record that the game looks for before it starts the file (src/presentation/shader_stage/helper_role.hpp).
+HELPER = "EAWR.exe"
+HELPER_ROLE = struct.Struct("<24s5I96s")
+HELPER_ROLE_MARK = b"EAWR-HELPER-ROLE".ljust(24, b"\0")
+HELPER_ROLE_VERSION = 2
+# Programs of their own until 0.3.16-preview.2; a source tree still has them, a kit no longer does.
+OLD_HELPERS = ("project/common/eawr_bink_helper.exe", "project/common/eawr_shader_helper.exe")
 SHADER_RUNTIME_OFFER = "SHADER_RUNTIME_SOURCE-OFFER.md"
 # The Steam stand-in (apps/launcher/src/steam_start.cpp) joins the launcher stubs: Revised Launcher offers "Start EAWR from Steam"
 # only when the kit holds it, with its mark inside. A reference kit cut before it existed does not list it.
 STAND_IN = "eawr_steam_start.exe"
 STAND_IN_MARK = b"EAWR-STEAM-STANDIN"
-HELPERS = ("project/common/eawr_bink_helper.exe", "project/common/eawr_shader_helper.exe")
-# All a helper program may need of the system. A compiler's own runtime is not on every PC, and the helper would not start there.
+# All the helper role may need of the system at its start.
 HELPER_SYSTEM_FILES = {"kernel32.dll"}
-IDENTITYLESS = {"EAWR.exe", "Revised Launcher.exe", STAND_IN, *HELPERS} | MOVIE_DECODER
-PDB_WARN_ONLY = {"eawr_loadcheck.exe", "eawr_mods_service.exe", STAND_IN, *HELPERS} | MOVIE_DECODER
+IDENTITYLESS = {"Revised Launcher.exe", STAND_IN} | MOVIE_DECODER
+PDB_WARN_ONLY = {"eawr_loadcheck.exe", "eawr_mods_service.exe", STAND_IN} | MOVIE_DECODER
 
 
 def sha256_file(p):
@@ -206,7 +247,7 @@ def compare_layout(top, ref, allow, binary_allow=(), manifest_files=()):
 
     manifest_added = sorted(f for f in mine - theirs if f in manifest_files)
     added = sorted(f for f in mine - theirs if not allowed(f) and f not in manifest_files)
-    removed = sorted(f for f in theirs - mine if not allowed(f))
+    removed = sorted(f for f in theirs - mine if not allowed(f) and f not in OLD_HELPERS)
     hidden = sorted(f for f in mine ^ theirs if allowed(f))
     changed = sorted(f for f in mine & theirs if f not in missing and sha256_file(top / f) != sha256_file(ref / f))
     pinned = sorted(f for f in changed if pinned_binary(f) and not any(fnmatch.fnmatchcase(f, g) for g in binary_allow))
@@ -240,34 +281,51 @@ def shader_runtime_files(lock):
 def source_translation_problems(top):
     """The kit's own programs that could hand an effect's source to the translator. None may (SAC-22): they would name the library
     function that reads source text."""
-    programs = [path for path in sorted((Path(top) / "project").rglob("*"))
-                if path.name == "eawr_shader_helper.exe" or path.name.startswith("libeawr_viewer") and path.suffix == ".dll"]
+    programs = [path for path in (Path(top) / HELPER, *sorted((Path(top) / "project").rglob("*"))) if path.is_file()
+                and (path.name in (HELPER, *(Path(name).name for name in OLD_HELPERS)) or path.name.startswith("libeawr_viewer") and path.suffix == ".dll")]
     return [f"translates effects from source: {path.relative_to(top).as_posix()}" for path in programs
             if b"vkd3d_shader_preprocess" in path.read_bytes()]
 
 
-def helper_problems(top, tools):
-    """The kit's helper programs that need more of the system than reviewed, as their own import tables say, or that cannot be read.
-    `tools`: the tools folder of the kit commit, which has the reader."""
+def import_reader(tools):
+    """The reader of a program's import table in the tools folder of the kit commit."""
     import importlib.util
-    helpers = [name for name in HELPERS if (Path(top) / name).is_file()]
-    if not helpers:
-        return []
     spec = importlib.util.spec_from_file_location("eawr_shader_package", Path(tools) / "shader_runtime_package/package.py")
     package = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(package)
-    problems = []
-    for name in helpers:
-        try:
-            more = sorted(set(package.pe_imports(Path(top) / name)) - HELPER_SYSTEM_FILES)
-        except ValueError as error:
-            problems.append(f"{name} is refused: {error}")
-            continue
-        except OSError as error:
-            problems.append(f"{name} cannot be opened: {error.strerror}")
-            continue
-        if more:
-            problems.append(f"{name} needs {', '.join(more)}, which is not reviewed as part of every Windows")
+    return package.pe_imports
+
+
+def helper_role_problems(top, label, commit, tools):
+    """Why the game of this kit would not use its launcher as its helper for shaders and films: no record or another build's, a start
+    that needs more of the system than reviewed, or a separate helper program of older kits still beside it. `tools`: the tools
+    folder of the kit commit, which has the reader of import tables."""
+    top, problems = Path(top), []
+    problems += [f"{name} belongs into a source tree only" for name in OLD_HELPERS if (top / name).exists()]
+    if not (top / HELPER).is_file():
+        return problems + [f"{HELPER} is missing"]
+    data = (top / HELPER).read_bytes()
+    found = set()
+    at = data.find(HELPER_ROLE_MARK)
+    while at >= 0 and at + HELPER_ROLE.size <= len(data):
+        _, role, _, _, _, size, name = HELPER_ROLE.unpack_from(data, at)
+        found.add((role, name[:size].decode("ascii", "replace")))
+        at = data.find(HELPER_ROLE_MARK, at + 1)
+    # The whole identity, as in the viewer: two builds of one version must not pass as each other.
+    wanted = re.compile(re.escape(f"{label}+{commit}") + r"\+gcsync\d+")
+    if len(found) != 1 or not all(role == HELPER_ROLE_VERSION and wanted.fullmatch(build) for role, build in found):
+        problems.append(f"{HELPER} offers the helper role for {sorted(found) or 'no build'}, not for {label}+{commit}")
+    # The game asks for its own identity to the last letter, so the viewer library has to hold the same text.
+    for viewer in sorted((top / "project/bin").glob("libeawr_viewer*.dll")):
+        data = viewer.read_bytes()
+        problems += [f"{viewer.name} belongs to another build than the helper role of {HELPER}: {build}"
+                     for _, build in sorted(found) if not re.search(re.escape(build.encode()) + rb"(?![0-9])", data)]
+    try:
+        more = sorted(set(import_reader(tools)(top / HELPER, late=True)) - HELPER_SYSTEM_FILES)
+    except ValueError as error:
+        return problems + [f"{HELPER} is refused: {error}"]
+    if more:
+        problems.append(f"{HELPER} loads {', '.join(more)} at its start; the helper role may need {', '.join(sorted(HELPER_SYSTEM_FILES))} only")
     return problems
 
 
@@ -291,8 +349,8 @@ def shader_runtime_problems(top, lock, asked):
         problems.append("the package the cut named is not the one the kit commit's lock describes")
     if named != asked:
         problems.append("runtime.json does not name the package of the cut")
-    if not (top / SHADER_HELPER).is_file():
-        problems.append(f"the translator's helper program is missing: {SHADER_HELPER}")
+    if not (top / HELPER).is_file():
+        problems.append(f"the translator's helper program is missing: {HELPER}")
     for text, names in (("missing", set(expected) - found), ("not in the lock", found - set(expected)),
                         ("other bytes than the lock", {n for n in found & set(expected) if sha256_file(top / n) != expected[n]})):
         if names:
@@ -572,7 +630,7 @@ def main():
     package_binaries = shader_runtime_binaries(lock)
 
     # identity + pdb
-    seen, own_nopdb, bad_id, carriers = 0, [], [], set()
+    seen, own_nopdb, bad_id, carriers, labels = 0, [], [], set(), {}
     for p in sorted(top.rglob("*")):
         if not (p.is_file() and p.suffix.lower() in (".exe", ".dll")):
             continue
@@ -584,8 +642,10 @@ def main():
             continue
         if not link:
             own_nopdb.append(rel)
-        shas = {m.decode() for m in ID_RE.findall(p.read_bytes())}
+        data = p.read_bytes()
+        shas = {m.decode() for m in ID_RE.findall(data)}
         if shas:
+            labels[rel] = {m.decode() for m in LABEL_RE.findall(data)}
             seen += 1
             carriers.add(rel)
         if shas - {kit_sha}:
@@ -596,6 +656,13 @@ def main():
         fail("identity: no binary carries a build identity")
     else:
         say(f"identity ok: {seen} binaries carry {kit_sha[:12]}, none another")
+    source = subprocess.run(["git", "-C", str(repo), "show", f"{kit_sha}:{release_version.BUILD_LABEL}"], check=False,
+                            capture_output=True).stdout.decode("utf-8", "replace")
+    if wrong := (label_problems(manifest.get("mode", "kit"), manifest["plan"]["version"], labels, source)
+                 + product_version_problems(top, manifest["plan"]["version"]["label"])):
+        fail("version label: " + "; ".join(wrong))
+    else:
+        say(f"version label ok: every program reports {manifest['plan']['version']['label']}")
     hard = [n for n in own_nopdb if n not in PDB_WARN_ONLY and n not in package_binaries]
     if hard:
         fail("pdb: own binaries without a CodeView PDB link: " + ", ".join(hard))
@@ -689,7 +756,7 @@ def main():
     problem = stand_in_problem(top)
     if problem:
         fail("stand-in: " + problem)
-    for problem in helper_problems(top, payload / "tools"):
+    for problem in helper_role_problems(top, label, kit_sha, payload / "tools"):
         fail("helper program: " + problem)
     package_problems = shader_runtime_problems(top, lock, asked) + source_translation_problems(top)
     for problem in package_problems:

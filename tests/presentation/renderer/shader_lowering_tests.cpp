@@ -137,8 +137,14 @@ void positive_controls() {
         " vec3 r=vec3(nz.x?n.x:s.x, nz.y?n.y:s.y, nz.z?n.z:s.z); o=vec4(r.x,r.y,r.z,1.0);}", Stage::fragment);
     check(normalize.has_value(), "a vector normalize guarded on the bit pattern of the squared length lowers");
     if (normalize) {
-        check(normalize.value().function_source.find("notEqual(floatBitsToUint(vec3(") != std::string::npos
-            && normalize.value().function_source.find("uvec3(0u)") != std::string::npos, "the guard is emitted as written");
+        check(normalize.value().function_source.find("notEqual(eawr_bits3(vec3(") != std::string::npos
+            && normalize.value().function_source.find("uvec3(0u)") != std::string::npos, "the guard asks the defined bit cast");
+        const auto definitions = eawr::presentation::shader_lowering::arithmetic_source(normalize.value().arithmetic);
+        const std::string limit = "uintBitsToFloat(0x00800000u)";
+        const auto guard = definitions.find("uvec3 eawr_bits3(vec3 v)"), root = definitions.find("float eawr_rsq1(float v)");
+        check(guard != std::string::npos && definitions.find(limit, guard) < definitions.find('\n', guard)
+            && root != std::string::npos && definitions.find(limit, root) < definitions.find('\n', root),
+            "the guard and the reciprocal root of a normalize take the same length for zero");
         check(port(normalize.value(), "v") && port(normalize.value(), "v")->read_mask == 7U, "the bit cast reads the components of its operand only");
     }
 }

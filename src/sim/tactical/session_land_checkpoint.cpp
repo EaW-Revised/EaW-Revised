@@ -72,7 +72,7 @@ std::vector<std::uint8_t> TacticalSession::Impl::land_bytes(const bool partition
     const auto rows = state.occupancy.occupations();
     const auto& moving = state.movement.state();
     checkpoint_detail::Writer out;
-    out.fire_range_bonuses = true; out.script_invulnerable = true; // hidden occupants carry whole live units (version 16)
+    checkpoint_detail::configure_land_archive(out);
     out.bytes.reserve(state.canonical_size_hint);
     const auto records = [&](const auto& all, const auto& parts) {
         out(static_cast<std::uint64_t>(all.size()));
@@ -99,7 +99,7 @@ std::vector<std::uint8_t> TacticalSession::Impl::land_bytes(const bool partition
     else for (const auto& member : moving.members) MemberFields::stride(out, member);
     for (const auto& [id, entry] : state.garrison_entries)
         if (entry.detached) for (const auto& member : entry.detached->members) MemberFields::stride(out, member);
-    out(state.force_disable_stamps, state.ability_motion);
+    out(state.force_disable_stamps, state.ability_motion, state.base_shields, state.shield_crossings, state.bombardments);
     out(static_cast<std::uint64_t>(state.searches.size()));
     for (const auto& [id, search] : state.searches) out(id, LandPathService::checkpoint(search));
     // Only a map with environment records has this tail; the content identity keeps the two layouts apart.
@@ -124,7 +124,7 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
     try {
         if (!land || bytes.empty()) throw Invalid("land section and session domain disagree");
         checkpoint_detail::Reader in(bytes);
-        in.fire_range_bonuses = true; in.script_invulnerable = true;
+        checkpoint_detail::configure_land_archive(in);
         std::uint16_t id{}, version{};
         std::array<std::uint8_t, 32> terrain_identity{};
         std::uint32_t clear_bit{};
@@ -145,6 +145,9 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
         std::vector<session_detail::LandOngoingEffect> ongoing_effects;
         std::map<EntityId, std::uint64_t> force_disable_stamps;
         std::map<EntityId, session_detail::LandAbilityMotion> ability_motion;
+        std::vector<session_detail::LandBaseShield> base_shields;
+        std::vector<session_detail::LandShieldCrossing> shield_crossings;
+        std::vector<session_detail::LandBombardment> bombardments;
         in(id, version, terrain_identity, clear_bit);
         if (id != section_id || version != section_version || terrain_identity != land->occupancy.terrain().identity()
             || clear_bit != land->content.clear_bit)
@@ -154,7 +157,7 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
         for (auto& member : moving.members) MemberFields::stride(in, member);
         for (auto& [object, entry] : garrison_entries)
             if (entry.detached) for (auto& member : entry.detached->members) MemberFields::stride(in, member);
-        in(force_disable_stamps, ability_motion);
+        in(force_disable_stamps, ability_motion, base_shields, shield_crossings, bombardments);
         if (moving.tick != completed_tick) throw Invalid("land section tick disagrees with session");
         if (light != 0 && light >= land->content.lights.size()) throw Invalid("land section light disagrees with the map");
         // A transfer can nominate a contender with no installed test. Ownership is rechecked only on expiry.
@@ -325,6 +328,7 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
             if (!body || (body->state.owner != change->owner && !economy.pads.point(body->state.type_id))
                 || !player_of(change->owner)
                 || (land->content.bribes.empty() && land->content.hacks.empty() && land->content.conversion_blasts.empty())
+                || (change->blast && land->content.conversion_blasts.empty())
                 || !converted.emplace(change->object, ConversionBinding{change->original, &body->state}).second)
                 throw Invalid("invalid land conversion");
             const auto bound = land->bindings.find(change->object);
@@ -501,9 +505,9 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
             auto& squad = moving.squads[saved.squad];
             const auto* member = session_detail::land_live_unit(live, saved.object);
             const auto* team = session_detail::land_live_unit(live, squad.object);
-            if (!member || !team || !saved.bind_speed_bonus(land_speed_bonus(*member, member, ongoing_effects),
+            if (!member || !team || !saved.bind_speed_bonus(land_speed_bonus(*member, member, ongoing_effects, &shield_crossings),
                     bound_cap[saved.squad] ? nullptr : &squad, land_speed_bonus(*team, lone[saved.squad] == 1 ? member : nullptr,
-                        ongoing_effects),
+                        ongoing_effects, &shield_crossings),
                     land->rush_speed(saved.object, member->state.type_id, ongoing_effects)))
                 throw Invalid("land research speed disagrees with live roster");
             bound_cap[saved.squad] = true;
@@ -653,6 +657,9 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
                     for (const auto& member : entry.detached->members) expected.push_back(member.object);
                     std::sort(expected.begin(), expected.end());
                     for (std::size_t i = 0; i < entry.hidden.size(); ++i) {
+                        const auto& view = entry.hidden[i].script_view;
+                        if (view && (view->reveal_disable_count < 0 || is_land_console_spawn(view->identity)))
+                            throw Invalid("invalid script state for a land garrison occupant");
                         const auto& unit = entry.hidden[i].state;
                         const auto bound = land->bindings.find(unit.entity_id);
                         if (unit.entity_id != expected[i] || (i > 0 && unit.entity_id <= entry.hidden[i - 1].state.entity_id)
@@ -764,6 +771,31 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
         for (const auto& [stamped, tick] : force_disable_stamps)
             if (stamped == invalid_entity_id || tick > moving.tick || land->content.force_disablers.empty())
                 throw Invalid("land Force disabling stamp disagrees with the saved tick or the content");
+        // Version 45 (LBS-02/03): ascending objects with a set or unset state no later than the saved tick. A shield killed
+        // after the service keeps its row until the next one, so only a live object's type is compared.
+        {
+            EntityId previous{};
+            for (const auto& row : base_shields) {
+                const auto* unit = session_detail::land_live_unit(live, row.object);
+                if (row.object == invalid_entity_id || (previous != invalid_entity_id && row.object <= previous)
+                    || row.state > session_detail::land_shield_down || row.first_tick > moving.tick
+                    || row.down_tick > moving.tick || (unit && !land->content.base_shield(unit->state.type_id)))
+                    throw Invalid("land base shield disagrees with the saved tick or the content");
+                previous = row.object;
+            }
+        }
+        // Version 46 (LBS-07): ascending units, each of an AFFECTED_BY_SHIELD type while it lives, crossing a shield of the list.
+        {
+            EntityId previous{};
+            for (const auto& row : shield_crossings) {
+                const auto* unit = session_detail::land_live_unit(live, row.unit);
+                if (row.unit == invalid_entity_id || (previous != invalid_entity_id && row.unit <= previous)
+                    || (unit && !land->content.affected_by_shield(unit->state.type_id))
+                    || !std::any_of(base_shields.begin(), base_shields.end(), [&](const auto& shield) { return shield.object == row.shield; }))
+                    throw Invalid("land shield crossing disagrees with the content or the shield states");
+                previous = row.unit;
+            }
+        }
         // Version 19/20 (WLAB-16/17/19): a record is never the default one, names a unit, and keeps a flag only in its range. A
         // dead unit keeps its record, so the roster is not compared. A pending jump keeps its point; no jump keeps a zero one. A
         // projectile index of 1 needs the unit's own type to have more than one projectile type (a row of the content): the type is
@@ -778,7 +810,7 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
             if (unit_id == invalid_entity_id || record.idle() || record.locomotor > 1 || record.deploy > 1 || record.projectile > 1
                 || (record.projectile != 0 && land->content.weapon_swaps.empty())
                 || record.jump_phase > 3 || (record.jump_phase != 1 && !(record.jump_point == math::Vec3{}))
-                || (record.jump_phase != 1 && record.jump_frames != 0)
+                || (record.jump_phase == 2 ? record.jump_frames > 1 : record.jump_phase != 1 && record.jump_frames != 0)
                 || (record.jump_phase < 2 && (!(record.jump_speed == math::Fixed{}) || !(record.jump_position == math::Vec3{}))))
                 throw Invalid("land ability motion record disagrees with its rules");
             if (record.projectile == 0) continue;
@@ -788,6 +820,18 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
                          [](const auto& row, EntityId key) { return row.state.entity_id < key; });
                      unit != live.end() && unit->state.entity_id == unit_id) type = unit->state.type_id;
             if (type && !has_swap_row(*type)) throw Invalid("land projectile index disagrees with the unit type");
+        }
+        // LC-64..68: one record per bombardment row, in row order; an active one is inside its own salvo plan.
+        const auto& bombard = land->content.bombardment;
+        if (bombardments.size() != bombard.players.size()) throw Invalid("land bombardment records disagree with the rules");
+        for (std::size_t index = 0; index < bombardments.size(); ++index) {
+            const auto& record = bombardments[index];
+            const auto& row = bombard.players[index];
+            if (record.player != row.player || (record.active && record.available)
+                || record.distribution_index > bombard.distribution.size()
+                || (record.active && (record.salvo >= std::max<std::uint32_t>(row.salvos, 1)
+                    || record.shot >= std::max<std::uint32_t>(row.shots_per_salvo, 1))))
+                throw Invalid("land bombardment record disagrees with its rules");
         }
         auto field = LandOccupancy::from_checkpoint(land->occupancy.terrain_handle(), clear_bit, occupancy);
         // Terrain is immutable; searches below reference the new stable field, never the old host.
@@ -894,7 +938,10 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
         restored->duels = std::move(duels);
         restored->ongoing_effects = std::move(ongoing_effects);
         restored->force_disable_stamps = std::move(force_disable_stamps);
+        restored->base_shields = std::move(base_shields);
+        restored->shield_crossings = std::move(shield_crossings);
         restored->ability_motion = std::move(ability_motion);
+        restored->bombardments = std::move(bombardments);
         restored->landings = std::move(landings);
         restored->transfers = std::move(transfers);
         restored->landed = std::move(landed);
@@ -990,6 +1037,24 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
             const bool phase = member.state >= LandWalkState::deploying;
             const bool fire = restored->content.combat_deployment(body->state.type_id);
             const auto* clock = restored->content.deployment_clip(body->state.type_id, member.state != LandWalkState::undeploying);
+            if (fire && restored->content.fire_deployments.at(body->state.type_id).automatic) {
+                // LDA-03. No ability, order timestamp or stationary lock owns an automatic clip.
+                const auto& policy = restored->content.fire_deployments.at(body->state.type_id);
+                const auto end = clock ? static_cast<std::int64_t>(clock->stored_frames - 2) * Fixed::scale : 0;
+                const auto frame = member.deployment_frame.raw();
+                const bool ready = phase && clock && end - frame <= policy.clocks->rate.raw();
+                if ((phase && !clock) || (!phase && frame != 0) || frame < 0 || frame > end
+                    || ready != member.gates.deployment_almost_finished || ready != (member.state == LandWalkState::deployed)
+                    || (phase && !ready && member.speed != Fixed{}))
+                    throw Invalid("automatic deployment disagrees with clip");
+                if (phase) {
+                    auto expected = body->state;
+                    if (!restored->pose_deployment(expected, member)
+                        || expected.rotation != body->state.rotation || expected.position.z != body->state.position.z)
+                        throw Invalid("automatic deployment pose disagrees with movement");
+                }
+                return;
+            }
             if (squad.has_formation || squad.generic_team || (!clock && !fire)) {
                 if (phase || member.deployment_frame != Fixed{} || member.gates.deployment_almost_finished)
                     throw Invalid("land deployment lacks an independent holder");
@@ -1018,10 +1083,10 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
             // Combat holders can accept a new attack or stop after deployment starts.
             // Only artillery can keep an earlier attack that triggered deployment on arrival.
             const bool targeting = fire && on;
-            // LC-31: an accepted ground move can own the exit timestamp. The
+            // LC-31, WLAB-90: an accepted ground move can own the exit timestamp. The
             // original request stays dormant until that exact clip releases it.
-            const bool packing = !on && order.kind == OrderKind::move
-                && restored->order_artillery(squad, body->state.type_id, combat, abilities);
+            const bool packing = !on && order.kind == OrderKind::move;
+            const bool chasing = !on && fire && order.kind == OrderKind::attack;
             if (packing) {
                 const auto& request = restored->requests.at(squad.object);
                 const auto& terrain = restored->occupancy.terrain();
@@ -1032,13 +1097,13 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
                     throw Invalid("land pack-up has an invalid move request");
             }
             if (!clock || !slot || slot->expires_tick || !wrapper || wrapper->state.order != order
-                || (order.kind != OrderKind::stop && !(targeting && order.kind == OrderKind::attack) && !packing)
+                || (order.kind != OrderKind::stop && !(targeting && order.kind == OrderKind::attack) && !packing && !chasing)
                 || order.issued_tick >= completed_tick
                 || (on && slot->started_tick >= completed_tick)
                 || (on && !targeting && slot->started_tick != order.issued_tick)
                 || (targeting && slot->started_tick > order.issued_tick
                     && !(order.kind == OrderKind::attack
-                        && restored->order_artillery(squad, body->state.type_id, combat, abilities)))
+                        && restored->order_artillery(squad, body->state.type_id, combat)))
                 || (record != restored->ability_motion.end() && record->second.jump_phase)
                 || !restored->movement.builder_locked(member.squad) || restored->searches.contains(squad.object)
                 || squad.order != LandMoveOrder::dropped || squad.formation || squad.turning || squad.temporary_first
@@ -1059,6 +1124,11 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
         };
         for (const auto& member : restored->movement.members()) {
             check_position(member);
+            const auto* body = session_detail::land_live_unit(live, member.object);
+            const auto pose = body ? restored->member_clearance.find(body->state.type_id) : restored->member_clearance.end();
+            const auto height = pose != restored->member_clearance.end() && !pose->second.flying ? pose->second.height : math::Fixed{};
+            if (member.hover < math::Fixed{} || member.hover > height || (member.settling && member.hover == math::Fixed{}))
+                throw Invalid("land member hovers outside its height");
             check_deployment(member);
         }
         for (const auto& squad : restored->movement.squads()) check_position(squad);
@@ -1139,6 +1209,11 @@ core::Result<void> TacticalSession::Impl::restore_land(const std::span<const std
         }
         land_rebuild_direct(*restored, *this, live);
         land = std::move(restored);
+        // The child state published its snapshot over the opening land state. Publish again, now that the running casts, passengers,
+        // landings and deployed bodies are back. The saved visibility stays: it is part of the save.
+        const auto visibility = checkpoint_detail::Access::visibility(*this);
+        publish_staged(live, {}, {});
+        checkpoint_detail::Access::restore_visibility(*this, visibility);
         return core::Result<void>::success();
     } catch (const Invalid& error) {
         return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_setup, error.what()));

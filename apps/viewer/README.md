@@ -257,9 +257,10 @@ report's `ai` lists its players, Lua load and the engine calls it could not make
   `live_session.fading_units`, `fading` (every drawn unit's opacity now) and `fading_log` (one row a tick a unit is
   below full opacity) read it.
 - Occlusion silhouettes (docs/behaviour/occlusion-silhouettes.md): a live unit whose type authors `Occlusion_Silhouette_Enabled` (and while the
-  game constant `Occlusion_Silhouettes_Enabled` is on, its default) draws a flat silhouette where other geometry hides it, in the owner's
+  game constant `Occlusion_Silhouettes_Enabled` is on, its default) draws a flat silhouette in a land battle while a building, a prop or a unit
+  without the tag stands between it and the camera; the ground alone never brings one. It is in the owner's
   lobby colour in a LAN or online match and its faction colour otherwise. The report's `live_session.occlusion_silhouettes` counts the
-  enabled types and the ships that carry one.
+  enabled types, the ships that carry one, how many are `shown` now and which (`shown_units`), the map models that can hide a unit (`scenery`) and the `segments` cast.
 - `--eawr-land-vehicles-only on|off` (default `off`): a land skirmish where each human slot's free starting companies are the faction's stock vehicle companies (Rebel, Empire, Underworld) instead of the infantry defaults. AI slots, rules and `--eawr-skirmish-fleet` are unchanged; with free starting units off nothing is added.
 - `--eawr-live-ai on|off` (default `on`): the FoC AI of `m2` and `skirmish`. A `replay` session never runs it;
   the recorded AI commands replay as they are. Passing it with a session kind other than `m2` or `skirmish`
@@ -289,9 +290,9 @@ report's `ai` lists its players, Lua load and the engine calls it could not make
   single-player only: a LAN battle, a multi-human campaign and a LAN campaign refuse it with a message on the setup
   screen instead of dropping it silently (a map hack would otherwise show one seat what the others hide).
 
-- `--eawr-debug-console=on|off` (DC-11; the launcher's "Debug console" switch): `off` makes the
-  [console](../../docs/debug-console.md) unavailable for this run whatever Options > Tweaks says. `on`, or no switch,
-  leaves the Tweaks switch in charge. The settings file is never changed by it.
+- `--eawr-debug-console=on|off` (DC-11): `off` makes the
+  [console](../../docs/debug-console.md) unavailable for this run. `on`, or no switch, changes
+  nothing: the console is always available. The settings file is never changed by it.
 
 - `--eawr-skip-intros` (a bare flag; the launcher's "skip intro movies" launch option): with `--eawr-front-end` the startup
   movies (Logo1 to Logo3 or a mod's declared ones) do not play and the main menu shows at once, as if each had been skipped

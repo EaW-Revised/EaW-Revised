@@ -55,11 +55,20 @@ public:
         float progress{}, stamp{};
     };
 
-    void begin(std::span<const std::size_t> lengths, bool teletype, float now) {
+    // `shown`: the wall seconds the text has been up already at `now`, for a reader that got it late: the letters stand where
+    // `rate` has brought them by then, one wrapped line after the other.
+    void begin(std::span<const std::size_t> lengths, bool teletype, float now, float shown = 0.0F, float rate = 0.0F) {
         teletype_ = teletype;
         lines_.clear();
         for (const auto length : lengths) lines_.push_back({length, teletype ? 0.0F : static_cast<float>(length), 0.0F});
         if (!lines_.empty()) lines_.front().stamp = now;
+        float units = teletype ? shown * rate : 0.0F;
+        for (auto& line : lines_) {
+            if (!(units > 0.0F)) break;
+            line.progress = std::min(static_cast<float>(line.length), units);
+            line.stamp = now;
+            units -= line.progress;
+        }
     }
     void advance(float now, float rate) {
         if (!teletype_) return;

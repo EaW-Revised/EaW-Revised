@@ -10,6 +10,10 @@ assert occurrences == {'viewer_host_ready.cpp', 'viewer_mounted_mods.hpp'}, occu
 header = (viewer / 'viewer_mounted_mods.hpp').read_text()
 assert 'digests->apply(copy, true)' in header
 assert 's.digests->lookup(record, false)' in header
+# #9009: the hashing progress line is written from the frame loop, on the main thread and outside the state lock.
+assert 'log_mounted_mods_progress();' in (viewer / 'viewer_host_process.cpp').read_text(encoding='utf-8')
+progress_line = header.split('inline void log_mounted_mods_progress() {', 1)[1].split('\n}\n', 1)[0]
+assert progress_line.index('std::lock_guard lock(s.mutex);') < progress_line.index('\n    }\n') < progress_line.index('UtilityFunctions::print(')
 lobby = (viewer / 'lan_lobby_screen_galactic.cpp').read_text().split('void EawrLanLobby::review_host_mods()', 1)[1]
 assert 'matching_portable_trees(*host, *local)' in lobby and 'if (!cheap_match && !mounted_mods_ready())' in lobby
 save = (viewer / 'galactic/galactic_save.cpp').read_text().split('void GalacticSaveControls::service()', 1)[1]
@@ -38,6 +42,8 @@ assert 'mod_progress_notice' not in refresh
 assert 'deferred_mod_review' in lobby
 
 assert 'if (impl_->box) { impl_->review_digest_wait.reset(); return; }' in lobby
+# #9009: each place the review parks in says what it waits for.
+assert lobby.count('note_wait(') == 3 and 'impl_->mod_review_log.step(' in lobby
 
 # #6468: the "Mod list not shared" message raised when a host room opens must survive until the box is shown. open_staging runs right
 # after host_galactic_game and must not clear it; a room starts with a clean notice in host_galactic_game, a room ends it in

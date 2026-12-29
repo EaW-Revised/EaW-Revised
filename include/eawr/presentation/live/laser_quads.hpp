@@ -5,7 +5,9 @@
 // the depth-scaled width, and adds the colour.
 
 #include "eawr/presentation/particles/particles.hpp"
+#include "eawr/presentation/particles/render.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdint>
@@ -83,6 +85,22 @@ struct RibbonUv final {
     const float offset = std::sqrt(y * y + z * z);
     if (offset <= 0.0F || std::abs(cycles) <= 0.0001F) return 1.0F;
     return 1.0F + radius * std::abs(fraction) / offset;
+}
+
+// Appends one vertex and keeps the stream's exact bounds, so the backend takes them instead of measuring every vertex
+// (#8471). They stay exact only while this is the stream's one vertex writer.
+inline void push_vertex(particles::VertexStream& stream, const particles::Vec3 position, const particles::Color colour,
+                        const float u, const float v) {
+    stream.vertices.push_back({position, colour, u, v});
+    stream.bounds_valid = true;
+    if (stream.vertices.size() == 1) {
+        stream.bounds_min = stream.bounds_max = position;
+        return;
+    }
+    auto& low = stream.bounds_min;
+    auto& high = stream.bounds_max;
+    low = {std::min(low.x, position.x), std::min(low.y, position.y), std::min(low.z, position.z)};
+    high = {std::max(high.x, position.x), std::max(high.y, position.y), std::max(high.z, position.z)};
 }
 
 } // namespace eawr::presentation::live

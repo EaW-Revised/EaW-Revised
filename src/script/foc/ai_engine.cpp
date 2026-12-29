@@ -132,6 +132,97 @@ const Plan* Engine::plan(std::uint64_t id) const {
     return row == owner->running.end() ? nullptr : &row->second;
 }
 
+std::vector<PadPair> Engine::pad_pairs(const Plan& plan) const {
+    std::vector<PadPair> pairs;
+    const auto* owner = player_ai(plan.player);
+    if (owner == nullptr) return pairs;
+    std::map<tactical::TypeId, std::size_t> unused;
+    for (const auto pad : plan.reserved_pads) {
+        const auto* claim = pad_claim(pad);
+        if (claim == nullptr || claim->consumed || claim->player != plan.player || claim->goal != plan.goal) continue;
+        if (std::any_of(owner->tasks.begin(), owner->tasks.end(), [&](const BuildTask& task) {
+                return task.source == 2 && !task.direct_pad && !task.finished && task.issued == 0 && task.producer == pad
+                    && std::find(plan.taskforces.begin(), plan.taskforces.end(), task.taskforce) != plan.taskforces.end();
+            })) continue;
+        pairs.push_back({pad, claim->type});
+        ++unused[claim->type];
+    }
+    // An order always takes the first equal type of the selection, so the unused ones of a type are its last ones.
+    const auto goal = std::find_if(owner->active.begin(), owner->active.end(), [&](const Goal& row) { return row.id == plan.goal; });
+    std::vector<PadPair> types;
+    if (goal != owner->active.end() && goal->potential) {
+        const PotentialPlan& selection = *goal->potential;
+        for (std::size_t index = std::min(selection.units.size(), selection.sources.size()); index-- > 0;) {
+            if (selection.sources[index] != 2) continue;
+            const auto left = unused.find(selection.units[index]);
+            if (left == unused.end() || left->second == 0) continue;
+            --left->second;
+            types.push_back({0, selection.units[index],
+                index < selection.taskforce_of_unit.size() ? selection.taskforce_of_unit[index] : PadPair::any_force});
+        }
+        std::reverse(types.begin(), types.end());
+    }
+    // A type the selection does not name (the plan's goal is gone) belongs to no TaskForce in particular.
+    for (const auto& pair : pairs) if (auto& left = unused[pair.type]; left != 0) { --left; types.push_back({0, pair.type}); }
+    for (std::size_t index = 0; index < pairs.size(); ++index) {
+        pairs[index].type = types[index].type;
+        pairs[index].force = types[index].force;
+    }
+    return pairs;
+}
+
+bool Engine::selected_for_pad(const TaskForce& taskforce) const {
+    if (host_->ai_world == nullptr || !host_->ai_world->available()) return false;
+    const auto* owner = plan(taskforce.plan);
+    const auto* player = owner != nullptr ? player_ai(owner->player) : nullptr;
+    if (player == nullptr || player->galactic) return false;
+    const auto goal = std::find_if(player->active.begin(), player->active.end(), [&](const Goal& row) { return row.id == owner->goal; });
+    if (goal == player->active.end() || !goal->potential) return false;
+    const PotentialPlan& selection = *goal->potential;
+    const auto& pads = host_->ai_world->economy().pads;
+    for (std::size_t index = 0; index < std::min(selection.units.size(), selection.sources.size()); ++index)
+        if (selection.sources[index] == 2 && index < selection.taskforce_of_unit.size()
+            && selection.taskforce_of_unit[index] == taskforce.definition && pads.child(selection.units[index]) != nullptr) return true;
+    return false;
+}
+
+bool Engine::pad_takes_construction(const tactical::PlayerId player, const sim::EntityId pad) const {
+    if (host_->ai_world == nullptr || !host_->ai_world->available() || host_->view == nullptr) return false;
+    const auto* site = host_->view->find(pad);
+    if (site == nullptr || !host_->allied(player, site->owner)) return false;
+    const auto& pads = host_->ai_world->pads();
+    const auto state = pads.find(pad);
+    return state != pads.end() && host_->view->tick >= state->second.cooldown_until && host_->ai_world->construction_allowed(player, pad);
+}
+
+bool Engine::take_pad_claim(const Plan& plan, const tactical::TypeId type, const sim::EntityId pad) {
+    auto pairs = pad_pairs(plan);
+    if (!take_pad_pair(pairs, type, pad)) return false;
+    pairs.push_back({pad, type});
+    for (const auto& pair : pairs) {
+        auto claim = *pad_claim(pair.pad);
+        if (claim.type == pair.type) continue;
+        claim.type = pair.type;
+        set_pad_claim(pair.pad, claim);
+    }
+    return true;
+}
+
+bool Engine::pad_order_waits(const Plan& plan, const sim::EntityId pad) const {
+    const auto* claim = pad_claim(pad);
+    return claim != nullptr && !claim->consumed && claim->player == plan.player && claim->goal == plan.goal;
+}
+
+bool take_pad_pair(std::vector<PadPair>& pairs, const tactical::TypeId type, const sim::EntityId pad) {
+    const auto held = std::find_if(pairs.begin(), pairs.end(), [&](const PadPair& row) { return row.type == type; });
+    const auto site = std::find_if(pairs.begin(), pairs.end(), [&](const PadPair& row) { return row.pad == pad; });
+    if (held == pairs.end() || site == pairs.end()) return false;
+    for (auto row = held; row + 1 != pairs.end(); ++row) { row->type = (row + 1)->type; row->force = (row + 1)->force; }
+    for (auto row = site; row + 1 != pairs.end(); ++row) row->pad = (row + 1)->pad;
+    pairs.pop_back();
+    return true;
+}
+
 Plan* Engine::mutable_plan_of_instance(std::uint64_t id) {
     return const_cast<Plan*>(std::as_const(*this).plan_of_instance(id));
 }
@@ -741,8 +832,7 @@ void Engine::apply_operation(const CrossOwnerOp& op) {
     };
     switch (op.kind) {
     case CrossOwnerOp::Kind::taskforce_join:
-    case CrossOwnerOp::Kind::taskforce_pool:
-    case CrossOwnerOp::Kind::taskforce_consume: {
+    case CrossOwnerOp::Kind::taskforce_pool: {
         auto* owner = row_owner(runtime_index_.taskforces);
         if (owner == nullptr) return;
         const auto found = owner->taskforces.find(op.id);
@@ -751,12 +841,8 @@ void Engine::apply_operation(const CrossOwnerOp& op) {
         if (op.kind == CrossOwnerOp::Kind::taskforce_join) {
             force.units.push_back(op.first);
             if (op.flag) force.had_units = true;
-        } else if (op.kind == CrossOwnerOp::Kind::taskforce_pool) {
-            force.pooled.push_back({op.first, op.second});
         } else {
-            for (std::size_t index = 0; index < force.types.size() && index < force.producers.size(); ++index) {
-                if (force.types[index] == op.first && force.producers[index] == op.second) { force.types[index] = 0; break; }
-            }
+            force.pooled.push_back({op.first, op.second});
         }
         return;
     }

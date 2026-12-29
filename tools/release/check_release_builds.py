@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
 """Check that all files of one release carry the same build identity, on every platform.
 
-    python tools/release/check_release_builds.py <release folder>
+    python tools/release/check_release_builds.py <release folder> [--tag v0.3.16-preview.2]
 
 The lobby admits a player only with the host's exact build identity (<version>+<commit>+gcsync<N>, net::validate_online_build).
 A Linux package built from another commit than the Windows one therefore cannot play with it, even with the same version
 number. This reads the identity out of the binaries in every release zip and Linux AppImage of the folder and compares
-them with each other and with the build_id of the update manifests. Nothing of the game is executed. Reading an AppImage needs
+them with each other and with the build_id of the update manifests. Every file of every platform, the Mac app included, must
+also report the release's own version (the tag without its v, or the version of update-manifest.json): a preview whose programs
+call themselves plain 0.3.16 is refused, because its launcher shows that and never finds the next preview. Nothing of the game
+is executed. Reading an AppImage needs
 unsquashfs (squashfs-tools); on Linux without it the AppImage's own `--appimage-extract` unpacks a copy of it.
 """
 from __future__ import annotations
@@ -26,6 +29,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hidden_console  # noqa: E402
 
 hidden_console.install()
+import release_version  # noqa: E402
 import update_manifest  # noqa: E402
 
 # The build-identity text the CMake build puts into the binaries.
@@ -134,9 +138,34 @@ def mac_manifest_problems(release: Path, builds: dict[str, set[str]]) -> list[st
                        for identity in sorted(builds[name]) if identity.split("+")[1] != manifest["build_id"]]
 
 
-def check(release: Path) -> tuple[list[str], list[str]]:
-    """(one line for each archive, problems). No problems means one build for the whole release."""
+def label_problems(name: str, found: set[str], label: str) -> list[str]:
+    """Why an archive's programs would not show `label` in the launcher's header."""
+    return [f"{name}: {identity} {problem}" for identity in sorted(found)
+            if (problem := release_version.identity_problem(identity, label))]
+
+
+def feed_versions(release: Path) -> dict[str, tuple]:
+    """(tag, version) of every update manifest in the folder: what the launcher's update check offers."""
+    versions = {}
+    for name in (*MANIFESTS, MAC_MANIFEST):
+        if (release / name).is_file():
+            manifest = json.loads((release / name).read_text(encoding="utf-8"))
+            if isinstance(manifest, dict):
+                versions[name] = (manifest.get("tag"), manifest.get("version"))
+    return versions
+
+
+def check(release: Path, tag: str | None = None) -> tuple[list[str], list[str]]:
+    """(one line for each archive, problems). No problems means one build for the whole release, and every program and update
+    manifest names the release's version: `tag`, or the version of update-manifest.json when no tag is given."""
     lines, problems, builds, mac_builds = [], [], {}, {}
+    feeds = feed_versions(release)
+    label = tag.removeprefix("v") if tag else feeds.get(MANIFESTS[0], (None, None))[1]
+    if label:
+        problems += [f"{name}: tag {given[0]} and version {given[1]} are not those of v{label}"
+                     for name, given in feeds.items() if given != ("v" + label, label)]
+    elif MANIFESTS[0] in feeds:
+        problems.append(f"{MANIFESTS[0]} names no version")
     archives = sorted(path for path in release.iterdir() if path.suffix in (".zip", ".AppImage"))
     if not archives:
         problems.append(f"no release archives in {release}")
@@ -155,6 +184,8 @@ def check(release: Path) -> tuple[list[str], list[str]]:
         if carriers == 0:
             problems.append(f"{path.name}: no file with a build identity")
         lines.append(f"{path.name}: {', '.join(sorted(found)) or 'none'}")
+        if label:
+            problems += label_problems(path.name, found, label)
         mac = MAC_APP.search(path.name)
         if mac:
             mac_builds[path.name] = found
@@ -188,9 +219,10 @@ def check(release: Path) -> tuple[list[str], list[str]]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("release", type=Path, help="the folder with the release archives and update manifests")
+    parser.add_argument("--tag", help="the release tag every file must report (default: the version in update-manifest.json)")
     arguments = parser.parse_args(argv)
     try:
-        lines, problems = check(arguments.release)
+        lines, problems = check(arguments.release, arguments.tag)
     except (OSError, ValueError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
         print(f"release builds: {error}", file=sys.stderr)
         return 2
@@ -199,7 +231,7 @@ def main(argv: list[str] | None = None) -> int:
     for problem in problems:
         print(f"PROBLEM: {problem}", file=sys.stderr)
     if not problems:
-        print("release builds: one build in every archive")
+        print("release builds: one build in every archive, every program reports the release's version")
     return 1 if problems else 0
 
 

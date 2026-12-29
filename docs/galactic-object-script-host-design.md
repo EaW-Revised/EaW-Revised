@@ -21,8 +21,10 @@ scheduler and its adapter. It shares the campaign's authoritative world, type
 catalog and module resolver, but does not reuse story or AI instance identities.
 The adapter discovers the resolved `Lua_Script` of each eligible live galactic
 object, including planet structures and fleet members, from a completed immutable
-world view. It resolves modules through the mounted data stack and the normal
-GameObject and library search paths. A missing or invalid module is diagnosed
+world view. It resolves modules through the mounted data stack and the folders the
+original registers at startup, in its order: Library, GameObject, FreeStore,
+Miscellaneous, Story ([ML-31](behaviour/walks/mod-loading.md)). The first folder that
+holds the module gives it. A missing or invalid module is diagnosed
 using the existing load policy; it must not silently select a different script.
 
 Partition object discovery and admission into disjoint outputs, then reconcile

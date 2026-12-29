@@ -41,7 +41,7 @@ PREFIX = r'''
 #include <string_view>
 #include <vector>
 
-namespace sim { using EntityId = std::uint64_t; }
+namespace sim { using EntityId = std::uint64_t; namespace tactical { enum class BattleDomain { space, land }; } }
 namespace scene { struct Placement { std::uint64_t scene_ordinal{}; std::uint32_t record_ordinal{}; std::string map_logical_path; }; }
 struct Decision { std::uint64_t scene_ordinal{}; std::vector<int> hardpoints; };
 struct Clip { std::uint32_t playable_frames() const { return 90; } };
@@ -72,7 +72,8 @@ struct SpacePopulation {
     struct LiveShipEmitterView { const scene::Placement* placement{}; std::vector<int> hardpoints; bool death_clone{}; bool projectile{};
                                  sim::EntityId entity{}; const scene::Placement* identity{};
                                  std::optional<animation::IdlePlayback> idle_playback; std::optional<std::uint32_t> alternate;
-                                 bool alternate_fell{}, construction_child{}; };
+                                 bool alternate_fell{}, construction_child{}; std::optional<std::uint32_t> wreck_alternate; };
+    sim::tactical::BattleDomain domain() const noexcept { return sim::tactical::BattleDomain::space; }
     bool live_ship_drawn(std::size_t ship) const noexcept;
     std::optional<LiveShipEmitterView> live_ship_emitter_assets(std::size_t ship) const;
     const scene::Placement* live_placement(std::size_t ship) const noexcept;

@@ -746,6 +746,34 @@ void space_body_collision_bound_tables() {
     }
 }
 
+// A-07: a positive deployed extent reaches the combat geometry on its own axis, scaled; zero means not authored.
+void deployed_extent_tables() {
+    struct Case { const char* tags; std::optional<int> bow, beam; };
+    for (const auto& run : {Case{"", {}, {}},
+             Case{"<Custom_Hard_YExtent_Deployed>24</Custom_Hard_YExtent_Deployed>", {}, 48},
+             Case{"<Custom_Hard_XExtent_Deployed>5</Custom_Hard_XExtent_Deployed>"
+                  "<Custom_Hard_YExtent_Deployed>0</Custom_Hard_YExtent_Deployed>", 10, {}}}) {
+        TempTree tree;
+        auto xml = units_xml("3600", "Unit_Select_Test");
+        const std::string scale = "<Scale_Factor>0.70</Scale_Factor>";
+        xml.replace(xml.find(scale), scale.size(), "<Scale_Factor>2</Scale_Factor>"
+            "<Custom_Hard_XExtent>30</Custom_Hard_XExtent><Custom_Hard_YExtent>15</Custom_Hard_YExtent>" + std::string(run.tags));
+        write_fixture(tree.root, xml);
+        const auto loaded = load(tree.root, models(-40.0F));
+        const auto combat = loaded.tables ? eawr::units::combat_table(*loaded.tables)
+            : eawr::core::Result<eawr::sim::tactical::CombatTable>::failure({});
+        const auto* geometry = combat ? combat.value().footprint(eawr::assets::object_type_crc("Test_Frigate")) : nullptr;
+        const auto scaled = [](const std::optional<int> value) {
+            return value ? std::optional<Fixed>(Fixed::from_raw(raw(*value))) : std::nullopt;
+        };
+        expect(geometry && geometry->bow_extent == Fixed::from_raw(raw(60)) && geometry->beam_extent == Fixed::from_raw(raw(30))
+            && geometry->x_extent == Fixed::from_raw(raw(60)) && geometry->y_extent == Fixed::from_raw(raw(30)),
+            "A-07: deployed extents leave the ordinary geometry alone");
+        expect(geometry && geometry->deployed_bow_extent == scaled(run.bow) && geometry->deployed_beam_extent == scaled(run.beam),
+            "A-07: each positive deployed extent reaches its own axis, times Scale_Factor");
+    }
+}
+
 void duplicate_hangar_starting_counts() {
     namespace tactical = eawr::sim::tactical;
     for (const unsigned tier : {0U, 3U}) for (const int first : {0, 2}) {
@@ -1068,6 +1096,7 @@ void synthetic_tables() {
     redirect_carrier_inheritance_tables();
     absorb_carrier_tables();
     class_agnostic_reveal_targeting_weapon_tables();
+    deployed_extent_tables();
     // AV-05: XML overrides must reach the collision query, independently on each axis. The hard extents are
     // fields of the shared object type, so every class that can stand in a space battle takes the same path.
     for (const std::string_view xml_class : {"SpaceUnit", "TransportUnit", "StarBase", "SpaceBuildable", "HeroUnit",
@@ -1126,6 +1155,42 @@ void synthetic_tables() {
                 && geometry->beam_extent == Fixed::from_raw(raw(expected_beam)),
                 "AV-05/AT-10: the combat geometry carries both forms; with both custom extents they agree [" + class_name + "]");
             if (!footprint) continue;
+            if (xml_class == "SpaceUnit") {
+                auto corrected = *loaded.tables;
+                for (const bool authored : {false, true}) {
+                    Fixed original_room{};
+                    for (const auto mode : {eawr::units::RouteBoxMode::off, eawr::units::RouteBoxMode::missing_only}) {
+                        auto sample = corrected;
+                        for (auto& item : sample.units) if (item.id == "Test_Frigate") {
+                            item.footprint.route_box = mode;
+                            item.footprint.custom_hard_x.reset();
+                            item.footprint.custom_hard_y.reset();
+                            if (authored) item.footprint.custom_hard_x = Fixed::from_raw(raw(80));
+                            item.collision_meshes.clear();
+                            item.collision = eawr::units::CollisionBounds{
+                                {Fixed::from_raw(raw(-10)), Fixed::from_raw(raw(-10)), {}},
+                                {Fixed::from_raw(raw(10)), Fixed::from_raw(raw(30)), {}}};
+                        }
+                        const auto trial = eawr::units::motion_table(sample);
+                        const auto* shape = trial ? trial.value().footprint(footprint->type_id) : nullptr;
+                        expect(shape && shape->hull_sweep.raw() > raw(63) && shape->hull_sweep.raw() < raw(64),
+                            "a twice scaled asymmetric hull sweeps from the pivot");
+                        if (!shape) continue;
+                        if (mode == eawr::units::RouteBoxMode::off) original_room = shape->parking_room;
+                        else expect(shape->y_extent.raw() == raw(20) && (authored
+                            ? shape->parking_room < original_room
+                            : shape->x_extent.raw() == raw(40) && shape->parking_room == original_room),
+                            "the shared route box changes the diagonal only for one authored extent");
+                    }
+                }
+                for (auto& item : corrected.units)
+                    if (item.id == "Test_Frigate") item.footprint.route_box = eawr::units::RouteBoxMode::always;
+                const auto bound = eawr::units::motion_table(corrected);
+                const auto* route = bound ? bound.value().footprint(footprint->type_id) : nullptr;
+                expect(route && route->x_extent.raw() == raw(40) && route->y_extent.raw() == raw(20)
+                    && bound.value().range_extents(*route) == motion.value().range_extents(*footprint),
+                    "AV-05: route overrides preserve the original scaled pair for range fallbacks");
+            }
             const auto tracked = eawr::sim::tactical::tracking_leaf(1, *footprint, {}, {});
             expect(static_cast<bool>(tracked), "AV-05: XML hard extents enter live tracking");
             if (!tracked) continue;
@@ -2810,6 +2875,7 @@ void synthetic_tables() {
             body += "<OverrideAcceleration>0.5</OverrideAcceleration><OverrideDeceleration>0.25</OverrideDeceleration>"
                 "<Max_Rate_Of_Roll>1.5</Max_Rate_Of_Roll><Bank_Turn_Angle>35</Bank_Turn_Angle>"
                 "<Min_Speed>0.5</Min_Speed><Max_Thrust>0.125</Max_Thrust><Layer_Z_Adjust>7</Layer_Z_Adjust>";
+            if (std::string_view(maximum) == "6") body += "<Use_Special_Submit_Rules>Yes</Use_Special_Submit_Rules>";
             const auto replacement = "<TransportUnit Name=\"Test_Transport_Base\">" + body + "</TransportUnit>"
                 "<TransportUnit Name=\"Test_Frigate\"><Variant_Of_Existing_Type>Test_Transport_Base</Variant_Of_Existing_Type>"
                 "<Max_Speed>" + std::string(maximum) + "</Max_Speed></TransportUnit>";
@@ -2840,6 +2906,8 @@ void synthetic_tables() {
                     && profile->bank_angle == Fixed::from_decimal("35").value()
                     && footprint && footprint->layer == tactical::SpaceLayer::frigate,
                     "WMV-53: transport overrides and inherited movement inputs reach the ship consumer");
+                expect(bound.value().special_submit(id) == (std::string_view(maximum) == "6"),
+                    "AV-24: an inherited Use_Special_Submit_Rules marks the transport type, and only then");
                 if (!profile) continue;
                 const auto plan = tactical::plan_move(*profile, bound.value().rules, 0, {}, {}, {}, point(raw(600), 0, 0));
                 expect(plan && plan.value().kind == tactical::MotionKind::path && !plan.value().nodes.empty(),
@@ -3006,6 +3074,26 @@ void synthetic_tables() {
         const auto* original = motion.value().squadrons.find_craft(eawr::assets::object_type_crc("Test_Fighter"));
         expect(craft && original && craft->thrust == original->thrust,
             "WMV-42: deceleration overrides do not replace craft flight thrust");
+    }
+    for (const auto mode : {eawr::units::RouteBoxMode::off, eawr::units::RouteBoxMode::missing_only,
+             eawr::units::RouteBoxMode::always}) {
+        auto changed = tables;
+        for (auto& item : changed.units) {
+            if (item.id != "Test_Fighter") continue;
+            item.scale_factor = Fixed::from_raw(raw(2));
+            item.footprint.collision_x = Fixed::from_raw(raw(3));
+            item.footprint.collision_y = Fixed::from_raw(raw(7));
+            item.footprint.custom_hard_x = Fixed::from_raw(raw(5));
+            item.footprint.custom_hard_y.reset();
+            item.footprint.route_box = mode;
+        }
+        const auto bound = eawr::units::motion_table(changed);
+        const auto id = eawr::assets::object_type_crc("Test_Fighter");
+        const auto* craft = bound ? bound.value().squadrons.find_craft(id) : nullptr;
+        expect(craft && !bound.value().footprint(id)
+            && craft->arrival_extents.x.raw() == raw(mode == eawr::units::RouteBoxMode::always ? 14 : 10)
+            && craft->arrival_extents.y.raw() == raw(mode == eawr::units::RouteBoxMode::off ? 14 : 6),
+            "WR-26: craft carry scaled placement extents separately from tracked ship geometry");
     }
     // LSL-02 / MV-01: a ship or craft with a space locomotor that omits Max_Speed or Max_Rate_Of_Turn flies at the object
     // type defaults, 0.25 and 2.3; an authored 0 stays 0, and a type without a space locomotor gets neither.

@@ -365,7 +365,7 @@ def verify(args) -> int:
 LAND_DEFINE = "EAWR_LAND_SKIRMISH=1"
 
 
-def land_define_count(build_dir) -> int | None:
+def land_define_count(build_dir, define=LAND_DEFINE) -> int | None:
     """How many lines of the build tree's build.ninja carry the land skirmish compile define (None: no tree or no build.ninja).
     The tree's own build rules say what was compiled; the requested flag and the overlay files do not."""
     if not build_dir:
@@ -373,7 +373,7 @@ def land_define_count(build_dir) -> int | None:
     path = Path(build_dir) / "build.ninja"
     try:
         with path.open("r", encoding="utf-8", errors="replace") as handle:
-            return sum(1 for line in handle if LAND_DEFINE in line)
+            return sum(1 for line in handle if define in line)
     except OSError:
         return None
 
@@ -398,6 +398,8 @@ def receipt(args) -> int:
     document = {"schema": RECEIPT_SCHEMA, "plan_sha256": args.plan_sha256, "kit_sha": args.kit_sha,
                 "host": args.host, "public": bool(args.public), "tree": after, "inputs": seen,
                 "outputs": outputs_of(Path(args.out)),
+                "fleet_grouping": {"root": land_define_count(args.build_dir, "EAWR_KIT_FLEET_GROUPING=1"),
+                                   "viewer": land_define_count(args.viewer_build_dir, "EAWR_KIT_FLEET_GROUPING=1")},
                 "land_skirmish": {"root": land_define_count(args.build_dir), "viewer": land_define_count(args.viewer_build_dir)},
                 "toolchain": toolchain(Path(args.build_dir) if args.build_dir else None)}
     text = json.dumps(document, indent=2, sort_keys=True) + "\n"

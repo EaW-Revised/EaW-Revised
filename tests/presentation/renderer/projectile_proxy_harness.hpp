@@ -9,6 +9,7 @@
 #include <map>
 #include <memory>
 #include <new>
+#include <optional>
 #include <unordered_set>
 #include <set>
 #include <span>
@@ -66,6 +67,7 @@ public:
             std::uint64_t idle_group{};
             std::int32_t rigid_bone{-1};
             Transform3D bone_transform{};
+            std::optional<Transform3D> light_turn{};
             detail::PlacedPiece placement{};
         };
         using InstanceMap = std::unordered_map<sim::EntityId, Instance>;
@@ -98,7 +100,7 @@ public:
         std::map<sim::EntityId, Pending> skin_poses_;
         std::map<sim::EntityId, render_categories::Role> category_roles_;
         std::map<sim::EntityId, int> diagnostic_owners_;
-        std::map<sim::EntityId, int> light_scales_, colorizations_, holograms_, opacities_, distance_fades_, sort_places_;
+        std::map<sim::EntityId, int> light_scales_, colorizations_, holograms_, opacities_, distance_fades_, sort_places_, object_spheres_;
         struct { std::set<sim::EntityId> forgotten; void forget(sim::EntityId entity) { forgotten.insert(entity); } } fading_objects_;
         std::map<sim::EntityId, int> tread_offsets_;
         std::map<sim::EntityId, std::uint32_t> silhouettes_; // occlusion silhouettes (legacy #9822): forget_instance_pose clears them
@@ -123,6 +125,7 @@ public:
             opacities_[target] = 1;
             distance_fades_[target] = 1;
             sort_places_[target] = 1; // a removed object leaves no place in the order behind (BML-06)
+            object_spheres_[target] = 1; // nor its size (DEV-64)
         }
         static bool apply_skin_pose(RenderingServer&, Instance& instance, const PendingPose& pose,
                                     std::span<const std::uint8_t>, void*, SkinWriteCensus*, std::size_t) {
@@ -131,6 +134,7 @@ public:
         }
         void batch_forget(RenderingServer*, sim::EntityId, Instance&) {} // Batching is not exercised by this harness.
         struct { void forget(Instance&) {} } parked_; // Nor is waiting out of view.
+        void forget_caster(Instance&) {} // Nor the limit for far shadow meshes.
         void note_bounds(Instance&, const Resource&) {}
         void note_idle_unbound(Instance& instance, IdleDisturbance) { instance.idle_group = 0; } // Proxies are never idle-bound.
         void note_idle_unposed(Pending&, IdleDisturbance) {}
@@ -178,7 +182,7 @@ int main() {
     assert(result.outcome == ProxyOutcome::allocation_failed && server->live.empty());
     assert(renderer.impl_->instances_.empty() && renderer.impl_->skin_poses_.empty());
     assert(renderer.impl_->light_scales_.empty() && renderer.impl_->colorizations_.empty() && renderer.impl_->holograms_.empty() && renderer.impl_->opacities_.empty() && renderer.impl_->distance_fades_.empty() && renderer.impl_->silhouettes_.empty());
-    assert(renderer.impl_->sort_places_.empty());
+    assert(renderer.impl_->sort_places_.empty() && renderer.impl_->object_spheres_.empty());
     assert(budget.snapshot(ResourceKind::gpu_proxy).reserved_bytes == 0);
     // A backend RID failure (separate from budget pressure) rolls back too.
     server->fail_on = server->serial + 4; // second proxy's skeleton

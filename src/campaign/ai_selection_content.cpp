@@ -358,6 +358,7 @@ core::Result<std::shared_ptr<const script::foc::ai::GalacticSelectionContent>> p
             const auto* tactical_type = vocabulary.find(source.name);
             if (!tactical_type) throw std::runtime_error("selection type lacks tactical behavior flags");
             type.targeting = tactical_type->targeting; type.unit_ai = tactical_type->unit_ai;
+            type.hero = units::builds_hero(all_types, source.name); // WTA-36: the free store script asks Is_Hero
             type.category_bits = type_mask(source, "CategoryMask", out->ai.categories, &object);
             type.property_bits = type_mask(source, "Property_Flags", out->ai.properties, &object);
             type.combat_power = ai::to_single(script::numeric::from_fixed(source.ai_combat_power.value_or(sim::math::Fixed{})));

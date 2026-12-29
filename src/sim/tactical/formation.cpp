@@ -63,14 +63,15 @@ struct Mapped {
 [[nodiscard]] Vec3 nearest_open(Calc& calc, const FormationMember& member, const Vec3 point, const CollisionWorld& world,
     const std::uint64_t frame, std::span<const EntityId> bucket_ids, const std::vector<std::pair<Vec3, Fixed>>& placed,
     const AvoidanceRules& rules, std::optional<core::Diagnostic>& failure, const std::uint8_t filter) {
-    for (const auto& [other, other_radius] : placed) {
+    if (!member.parking) for (const auto& [other, other_radius] : placed) {
         if (length3(calc, minus3(calc, point, other)) < calc.add(member.occupation_radius, other_radius)) return point;
     }
     Footprint footprint;
     footprint.layer = member.layer;
     footprint.radius = member.soft_radius;
+    if (member.parking) footprint.parking_room = member.occupation_radius;
     const auto open = nearest_open_position(rules, footprint, world, member.entity, frame,
-        {member.position.x, member.position.y}, {point.x, point.y}, bucket_ids, filter);
+        {member.position.x, member.position.y}, {point.x, point.y}, bucket_ids, filter, placed);
     if (!open) {
         failure = open.error();
         return point;
@@ -99,6 +100,7 @@ struct Mapped {
         query.x_extent = r;
         query.y_extent = r;
         query.ignore_group = bucket_ids;
+        query.parking = member.parking;
         const auto hits = find_dual_collision(world, member.layer, query, rules.static_obstacle_bonus);
         if (!hits) {
             failure = hits.error();
@@ -108,7 +110,8 @@ struct Mapped {
         bool free = (hits.value() & filter) == 0 && on_map(point.x, point.y, world.map_bounds);
         for (const auto& [other, other_radius] : placed) {
             if (!free) break;
-            free = !(length3(calc, minus3(calc, point, other)) < calc.add(r, other_radius));
+            const auto delta = minus3(calc, point, other);
+            free = (member.parking ? calc.length(delta.x, delta.y) : length3(calc, delta)) >= calc.add(r, other_radius);
         }
         if (free) return point;
         point = {calc.add(point.x, advance.x), calc.add(point.y, advance.y), point.z};
@@ -118,9 +121,164 @@ struct Mapped {
 
 } // namespace
 
+namespace {
+Vec2 rotate_offset(Calc& calc, const Vec2 p, const Fixed angle) {
+    const auto c = calc.cos_deg(angle);
+    const auto s = calc.sin_deg(angle);
+    return {calc.sub(calc.mul(p.x, c), calc.mul(p.y, s)), calc.add(calc.mul(p.x, s), calc.mul(p.y, c))};
+}
+} // namespace
+
+Vec2 fleet_hull(const MotionTable& table, const Footprint& footprint) {
+    const auto model = table.route_boxes.find(footprint.type_id);
+    if (model == table.route_boxes.end()) return {footprint.x_extent, footprint.y_extent};
+    return model->second[static_cast<std::size_t>(SpaceRouteBox::always)];
+}
+
+std::optional<Fixed> fleet_layout(const std::span<FormationMember> members, const Vec3 target,
+    const std::optional<Fixed> heading, const std::optional<Fixed> final_yaw, const SpaceMovementRules& rules) {
+    if (members.size() < 2 || members.size() > max_units_per_command) return {};
+    Calc calc;
+    const auto count = whole(static_cast<std::int64_t>(members.size()));
+    Vec2 centre{}, facing{};
+    Fixed largest{};
+    for (const auto& member : members) {
+        centre.x = calc.add(centre.x, member.position.x);
+        centre.y = calc.add(centre.y, member.position.y);
+        facing.x = calc.add(facing.x, calc.cos_deg(member.yaw));
+        facing.y = calc.add(facing.y, calc.sin_deg(member.yaw));
+        largest = std::max(largest, member.occupation_radius);
+    }
+    if (largest.raw() <= 0) return {};
+    centre = {calc.div(centre.x, count), calc.div(centre.y, count)};
+    const bool scattered = !heading && calc.length(facing.x, facing.y) < calc.mul(count, half);
+    const auto old = heading ? *heading : scattered ? Fixed{} : calc.atan2_deg(facing.y, facing.x);
+    Fixed radius{}, area{};
+    for (auto& member : members) {
+        if (!heading) member.offset = rotate_offset(calc,
+            {calc.sub(member.position.x, centre.x), calc.sub(member.position.y, centre.y)}, calc.neg(old));
+        radius = std::max(radius, calc.length(member.offset.x, member.offset.y));
+        const auto relative = calc.div(member.occupation_radius, largest);
+        area = calc.add(area, calc.mul(relative, relative));
+    }
+    // Compare radii to the disk of equal area. Normalizing first bounds the sum by the selection size.
+    Fixed root{};
+    if (!calc.ok() || !math::try_sqrt(area, root) || radius > calc.mul(rules.scatter_factor, calc.mul(largest, root))) return {};
+    const auto dx = calc.sub(target.x, centre.x);
+    const auto dy = calc.sub(target.y, centre.y);
+    auto next = old;
+    if (!scattered && rules.formation_turns) {
+        if (final_yaw) next = *final_yaw;
+        else if ((dx.raw() || dy.raw()) && calc.length(dx, dy) >= radius) next = calc.atan2_deg(dy, dx);
+    }
+    // All rectangles share the destination axes. Separating one axis suffices for
+    // each pair, and the largest of the pair minima suffices for the whole fleet.
+    Fixed scale = whole(1);
+    for (std::size_t i = 0; i < members.size(); ++i) for (std::size_t j = 0; j < i; ++j) {
+        const auto& a = members[i];
+        const auto& b = members[j];
+        if (a.layer != b.layer) continue;
+        const auto x = calc.abs(calc.sub(a.offset.x, b.offset.x));
+        const auto y = calc.abs(calc.sub(a.offset.y, b.offset.y));
+        const auto along = calc.add(a.hull.x, b.hull.x);
+        const auto across = calc.add(a.hull.y, b.hull.y);
+        if (x >= along || y >= across) continue;
+        if (!x.raw() && !y.raw()) return {};
+        const auto ratio_x = x.raw() ? calc.div(along, x) : Fixed::from_raw(INT64_MAX);
+        const auto ratio_y = y.raw() ? calc.div(across, y) : Fixed::from_raw(INT64_MAX);
+        scale = std::max(scale, std::min(ratio_x, ratio_y));
+    }
+    const auto expanded = calc.mul(radius, scale);
+    if (!calc.ok() || expanded > whole(max_motion_coordinate)) return {};
+    for (auto& member : members) member.offset = {calc.mul(member.offset.x, scale), calc.mul(member.offset.y, scale)};
+    return calc.ok() ? std::optional<Fixed>{clamp180(next)} : std::nullopt;
+}
+
+Vec3 fleet_destination(const Vec3 target, const Vec2 offset, const Fixed heading) {
+    Calc calc;
+    const auto d = rotate_offset(calc, offset, heading);
+    return {calc.add(target.x, d.x), calc.add(target.y, d.y), target.z};
+}
+
+std::vector<PathNode> fleet_route_at_speed(const MotionState& path, const MotionProfile& limits, const Fixed cap) {
+    if (path.kind != MotionKind::path || path.nodes.size() < 2 || cap.raw() <= 0 || cap > limits.max_speed) return {};
+    Calc calc;
+    const auto& route = path.nodes;
+    std::vector<PathNode> nodes{route.front()};
+    nodes.reserve(route.size() + 2);
+    for (std::size_t i = 1; i < route.size();) {
+        const auto& before = route[i - 1];
+        const auto& after = route[i];
+        if (before.yaw != after.yaw) {
+            // MV-30: preserve each arc's speed * duration at both ends.
+            // If already turning, brake only once the next straight begins.
+            const auto duration = calc.sub(after.frame, before.frame);
+            auto next = after;
+            auto span = duration;
+            if (before.speed.raw() > 0) {
+                const auto speed = nodes.back().speed;
+                if (speed.raw() <= 0 || speed > before.speed) return {};
+                span = calc.div(calc.mul(duration, before.speed), speed);
+                next.speed = after.speed == before.speed ? speed
+                    : calc.div(calc.mul(after.speed, speed), before.speed);
+            }
+            next.frame = calc.add(nodes.back().frame, span);
+            nodes.push_back(next);
+            ++i;
+            continue;
+        }
+        // Replace only collinear speed helpers. A moving ship may need the
+        // entire lead-in to brake to the original arc speed.
+        while (i + 1 < route.size() && route[i].yaw == route[i + 1].yaw) ++i;
+        const auto& end = route[i];
+        auto arrival = i + 1 == route.size() ? Fixed{} : std::min(cap, end.speed);
+        auto leg = motion_detail::plan_straight(calc, limits, nodes.back(), end.position, cap, arrival);
+        if (!leg.count && nodes.back().speed > cap && end.speed > cap && i + 1 < route.size()) {
+            arrival = end.speed;
+            leg = motion_detail::plan_straight(calc, limits, nodes.back(), end.position, arrival, arrival);
+        }
+        if (!leg.count) return {};
+        nodes.insert(nodes.end(), leg.nodes, leg.nodes + leg.count);
+        ++i;
+    }
+    if (!calc.ok() || nodes.back().speed.raw()) return {};
+    return nodes;
+}
+
+void pace_fleet_path(MotionState& path, const MotionProfile& limits, const Fixed finish) {
+    if (path.kind != MotionKind::path || path.nodes.empty() || finish <= path.nodes.back().frame) return;
+    auto low = std::int64_t{1};
+    auto high = limits.max_speed.raw();
+    auto error = finish.raw() - path.nodes.back().frame.raw();
+    std::vector<PathNode> best;
+    // 10 integer bits plus 24 fractional bits in the admitted rate range.
+    for (int step = 0; step < 35 && low <= high; ++step) {
+        const auto mid = low + (high - low) / 2;
+        auto trial = fleet_route_at_speed(path, limits, Fixed::from_raw(mid));
+        if (trial.empty()) {
+            low = mid + 1;
+            continue;
+        }
+        const auto arrival = trial.back().frame.raw();
+        const auto delta = arrival > finish.raw() ? arrival - finish.raw() : finish.raw() - arrival;
+        if (delta < error) {
+            best = std::move(trial);
+            error = delta;
+        }
+        if (arrival > finish.raw()) low = mid + 1;
+        else high = mid - 1;
+    }
+    if (!best.empty()) {
+        Calc calc;
+        motion_detail::split_long_legs(calc, best);
+        if (calc.ok()) path.nodes = std::move(best);
+    }
+}
+
 core::Result<Fixed> occupation_radius(
     const Footprint& footprint, const Fixed max_speed, const Fixed rate_of_turn, const AvoidanceRules& rules) {
     Calc calc;
+    if (footprint.parking_room.raw() > 0) return core::Result<Fixed>::success(footprint.parking_room);
     const Fixed hard = calc.length(footprint.x_extent, footprint.y_extent);
     // (max speed / rate of turn) * 57.29578: the turn radius, degrees turned into radians.
     const Fixed turn = calc.div(calc.mul(max_speed, whole(360)), calc.mul(rate_of_turn, motion_detail::two_pi));
@@ -206,6 +364,7 @@ core::Result<std::vector<FormationSlot>> map_group_move(const std::span<const Fo
             const auto& member = members[bucket[order]];
             auto d = direction(calc, calc.sub(member.position.x, centroid.x), calc.sub(member.position.y, centroid.y));
             if (!d) d = direction(calc, calc.sub(member.position.x, target.x), calc.sub(member.position.y, target.y));
+            if (!d && member.parking) d = Vec2{whole(1), {}};
             if (!d) continue; // on the centroid and the target: it keeps the group's target
             Vec3 slot = target;
             if (order == 0) {

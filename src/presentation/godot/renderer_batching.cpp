@@ -8,6 +8,7 @@
 #include <bit>
 #include <cmath>
 #include <cstring>
+#include <limits>
 #include <unordered_set>
 
 #include <godot_cpp/variant/packed_float32_array.hpp>
@@ -85,7 +86,7 @@ bool GodotRenderer::Impl::rest_pose(const sim::EntityId entity, const Instance& 
 GodotRenderer::Impl::BatchReject GodotRenderer::Impl::batch_reject(const sim::EntityId entity, const Instance& instance) const {
     // A reserved proxy (a pooled projectile or fighter model) joins like any other piece while it is shown; its show, hide
     // and pose copy mark it, so a hidden or posed proxy leaves its group in the same submit (#8472).
-    if (!instance.visible) return BatchReject::hidden;
+    if (!instance.visible || (instance.shadow_only && !shown(instance, true))) return BatchReject::hidden;
     if (!instance.rid.is_valid()) return BatchReject::no_rid;
     const auto found = resources_.find(instance.asset_id);
     if (found == resources_.end()) return BatchReject::no_resource;
@@ -130,14 +131,19 @@ std::optional<Key> GodotRenderer::Impl::batch_key(const sim::EntityId entity, co
     return key;
 }
 
-void GodotRenderer::Impl::batch_write_transform(const sim::EntityId entity, const Instance& instance) {
+void GodotRenderer::Impl::batch_write_transform(const sim::EntityId entity, Instance& instance) {
     static_cast<void>(entity);
+    if (auto* const rendering = instance.shadow_only ? RenderingServer::get_singleton() : nullptr) place_caster(*rendering, instance);
     const auto group = batch_groups_.find(instance.batch_group);
     if (group == batch_groups_.end() || instance.batch_slot >= group->second.members) return;
     auto& target = group->second;
     const Transform3D world = world_transform(instance);
     store_transform(target.transforms.data() + static_cast<std::size_t>(instance.batch_slot) * 12, world);
     target.spheres[instance.batch_slot] = world_sphere(target.local_sphere, world);
+    if (instance.shadow_only) {
+        target.casters.resize(target.capacity);
+        target.casters[instance.batch_slot] = caster_sphere(instance);
+    }
     target.dirty = true;
 }
 
@@ -165,8 +171,8 @@ void GodotRenderer::Impl::batch_apply(RenderingServer& rendering, std::vector<Ch
             group.instance = rendering.instance_create();
             rendering.instance_set_base(group.instance, group.multimesh);
             rendering.instance_set_scenario(group.instance, scenario_);
-            if (!change.key.casts)
-                rendering.instance_geometry_set_cast_shadows_setting(group.instance, RenderingServer::SHADOW_CASTING_SETTING_OFF);
+            if (const auto setting = shadow_setting(change.key.asset, change.key.casts); setting != RenderingServer::SHADOW_CASTING_SETTING_ON)
+                rendering.instance_geometry_set_cast_shadows_setting(group.instance, setting);
             if (change.key.has_colour)
                 rendering.instance_geometry_set_shader_parameter(group.instance, StringName("eawr_unit_colorization"),
                     Vector4(std::bit_cast<float>(change.key.colour[0]), std::bit_cast<float>(change.key.colour[1]),
@@ -221,6 +227,7 @@ void GodotRenderer::Impl::batch_apply(RenderingServer& rendering, std::vector<Ch
                 std::memcpy(target.transforms.data() + static_cast<std::size_t>(change.slot) * 12,
                     target.transforms.data() + static_cast<std::size_t>(last) * 12, 12 * sizeof(float));
                 target.spheres[change.slot] = target.spheres[last];
+                if (last < target.casters.size()) target.casters[change.slot] = target.casters[last];
                 const auto moved = instances_.find(*change.moved);
                 if (moved != instances_.end()) moved->second.batch_slot = change.slot;
             }
@@ -291,7 +298,7 @@ void GodotRenderer::Impl::batch_update(RenderingServer& rendering, const bool ad
     for (auto& [id, group] : batch_groups_) {
         static_cast<void>(id);
         // A group is looked at again when a member moved or joined, or when the view or the light changed.
-        const bool view_changed = cull && group.cull_serial != view_serial_;
+        const bool view_changed = (cull || caster_limit_) && group.cull_serial != view_serial_;
         if (!group.dirty && !view_changed) continue;
         group.dirty = false;
         group.cull_serial = view_serial_;
@@ -300,14 +307,16 @@ void GodotRenderer::Impl::batch_update(RenderingServer& rendering, const bool ad
         float* const out = batch_rows_.data();
         Vector3 low(1e30F, 1e30F, 1e30F), high(-1e30F, -1e30F, -1e30F);
         std::uint32_t drawn = 0;
-        if (cull) {
+        const bool shadow_meshes = caster_limit_ && group.casters.size() >= group.members;
+        if (cull || shadow_meshes) {
             // Only the members whose sphere (swept along the light when the group casts) reaches the widened frustum are
             // uploaded: the others cannot show a pixel of themselves or of their shadow, and the group's own box shrinks
             // to the ones drawn, so the engine culls it per cascade with the right size.
             const std::array<float, 3> group_sweep = group.casts ? sweep : std::array<float, 3>{};
             for (std::uint32_t slot = 0; slot < group.members; ++slot) {
                 const auto& sphere = group.spheres[slot];
-                if (!view_cull_->visible({sphere[0], sphere[1], sphere[2]}, sphere[3], group_sweep)) continue;
+                if (cull && !view_cull_->visible({sphere[0], sphere[1], sphere[2]}, sphere[3], group_sweep)) continue;
+                if (shadow_meshes && lighting::caster_reach::beyond(*caster_limit_, caster_toward_, group.casters[slot])) continue;
                 std::memcpy(out + static_cast<std::size_t>(drawn) * 12, group.transforms.data() + static_cast<std::size_t>(slot) * 12,
                     12 * sizeof(float));
                 low = Vector3(std::min<real_t>(low.x, sphere[0] - sphere[3]), std::min<real_t>(low.y, sphere[1] - sphere[3]),
@@ -418,6 +427,7 @@ void GodotRenderer::Impl::send_engine_box(RenderingServer& rendering, Instance& 
 }
 
 void GodotRenderer::Impl::send_place(RenderingServer& rendering, Instance& instance) {
+    place_caster(rendering, instance);
     const Transform3D world = world_transform(instance);
     if (instance.wind_push > 0.0F || instance.wind_room != std::array<float, 3>{} || instance.sort_middle || instance.boxed_middle)
         send_engine_box(rendering, instance, world);
@@ -434,9 +444,86 @@ void GodotRenderer::Impl::send_place(RenderingServer& rendering, Instance& insta
     rendering.instance_set_transform(instance.rid, world);
 }
 
+void GodotRenderer::Impl::update_caster_limit(RenderingServer& rendering) {
+    using namespace lighting::caster_reach;
+    const auto before = caster_limit_;
+    const Point before_toward = caster_toward_;
+    if (!lighting_ || !lighting_->shadows || !lighting_->caster_reach || !reach_view_) caster_limit_.reset();
+    else {
+        const Point toward = unit(wide(lighting_->toward_light));
+        const double wanted = sunward_edge(*reach_view_, lighting_->caster_reach->ground, toward) + lighting_->caster_reach->distance;
+        // Along another light the old limit says nothing.
+        caster_limit_ = caster_limit_ && toward == caster_toward_ ? held(*caster_limit_, wanted) : wanted;
+        if (!std::isfinite(*caster_limit_)) caster_limit_.reset();
+        caster_toward_ = toward;
+    }
+    // Two directions can have the same limit and still leave out different pieces.
+    if (before != caster_limit_ || before_toward != caster_toward_)
+        for (CasterPiece& piece : caster_pieces_) leave_out_caster(rendering, piece);
+}
+
+// An engine skeleton moves the mesh outside its own bounds, so such a piece always casts, also in a group.
+bool GodotRenderer::Impl::always_casts(const Instance& instance) noexcept { return instance.skeleton.is_valid() || instance.local_sphere[3] < 0.0F; }
+
+// The original decides for an object as a whole, so the trunk of a tree casts as long as the crown reaches back to the limit.
+std::array<float, 4> GodotRenderer::Impl::caster_sphere(const Instance& instance) const {
+    if (always_casts(instance)) return {0.0F, 0.0F, 0.0F, std::numeric_limits<float>::infinity()}; // no limit is beyond it
+    return instance.object_sphere ? world_sphere(*instance.object_sphere, instance.object_transform)
+                                  : world_sphere(instance.local_sphere, world_transform(instance));
+}
+
+void GodotRenderer::Impl::set_object_sphere(const sim::EntityId entity_id, const std::array<float, 4>& sphere) {
+    object_spheres_.insert_or_assign(entity_id, sphere);
+    const auto instance = instances_.find(entity_id);
+    if (instance == instances_.end()) return;
+    instance->second.object_sphere = sphere;
+    batch_write_transform(entity_id, instance->second);
+}
+
+void GodotRenderer::Impl::place_caster(RenderingServer& rendering, Instance& instance) {
+    if (!instance.shadow_only) return;
+    if (always_casts(instance)) {
+        forget_caster(instance);
+        if (std::exchange(instance.light_far, false)) apply_visibility(rendering, instance, instance.visible);
+        return;
+    }
+    if (instance.caster_slot == 0) {
+        caster_pieces_.push_back({&instance, {}, instance.light_far});
+        instance.caster_slot = static_cast<std::uint32_t>(caster_pieces_.size());
+    }
+    CasterPiece& piece = caster_pieces_[instance.caster_slot - 1];
+    piece.sphere = caster_sphere(instance);
+    leave_out_caster(rendering, piece);
+}
+
+void GodotRenderer::Impl::forget_caster(Instance& instance) {
+    if (instance.caster_slot == 0) return;
+    caster_pieces_[instance.caster_slot - 1] = caster_pieces_.back();
+    caster_pieces_[instance.caster_slot - 1].instance->caster_slot = instance.caster_slot;
+    caster_pieces_.pop_back();
+    instance.caster_slot = 0;
+}
+
+// A piece that a group draws keeps the flag for the day it leaves the group; the group itself leaves it out in batch_update.
+void GodotRenderer::Impl::leave_out_caster(RenderingServer& rendering, CasterPiece& piece) {
+    const bool left_out = caster_limit_ && lighting::caster_reach::beyond(*caster_limit_, caster_toward_, piece.sphere);
+    if (left_out == piece.left_out) return;
+    piece.left_out = left_out;
+    ++caster_switches_;
+    piece.instance->light_far = left_out;
+    apply_visibility(rendering, *piece.instance, piece.instance->visible);
+}
+
+GodotRenderer::CasterReachStats GodotRenderer::Impl::caster_reach_stats() const {
+    GodotRenderer::CasterReachStats stats{.pieces = caster_pieces_.size(), .limit = caster_limit_, .switches = caster_switches_};
+    for (const CasterPiece& piece : caster_pieces_) if (piece.left_out) ++stats.left_out;
+    return stats;
+}
+
 void GodotRenderer::Impl::view_changed(RenderingServer& rendering) {
     ++view_serial_;
     sweep_ = shadow_sweep();
+    update_caster_limit(rendering);
     if (!view_cull_) return;
     parked_.recheck([this](const Instance& object, const std::array<float, 4>& sphere) { return place_seen(object, sphere); },
         [&rendering](const Instance& object) { rendering.instance_set_transform(object.rid, world_transform(object)); });

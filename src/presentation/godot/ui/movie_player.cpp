@@ -233,7 +233,7 @@ void CommandBarMovie::prepare(const vfs::Vfs& filesystem, const std::string_view
 void CommandBarMovie::prepare_movie(const vfs::Vfs& filesystem, const std::string_view movie, const bool loop,
     const presentation::ui::ReferencePoint bone, Control& parent, BinkSourceFactory decoder_factory,
     std::function<void(std::string, std::string, std::string)> failure_sink) {
-    stop(); release_prepared(); movie_.reset(); problem_.clear(); decoded_ = false; bone_ = bone; requested_movie_ = movie; requested_speech_.clear();
+    stop(); release_prepared(); movie_.reset(); problem_.clear(); decoded_ = false; shown_frame_ = 0; bone_ = bone; requested_movie_ = movie; requested_speech_.clear();
     story_ = false; loop_ = loop; pending_start_ = false; ending_ = false;
     failure_sink_ = std::move(failure_sink); failure_noted_ = false;
     if (movie.empty()) return;
@@ -298,6 +298,7 @@ bool CommandBarMovie::warmup() {
                 if (image.is_valid() && parent && frame.rate_numerator && frame.rate_denominator) {
                     bink_frame_seconds_ = static_cast<double>(frame.rate_denominator) / frame.rate_numerator;
                     bink_texture_ = ImageTexture::create_from_image(image);
+                    shown_frame_ = frame.selected_frame;
                     auto* node = memnew(TextureRect);
                     node->set_name("EAWR_HUD_MOVIE_WARMUP");
                     node->set_texture(bink_texture_);
@@ -420,6 +421,7 @@ void CommandBarMovie::service(bool speech_present, const bool paused,
                 const auto image = bink_image(frame);
                 if (image.is_valid()) {
                     bink_texture_->update(image);
+                    shown_frame_ = frame.selected_frame;
                     if (bink_trace_) {
                         node->set_meta("eawr_movie_selected_frame", static_cast<int64_t>(frame.selected_frame));
                         for (int i = 0; i < 3; ++i)
@@ -482,6 +484,7 @@ void CommandBarMovie::write_report(std::ostream& output) const {
            << ",\"decoded\":" << (decoded_ ? "true" : "false")
            << ",\"playing\":" << (playing() ? "true" : "false")
            << ",\"position\":" << (current ? current->get_stream_position() : 0.0)
+           << ",\"frame\":" << shown_frame_
            << ",\"problem\":" << core::json_quote(problem_) << '}';
 }
 

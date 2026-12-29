@@ -975,6 +975,37 @@ void lane_shell_prebuilt_from_a_setup_copy_equals_the_lazy_build() {
     expect(prebuilt.value().canonical_state_bytes() == lazy.value().canonical_state_bytes(),
         "the two shells stay equal after the same refresh");
 }
+// #13153: which AI work a takeover makes void, and how long that is remembered. AI ticks on the schedule of a player's campaign: a window
+// every 15 ticks, its slices due from 30 ticks after its cut.
+void takeovers_void_and_save() {
+    const auto schedule = ga::lane_async_schedule;
+    cp::GalacticAiTakeovers takeovers;
+    std::vector<std::uint8_t> bytes; takeovers.encode(bytes);
+    expect(takeovers.empty() && bytes.empty() && !takeovers.voids(2, 0) && !takeovers.since_previous_cut(2, 15, schedule.batch_ticks), "without a takeover nothing is void or saved");
+    // Cut at 0, taken before the service of tick 14, left again: at the cut of 15 and when the slice falls due at 30 the AI plays.
+    takeovers.note(2, 14);
+    expect(takeovers.voids(2, 0) && !takeovers.voids(2, 15) && !takeovers.voids(3, 0), "the player's work of the window before the takeover is void, later work and another player's is not");
+    expect(takeovers.since_previous_cut(2, 15, schedule.batch_ticks) && !takeovers.since_previous_cut(2, 30, schedule.batch_ticks), "one cut starts the plans over, the next does not again");
+    cp::GalacticAiTakeovers at_cut; at_cut.note(2, 15);
+    expect(at_cut.voids(2, 0) && !at_cut.voids(2, 15) && at_cut.since_previous_cut(2, 15, schedule.batch_ticks)
+        && !at_cut.since_previous_cut(2, 30, schedule.batch_ticks), "a takeover just before a cut counts for that cut alone");
+    // A save while the human plays, or before the slice falls due.
+    takeovers.note(4, 20); takeovers.encode(bytes);
+    auto framed = bytes; framed.push_back(0);
+    cp::GalacticAiTakeovers loaded;
+    const auto used = loaded.restore_prefix(framed);
+    std::vector<std::uint8_t> again; loaded.encode(again);
+    expect(used && used.value() == bytes.size() && again == bytes && loaded.voids(2, 0) && loaded.voids(4, 15) && !loaded.voids(4, 30), "a save keeps every player's takeover");
+    for (std::uint64_t tick = 14; tick < 14 + 45; ++tick) { takeovers.prune(tick, schedule); expect(takeovers.voids(2, 0), "kept while a slice from before it can still fall due"); }
+    takeovers.prune(14 + 45, schedule);
+    expect(!takeovers.voids(2, 0) && takeovers.voids(4, 15), "forgotten once none can, each player for itself");
+    takeovers.prune(20 + 45, schedule);
+    std::vector<std::uint8_t> none; takeovers.encode(none);
+    expect(takeovers.empty() && none.empty(), "and then nothing is saved");
+    expect(loaded.restore_prefix({}) && loaded.empty(), "a save from before the takeovers were kept loads without one");
+    auto damaged = bytes; damaged.pop_back();
+    expect(!loaded.restore_prefix(damaged), "a cut-off block is refused");
+}
 } // namespace
 
 int case_galactic_ai_lane_inbox_tests() {
@@ -994,6 +1025,7 @@ int case_galactic_ai_lane_inbox_tests() {
         probe_reads_frozen_view_while_the_lane_writes();
         shared_store_is_copied_while_the_lane_publishes();
         finished_window_save();
+        takeovers_void_and_save();
         lane_shell_prebuilt_from_a_setup_copy_equals_the_lazy_build();
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return galactic_test::failures == 0 ? 0 : 1;

@@ -1,6 +1,7 @@
 #include "shader_first_run_view.hpp"
 #include "console_gate.hpp"
 #include "viewer_path.hpp"
+#include "viewer_log_path.hpp"
 #include "eawr/core/diagnostic.hpp"
 #include <godot_cpp/classes/color_rect.hpp>
 #include <godot_cpp/classes/image.hpp>
@@ -57,7 +58,7 @@ bool ShaderFirstRun::step() {
         } else advance();
     } catch (const std::exception& error) {
         // The mod is drawn as with translation off; the start itself goes on.
-        godot::UtilityFunctions::printerr(text(std::string("EAWR shader gaps: stopped: ") + error.what()));
+        godot::UtilityFunctions::printerr(viewer_log_text(std::string("EAWR shader gaps: stopped: ") + error.what()));
         owner_.cancel();
         finish();
     }
@@ -78,12 +79,21 @@ void ShaderFirstRun::advance() {
             if (!selection.any()) { finish(); return; }
             phase_ = Phase::translating; // the first step runs in the next frame, after this one drew the new count
         }
-    } else if (owner_.step(1U)) {
+    } else if (step_for(std::chrono::milliseconds(8))) {
         if (const auto& report = owner_.report(); report && report->note) godot::UtilityFunctions::printerr(text(report->note->text));
         finish();
         return;
     }
     show();
+}
+
+// Short steps share a frame, so a start does not wait for the display after each of them.
+bool ShaderFirstRun::step_for(const std::chrono::milliseconds share) {
+    const auto until = std::chrono::steady_clock::now() + share;
+    do {
+        if (owner_.step(1U)) return true;
+    } while (std::chrono::steady_clock::now() < until);
+    return false;
 }
 
 void ShaderFirstRun::finish() {
@@ -95,7 +105,9 @@ void ShaderFirstRun::finish() {
     const auto now = std::chrono::steady_clock::now();
     godot::UtilityFunctions::print(text("EAWR shader first run: shown=" + std::string(panel_ ? "1" : "0") + " translations="
         + std::to_string(owner_.work().translations) + " frames=" + std::to_string(frames_) + " longest_frame_ms="
-        + milliseconds(std::max(longest_frame_, now - last_frame_)) + " total_ms=" + milliseconds(now - started_)));
+        + milliseconds(std::max(longest_frame_, now - last_frame_)) + " total_ms=" + milliseconds(now - started_)
+        + " translate_ms=" + std::to_string(owner_.times().translate_us.load() / 1000U) + " make_ms=" + std::to_string(owner_.times().make_us / 1000U)
+        + " draw_ms=" + std::to_string(owner_.times().draw_us / 1000U) + " together=" + std::to_string(owner_.times().together)));
     if (panel_) panel_->queue_free();
     panel_ = nullptr; count_ = nullptr; bar_ = nullptr; skip_ = nullptr;
 }

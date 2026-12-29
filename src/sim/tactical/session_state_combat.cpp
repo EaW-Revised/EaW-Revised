@@ -68,7 +68,8 @@ void TacticalSession::Impl::append_canonical_turrets_state(std::vector<std::uint
                     bytes.push_back(turret->ready ? 1 : 0);
                     bytes.push_back(turret->rest_started_frame ? 1 : 0);
                     sim::detail::append_u64(bytes, turret->rest_started_frame.value_or(0));
-                    bytes.push_back(turret->returning_to_rest ? 1 : 0);
+                    bytes.push_back(static_cast<std::uint8_t>((turret->returning_to_rest ? 1U : 0U) | (turret->power_up_left != 0 ? 2U : 0U)));
+                    if (turret->power_up_left != 0) sim::detail::append_u32(bytes, turret->power_up_left);
                 }
             }
         }

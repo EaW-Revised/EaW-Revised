@@ -434,9 +434,13 @@ public:
         return monitor->on_reconnect(tick, hash, inactive);
     }
     bool may_step() const override { return advance_allowed && monitor->may_step(); }
+    bool may_advance() const override { return advance_allowed; }
     bool frozen() const noexcept override { return monitor->frozen(); }
     std::vector<net::PeerIndex> waiting_for_peers() const override { return monitor->waiting_for_peers(); }
     std::vector<net::PeerIndex> false_match_ends() const override { return monitor->false_match_ends(); }
+    core::Result<void> settle_match_ends(std::span<const net::PeerIndex> lost = {}) override { return monitor->settle_match_ends(lost); }
+    bool unproven_match_end(net::PeerIndex peer) const override { return monitor->unproven_match_end(peer); }
+    std::uint64_t peers_ahead() const override { return monitor->peers_ahead(); }
 private:
     std::optional<net::PeerIndex> pending_peer_;
     std::function<bool(net::PeerIndex)> pending_ownership_;
@@ -854,6 +858,7 @@ private:
     // #6130: the staging checkpoint transfer is logged once per selection epoch, when this seat has it all.
     std::uint64_t galactic_transfer_logged_epoch_{};
     std::int64_t transfer_blocked_peer_{-1}; // the guest whose missing mod review last blocked the transfer pump (log once)
+    bool transfer_blocked_prompt_{};         // ... and whether that guest had its mod prompt open then (#9009)
     void log_checkpoint_transfer();
     core::Result<void> validate_galactic_lobby(const net::LobbySnapshot& state, bool starting) const;
     void start_galactic_lobby();

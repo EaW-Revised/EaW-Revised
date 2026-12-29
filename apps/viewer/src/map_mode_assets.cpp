@@ -1,4 +1,5 @@
 #include "map_mode_internal.hpp"
+#include "backdrop_depth.hpp"
 #include "render_profile_viewport.hpp"
 #include "viewer_load_notes.hpp"
 
@@ -96,6 +97,7 @@ void MapMode::State::build_attached_plan(scene::VfsAssetCache& cache, const Spac
             std::vector<particles::EffectEvidence> effects;
             particles::VisibilityEvidence visibility{particles::VisibilityEvidence::unknown};
             std::vector<std::uint8_t> hardpoint_hidden;
+            bool backdrop{};
         };
         const scene::ObjectResolver resolve = [this](const std::string_view id, const data::Category category) -> std::optional<data::EffectiveObject> {
             if (!catalog) return std::nullopt;
@@ -177,10 +179,12 @@ void MapMode::State::build_attached_plan(scene::VfsAssetCache& cache, const Spac
                 candidate.effects[ordinal] = particles::limited_effect_evidence(found->second, requested,
                     authored ? particles::map_effect_particle_limit : std::numeric_limits<std::size_t>::max());
             }
-            if (hardpoints && !placement.object_id.empty()) {
+            if (!land && !placement.object_id.empty()) {
                 if (const auto object = resolve(placement.object_id, data::Category::game_object)) {
                     const scene::SpaceObjectTags tags = scene::space_object_tags(*object, resolve);
-                    candidate.hardpoint_hidden = scene::hidden_hardpoint_proxies(*model, tags.hardpoints,
+                    // A placed ship is drawn with its real depth, whatever its type says.
+                    candidate.backdrop = in_backdrop_band(tags, *model) && (!hardpoints || hardpoints->environment_draws(placement.record_ordinal));
+                    if (hardpoints) candidate.hardpoint_hidden = scene::hidden_hardpoint_proxies(*model, tags.hardpoints,
                         hardpoints->hardpoint_states(placement.scene_ordinal));
                 }
             }
@@ -217,6 +221,10 @@ void MapMode::State::build_attached_plan(scene::VfsAssetCache& cache, const Spac
             budget = std::max(budget, requested);
         }
         attached_plan = particles::plan_map_effects(inputs, options.particle_seed, budget);
+        std::set<std::uint64_t> backdrops;
+        for (const Candidate& candidate : candidates)
+            if (candidate.backdrop) backdrops.insert(candidate.placement->scene_ordinal);
+        for (particles::MapEffectRecord& record : attached_plan.records) record.backdrop = backdrops.contains(record.scene_ordinal);
         attached_budget = budget;
         // Space plans again whenever its population changes; a map reports its loss once.
         if (!attached_budget_reported) {

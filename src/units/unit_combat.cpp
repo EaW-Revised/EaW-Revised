@@ -131,7 +131,7 @@ namespace {
 [[nodiscard]] tactical::TargetFootprint target_footprint(const detail::SpaceGeometry& geometry) {
     const auto& footprint = geometry.footprint;
     return {footprint.type_id, footprint.radius, footprint.x_extent, footprint.y_extent, geometry.bow_extent,
-        geometry.beam_extent};
+        geometry.beam_extent, geometry.deployed_bow, geometry.deployed_beam};
 }
 
 // SKI-08 (SKP-03): retail reads these seconds as unchecked floats, so a lenient load clamps what whole() refuses: a
@@ -790,6 +790,7 @@ std::optional<core::Diagnostic> append_object_combat_weapon(const UnitType& unit
             tactical::ManualTurretProfile turret;
             turret.rest = authored.rest;
             entry.value().object_turret_rest_delay = authored.rest_delay.value_or(tactical::default_object_turret_rest_delay);
+            entry.value().object_turret_power_up_frames = authored.power_up_frames;
             turret.speed = authored.speed.value_or(Fixed{});
             turret.yaw_extent = authored.yaw_extent.value_or(Fixed{});
             turret.pitch_extent = authored.pitch_extent.value_or(Fixed{});
@@ -889,6 +890,10 @@ std::optional<core::Diagnostic> append_object_combat_weapon(const UnitType& unit
             return std::nullopt;
         };
         if (auto error = place_muzzles(unit.muzzle_bones, entry.value().muzzles, entry.value().muzzle_axes)) return error;
+        entry.value().muzzle_delays = unit.weapon->muzzle_delay_frames;
+        if (entry.value().muzzle_delays.size() > entry.value().muzzles.size())
+            entry.value().muzzle_delays.resize(entry.value().muzzles.size());
+        entry.value().holds_fire_moving = unit.weapon->holds_fire_moving;
         if (unit.deployed_weapon) {
             // WDP-07: only the bones differ; limits, speed and rest stay the turret's own.
             tactical::WeaponBonePose pose{entry.value().fire_a, entry.value().fire_b, {}, {}, entry.value().object_turret};
@@ -1097,6 +1102,30 @@ std::optional<core::Diagnostic> append_combat_collision_geometry(const UnitType&
             }
         }
     }
+    // LBS-05: the base shield's dome, placed like the meshes, with its own gate box.
+    if (unit.base_shield && !unit.base_shield->dome.triangles.empty()) {
+        std::optional<tactical::CollisionBox> bounds;
+        std::vector<tactical::CollisionTriangle> triangles;
+        triangles.reserve(unit.base_shield->dome.triangles.size());
+        for (const auto corners : unit.base_shield->dome.triangles) {
+            std::array<Vec3, 3> placed{};
+            for (std::size_t corner = 0; corner < 3; ++corner) {
+                auto point = place(corners[corner]);
+                if (!point) return point.error();
+                placed[corner] = point.value();
+                const auto& p = placed[corner];
+                if (!bounds) {
+                    bounds = tactical::CollisionBox{p, p};
+                } else {
+                    bounds->min = {std::min(bounds->min.x, p.x), std::min(bounds->min.y, p.y), std::min(bounds->min.z, p.z)};
+                    bounds->max = {std::max(bounds->max.x, p.x), std::max(bounds->max.y, p.y), std::max(bounds->max.z, p.z)};
+                }
+            }
+            triangles.push_back({placed[0], placed[1], placed[2]});
+        }
+        profile.dome = tactical::collision_mesh(std::move(triangles), tactical::no_hardpoint, tactical::no_hardpoint, true);
+        profile.dome_bounds = bounds;
+    }
     // FD-10: enclose every corner under any rotation, including attachments. Pad for mesh
     // endpoint/vertex grid rounding and Q24 placement; none of this changes the narrow shape.
     const auto* bounds = profile.model_collision_box ? &*profile.model_collision_box
@@ -1135,6 +1164,8 @@ std::optional<core::Diagnostic> append_combat_collision_geometry(const UnitType&
         profile.collision.reset();
         profile.meshes.clear();
         profile.mesh_bounds.reset();
+        profile.dome.reset();
+        profile.dome_bounds.reset();
         profile.aimed_routes.clear();
         profile.sphere_modifier.reset();
         profile.model_collision_radius = {};
@@ -1359,6 +1390,8 @@ std::optional<core::Diagnostic> bind_combat_profile_identity(const UnitType& uni
             profile.collision.reset();
             profile.meshes.clear();
             profile.mesh_bounds.reset();
+            profile.dome.reset();
+            profile.dome_bounds.reset();
             profile.aimed_routes.clear();
             profile.sphere_modifier.reset();
             profile.model_collision_radius = {};
@@ -1429,6 +1462,7 @@ std::optional<core::Diagnostic> bind_combat_profile_identity(const UnitType& uni
                     if (weapon.hardpoint != *id) continue;
                     weapon.muzzles.clear();
                     weapon.muzzle_axes.clear();
+                    weapon.muzzle_delays.clear();
                     weapon.deployed.reset();
                     changed = true;
                 }
@@ -1569,6 +1603,8 @@ core::Result<tactical::CombatTable> combat_table(const UnitTables& tables, const
         profile.model_collision_radius = {};
         profile.meshes.clear();
         profile.mesh_bounds.reset();
+        profile.dome.reset();
+        profile.dome_bounds.reset();
         if (shot_profile.notes != nullptr) {
             auto note = failure("unit type '" + id + "' collision box exceeds the supported combat domain: "
                 "the type keeps no collision box (retail has no such limit)");
@@ -1580,7 +1616,8 @@ core::Result<tactical::CombatTable> combat_table(const UnitTables& tables, const
     // One unit type's rows, built whole before any is added: a type that fails adds nothing.
     const auto build_unit = [&](const std::size_t unit_index) -> std::optional<core::Diagnostic> {
         const auto& unit = tables.units[unit_index];
-        const auto footprint = detail::space_footprint(unit.id, unit.scale_factor, unit.footprint, load);
+        const auto footprint = detail::space_footprint(unit.id, unit.scale_factor, unit.footprint, load,
+            unit.kind != UnitKind::craft && unit.kind != UnitKind::squadron);
         if (!footprint) return footprint.error();
         if (unit.kind == UnitKind::squadron) {
             tactical::CombatProfile company;
@@ -1823,6 +1860,18 @@ core::Result<tactical::CombatTable> combat_table(const UnitTables& tables, const
     }
     if (!valid) return Result::failure(failure(valid.error().message));
     return Result::success(std::move(table));
+}
+
+core::Result<std::optional<tactical::ShotProfile>> land_strike_shot(const UnitTables& tables, const Projectile& projectile) {
+    UnitTables carrier;
+    carrier.domain = tables.domain;
+    carrier.projectiles.push_back(projectile);
+    const CategoryBits category_bits{tables};
+    const auto types = damage_type_index(tables);
+    const ShotProfileBuilder shot_profile{carrier, types, category_bits};
+    Weapon payload;
+    payload.projectile_index = 0;
+    return shot_profile(payload, false);
 }
 
 } // namespace eawr::units

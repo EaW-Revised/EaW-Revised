@@ -405,8 +405,7 @@ void session_detail::Tick::prepare_squadron_outcomes_partition(const std::size_t
 }
 
 
-core::Result<void> session_detail::Tick::service_death_projectiles_and_spins(const std::vector<UnitState>& killed, const SquadronTable& squadron_table,
-    const std::uint64_t& frame, detail::MapStage<CraftState>& crafts, std::vector<Event>& events) {
+core::Result<void> session_detail::Tick::launch_death_projectiles(const std::vector<UnitState>& killed) {
     // WNO-29/WCC-70: visit the ordinary-death journal once, in destruction order.
     // Replacements and generic removal never enter this journal.
     if (impl_->durability.damage) for (const auto& dead : killed) {
@@ -442,6 +441,12 @@ core::Result<void> session_detail::Tick::service_death_projectiles_and_spins(con
         if (!projectile) return core::Result<void>::failure(projectile.error());
         impacts_.value().projectiles.value().push_back(std::move(projectile).value());
     }
+    return core::Result<void>::success();
+}
+
+core::Result<void> session_detail::Tick::service_death_projectiles_and_spins(const std::vector<UnitState>& killed, const SquadronTable& squadron_table,
+    const std::uint64_t& frame, detail::MapStage<CraftState>& crafts, std::vector<Event>& events) {
+    if (auto launched = launch_death_projectiles(killed); !launched) return launched;
     // Spin phase (#447, space-fighter-deaths SP-04 to SP-08): workers service each spinning
     // craft's copy in its own slot; the serial commit in ascending ID drops those that ended and
     // publishes their spin_away_ended. The craft killed this tick then draw whether they spin away

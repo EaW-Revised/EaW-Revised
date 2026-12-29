@@ -37,7 +37,6 @@ import rig_transfer
 TARGETS = ('sim_headless sim_bench path_bench asset_scan asset_validate xml_scan scene_scan sky_scan unit_scan '
            'script_smoke hud_movie_prepare eawr_launcher eawr_mods_start eawr_mods_service eawr_loadcheck').split()
 SHADER_RUNTIME_LOCK = 'third_party/shader_runtime/lock.json'
-LABEL = re.compile(r'^[A-Za-z0-9._-]{1,32}$')
 
 
 def git(*args, env=None, data=None):
@@ -45,13 +44,14 @@ def git(*args, env=None, data=None):
                           env=env, check=True).stdout.decode().strip()
 
 
+GROUPING_OPTION = 'option(EAWR_ENABLE_KIT_FLEET_GROUPING '
 LAND_OPTION = 'option(EAWR_ENABLE_LAND_SKIRMISH '
 LAND_FILES = ('CMakeLists.txt', 'apps/viewer/CMakeLists.txt')
 LAND_NOTE = ('# Owner kit overlay: land skirmish ON for this configure. A normal variable shadows the cache, so a reused build\n'
              '# tree that cached OFF cannot override it and nothing stays cached for the next job on that host.\n')
 
 
-def land_overlay(base, skip=()):
+def land_overlay(base, skip=(), *, land=True, grouping=False):
     """The kit's land-skirmish-ON overlay: for the root and the viewer CMakeLists.txt of `base`, one normal variable set right
     after the option line (changing the option default would not reach a persistent build tree whose cache holds OFF)."""
     files = {}
@@ -59,10 +59,16 @@ def land_overlay(base, skip=()):
         if name in skip:
             continue
         lines = git('show', f'{base}:{name}').split('\n')
-        found = [i for i, line in enumerate(lines) if line.startswith(LAND_OPTION)]
-        if len(found) != 1:
-            raise ValueError(f'{name} at {base[:12]} has no single land skirmish option line; pass --no-land-skirmish for this base')
-        lines[found[0] + 1:found[0] + 1] = LAND_NOTE.splitlines() + ['set(EAWR_ENABLE_LAND_SKIRMISH ON)']
+        for enabled, option, name_of_rule in ((land, LAND_OPTION, 'land skirmish'),
+                                               (grouping, GROUPING_OPTION, 'fleet grouping')):
+            if not enabled:
+                continue
+            found = [i for i, line in enumerate(lines) if line.startswith(option)]
+            if len(found) != 1:
+                raise ValueError(f'{name} at {base[:12]} has no single {name_of_rule} option line')
+            setting = option.split('(')[1].strip()
+            note = LAND_NOTE.splitlines() if option == LAND_OPTION else []
+            lines[found[0] + 1:found[0] + 1] = note + [f'set({setting} ON)']
         files[name] = ('\n'.join(lines) + '\n').encode()
     return files
 
@@ -78,11 +84,17 @@ def check_land_built(receipt):
                      'older than the receipt field needs --extra tools/release/host_package.py; --no-land-skirmish for an OFF kit)')
 
 
-def kit_commit(base, label, pin, extras, land=False):
+def check_grouping_built(receipt):
+    counts = receipt.get('fleet_grouping') if isinstance(receipt, dict) else None
+    if not isinstance(counts, dict) or not all(type(counts.get(k)) is int and counts[k] > 0 for k in ('root', 'viewer')):
+        raise ValueError('owner kit requires fleet grouping enabled in both build trees')
+
+
+def kit_commit(base, label, pin, extras, land=False, grouping=False):
     files = {'tools/release/kit-label.txt': (label + '\n').encode(),
              'config/launcher-pin.json': pin.read_bytes()}
-    if land:
-        files.update(land_overlay(base, skip={destination for _, destination in extras}))
+    if land or grouping:
+        files.update(land_overlay(base, land=land, grouping=grouping, skip={destination for _, destination in extras}))
     for source, destination in extras:
         path = PurePosixPath(destination)
         if path.is_absolute() or '..' in path.parts or not path.parts or '\\' in destination or ':' in destination:
@@ -231,19 +243,27 @@ def package_version(label, commit, version, release):
 
 
 def resolve_label(label, suffix, version):
-    """One kit label: version + suffix, or a given label that starts with the release version."""
+    """One kit label the game reports as its version (release_version.check_kit_label): version + suffix, or the whole label."""
     if (label is None) == (suffix is None):
         raise ValueError('give exactly one of --label and --suffix')
     if version is None:
-        if suffix is not None:
-            raise ValueError('--suffix needs config/release-version.json in the base (or as an --extra); use --label for older game heads')
-        if not LABEL.fullmatch(label):
-            raise ValueError('invalid kit label')
-        return label
+        raise ValueError('the base has no config/release-version.json (nor an --extra with it): such a game head reports a plain '
+                         'version for every kit')
     if suffix is not None:
         return release_version.kit_label(suffix, version)
-    release_version.check_label(label, version)
+    release_version.check_kit_label(label, version)
     return label
+
+
+def require_kit_label_support(base, extras):
+    """Refuse a base whose game would show the plain release version for a kit label (cut from a newer main instead)."""
+    source = next((path.read_text(encoding='utf-8') for path, destination in extras if destination == release_version.BUILD_LABEL), None)
+    if source is None:
+        found = subprocess.run(['git', '-C', str(ROOT), 'show', f'{base}:{release_version.BUILD_LABEL}'], capture_output=True, check=False)
+        source = found.stdout.decode('utf-8', 'replace') if found.returncode == 0 else ''
+    if not release_version.reports_kit_labels(source):
+        raise ValueError(f'{base[:12]} reports a plain version for every kit label ({release_version.BUILD_LABEL}): the launcher '
+                         'would show no kit suffix; cut from a newer main')
 
 
 SHORT_NAME_MAX = kit_manifest.SHORT_NAME_MAX
@@ -251,7 +271,7 @@ SHORT_NAME_MAX = kit_manifest.SHORT_NAME_MAX
 
 def short_name_for(label, commit=None):
     """The owner kit's one short name, <label>-<sha8> (the kit version): the delivered folder, `<name>.zip` and the zip's top folder.
-    Refused above 22 characters, because the unzipped top folder counts toward the Windows 260-character path limit. Without
+    Refused above SHORT_NAME_MAX, because the unzipped top folder counts toward the Windows 260-character path limit. Without
     `commit` it checks the length the name will have (the hash part is always eight characters)."""
     name = f"{label}-{commit[:8] if commit else '0' * 8}"
     if len(name) > SHORT_NAME_MAX:
@@ -411,9 +431,9 @@ def main(argv=None):
     parser.add_argument('--notes-file', metavar='REPO_PATH',
                         help='release only: the release body as a file of the tagged commit; the update manifest carries it as its notes')
     parser.add_argument('--label', help='the full kit label; it must start with the release version (config/release-version.json)')
-    parser.add_argument('--suffix', help='the part after the release version, e.g. c or c-clang; the label is version + suffix')
+    parser.add_argument('--suffix', help='the part after the release version, as --suffix=-preview.2.kit.6; the label is version + suffix')
     parser.add_argument('--short-name', action='store_true',
-                        help='owner kits only: deliver one short label <version><suffix>-<sha8> (at most 22 characters) as the folder, '
+                        help='owner kits only: deliver one short label <version><suffix>-<sha8> (at most 36 characters) as the folder, '
                              'the <label>.zip and the top folder inside it; a release package keeps its names')
     parser.add_argument('--pin', type=Path)
     parser.add_argument('--engine-dir', type=Path, required=True)
@@ -516,6 +536,7 @@ def main(argv=None):
         if not release:
             version = base_release_version(base, extras)
             args.label = resolve_label(args.label, args.suffix, version)
+            require_kit_label_support(base, extras)
             if args.short_name:
                 short_name_for(args.label)  # refuse an over-long name before anything is cut
         args.work.mkdir(parents=True, exist_ok=True)
@@ -529,8 +550,8 @@ def main(argv=None):
         kit_manifest.owner_changes_path(args.work)
         print(f'Owner changes for this cut: {owner_changes}', flush=True)
         land = not release and not args.no_land_skirmish
-        land_paths = [name for name in LAND_FILES if name not in {destination for _, destination in extras}] if land else []
-        commit = kit_commit(base, args.label, args.pin, extras, land=land)
+        land_paths = [name for name in LAND_FILES if name not in {destination for _, destination in extras}] if not release else []
+        commit = kit_commit(base, args.label, args.pin, extras, land=land, grouping=not release)
         config = {'version': package_version(args.label, commit, version, bool(release)),
                   'allow_missing_revised_layer': True,
                   'local_inputs': {'engine_dir': str(args.engine_dir.resolve()),
@@ -635,8 +656,10 @@ def main(argv=None):
                 target, digest, receipt = extract_cross_player(build / 'package.tar.gz', args.work / 'fetched')
             if release:
                 kit_manifest.check_release_land_disabled(receipt)
-            elif land:
-                check_land_built(receipt)
+            else:
+                if land:
+                    check_land_built(receipt)
+                check_grouping_built(receipt)
             record_host(manifest, manifest_path, summary.get('hostName') or args.cross_host, 'package.tar.gz', target, digest,
                         receipt, attested=bool(summary.get('hostName')), assets=assets)
             meta.update(ok=True, player_zip=str(target.resolve()), player_sha256=digest, host=summary.get('hostName') or args.cross_host)
@@ -671,8 +694,10 @@ def main(argv=None):
         receipt = parse_receipt(build / 'release-package.log')
         if release:
             kit_manifest.check_release_land_disabled(receipt)
-        elif land:
-            check_land_built(receipt)
+        else:
+            if land:
+                check_land_built(receipt)
+            check_grouping_built(receipt)
         record_host(manifest, manifest_path, hosts[0].name, 'release-package.log', target, digest,
                     receipt, assets=list(downloaded.values()) if release else None)
         meta.update(ok=True, player_zip=str(target.resolve()), player_sha256=digest, host=hosts[0].name)

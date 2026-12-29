@@ -20,14 +20,17 @@ constexpr std::array<RevisedFeatureSpec, revised_feature_count> specs{{
     {"fit_radar_to_galaxy", 1, 0},
     {"space_pauses_galactic", 1, 0},
     {"galactic_build_tray", static_cast<int>(BuildTrayMode::replace_bar), static_cast<int>(BuildTrayMode::off)},
-    {"developer_console", 1, 0},
     {"energy_bars", 0, 0},
     {"pending_battle_retreat", 1, 0},
     {"gc_battle_colours", 0, 0},
     {"unit_icon_colours", 0, 0},
     {"cursor_size", 1, 1},
+    {"space_fleet_grouping", 0, 0},
     {"untagged_story_events_mp", 0, 0},
 }};
+
+// Owner 12-28: the console is always there. A file written for the old switch keeps loading without a warning.
+constexpr std::string_view retired_console_id = "developer_console";
 
 constexpr std::string_view file_path = "data/xml/revisedfeatures.xml";
 
@@ -117,9 +120,9 @@ bool* gameplay_flag(PlayerSettings& settings, const RevisedFeature feature) {
     case RevisedFeature::selection_hotkeys: return &settings.selection_hotkeys;
     case RevisedFeature::reinforcement_areas: return &game.reinforcement_areas_only_while_placing;
     case RevisedFeature::animated_loading_background: return &game.animated_loading_background;
+    case RevisedFeature::space_fleet_grouping: return &game.space_fleet_grouping;
     case RevisedFeature::fit_radar_to_galaxy: return &game.fit_radar_to_galaxy;
     case RevisedFeature::space_pauses_galactic: return &game.space_pauses_galactic;
-    case RevisedFeature::developer_console: return &game.developer_console;
     case RevisedFeature::energy_bars: return &game.show_energy_bars;
     case RevisedFeature::pending_battle_retreat: return &game.pending_retreat_button;
     default: return nullptr;
@@ -156,6 +159,9 @@ const RevisedFeatureSpec& revised_feature_spec(const RevisedFeature feature) noe
 RevisedFeaturePolicy default_revised_features() {
     RevisedFeaturePolicy policy;
     for (std::size_t index = 0; index < revised_feature_count; ++index) policy.rules[index].default_value = specs[index].project_default;
+#ifdef EAWR_KIT_FLEET_GROUPING
+    policy.rules[static_cast<std::size_t>(RevisedFeature::space_fleet_grouping)].default_value = 1;
+#endif
     return policy;
 }
 
@@ -179,6 +185,7 @@ RevisedFeaturePolicy load_revised_features(const vfs::Vfs& filesystem) {
                 for (const auto& attribute : node.attributes) {
                     if (core::to_lower(attribute.name) == "id") id = trimmed_lower(attribute.value);
                 }
+                if (node.name == "Feature" && id == retired_console_id) continue;
                 const auto spec = std::find_if(specs.begin(), specs.end(), [&](const auto& value) { return value.id == id; });
                 if (node.name != "Feature" || spec == specs.end()) {
                     policy.warnings.push_back(where + ": unknown entry \"" + (id.empty() ? node.name.str() : id) + "\" ignored");

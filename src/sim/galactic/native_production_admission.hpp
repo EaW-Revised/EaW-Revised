@@ -13,7 +13,8 @@ struct NativeProductionAdmission {
 [[nodiscard]] core::Result<NativeProductionAdmission> prepare_native_production(
     const GalacticSession::NativeProductionRequest&, const ProductionSetup&, const PlayerEconomySetup&,
     std::span<const Planet>, std::span<const Fleet>, std::span<const PopulationTotal>, bool census,
-    const IncomeSetup*, EntityId frontier, std::size_t live_objects, std::span<const TypeId> local_unlocks);
+    const IncomeSetup*, EntityId frontier, std::size_t live_objects, std::span<const TypeId> local_unlocks,
+    std::span<const ControlPlayer> control_players = {});
 struct NativeProductionFinish {
     bool cancel{};
     std::size_t planet_index{}, domain_index{}, entry_index{};

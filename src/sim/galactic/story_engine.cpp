@@ -434,6 +434,7 @@ struct Engine::Impl {
     core::Result<void> apply_edit(const EventEdit& row);
     // Refuses saved waiting rewards that this engine, whose last trigger was `triggered`, cannot have left.
     [[nodiscard]] core::Result<void> check_waiting(const Waiting& waiting, std::uint64_t triggered) const;
+    core::Result<void> apply_command(const PlotCommand& command);
     void revert_edits() {
         for (const auto& [key, original] : originals) defs[key.first].events[key.second] = original;
         originals.clear();
@@ -568,6 +569,14 @@ core::Result<void> Engine::Impl::graph_reward(std::size_t s, std::size_t e, int 
             if (auto done = trigger(other, *at, false, depth + 1); !done) return done;
         }
         if (!found) diagnose(s, e, type, "unknown event " + first(p[0]));
+        return ok();
+    }
+    // WGT-31: the battle objectives plot takes the battle's objective texts and winner before the events that follow this one
+    // in the same chain read them. Without that plot the original only logs.
+    if (type == "SET_SANDBOX_OBJECTIVES") {
+        if (config.sandbox_objectives.empty()) { diagnose(s, e, type, "no battle objectives plot is loaded: nothing happens"); return ok(); }
+        for (const auto& command : config.sandbox_objectives)
+            if (auto done = apply_command(command); !done) diagnose(s, e, type, done.error().message);
         return ok();
     }
     if (type == "RESET_EVENT") { // WST-104: the event of parameter 1, then each event of Reward_Param_List
@@ -1259,9 +1268,10 @@ std::vector<std::string> Engine::click_listeners() const {
                 for (const auto& name : impl_->defs[s].events[e].params[0]) names.insert(upper(name));
             else if (impl_->index[s][e].kind == Kind::select_planet)
                 names.insert(std::string(select_planet_click));
-            else if (impl_->index[s][e].kind == Kind::generic) // #10359: the closing of the story summary is raised as a click
+            else if (impl_->index[s][e].kind == Kind::generic) // #10359, WST-140: the HUD's own generic names are raised as clicks
                 for (const auto& name : impl_->defs[s].events[e].params[0])
-                    if (upper(name) == "CLOSE_STORY_DIALOG") names.insert(std::string(close_story_dialog_click));
+                    for (const auto token : generic_clicks)
+                        if (upper(name) == generic_click_name(token)) names.insert(std::string(token));
     return {names.begin(), names.end()};
 }
 // WST-74/108: a kill empties the queue, whether or not it held a line, and is counted so the presentation stops its own speech.
@@ -1397,8 +1407,9 @@ core::Result<void> Engine::Impl::apply_edit(const EventEdit& row) {
     return ok();
 }
 
-core::Result<void> Engine::apply(const PlotCommand& command) {
-    auto& impl = *impl_;
+core::Result<void> Engine::apply(const PlotCommand& command) { return impl_->apply_command(command); }
+core::Result<void> Engine::Impl::apply_command(const PlotCommand& command) {
+    auto& impl = *this;
     const auto s = impl.find_subplot(command.subplot);
     if (!s) return invalid("Lua names a sub-plot that is not loaded: " + command.subplot);
     using Op = PlotCommand::Op;

@@ -453,10 +453,16 @@ public:
     // refusals. Dispatch its reserved 90..98 range before the gameplay frame cap.
     void set_galactic_recovery_handler(std::function<void(Received)> handler) { galactic_recovery_handler_ = std::move(handler); }
     // An obsolete owner discards ordinary traffic. A published owner awaiting
-    // release retains it in a bounded queue for normal receive after release.
-    [[nodiscard]] core::Result<void> pump_galactic_recovery(bool obsolete_owner = false, bool published_owner = false);
+    // release retains it in a bounded queue for normal receive after release. The
+    // bound counts per sender, and the connection of a sender that exceeds it is
+    // closed. It fails only when that sender is `needed`: a returner's source.
+    [[nodiscard]] core::Result<void> pump_galactic_recovery(bool obsolete_owner = false, bool published_owner = false,
+        std::optional<PeerIndex> needed = {});
     [[nodiscard]] SessionOptions recovery_options() const { return options_; }
     void set_galactic_recovery_gate(std::function<bool()> gate) { galactic_recovery_gate_ = std::move(gate); }
+    // The agreed tick at which that gate holds everybody for a player's return, while one is named. A save whose own tick lies after it
+    // could never be captured, so its leader refuses it as busy and the requester asks again after the return (#11426).
+    void set_galactic_recovery_fence(std::function<std::optional<std::uint64_t>()> fence) { galactic_recovery_fence_ = std::move(fence); }
     // #10108: a survivor that goes back to this core after an aborted return keeps the frames its replacement received.
     void adopt_galactic_recovery_input(LockstepSession& replaced);
     // A player who was removed while it was cut off is told so when its links are back. That stays owed when this session replaces
@@ -468,6 +474,9 @@ public:
     void enable_departures(EncodeDeparture encode) { encode_departure_ = std::move(encode); }
     // Protocol (little-endian): proposal 48,target:u32,reason:u8,frontier:u64;
     // recovery 49,target:u32,sealed batch; ready 50,target:u32; ack 51,target:u32,cutoff:u64.
+    // One seat's proposal is only its word: this peer joins the vote once it has a sign of its own that the target is gone
+    // (departure_sign, gone_silent) or two seats vote for it (seconded). Until then the vote waits in its sender's queue and play goes
+    // on (#12403); a voter that plays on as well has taken its vote back (drop_overtaken_vote).
     // Suspicion freezes stepping and snapshots this peer's consecutive receive frontier.
     // Each survivor sends its retained batches before ready. After every ready, all
     // choose the maximum proposed frontier: the first tick missing from the union.
@@ -496,6 +505,7 @@ private:
     std::shared_ptr<lockstep_detail::BusyNotifier> busy_;
     std::vector<std::uint64_t> busy_heard_; // per peer: the pump time its latest busy notice was read
     std::vector<std::uint64_t> heard_ms_;   // per peer: the pump time its latest frame of any kind was read
+    [[nodiscard]] bool plays_held_input() const;
     [[nodiscard]] core::Result<void> receive(Received received);
     [[nodiscard]] core::Result<void> receive_batch(const Received& received, bool recovery);
     [[nodiscard]] core::Result<void> receive_monitor(const Received& received);
@@ -554,14 +564,19 @@ private:
     [[nodiscard]] bool holds_pair() const noexcept { return mesh_ && options_.mesh && options_.mesh->host_decides_pair && pair().applies; }
     // The host of two without that hold: a transport may put a new connection in place of one that never read closed here. What was in flight is lost
     // all the same, so the guest's stream counts as closed once it is no longer the one this session began with.
-    void observe_guest_stream();
-    [[nodiscard]] bool stream_closed(PeerIndex peer) const { return rejected_[peer] || transport_->link(peer) == LinkState::closed || lost_guest_ == peer; }
+    // The guest without that hold only learns of its loss by a refused frame (send_lost); here its hash monitor is told to leave such a frame to it.
+    void observe_pair_stream();
+    [[nodiscard]] bool stream_closed(PeerIndex peer) const { return rejected_[peer] || transport_->link(peer) == LinkState::closed || lost_peer_ == peer; }
     // After a refused send: is the stream gone? The connection can be replaced between two pumps or within one, and a transport
     // refuses frames while the new one is still opening. That loss is settled by the departure rules, never by the send.
-    [[nodiscard]] bool send_lost(PeerIndex peer) { observe_guest_stream(); return stream_closed(peer); }
+    // A refusal by the same, still open stream is none.
+    [[nodiscard]] bool send_lost(PeerIndex peer);
     void abandon_timing();
     [[nodiscard]] core::Result<void> receive_departure(const Received& received, bool deferred = false);
     [[nodiscard]] core::Result<void> check_departure_prefix(PeerIndex sender);
+    // What this peer knows by itself about a seat that another one votes out: its stream is closed here, its quit arrived, it is
+    // already held for its return, or it stopped for a desync recovery.
+    [[nodiscard]] bool departure_sign(PeerIndex target) const;
     [[nodiscard]] core::Result<void> advance_departure();
     [[nodiscard]] core::Result<void> service_departures(bool receive_drained);
     [[nodiscard]] core::Result<void> broadcast_departure(const std::vector<std::uint8_t>& frame);
@@ -599,7 +614,7 @@ private:
     struct FrameBudget {
         std::size_t frames{}, bytes{};
         bool reserve(std::size_t size, std::uint64_t frame_limit, std::size_t byte_limit) {
-            if (frames >= frame_limit || size > byte_limit - bytes) return false;
+            if (frames >= frame_limit || bytes > byte_limit || size > byte_limit - bytes) return false;
             ++frames; bytes += size;
             return true;
         }
@@ -732,8 +747,9 @@ private:
     std::function<core::Result<void>(Received)> handler_;
     std::function<void(Received)> galactic_recovery_handler_;
     std::function<bool()> galactic_recovery_gate_;
+    std::function<std::optional<std::uint64_t>()> galactic_recovery_fence_;
     std::deque<Received> galactic_recovery_input_;
-    std::size_t galactic_recovery_input_bytes_{};
+    StreamBudgets galactic_recovery_usage_{};
     std::function<core::Result<void>(std::span<const sim::SeatCommandKey>)> departure_handler_;
     SessionMonitor* monitor_{};
     bool recorded_zero_{};
@@ -749,7 +765,24 @@ private:
         Received message;
         PeerIndex target;
         std::optional<PendingFrontier> pending;
+        std::optional<std::uint64_t> link_samples{}; // gone_silent: the target's link measurements, and since when they stand still
+        std::uint64_t samples_since_ms{};
     };
+    // The target of a waiting vote has not been heard for half the completeness time. The voter gives its vote up after all of that
+    // time, so a peer whose link never reads closed still answers it before.
+    [[nodiscard]] bool gone_silent(DeferredDeparture& vote);
+    // The vote at the head of its sender's queue would start a departure that this peer has no sign for yet.
+    [[nodiscard]] bool awaits_sign(DeferredDeparture& vote);
+    // Two seats that still vote have a checked vote about `target` waiting here. An honest seat starts one only with its own sign, and
+    // one seat cannot make two, so together they are a sign.
+    [[nodiscard]] bool seconded(PeerIndex target) const noexcept;
+    // A voter seals no input while its vote runs. Input of `sender` that it can only have sealed after its waiting vote takes that vote
+    // back: its waiting frames go, with their budget.
+    [[nodiscard]] bool vote_overtaken(PeerIndex sender) const;
+    void drop_overtaken_vote(PeerIndex sender);
+    // A waiting vote about `target` that this pump joins if the target's stream is closed here. That close then belongs to the
+    // ordinary departure and must not start a pair-loss incident first.
+    [[nodiscard]] bool vote_joins_now(PeerIndex target) const noexcept;
     // Keep each proposal's input frontier as it was when that vote arrived.
     std::map<PeerIndex, std::deque<DeferredDeparture>> deferred_departures_;
     StreamBudgets deferred_departure_usage_{};
@@ -758,6 +791,7 @@ private:
     std::vector<bool> quit_seen_; // a received batch of this seat carries a departure command
     std::vector<std::map<std::uint64_t, SealedBatch>> recovery_;
     std::map<PeerIndex, DepartureEvent> agreed_departures_;
+    std::vector<PeerIndex> lost_voters_; // while plays_held_input(): the seats whose hash votes are not waited for
     std::optional<TimingAgreement> timing_;
     std::optional<TimingEvent> last_timing_;
     std::uint64_t next_policy_tick_{}, retained_delay_{}, retain_until_{};
@@ -810,8 +844,8 @@ private:
     bool resync_staging_{};
     bool recovery_split_{};
     bool alone_{}; // host_continues: this guest chose to go on without the host
-    // host_continues, the host of two: the guest whose stream it watches, and the one it knows to be lost.
-    std::optional<PeerIndex> watched_guest_, lost_guest_;
+    // host_continues: the other seat of two whose stream this one watches, and the one it knows to be lost.
+    std::optional<PeerIndex> watched_peer_, lost_peer_;
     bool guest_seen_open_{};
     std::uint64_t guest_edge_{};
     std::optional<SeatInput> recovery_rejoin_;

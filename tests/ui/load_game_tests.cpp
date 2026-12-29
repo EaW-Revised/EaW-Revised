@@ -238,11 +238,18 @@ void saved_game_rules() {
         resumed.set_saved_games({saved("Newest"), saved("Auto Save")});
         expect(resumed.resume("Auto Save") == ui::ResumeStep::load && resumed.saved_request()->name == "Auto Save",
                "FES-05: a readable autosave loads");
+        expect(resumed.return_to_menu_on_refusal(), "FES-05: a mod check or restore failure returns Resume to the main menu");
+        resumed.cancel_resume();
+        expect(!resumed.return_to_menu_on_refusal(), "declining Resume leaves a manual load of the same row on the list");
         resumed.set_saved_games({saved("Newest"), saved("Auto Save", false)});
         expect(resumed.resume("Auto Save") == ui::ResumeStep::refused && !resumed.load_disabled_reason().empty(),
                "FES-05: an unreadable autosave gives its reason");
+        expect(resumed.return_to_menu_on_refusal(), "FES-05: an unreadable autosave returns to the main menu");
+        resumed.cancel_resume();
         resumed.set_saved_games({saved("Newest")});
         expect(resumed.resume("Auto Save") == ui::ResumeStep::missing && !resumed.selected(), "FES-05: an absent autosave loads nothing");
+        expect(resumed.return_to_menu_on_refusal(), "FES-05: a missing autosave returns to the main menu");
+        expect(!model.return_to_menu_on_refusal(), "ordinary Load Game keeps the save list on refusal");
     }
 
     // Delete: the confirmation is bound to the row it was opened for.

@@ -331,6 +331,10 @@ core::Result<void> Tick::land_economy(std::vector<LiveUnit>& live, const std::ve
         if (!failure) { restore_live(); return failure; }
     }
 
+    // #13444: the standing form of the console's `complete`, after the frame's own orders.
+    for (const auto player : instant_build_)
+        impl_->complete_builds(player, tick, [&survivors](const EntityId id) { return live_unit(survivors, id); }, ledgers);
+
     // WBP-16: an under-construction object heals by its increment on every frame after its creation frame, so the
     // completed child inherits the built fraction of its hull. Space does this inside the per-unit systems service;
     // land has no such pass and the construction set is sparse (a few pads), so it is stepped here, before completion.

@@ -61,7 +61,6 @@ TcpLanMatch::TcpLanMatch(std::filesystem::path root, std::uint64_t delay, bool s
         : diagnostic_root_(std::move(root)), input_delay_(delay), smoke_progress_(smoke_progress),
           trace_(trace.empty() ? nullptr : std::make_shared<LanTrace>(trace)) {
         io_->transport.count_progress = smoke_progress;
-        if (diagnostic_root_.empty()) diagnostic_root_ = std::filesystem::path("out") / "lan-desync";
         net::SetupRecoveryPolicy policy; policy.reconnect = policy.resync = true;
         set_recovery_policy(policy, [this](const net::SetupOffer& offer) {
             return credential_state_->provide(offer, io_->transport);

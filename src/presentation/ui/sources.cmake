@@ -33,6 +33,7 @@ set(EAWR_UI_MODEL_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/shader_first_run.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/message_box.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/minimap.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/occlusion_gate.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/occlusion_silhouette.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/perf_stats.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/net_perf.cpp"

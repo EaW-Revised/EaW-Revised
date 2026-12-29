@@ -1,6 +1,7 @@
 #include "land_phase_internal.hpp"
 #include "eawr/sim/tactical/land_movement.hpp"
 #include "eawr/sim/tactical/land_formation.hpp"
+#include "eawr/sim/tactical/land_deployment.hpp"
 #include "eawr/sim/math/trig.hpp"
 #include "eawr/core/tick_profile.hpp"
 #include "eawr/core/text.hpp"
@@ -191,6 +192,11 @@ bool planted_stop(Arithmetic& a, const LandMovingMember& m) {
     if (!w.variant || !w.pivot_ticks[0]) return false;
     const auto end = Fixed::from_integer(w.frames[w.variant]).value();
     return a.add(w.cursor, w.steps[w.variant]) >= a.sub(end, one);
+}
+// LC-31: a free body leaves its stop clip for the first turn pose. A held one keeps its state, so
+// the clip runs on. The turn waits for its end: a foot cannot plant and step at the same time.
+bool held_in_stop_clip(const LandMovingMember& body) {
+    return body.walker.variant && body.gates.animation_prevents_movement;
 }
 bool point_stride(const LandMovingMember& body) {
     return body.speed > zero && body.speed_limit() > zero && body.walker.frames[1] && body.walker.pivot_ticks[0]
@@ -500,7 +506,7 @@ std::optional<std::vector<LandRolloutSlot>> land_rollout_layout(LandRowsInput fi
         const auto single = ranks(cell, count, box);
         if (!single) return std::nullopt;
         std::vector<LandRolloutSlot> result(count);
-        for (std::size_t i = 0; i < count; ++i) result[i] = {(*single)[i], (*single)[i], zero};
+        for (std::size_t i = 0; i < count; ++i) result[i] = {(*single)[i], (*single)[i], zero, (*single)[i]};
         return result;
     }
     team_size = std::min(team_size, count);
@@ -536,7 +542,7 @@ std::optional<std::vector<LandRolloutSlot>> land_rollout_layout(LandRowsInput fi
             const auto offset = (*inner)[i % team_size];
             const Vec2 turned{a.sub(a.mul(offset.x, direction.cosine), a.mul(offset.y, direction.sine)),
                 a.add(a.mul(offset.x, direction.sine), a.mul(offset.y, direction.cosine))};
-            result[i] = {a.add(centre, turned), a.add(centre, offset), bearing};
+            result[i] = {a.add(centre, turned), a.add(centre, offset), bearing, centre};
         }
     }
     if (!a.valid) return std::nullopt;
@@ -595,6 +601,8 @@ std::optional<LandMovement> LandMovement::from_checkpoint(Checkpoint saved, cons
             || (m.profile.secondary_angle == zero && m.secondary_facing != zero)
             || math::wrap_turn(m.secondary_facing) != m.secondary_facing
             || m.profile.radius < zero || m.speed < zero || m.speed > m.speed_limit()
+            || m.strafe_leg > LandStrafeLeg::outbound || (m.strafe_leg != LandStrafeLeg::none && !m.flying())
+            || m.strafe_length < zero || (m.strafe_leg == LandStrafeLeg::none && (m.strafe_height != zero || m.strafe_length != zero))
             || !valid_stride(m.walker)
             || m.transition_frame < zero || m.deployment_frame < zero || m.straggler_best_lag < Fixed::from_raw(-1)
             || m.assigned_speed < zero || m.collision_speed < zero
@@ -619,7 +627,7 @@ std::optional<LandMovement> LandMovement::from_checkpoint(Checkpoint saved, cons
     }
     for (std::size_t i = 0; i < saved.squads.size(); ++i) {
         const auto& squad = saved.squads[i];
-        if (squad.generic_team || !first_member[i]) continue;
+        if (squad.generic_team || !first_member[i] || (!squad.has_formation && first_member[i]->flying())) continue;
         const auto group = squad.has_formation ? squad.collision_class : first_member[i]->profile.collision_class;
         if (group != units::LandCollisionGroup::none) body_ids.push_back(squad.object);
         else if (squad.has_formation) terrain_ids.push_back(squad.object);
@@ -651,7 +659,8 @@ std::optional<LandMovement> LandMovement::from_checkpoint(Checkpoint saved, cons
             || (c.primary && c.primary != c.first && c.primary != c.second)
             || (c.route_actor && c.route_actor != c.first && c.route_actor != c.second)
             || (c.installed && (!c.route_actor || !c.search_succeeded || c.search != LandContactSearch::installed))
-            || (c.recorded_member && c.recorded_member != c.first && c.recorded_member != c.second)) return std::nullopt;
+            || (c.recorded_member && c.recorded_member != c.first && c.recorded_member != c.second)
+            || (c.restart_tick > 2 && c.restart_tick - 2 > saved.tick)) return std::nullopt;
         if (i && std::pair{saved.contacts[i - 1].first, saved.contacts[i - 1].second} >= std::pair{c.first, c.second})
             return std::nullopt;
     }
@@ -719,6 +728,8 @@ void LandMovement::build_bodies() {
     for (std::size_t i = 0; i < state_.squads.size(); ++i) {
         const auto& s = state_.squads[i];
         if (s.generic_team || squad_members_[i].empty()) continue;
+        // LR6-18. The ground contact solver cannot issue a detour to an aircraft.
+        if (!s.has_formation && state_.members[squad_members_[i].front()].flying()) continue;
         // WLPA-82: a formation team is a body by its container's class; a single object by its own.
         const auto group = s.has_formation ? s.collision_class : state_.members[squad_members_[i].front()].profile.collision_class;
         const bool classless = group == units::LandCollisionGroup::none;
@@ -846,6 +857,41 @@ void LandMovement::refresh_bodies() {
     }
 }
 
+namespace {
+template<class Members>
+std::optional<Fixed> squad_hard_radius(const LandMovingSquad& squad, const Members& each_member) {
+    Arithmetic a;
+    Vec2 low, high;
+    Fixed widest;
+    bool first = true;
+    each_member([&](const LandMovingMember& m) {
+        const Vec2 half{m.hard_x > zero ? m.hard_x : m.profile.radius, m.hard_y > zero ? m.hard_y : m.profile.radius};
+        const auto from = a.sub(m.slot, half), to = a.add(m.slot, half);
+        low = first ? from : Vec2{std::min(low.x, from.x), std::min(low.y, from.y)};
+        high = first ? to : Vec2{std::max(high.x, to.x), std::max(high.y, to.y)};
+        widest = std::max(widest, a.length(half));
+        first = false;
+    });
+    if (squad.has_formation && !squad.generic_team) {
+        const auto two = Fixed::from_raw(2 * Fixed::scale);
+        const auto span = a.sub(high, low);
+        widest = a.length({a.add(a.div(span.x, two), squad.jiggle), a.add(a.div(span.y, two), squad.jiggle)});
+    }
+    return first || !a.valid ? std::nullopt : std::optional(widest);
+}
+} // namespace
+
+std::optional<Fixed> LandMovement::hard_radius(const std::size_t squad) const {
+    if (squad >= state_.squads.size()) return std::nullopt;
+    return squad_hard_radius(state_.squads[squad], [&](const auto& visit) {
+        for (const auto index : squad_members_[squad]) visit(state_.members[index]);
+    });
+}
+
+std::optional<Fixed> LandMovement::hard_radius(const DetachedSquad& detached) {
+    return squad_hard_radius(detached.squad, [&](const auto& visit) { for (const auto& member : detached.members) visit(member); });
+}
+
 std::vector<LandMovement::BodyShape> LandMovement::body_shapes() const {
     std::vector<BodyShape> shapes;
     shapes.reserve(bodies_.size());
@@ -875,6 +921,30 @@ void LandMovement::set_boarding(const std::span<const std::pair<EntityId, Entity
     }
 }
 
+void LandMovement::set_airborne(const std::span<const EntityId> squads) {
+    airborne_.clear();
+    for (std::size_t i = 0; i < state_.squads.size(); ++i)
+        if (std::find(squads.begin(), squads.end(), state_.squads[i].object) != squads.end()) airborne_.push_back(i);
+}
+
+bool LandMovement::airborne(const Body& body) const noexcept {
+    return std::binary_search(airborne_.begin(), airborne_.end(), body.squad);
+}
+
+bool LandMovement::body_overlapped(const std::size_t squad, const std::span<const EntityId> ignored) {
+    refresh_bodies();
+    const auto skipped = [&](const Body& other) {
+        return other.terrain_only || other.squad == squad
+            || (!other.pad && std::find(ignored.begin(), ignored.end(), state_.squads[other.squad].object) != ignored.end());
+    };
+    for (const auto& own : bodies_) {
+        if (own.pad || own.terrain_only || own.squad != squad) continue;
+        for (const auto& other : bodies_)
+            if (!skipped(other) && box_overlap(own, other) > zero) return true;
+    }
+    return false;
+}
+
 bool LandMovement::crushes(const Body& x, const Body& y) const noexcept {
     if (x.pad || y.pad || x.holder >= crush_policy_.size() || y.holder >= crush_policy_.size()) return false;
     const auto& a = crush_policy_[x.holder];
@@ -889,7 +959,7 @@ bool LandMovement::scatters_from(const Body& x, const Body& y) const noexcept {
 }
 
 bool LandMovement::passes_through(const Body& x, const Body& y) const noexcept {
-    if (crushes(x, y) || crushes(y, x)) return true;
+    if (airborne(x) || airborne(y) || crushes(x, y) || crushes(y, x)) return true;
     for (const auto& [walker, host] : boarding_)
         if ((x.squad == walker && y.squad == host) || (y.squad == walker && x.squad == host)) return true;
     return false;
@@ -991,7 +1061,9 @@ bool LandMovement::restore_squad(DetachedSquad detached, const math::Vec2 positi
         member.research_maximum.reset();
         member.assigned_speed = {}; member.collision_speed = {}; member.collision_lock = 0;
         member.state = LandWalkState::stopped; member.next_node = 0; member.temporary_next = 0;
+        member.deployment_frame = {}; member.gates.deployment_almost_finished = false;
         member.terrain_blocked = false; member.terrain_target = {};
+        member.strafe_leg = {}; member.strafe_height = {}; member.strafe_length = {};
         saved.members.push_back(std::move(member));
     }
     std::sort(saved.members.begin(), saved.members.end(), [](const auto& a, const auto& b) { return a.object < b.object; });
@@ -1070,6 +1142,31 @@ void LandMovement::invalidate_contacts(std::size_t squad) {
     bind_fleeing(state_, fleeing_speed_);
 }
 
+// WLPA-105: a new order path. A squad that a contact route holds gives that route up (it was planned to the old order's
+// end). Any other squad keeps its contact rows; only a moving pair whose route the other body walks round or past this one
+// starts its resolution again, two ticks later.
+void LandMovement::contact_path_changed(std::size_t squad) {
+    if (state_.squads[squad].temporary_first) { invalidate_contacts(squad); return; }
+    const auto due = state_.tick <= std::numeric_limits<std::uint64_t>::max() - 2 ? state_.tick + 2 : state_.tick;
+    for (auto& contact : state_.contacts) {
+        if (!contact.installed || contact.kind != LandContactKind::moving_moving
+            || (contact.state != LandContactState::path_around && contact.state != LandContactState::pass)) continue;
+        bool addressed = false;
+        for (const auto& body : bodies_) if (body.squad == squad)
+            addressed |= contact.first == body.object || contact.second == body.object;
+        const auto actor = body_index(contact.route_actor);
+        if (addressed && actor < bodies_.size() && bodies_[actor].squad != squad) contact.restart_tick = due;
+    }
+}
+
+bool LandMovement::place_under_route(std::size_t index, LandPath path) {
+    if (!held_by_contact(index) || path.status != LandPathStatus::found || path.nodes.size() < 2) return false;
+    auto& s = state_.squads[index];
+    s.path = std::move(path); s.next_node = 1; s.awaiting_splice = false;
+    if (s.generic_team) for (const auto member : squad_members_[index]) state_.members[member].next_node = 1;
+    return true;
+}
+
 void set_land_move_trace_sink(LandMoveTraceSink sink) noexcept { g_trace_sink.store(sink, std::memory_order_release); }
 
 bool LandMovement::install_path(std::size_t index, LandPath path, std::uint64_t start,
@@ -1078,6 +1175,11 @@ bool LandMovement::install_path(std::size_t index, LandPath path, std::uint64_t 
         || path.nodes.front() != state_.squads[index].position) return false;
     auto& s = state_.squads[index];
     const bool was_moving = active(s.order);
+    // WLPA-103: the admission sample of the path this one replaces, while it is still ahead. It comes a tick after its
+    // order, so tick 0 never holds one.
+    const bool admission_pending = s.path.status == LandPathStatus::found && s.following_start >= state_.tick
+        && s.following_start > 0;
+    const auto pending_start = s.following_start;
     auto departure = s.facing;
     // The old leg owns the admission sample. If already inside braking
     // distance, the next footfall must still select an end clip.
@@ -1094,7 +1196,7 @@ bool LandMovement::install_path(std::size_t index, LandPath path, std::uint64_t 
                 m.state = LandWalkState::stopping;
         }
     }
-    invalidate_contacts(index);
+    contact_path_changed(index);
     s.path = std::move(path); s.next_node = 1; s.following_start = start;
     s.turn_start_heading = departure; s.awaiting_splice = false;
     s.order = LandMoveOrder::following; s.yielding_to = 0; s.blocker_progress = 0;
@@ -1158,10 +1260,13 @@ bool LandMovement::install_path(std::size_t index, LandPath path, std::uint64_t 
     }
     // Both kinds of standing departure spend the admission sample at rest.
     // A redirect already has a running stride or pivot clock.
+    // WLPA-103: once per standing start. A re-order before that sample keeps it.
     if (!was_turning && !s.has_formation && squad_members_[index].size() == 1) {
         const auto& m = state_.members[squad_members_[index].front()];
-        if (m.state == LandWalkState::stopped && !m.walker.pivot.clip && m.walker.pivot_ticks[0]
-            && s.following_start < std::numeric_limits<std::uint64_t>::max()) ++s.following_start;
+        if (m.state == LandWalkState::stopped && !m.walker.pivot.clip && m.walker.pivot_ticks[0]) {
+            if (admission_pending) s.following_start = pending_start;
+            else if (s.following_start < std::numeric_limits<std::uint64_t>::max()) ++s.following_start;
+        }
     }
     if (s.turning) {
         // Logging only: a turn from standing, or a re-order that retargets a turn already under way.
@@ -1211,6 +1316,14 @@ bool LandMovement::turn_towards(std::size_t index, Vec2 point, std::uint64_t sta
     s.turning = true;
     member.walker.turn_only = pivots;
     return true;
+}
+void LandMovement::settle(const std::size_t index) {
+    if (!single_body(index)) return;
+    auto& s = state_.squads[index];
+    const auto& member = state_.members[squad_members_[index].front()];
+    if (s.generic_team || s.has_formation || s.speed != zero || member.speed != zero || s.position == member.position) return;
+    static_cast<void>(drop_order(index));
+    s.position = member.position;
 }
 bool LandMovement::turning_on_spot(std::size_t index) const {
     if (!single_body(index)) return false;
@@ -1288,7 +1401,7 @@ LandMovement::SpliceResult LandMovement::splice_path(std::size_t index, LandPath
         spliced.nodes.insert(spliced.nodes.begin(), s.position);
         if (!a.valid) return SpliceResult::rejected;
     }
-    invalidate_contacts(index);
+    contact_path_changed(index);
     s.path = std::move(spliced); s.next_node = 1;
     s.turn_start_heading = s.facing; s.awaiting_splice = false;
     s.yielding_to = 0; s.blocker_progress = 0;
@@ -1441,12 +1554,36 @@ void LandMovement::finish_point_approach(std::size_t index, Vec2 point, Fixed tu
     static_cast<void>(turn_in_place(index, point, turret_yaw_degrees));
 }
 
-bool LandMovement::drop_order(std::size_t index) {
+bool LandMovingMember::flying() const noexcept {
+    return core::iequals(source.locomotor, "FLYING_LOCOMOTOR");
+}
+
+const LandMovingMember* LandMovement::single_flyer(std::size_t index) const {
+    if (!single_body(index) || state_.squads[index].generic_team || state_.squads[index].has_formation) return nullptr;
+    const auto& member = state_.members[squad_members_[index].front()];
+    return member.flying() ? &member : nullptr;
+}
+
+bool LandMovement::drop_order(std::size_t index, bool replaced, bool anchor_flight) {
     if (index >= state_.squads.size()) return false;
     if (state_.squads[index].order == LandMoveOrder::idle) state_.squads[index].turning = false;
     state_.squads[index].order = LandMoveOrder::dropped;
-    for (auto i : squad_members_[index]) state_.members[i].walker.turn_only = false;
-    invalidate_contacts(index);
+    for (auto i : squad_members_[index]) {
+        auto& member = state_.members[i];
+        member.walker.turn_only = false;
+        if (anchor_flight && member.flying()) {
+            state_.squads[index].position = member.position;
+            state_.squads[index].facing = member.facing;
+            member.terrain_target = {};
+        }
+        if (member.strafe_leg != LandStrafeLeg::none) {
+            member.strafe_leg = {};
+            member.strafe_height = {};
+            member.strafe_length = {};
+            member.terrain_target = {};
+        }
+    }
+    if (!replaced || state_.squads[index].temporary_first) invalidate_contacts(index);
     auto& s = state_.squads[index];
     if (s.generic_team) {
         s.path = {}; s.next_node = 0;
@@ -1500,6 +1637,57 @@ bool LandMovement::builder_locked(const std::size_t squad) const noexcept {
         || state_.squads[squad].generic_team || squad_members_[squad].size() != 1) return false;
     const auto& member = state_.members[squad_members_[squad].front()];
     return member.gates.animation_prevents_movement && member.state >= LandWalkState::deploying;
+}
+
+// LDA-01..03. One writer per member, before parent and body motion proposals.
+// A route can change direction or disappear without owning the playback clock.
+void LandMovement::advance_automatic(std::size_t index, const LandFireDeployment& policy) {
+    auto& m = state_.members[index];
+    const auto& s = state_.squads[m.squad];
+    m.deployed_walk_speed = {};
+    if (!policy.clocks) return;
+    const auto& clocks = *policy.clocks;
+    const auto& path = s.temporary_first ? s.temporary_path : s.path;
+    bool travel = active(s.order) && !path.nodes.empty() && state_.tick >= s.following_start;
+    if (travel && (m.state == LandWalkState::deployed || m.state == LandWalkState::deploying)
+        && path.length < policy.walk_distance && policy.walk_speed > zero) {
+        if (m.state == LandWalkState::deployed) m.deployed_walk_speed = policy.walk_speed;
+        travel = false;
+    }
+    const bool opening = m.state == LandWalkState::deploying;
+    const bool closing = m.state == LandWalkState::undeploying;
+    const bool deployed = m.state == LandWalkState::deployed;
+    if (!opening && !closing && !deployed && (travel || m.speed > zero)) return;
+    const auto last = [](const LandDeploymentClip& clip) {
+        return Fixed::from_raw(static_cast<std::int64_t>(clip.stored_frames - 2) * Fixed::scale);
+    };
+    const auto& clip = travel ? clocks.undeploy : clocks.deploy;
+    const auto end = last(clip);
+    const bool reverse = (travel && opening) || (!travel && closing);
+    if (reverse) {
+        // The pack request already accounts for this visit's animation step.
+        const auto previous = last(opening ? clocks.deploy : clocks.undeploy);
+        const auto remaining = previous.raw() - (travel ? m.deployment_frame.raw() + clocks.rate.raw()
+                                                         : m.deployment_frame.raw() / Fixed::scale * Fixed::scale);
+        m.deployment_frame = Fixed::from_raw(std::clamp(remaining / Fixed::scale * Fixed::scale,
+            std::int64_t{0}, end.raw()));
+    } else if (opening || closing || (deployed && !travel)) {
+        Fixed effective;
+        if (!math::try_multiply(clip.fps, clocks.rate, effective)) return;
+        const auto step = std::max<std::int64_t>(1, effective.raw() / logical_frames_per_second);
+        m.deployment_frame = Fixed::from_raw(m.deployment_frame.raw() + std::min(step, end.raw() - m.deployment_frame.raw()));
+    } else {
+        m.deployment_frame = {};
+    }
+    const bool ready = end.raw() - m.deployment_frame.raw() <= clocks.rate.raw();
+    m.gates.deployment_almost_finished = ready && !travel;
+    if (travel) {
+        m.state = ready ? LandWalkState::stopped : LandWalkState::undeploying;
+        if (ready) m.deployment_frame = {};
+    } else {
+        m.state = ready ? LandWalkState::deployed : LandWalkState::deploying;
+    }
+    if (m.deployed_walk_speed == zero) m.speed = m.stop_velocity = zero;
 }
 
 void LandMovement::begin_builder_transition(const std::size_t squad, const bool deploying) {
@@ -1573,6 +1761,14 @@ void LandMovement::face_crusher(EntityId object, Fixed facing) {
     else member->facing = facing;
 }
 
+void LandMovement::face(EntityId object, Fixed facing) {
+    const auto member = std::lower_bound(state_.members.begin(), state_.members.end(), object,
+        [](const auto& row, EntityId id) { return row.object < id; });
+    if (member == state_.members.end() || member->object != object) return;
+    member->facing = facing;
+    if (single_body(member->squad)) state_.squads[member->squad].facing = facing;
+}
+
 std::optional<Vec2> LandMovement::release_rider(EntityId object, Vec2 start, Vec2 end) {
     auto member = std::lower_bound(state_.members.begin(), state_.members.end(), object,
         [](const auto& row, EntityId id) { return row.object < id; });
@@ -1587,6 +1783,28 @@ std::optional<Vec2> LandMovement::release_rider(EntityId object, Vec2 start, Vec
     return point;
 }
 
+void LandMovement::lower_hover(const EntityId object) noexcept {
+    for (auto& m : state_.members)
+        if (m.hover > zero && (m.object == object || state_.squads[m.squad].object == object)) m.settling = true;
+}
+
+bool LandMovement::service_hover(const std::size_t index, const Fixed height, const Fixed seconds) noexcept {
+    auto& m = state_.members[index];
+    const bool standing = !m.settling && (m.hover >= height || m.hover == zero);
+    if (standing) {
+        if (m.hover >= height) return false;
+        // The first move raises it. A squad that still turns towards its path does that on the ground.
+        const auto& s = state_.squads[m.squad];
+        if (!active(s.order) || state_.tick < s.following_start || s.turning) return false;
+    }
+    Fixed step;
+    if (!math::try_multiply(m.speed_limit(), seconds, step) || step <= zero) return true;
+    if (m.settling) {
+        m.hover = m.hover > step ? Fixed::from_raw(m.hover.raw() - step.raw()) : zero;
+        m.settling = m.hover > zero;
+    } else m.hover = Fixed::from_raw(std::min(height.raw(), m.hover.raw() + step.raw()));
+    return true;
+}
 bool LandMovement::set_gates(EntityId object, LandMotionGates gates) {
     for (auto& m : state_.members) if (m.object == object) { m.gates = gates; return true; }
     return false;
@@ -1654,7 +1872,7 @@ Vec2 flight_step(Arithmetic& a, FlightPose& pose, Fixed stride, Fixed budget) {
 
 bool advance_flight(const LandTerrain& terrain, const LandMovingMember& m, const LandMovingSquad& s,
                     FlightPose& p, Fixed seconds, Fixed stride, Fixed flight_expansion, std::uint64_t tick,
-                    const LandAttackRun* attack) {
+                    const LandAttackRun* attack, bool braking) {
     Arithmetic a;
     const auto axis = forward(s.facing);
     const Vec2 base = a.add(s.position, a.add(a.mul(axis, m.slot.x), a.mul(side(axis), m.slot.y)));
@@ -1662,9 +1880,10 @@ bool advance_flight(const LandTerrain& terrain, const LandMovingMember& m, const
     const auto budget = a.mul(m.profile.turn_rate, seconds);
     // LR6-18. Each leg retains its destination until arrival. A new
     // recovery draw is keyed by the object and the tick of that arrival.
-    bool coast = false;
+    bool coast = braking;
     if (attack) {
-        coast = attack->turn_back;
+        // MV-13. Finish the speed change before the first turn.
+        coast = attack->turn_back || attack->speed != m.speed;
         const auto& goal = attack->destination;
         p.terrain_target = {goal.x, goal.y};
     } else if (p.terrain_target != Vec2{} && a.length(a.sub(p.terrain_target, p.position)) < stride) {
@@ -1692,6 +1911,87 @@ bool advance_flight(const LandTerrain& terrain, const LandMovingMember& m, const
     if (terrain.height_at(next.x, next.y)) p.position = next; // off the map: turn without advancing
     return a.valid;
 }
+
+// LR6-18. Use the original distance to the planned XY endpoint for
+// both moves and attack legs. The timed planner reserves room for a speed
+// change at both ends and a turn. Shorter paths bypass this search.
+Fixed flight_move_limit(const LandMovingMember& member, Fixed length) {
+    auto speed = member.speed_limit();
+    const auto acceleration = member.profile.acceleration;
+    if (length < Fixed::from_raw(40 * Fixed::scale) || acceleration <= zero || member.profile.turn_rate <= zero)
+        return speed;
+    Arithmetic a;
+    const auto omega = a.mul(member.profile.turn_rate, land_turn_radians);
+    const auto minimum = a.div(speed, ten);
+    const auto reduction = Fixed::from_ratio(9, 10).value();
+    while (speed > minimum) {
+        const auto reach = a.add(a.mul(speed, a.div(speed, acceleration)), a.div(speed, omega));
+        if (!a.valid) return member.speed_limit();
+        if (reach <= length) break;
+        const auto slower = a.mul(speed, reduction);
+        if (slower >= speed) break;
+        speed = slower;
+    }
+    return speed;
+}
+
+std::optional<LandFlightStep> flight_ramp(const LandMovingMember& member, Fixed speed, Fixed target) {
+    Arithmetic a;
+    constexpr auto fps = Fixed::from_raw(logical_frames_per_second * Fixed::scale);
+    const bool braking = speed > target;
+    const auto rate = braking ? member.profile.deceleration : member.profile.acceleration;
+    const auto increment = a.div(rate, fps);
+    const auto next = increment <= zero ? target : braking ? std::max(target, a.sub(speed, increment))
+                                                         : std::min(target, a.add(speed, increment));
+    auto distance = a.div(next, fps);
+    if (increment > zero && next != speed) {
+        // MV-13. Integrate the ramp, then cruise for the remainder of the frame.
+        const auto change = braking ? a.sub(speed, next) : a.sub(next, speed);
+        const auto fraction = a.div(change, increment);
+        const auto offset = a.div(a.mul(change, fraction), a.mul(land_double, fps));
+        distance = braking ? a.add(distance, offset) : a.sub(distance, offset);
+    }
+    if (!a.valid) return std::nullopt;
+    return LandFlightStep{next, distance};
+}
+
+std::optional<LandFlightStep> recovery_step(const LandMovingMember& member, Fixed speed, Fixed stride, bool new_path) {
+    Arithmetic a;
+    constexpr auto fps = Fixed::from_raw(logical_frames_per_second * Fixed::scale);
+    const auto cruise = std::min(member.speed_limit(), a.mul(stride, fps));
+    if (!a.valid) return std::nullopt;
+    if (speed <= cruise) return LandFlightStep{cruise, stride};
+    // LR6-18. The path request still flies forward at incoming speed. The
+    // replacement path slows the craft to its minimum before the first turn.
+    return flight_ramp(member, speed, new_path ? speed : cruise);
+}
+}
+
+std::optional<LandFlightStep> land_flight_step(const LandMovingMember& member, Fixed speed, Fixed path_length) {
+    return flight_ramp(member, speed, flight_move_limit(member, path_length));
+}
+
+// LR6-15. The forecast must see the same straight departure and tangent as
+// the moving aircraft. End the tracked segment at the committed waypoint.
+bool LandMovement::predict_approach(const LandMovingMember& member, std::span<Vec2> samples) {
+    Arithmetic a;
+    FlightPose pose{member.position, member.facing, member.terrain_target};
+    auto speed = member.speed;
+    const auto limit = flight_move_limit(member, member.strafe_length);
+    const auto budget = a.mul(member.profile.turn_rate, Fixed::from_ratio(1, logical_frames_per_second).value());
+    for (auto& sample : samples) {
+        const auto step = flight_ramp(member, speed, limit);
+        if (!step) return false;
+        if (a.length(a.sub(pose.terrain_target, pose.position)) <= step->distance) {
+            std::fill(&sample, samples.data() + samples.size(), pose.terrain_target);
+            break;
+        }
+        const auto delta = step->speed != speed ? a.mul(forward(pose.facing), step->distance)
+                                               : flight_step(a, pose, step->distance, budget);
+        sample = pose.position = a.add(pose.position, delta);
+        speed = step->speed;
+    }
+    return a.valid;
 }
 
 // LR6-15. Forecast from the committed pose. Crossing a recovery waypoint
@@ -1702,8 +2002,12 @@ bool LandMovement::predict_recovery(const LandTerrain& terrain, const LandMoving
     const auto seconds = Fixed::from_ratio(1, logical_frames_per_second).value();
     FlightPose pose{member.position, member.facing, member.terrain_target};
     auto tick = state_.tick;
+    auto speed = member.speed;
     for (auto& sample : samples) {
-        if (!advance_flight(terrain, member, squad, pose, seconds, stride, expansion, tick++, nullptr)) return false;
+        const auto step = recovery_step(member, speed, stride, pose.terrain_target == Vec2{});
+        if (!step || !advance_flight(terrain, member, squad, pose, seconds, step->distance, expansion, tick++,
+                nullptr, step->speed < speed)) return false;
+        speed = step->speed;
         sample = pose.position;
     }
     return true;
@@ -1781,10 +2085,11 @@ core::Result<void> LandMovement::step(LandOccupancy& grid, const PartitionExecut
     // members then propose into disjoint slots, independently of worker traversal order.
     struct Context { LandOccupancy& grid; Fixed seconds; bool generic_pass{}; std::span<const std::optional<Fixed>> formation_speeds, aim_headings;
         const RowSpacing* spacing{}; const LandFormationSettings* formation{}; bool indexed{}; std::span<const EntityId> left_behind;
-        std::span<const Fixed> point_clips;
+        std::span<const Fixed> point_clips, loiter_steps;
         [[nodiscard]] Fixed point_clip(std::size_t squad) const { return point_clips.empty() ? zero : point_clips[squad]; }
         [[nodiscard]] bool left(EntityId id) const { return !left_behind.empty() && std::binary_search(left_behind.begin(), left_behind.end(), id); } };
-    Context context{grid, seconds, false, formation_speeds, aim_headings, row_spacing, formation, false, left_behind, point_clips};
+    Context context{grid, seconds, false, formation_speeds, aim_headings, row_spacing, formation, false, left_behind,
+        point_clips, loiter_steps};
     auto run = land_phase(executor, "land-member-proposals", tick_partition_count, [this, &context](std::size_t partition) {
         const auto left = [&](std::size_t member) { return context.left(state_.members[member].object); };
         const auto range = partition_range(partition, state_.squads.size());
@@ -1823,6 +2128,34 @@ core::Result<void> LandMovement::step(LandOccupancy& grid, const PartitionExecut
                 continue;
             }
             Arithmetic a;
+            // LR6-18. A single aircraft follows an airborne turn and tangent
+            // to the assigned endpoint, including when a move replaces a pass.
+            // It has no ground pivot, corner brakes or final braking step.
+            if (!context.loiter_steps.empty() && squad_members_[i].size() == 1 && context.loiter_steps[roster->front()] > zero
+                && !stationary_turn && !s.temporary_first && !s.path.nodes.empty()) {
+                const auto& m = state_.members[roster->front()];
+                p.airborne = true;
+                p.turning = false;
+                p.position = m.position;
+                p.facing = m.facing;
+                if (m.gates.animation_prevents_movement) continue;
+                const auto step = land_flight_step(m, m.speed, s.path.length);
+                if (!step) { p.valid = false; continue; }
+                const auto stride = step->distance;
+                const auto destination = s.path.nodes.back();
+                FlightPose pose{m.position, m.facing, destination};
+                const auto remaining = a.length(a.sub(destination, m.position));
+                const auto delta = remaining <= stride || step->speed != m.speed ? a.mul(forward(m.facing), stride)
+                    : flight_step(a, pose, stride, a.mul(m.profile.turn_rate, context.seconds));
+                const auto next = a.add(m.position, delta);
+                if (context.grid.terrain().height_at(next.x, next.y)) p.position = next;
+                p.facing = pose.facing;
+                p.speed = step->speed;
+                if (p.position != m.position) ++p.progress;
+                if (remaining <= stride) p.next_node = s.path.nodes.size();
+                p.valid = a.valid;
+                continue;
+            }
             if (p.turning) {
                 // WLPA-68: the squad rotates at its slowest member turn rate with no translation,
                 // then returns to moving once the first segment heading is met.
@@ -1882,6 +2215,11 @@ core::Result<void> LandMovement::step(LandOccupancy& grid, const PartitionExecut
                         }
                         if (walker.pivot.clip || (pivot_available(walker, yaw > zero)
                             && (!stationary_turn || absolute(yaw) > budget))) {
+                            // The hold is set only around this step, so the order itself could not see it.
+                            if (held_in_stop_clip(body)) {
+                                p.valid = a.valid;
+                                continue;
+                            }
                             const auto corner = s.next_node ? s.next_node - 1 : 0;
                             const auto limits = turn_limits(i);
                             // LC-31: a turn towards a target ends inside the same tolerance, from any bearing.
@@ -1978,8 +2316,9 @@ core::Result<void> LandMovement::step(LandOccupancy& grid, const PartitionExecut
                 } else staged_straggler_lag_[member] = Fixed::from_raw(-1);
                 lag_speed = std::min(lag_speed, member_lag_speed);
                 // LR13-17/19/21: no parent runs away from a member awaiting an admitted gate.
+                if (m.deployed_walk_speed > zero) speed = std::min(speed, m.deployed_walk_speed);
                 if (m.gates.animation_prevents_movement || m.state == LandWalkState::deploying
-                    || m.state == LandWalkState::deployed || m.state == LandWalkState::undeploying
+                    || (m.state == LandWalkState::deployed && m.deployed_walk_speed == zero) || m.state == LandWalkState::undeploying
                     || ((m.state == LandWalkState::stopped || m.state == LandWalkState::starting)
                         && m.profile.walk_transition && !start_gate_open(m) && !accelerates_during_start(m))) member_gate = true;
                 if (!s.has_formation && speed > m.speed && accelerates_during_start(m))
@@ -2088,7 +2427,8 @@ core::Result<void> LandMovement::step(LandOccupancy& grid, const PartitionExecut
                             const bool plant = absolute(error) > limits.close_enough && absolute(error) > budget
                                 && pivot_available(single->walker, error > zero);
                             if (plant && single->speed == zero) {
-                                p.braking_to_stop = single->walker.variant != 0 && !planted_stop(a, *single);
+                                p.braking_to_stop = single->walker.variant != 0
+                                    && (held_in_stop_clip(*single) || !planted_stop(a, *single));
                                 p.turning = !p.braking_to_stop;
                                 if (p.turning) p.pivot = pivot_step(a, single->walker, error, zero, budget);
                                 p.valid = a.valid;
@@ -2267,7 +2607,7 @@ core::Result<void> LandMovement::step(LandOccupancy& grid, const PartitionExecut
                     const auto length_squared = dot(a, leg, leg);
                     const auto width = a.add(radius, radius);
                     for (const auto& other : bodies_) {
-                        if (other.squad == i || other.moving || other.radius <= zero) continue;
+                        if (other.squad == i || other.moving || other.radius <= zero || airborne(other)) continue;
                         const auto reach = a.add(width, other.radius);
                         if (other.position.x < a.sub(std::min(origin.x, goal.x), reach)
                             || other.position.x > a.add(std::max(origin.x, goal.x), reach)
@@ -2365,7 +2705,7 @@ core::Result<void> LandMovement::step(LandOccupancy& grid, const PartitionExecut
             const auto& m = state_.members[i];
             const auto& s = state_.squads[m.squad];
             if (s.generic_team != context.generic_pass) continue;
-            const auto maximum = m.speed_limit();
+            const auto maximum = m.deployed_walk_speed > zero ? std::min(m.speed_limit(), m.deployed_walk_speed) : m.speed_limit();
             const auto& parent = squad_proposals_[m.squad];
             auto& p = proposals_[i];
             p = {true, false, m.position, m.facing, m.speed, m.stop_velocity, m.state};
@@ -2376,6 +2716,14 @@ core::Result<void> LandMovement::step(LandOccupancy& grid, const PartitionExecut
             if (s.generic_team) { p.terrain_blocked = parent.terrain_blocked; p.terrain_target = parent.terrain_target; }
             member_visits_[i] = 0;
             p.next_node = m.next_node; p.temporary_next = m.temporary_next;
+            if (parent.airborne) {
+                p.motion_input.flight_path_started = state_.tick == s.following_start;
+                p.position = parent.position;
+                p.facing = parent.facing;
+                p.speed = parent.speed;
+                p.state = LandWalkState::moving;
+                continue;
+            }
             if (!duel_members_.empty() && std::find(duel_members_.begin(), duel_members_.end(), m.object) != duel_members_.end())
                 continue;
             // Hold the actual member pose, including facing. The parent may have
@@ -2416,7 +2764,18 @@ core::Result<void> LandMovement::step(LandOccupancy& grid, const PartitionExecut
             }
             const auto error = a.sub(target, m.position);
             const auto distance = a.length(error);
-            const bool passive_slot = s.order == LandMoveOrder::reached && s.has_formation && !s.generic_team;
+            // WLPA-58: an idle squad that a push sends aside has no order of its own. While its container stands, its soldiers
+            // finish their slots as after an arrival; walking on the old heading they would circle them, and the container waits
+            // for them. A squad that runs from a crusher walks a contact route too and keeps its own movement (LC-110).
+            bool pushed_aside = false;
+            if (s.order == LandMoveOrder::recovering && s.temporary_first != 0 && parent.speed == zero) {
+                const auto row = std::lower_bound(state_.contacts.begin(), state_.contacts.end(),
+                    std::pair{s.temporary_first, s.temporary_second},
+                    [](const auto& entry, const auto& key) { return std::pair{entry.first, entry.second} < key; });
+                pushed_aside = row != state_.contacts.end() && row->first == s.temporary_first
+                    && row->second == s.temporary_second && row->state == LandContactState::infantry_push;
+            }
+            const bool passive_slot = (s.order == LandMoveOrder::reached || pushed_aside) && s.has_formation && !s.generic_team;
             auto direction = axis;
             // LR3-15 lateral correction, capped at 0.5. At parent stop, finish passive slot recovery.
             // WLPA-96: do not normalize sub-progress rounding at the end of a
@@ -2490,7 +2849,11 @@ core::Result<void> LandMovement::step(LandOccupancy& grid, const PartitionExecut
                 const auto angle = math::atan2_turn(direction.y, direction.x);
                 if (angle) heading = angle.value(); else a.valid = false;
             }
-            if (!context.aim_headings.empty() && context.aim_headings[i]) heading = *context.aim_headings[i];
+            // A lone vehicle has one pose. The anchor its dropped walk left behind does not turn the standing body.
+            if (s.order == LandMoveOrder::dropped && !s.generic_team && !s.has_formation && m.speed == zero
+                && m.walker.pivot_rate == zero) heading = m.facing;
+            const bool aimed = !context.aim_headings.empty() && context.aim_headings[i].has_value();
+            if (aimed) heading = *context.aim_headings[i];
             const auto yaw = math::wrap_turn(a.sub(heading, m.facing));
             const auto rate = s.turning && m.walker.pivot_rate > zero ? m.walker.pivot_rate : m.profile.turn_rate;
             const auto turn = a.mul(rate, context.seconds);
@@ -2529,7 +2892,7 @@ core::Result<void> LandMovement::step(LandOccupancy& grid, const PartitionExecut
                     p.state = p.state == LandWalkState::deploying ? LandWalkState::deployed : LandWalkState::stopped;
                 allowed = false;
             }
-            if (p.state == LandWalkState::deployed || m.gates.animation_prevents_movement) allowed = false;
+            if ((p.state == LandWalkState::deployed && m.deployed_walk_speed == zero) || m.gates.animation_prevents_movement) allowed = false;
             // LR13-17: a stationary pivot owns its own clock. Start from rest only
             // after the body has reached the departure bearing.
             if (allowed && m.walker.pivot_rate > zero && (p.state == LandWalkState::stopped
@@ -2594,7 +2957,8 @@ core::Result<void> LandMovement::step(LandOccupancy& grid, const PartitionExecut
             p.speed = coasting || parent.point_end ? parent.speed : recovery_turn && allowed ? zero
                 : approach(a, m.speed, desired, m.profile, context.seconds);
             p.assigned_speed = desired;
-            if (turning && allowed) p.state = LandWalkState::turning;
+            if (m.deployed_walk_speed > zero) p.state = LandWalkState::deployed;
+            else if (turning && allowed) p.state = LandWalkState::turning;
             else if (desired > zero && p.state != LandWalkState::starting) p.state = LandWalkState::moving;
             if (p.state == LandWalkState::stopping && p.speed == zero
                 && (!m.profile.walk_transition || (m.gates.stop_point && m.gates.stop_almost_finished))) p.state = LandWalkState::stopped;
@@ -2687,8 +3051,8 @@ core::Result<void> LandMovement::step(LandOccupancy& grid, const PartitionExecut
             const auto& profile = m.profile;
             // WLPA-90 can hold the member in place while it brakes from the previous order.
             // Its retained speed can outlast the entire stationary part of a reversal.
-            const bool pivot = (!s.generic_team && s.turning) || (p.position == m.position && p.facing != m.facing);
-            if (profile.secondary_angle > zero && allowed
+            const bool pivot = aimed || (!s.generic_team && s.turning) || (p.position == m.position && p.facing != m.facing);
+            if (profile.secondary_angle > zero && (allowed || aimed)
                 && (pivot || (distance > zero && p.speed > zero && maximum > zero && p.state == LandWalkState::moving))) {
                 const auto error_turn = math::wrap_turn(a.sub(heading, m.secondary_facing));
                 const auto coefficient = pivot ? profile.secondary_in_place
@@ -2851,15 +3215,27 @@ core::Result<void> LandMovement::step(LandOccupancy& grid, const PartitionExecut
         p.assigned_speed = zero; p.terrain_target = m.terrain_target;
         FlightPose pose{m.position, m.facing, m.terrain_target};
         const auto* attack = !attack_runs.empty() && attack_runs[i] ? &*attack_runs[i] : nullptr;
+        if (!attack && m.strafe_leg != LandStrafeLeg::none) pose.terrain_target = {};
         // SND-46: requesting the replacement path starts the cue, before the hull turns.
         p.motion_input.recovering = !attack;
         p.motion_input.recovery_started = !attack && pose.terrain_target == Vec2{};
+        p.motion_input.flight_path_started = attack && attack->started;
+        if (attack) {
+            p.strafe_leg = attack->leg;
+            p.strafe_height = attack->destination.z;
+            p.strafe_length = attack->length;
+        }
         // Flight continues even though the squad path has ended. Preserve
         // airspeed for the next attack tick, including a change of target.
-        Arithmetic flight;
-        p.speed = std::min(m.speed_limit(), flight.div(loiter_steps[i], seconds));
-        if (!flight.valid) return overflow();
-        if (!advance_flight(grid.terrain(), m, s, pose, seconds, loiter_steps[i], flight_expansion, state_.tick, attack))
+        auto stride = loiter_steps[i];
+        if (attack) p.speed = attack->speed;
+        else {
+            const auto step = recovery_step(m, m.speed, stride, p.motion_input.recovery_started);
+            if (!step) return overflow();
+            p.speed = step->speed;
+            stride = step->distance;
+        }
+        if (!advance_flight(grid.terrain(), m, s, pose, seconds, stride, flight_expansion, state_.tick, attack, p.speed < m.speed))
             return overflow();
         p.position = pose.position;
         p.facing = pose.facing;
@@ -2907,13 +3283,18 @@ core::Result<void> LandMovement::step(LandOccupancy& grid, const PartitionExecut
         if (m.position != p.position) ++m.progress;
         m.position = p.position; m.facing = p.facing; m.speed = p.speed;
         m.secondary_facing = p.secondary_facing;
-        m.stop_velocity = p.stop_velocity; m.state = p.state;
+        m.stop_velocity = p.stop_velocity;
+        m.state = m.deployed_walk_speed > zero ? LandWalkState::deployed : p.state;
+        m.deployed_walk_speed = {};
         if (!stationary_stride) m.walker.cursor = p.stride_cursor;
         m.walker.variant = p.stop_variant;
         m.walker.pivot = squad_proposals_[m.squad].pivot;
         if (m.profile.start_clock) m.transition_frame = p.transition_frame;
         m.assigned_speed = p.assigned_speed; m.collision_speed = p.speed; m.terrain_blocked = p.terrain_blocked;
         m.terrain_target = p.terrain_target;
+        m.strafe_leg = p.strafe_leg;
+        m.strafe_height = p.strafe_height;
+        m.strafe_length = p.strafe_length;
         m.next_node = p.next_node; m.temporary_next = p.temporary_next;
         m.straggler_best_lag = staged_straggler_lag_[i];
     }
@@ -2983,6 +3364,12 @@ core::Result<void> LandMovement::step(LandOccupancy& grid, const PartitionExecut
         }
         // A container pushed to an open spot (WLPA-57) walks its temporary route first; its base path is empty.
         if (active(s.order) && s.next_node == s.path.nodes.size() && !s.generic_team && s.temporary_first == 0) {
+            if (p.airborne) {
+                // The assigned point anchors future passes. The aircraft has
+                // already advanced through it at flight speed.
+                s.position = s.path.nodes.back();
+                s.speed = s.collision_speed = zero;
+            }
             if (!p.braking_to_stop || s.speed == zero || s.has_formation || squad_members_[i].size() != 1
                 || !state_.members[squad_members_[i].front()].walker.variant)
                 s.order = LandMoveOrder::reached; // WLPA-85: complete on arrival, including the last braking step
@@ -2998,7 +3385,7 @@ core::Result<void> LandMovement::step(LandOccupancy& grid, const PartitionExecut
                 if (left(member)) continue;
                 const auto& m = state_.members[member];
                 const bool at_rest = proposals_[member].at_slot && m.speed == zero;
-                const bool stopped = m.state == LandWalkState::stopped;
+                const bool stopped = m.state == LandWalkState::stopped || m.state == LandWalkState::deployed;
                 all_stopped &= at_rest && stopped;
                 finished_base = finished_base && at_rest && m.next_node == s.path.nodes.size()
                     && m.position == s.path.nodes.back()

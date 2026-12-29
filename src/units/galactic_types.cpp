@@ -253,6 +253,18 @@ const GalacticType* GalacticTypeTable::find(const std::string_view name) const n
     for (const auto& type : types) if (equal(type.name, name)) return &type;
     return nullptr;
 }
+bool builds_hero(const GalacticTypeTable& table, const std::string_view name) noexcept {
+    const auto* type = table.find(name);
+    if (!type) return false;
+    const auto first = [&](const std::vector<std::string>& members) -> const GalacticType* {
+        for (const auto& member : members) if (const auto* found = table.find(member)) return found;
+        return nullptr;
+    };
+    const auto* built = first(type->company_units);
+    if (!built) built = first(type->squadron_units);
+    if (!built) built = type;
+    return built->named_hero.value_or(false) || built->special_weapon_in_space.value_or(false);
+}
 core::Result<GalacticType> resolve_initial_galactic_type(const GalacticTypeTable& table,
     const std::string_view name) {
     const auto* original = table.find(name);
@@ -392,8 +404,9 @@ TypeRow read_type_row(const data::Catalog& catalog, const data::Definition& defi
     for (const auto& field : reference_lists) if (node(field.tag)) type.*field.member = composition(layers, field.tag);
     for (const auto& field : lists) if (const auto* at = node(field.tag))
         type.*field.member = names(at->raw_text, field.tag == "CategoryMask");
-    // WST-34: not through node(), so that neither tag alone adds a type to the table.
+    // WST-34, WTA-36: not through node(), so that none of these tags alone adds a type to the table.
     if (const auto* at = data::retail::single(layers, "Is_Generic_Hero")) type.generic_hero = data::retail::boolean(at->raw_text);
+    if (const auto* at = data::retail::single(layers, "Is_Special_Weapon_In_Space")) type.special_weapon_in_space = data::retail::boolean(at->raw_text); // WTA-36
     if (const auto* at = data::retail::single(layers, "GalacticBehavior")) type.galactic_behavior = names(at->raw_text);
     // WAR-84: the first nonempty variant occurrence clears inherited members.
     for (const auto& [tag, destination] : {std::pair{"Squadron_Units", &type.squadron_units},

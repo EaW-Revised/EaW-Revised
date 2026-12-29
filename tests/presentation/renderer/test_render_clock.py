@@ -315,6 +315,90 @@ int main() {
             compile_fixture(toolchain, cpp, exe)
             subprocess.run([str(exe)], timeout=15, check=True)
 
+    def test_rivers_roads_and_shore_waves_stand_still_in_a_pause(self):
+        """TT-10, LWD-08: the tracks and the open water get the admitted frames of the battle and nothing else."""
+        advance = source_text("apps/viewer/src/map_mode_units.cpp").split("void MapMode::State::advance_clouds() {", 1)[1]
+        advance = advance[:advance.index("\n}\n")]
+        fixture = r'''
+#include <cmath>
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+namespace sim { using AssetId = int; }
+namespace space { float environment_effect_time(std::uint64_t t) { return static_cast<float>(t) * 0.03F; } }
+namespace lighting {
+int cloud_coordinates(int, float) { return 0; }
+namespace wind { float advance_clock(float clock, float step) { return clock + step; } }
+}
+struct Renderer {
+    std::map<std::pair<int, std::string>, float> times;
+    void set_cloud_coordinates(int) {}
+    bool set_material_scalar(int asset, const std::string& name, float time) { times[{asset, name}] = time; return true; }
+};
+struct Session {
+    std::uint64_t frames{};
+    Session& render_clock() { return *this; }
+    std::uint64_t admitted_frames() const { return frames; }
+};
+struct Map {
+    Renderer* renderer{};
+    Session* live_session{};
+    struct { bool attract{}; } options;
+    std::optional<int> cloud_layer;
+    struct { std::optional<int> clock_asset; std::vector<int> track_clock_assets; } water;
+    float water_capture_time{}, wind_clock_seconds{}, cloud_clock_seconds{};
+    std::uint64_t cloud_clock_frames{};
+    void advance() { __ADVANCE__ }
+};
+int main() {
+    Renderer renderer;
+    Session battle;
+    Map map;
+    map.renderer = &renderer;
+    map.live_session = &battle;
+    map.water.track_clock_assets = {4, 5}; // no open water and no clouds on this map
+    const auto at = [&](int asset, const char* name, float wanted) {
+        const auto found = renderer.times.find({asset, name});
+        return found != renderer.times.end() && std::abs(found->second - wanted) < 1.0e-4F;
+    };
+    battle.frames = 30;
+    map.advance();
+    if (!at(4, "eawr_track_time", 0.9F) || !at(5, "eawr_track_time", 0.9F)) return 1;
+    for (int picture = 0; picture < 100; ++picture) {
+        map.wind_clock_seconds += 0.5F; // time passes outside
+        map.advance();
+    }
+    if (!at(4, "eawr_track_time", 0.9F)) return 2;
+    battle.frames = 60;
+    map.water.clock_asset = 3;
+    map.advance();
+    if (!at(4, "eawr_track_time", 1.8F) || !at(3, "eawr_water_time", 1.8F)) return 3;
+    // Without a battle the view's own held or running clock, on top of the time a capture asks for.
+    map.live_session = nullptr;
+    map.wind_clock_seconds = 2.0F;
+    map.water_capture_time = 10.0F;
+    map.advance();
+    return at(5, "eawr_track_time", 12.0F) && at(3, "eawr_water_time", 12.0F) ? 0 : 4;
+}
+'''
+        toolchain = select_toolchain()
+        self.assertIsNotNone(toolchain)
+        with tempfile.TemporaryDirectory(prefix="eawr-track-clock-") as directory:
+            cpp = pathlib.Path(directory) / "clock.cpp"
+            exe = cpp.with_suffix(".exe" if os.name == "nt" else "")
+            cpp.write_text(fixture.replace("__ADVANCE__", advance), encoding="utf-8")
+            compile_fixture(toolchain, cpp, exe)
+            result = subprocess.run([str(exe)], timeout=15, check=False)
+            self.assertEqual(result.returncode, 0, "1: 0.03 s per frame; 2: still in a pause; 3: one clock with the open water; 4: outside a battle")
+        # No program of the land reads the engine's own time, and every moving track is handed over.
+        shaders = (ROOT / "apps/viewer/src/land_look_shaders.hpp").read_text(encoding="utf-8")
+        self.assertNotRegex(shaders, r"\bTIME\b")
+        look = (ROOT / "apps/viewer/src/land_look.cpp").read_text(encoding="utf-8")
+        self.assertIn("if (river.flow != 0.0F || river.cross_flow != 0.0F) result.track_clock_assets.push_back(asset);", look)
+
     def test_the_surface_effects_of_a_land_battle_read_the_same_admission(self):
         pose = source_text("apps/viewer/src/map_mode_units.cpp").split("void MapMode::State::pose_units", 1)[1]
         choice = pose.index("live_session && !options.attract ? live_session->render_clock().sample() : sample")

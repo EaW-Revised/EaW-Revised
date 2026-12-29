@@ -4,6 +4,9 @@
 # GUI exe (never the console companion) to <Out>\ and prints its path.
 # -Console also fetches the console companion (pinned the same way) beside it: the rig/preview/perf engine folder
 # (engine guard, tools/engine_pins.json): fetch_pinned_godot.ps1 -Console -Out out\godot-eawr
+# On the PC that starts the rig runs a new pin goes into a folder of its own, never over an older engine, because
+# branches with the older pin still need that one: -Out <folder of the patched engines>\rig-engine-<commit, 9 digits>.
+# tools/rig/RigCommon.ps1 (Get-RigLocalEngineDir) finds it there by the label of the pin.
 param([string]$Out = "out/godot-runtime", [switch]$Console)
 
 $ErrorActionPreference = "Stop"

@@ -22,6 +22,7 @@ inline constexpr std::uint16_t flag_transport_explicit = 4;
 inline constexpr std::uint16_t flag_transport_networked = 8;
 inline constexpr std::uint16_t flag_pending_retreat = 16; // DEV-43: the room allows Retreat at the pending-battle prompt (absent: off)
 inline constexpr std::uint16_t flag_untagged_story_events = 32; // WST-D1 (absent: off)
+inline constexpr std::uint16_t flag_space_fleet_grouping = 64;
 inline constexpr std::uint16_t graph_rules_tag = 1;
 inline constexpr std::uint16_t fleet_control_tag = 2; // coordinator-reserved
 inline constexpr std::uint16_t player_economy_tag = 3; // coordinator-reserved
@@ -73,7 +74,7 @@ ReplaySetupSize replay_setup_size(const GalacticSetup& setup, std::vector<std::u
         for (const auto& entry : setup.outcomes) encoded_size += 20 + entry.payload.size();
     }
     if (setup.fleet_control) encoded_size += 23 + setup.fleet_control->types.size() * 12
-        + setup.fleet_control->detached_units.size() * 29 + setup.fleets.size() * 9 + (setup.first_free_entity_id ? 8 : 0);
+        + setup.fleet_control->detached_units.size() * 29 + setup.fleets.size() * 9 + (setup.first_omitted_start_record ? 16 : setup.first_free_entity_id ? 8 : 0);
     if (setup.fiscal) {
         std::vector<std::uint8_t> payload; detail::encode_fiscal(payload, *setup.fiscal);
         encoded_size += 6 + payload.size();
@@ -230,6 +231,7 @@ std::vector<std::uint8_t> replay_header(const GalacticSetup& setup, SeatId inter
         | (setup.networked_transport.value_or(false) ? flag_transport_networked : 0)
         | (setup.pending_retreat_allowed ? flag_pending_retreat : 0)
         | (setup.untagged_story_events ? flag_untagged_story_events : 0)
+        | (setup.space_fleet_grouping ? flag_space_fleet_grouping : 0)
         | ((setup.rules.maximum_fleet_movement_distance || setup.player_economy || setup.seat_control || setup.movement || setup.fiscal || setup.control || setup.production || setup.census || !setup.outcomes.empty() || setup.observer || setup.income || setup.victory || setup.economy_corruption || setup.ability_host || interactive_seat.value || has_effects) ? flag_header_extensions : 0)));
     detail::put_u32(bytes, galactic_rules_version);
     detail::put_bytes(bytes, setup.content_identity);
@@ -288,7 +290,9 @@ core::Result<std::vector<std::uint8_t>> write_replay(const GalacticReplay& repla
     }
     if (setup.fleet_control) {
         Bytes payload; detail::encode_fleet_control(payload, *setup.fleet_control, setup.fleets);
-        if (setup.first_free_entity_id) detail::put_u64(payload, setup.first_free_entity_id); // absent: it follows the highest object
+        // Absent: the frontier follows the highest object and the whole start was placed. A cut start always writes both.
+        if (setup.first_free_entity_id || setup.first_omitted_start_record) detail::put_u64(payload, setup.first_free_entity_id);
+        if (setup.first_omitted_start_record) detail::put_u64(payload, setup.first_omitted_start_record);
         detail::put_u16(bytes, fleet_control_tag); detail::put_u32(bytes, static_cast<std::uint32_t>(payload.size()));
         detail::put_bytes(bytes, payload);
     }
@@ -579,8 +583,12 @@ core::Result<void> parse_fleet_control_extension(sim::detail::Reader& input, Gal
         if (!input.read_u64(id) || !input.read_u8(slot) || slot > 2) return malformed("bad fleet slot");
         fleet_slots.emplace_back(id, slot);
     }
-    if (input.remaining() && (!input.read_u64(setup.first_free_entity_id) || !setup.first_free_entity_id))
-        return malformed("bad identity frontier");
+    if (input.remaining()) {
+        if (!input.read_u64(setup.first_free_entity_id) || (!input.remaining() && !setup.first_free_entity_id))
+            return malformed("bad identity frontier");
+        if (input.remaining() && (!input.read_u64(setup.first_omitted_start_record) || !setup.first_omitted_start_record))
+            return malformed("bad start cut");
+    }
     return core::Result<void>::success();
 }
 
@@ -709,6 +717,10 @@ core::Result<void> parse_replay_extensions(sim::detail::Reader& reader, Galactic
             continue;
         }
         if (tag == ability_host_tag) {
+            // Named for what it is, like an income block of an earlier encoding below.
+            if (std::uint32_t version{}; sim::detail::Reader(payload).read_u32(version) && version < detail::ability_setup_version)
+                return malformed("ability setup version " + std::to_string(version)
+                    + " was written by an older build (this build reads " + std::to_string(detail::ability_setup_version) + ")");
             auto decoded = detail::decode_ability_setup(payload);
             if (!decoded) return malformed("invalid live ability host extension");
             setup.ability_host = std::move(*decoded); continue;
@@ -960,7 +972,8 @@ core::Result<void> parse_replay_preamble(sim::detail::Reader& reader, std::uint1
                 + ", this build runs " + std::to_string(galactic_rules_version), logical_path);
     }
     if ((flags & ~(flag_debug_commands | flag_header_extensions | flag_transport_explicit | flag_transport_networked | flag_pending_retreat
-            | flag_untagged_story_events)) != 0)
+            | flag_untagged_story_events
+            | flag_space_fleet_grouping)) != 0)
         return malformed("unknown header flags");
     if ((flags & flag_transport_networked) && !(flags & flag_transport_explicit))
         return malformed("networked transport requires an explicit transport flag");
@@ -977,6 +990,7 @@ core::Result<void> parse_replay_header(sim::detail::Reader& reader, GalacticRepl
     setup.debug_commands = (flags & flag_debug_commands) != 0;
     setup.pending_retreat_allowed = (flags & flag_pending_retreat) != 0;
     setup.untagged_story_events = (flags & flag_untagged_story_events) != 0;
+    setup.space_fleet_grouping = (flags & flag_space_fleet_grouping) != 0;
     if (flags & flag_transport_explicit) setup.networked_transport = (flags & flag_transport_networked) != 0;
     if (!reader.read_bytes(setup.content_identity) || !reader.read_bytes(setup.campaign_identity)
         || !reader.read_u64(setup.seed) || !reader.read_u64(replay.final_tick_count)) {

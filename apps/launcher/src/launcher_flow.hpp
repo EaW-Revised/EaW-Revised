@@ -44,6 +44,7 @@ struct Options {
     fs::path user_data;                    // --user-data: launcher state/logs only; else Godot's user folder
     std::optional<fs::path> viewer_user_data; // Injectable Godot user:// folder; independent of --user-data
     fs::path launcher_dir;                 // the folder holding the launcher exe
+    fs::path launcher_program;             // Windows: the launcher exe itself, as the system names the file that runs; else empty
     bool allow_unknown_build = false;      // --allow-unknown-build: passed to the viewer as --eawr-allow-unknown-build
     bool no_fog = false;                   // --no-fog: passed to the viewer as --eawr-no-fog (a profile's launch.no_fog does the same)
     bool render_thread_ignored = false;    // --safe-render-thread or --render-thread, from an old shortcut: read and ignored (#5255)
@@ -149,7 +150,9 @@ public:
 
 // The launch-pending.json body: written beside game-running.json when a launch is picked up (pid = EAWR.exe itself), removed once the
 // running state (or a result) is published.
-[[nodiscard]] std::string launch_pending_json(const std::string& profile, unsigned pid, const std::string& launch_id = {});
+// `start_time`: when that process started, so that a later process with the same number, also one of the same program, is told apart.
+[[nodiscard]] std::string launch_pending_json(const std::string& profile, unsigned pid, const std::string& launch_id = {},
+                                              const std::string& start_time = {});
 
 // Entry points call this before constructing a log or claiming an instance.
 [[nodiscard]] bool is_self_check(const Options& options);

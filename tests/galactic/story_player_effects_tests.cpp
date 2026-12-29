@@ -160,8 +160,8 @@ void comments_name_nothing(const std::filesystem::path& root) {
     const auto load = [&](const std::string& name, const std::string_view added) {
         const auto folder = root / name;
         std::filesystem::remove_all(folder);
-        write(folder / "loose" / "scripts" / "story" / "Effects_Good.lua", std::string(good_script) + std::string(added));
-        write(folder / "loose" / "scripts" / "story" / "Effects_Declined.lua", std::string(declined_script));
+        for (const auto* file : {"Effects_Good.lua", "Effects_Declined.lua"})
+            write(folder / "loose" / "scripts" / "story" / file, "function Base_Definitions() end\nfunction main() end\n" + std::string(added));
         eawr::vfs::MountSpec mount; mount.layer_id = name; mount.data_root = folder / "loose";
         const auto files = take(eawr::vfs::Vfs::mount(std::vector<eawr::vfs::MountSpec>{mount}));
         return take(cpn::GalacticStoryScripts::load(files, plots()));
@@ -170,6 +170,10 @@ void comments_name_nothing(const std::filesystem::path& root) {
     const auto commented = load("comment-named", "\n-- Spawn_Unit\n");
     expect(!commented->uses_immediate_effects() && commented->fingerprint() == plain->fingerprint(), "a comment names nothing");
     expect(load("code-named", "\nSpawner = Spawn_Unit\n")->uses_immediate_effects(), "code that names it does");
+    // #12996: a technology call reserves its journal entry in the script batch, so its campaign needs the ordered host.
+    for (const std::string call : {"Set_Tech_Level(1)", "Lock_Tech(nil)", "Unlock_Tech(nil)"})
+        expect(load("code-" + call.substr(0, call.find('(')), "\nfunction Later(player) player." + call + " end\n")->uses_immediate_effects(),
+            call + " asks for the ordered world host");
 }
 
 // #9324 (review r3): the scoring script's reset reaches the session. A campaign with a scoring script and no plot Lua, one land

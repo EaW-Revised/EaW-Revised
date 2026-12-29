@@ -15,6 +15,7 @@
 
 #include "eawr/core/result.hpp"
 #include "eawr/script/foc/ai_diagnostics.hpp"
+#include "eawr/script/foc/galactic_context.hpp"
 #include "eawr/script/authoritative/scheduler.hpp"
 #include "eawr/script/authoritative/letter_box.hpp"
 #include "eawr/script/authoritative/tactical_bridge.hpp"
@@ -161,6 +162,15 @@ struct AiWeapon {
     return std::nullopt;
 }
 
+// FH-25: one entry of an object weapon's Projectile_Types with the values Should_Switch_Weapons compares.
+struct AiProjectile {
+    sim::math::Fixed damage{};       // Projectile_Damage
+    sim::math::Fixed blast_damage{}; // Projectile_Blast_Area_Damage
+    std::string damage_type;         // Damage_Type, upper case
+    bool shield_damage{};            // Projectile_Does_Shield_Damage
+    bool hitpoint_damage{};          // Projectile_Does_Hitpoint_Damage
+};
+
 // A game object type as the AI reads it (from the #65 unit tables).
 struct AiType {
     sim::tactical::TypeId type_id{};
@@ -176,7 +186,11 @@ struct AiType {
     std::uint64_t category_bits{};    // CategoryMask in GameObjectCategoryType bits
     std::uint64_t property_bits{};    // Property_Flags in GameObjectPropertiesType bits
     std::vector<std::string> abilities; // upper-case ability types
-    std::uint32_t projectile_types{}; // Projectile_Types entries the tables keep
+    std::uint32_t projectile_types{}; // 1 with an object weapon, else 0; part of the AI configuration's bytes
+    // FH-25: the object weapon's projectile types in authored order, for a type that has at least two of them, and the
+    // type's Armor_Type and Shield_Armor_Type, upper case. Read from the unit tables, whose own identity covers them.
+    std::vector<AiProjectile> switch_projectiles;
+    std::string armor_type, shield_armor_type;
     // WTA-34: the projectile types the unit fires, for Get_All_Projectile_Types: each hardpoint's
     // Fire_Projectile_Type in HardPoints order (0: none), then the object weapon's.
     std::vector<sim::tactical::TypeId> hardpoint_projectiles;
@@ -245,9 +259,14 @@ struct AiType {
     // row did not read them (the call then fails instead of answering false).
     std::optional<std::vector<std::string>> affiliations{};
     // HA-03: the type's unit (its first company unit, else its first squadron unit, else the type) is a named or
-    // generic hero, or a special weapon in space, and names an object script: a hero candidate of a plan that admits it.
+    // generic hero, or a special weapon in space, and its type has a script of its own (Lua_Script with
+    // Execute_Script_On_Type, SOS-34): a hero candidate of a plan that admits it, built or not.
     bool hero_candidate{};
     bool special_weapon_candidate{};
+    // HA-03: the same unit names an object script, whatever its type has. Such a type is a candidate only while its
+    // object in the free store still runs that script (Host::ended_object_scripts).
+    bool hero_object_script{};
+    bool special_weapon_object_script{};
 };
 
 [[nodiscard]] inline bool never_fogged(const AiType* type) noexcept { return type != nullptr && type->never_fogged; }
@@ -259,6 +278,8 @@ inline constexpr std::uint32_t ai_projectile_mptl_rocket = 4U;
 struct AiContent {
     std::vector<AiType> types; // the type table in load order: a category team enumerates it in this order (PL-20)
     std::map<sim::tactical::TypeId, std::uint32_t> projectile_categories; // projectile object type -> ai_projectile_* bits
+    // FH-25: Damage_To_Armor_Mod by upper-case (damage type, armour type); a pair that is not listed multiplies by 1 (DG-12).
+    std::map<std::pair<std::string, std::string>, sim::math::Fixed> armor_multipliers;
     std::map<std::string, std::uint64_t, std::less<>> categories; // upper-case name -> bit
     std::map<std::string, std::uint64_t, std::less<>> properties; // upper-case name -> bit
     // WTA-21: upper-case Priority_Set name -> its index in the combat table (the unit tables' index): the sets a plan's
@@ -318,6 +339,16 @@ struct AiPlayer {
     bool human{}; // active human lobby player; non-playable faction players are not humans
     sim::tactical::AiLevel difficulty{}; // WTA-47: a lobby AI's level (#735)
     std::string name{}; // RGC-126: stored player display name, independent of faction
+    // SOS-48: the player holds an AI player type (a profile), so object scripts can ask its perception and make it an actor (TL-27),
+    // also while a human gives its orders. It runs nothing by itself. Derived from the start's data: neither saved nor part of the closure.
+    bool profile{};
+};
+
+// SSU-11: a player of the campaign that holds no side in the battle.
+struct AiCampaignPlayer {
+    std::string faction; // upper case
+    sim::tactical::PlayerId player{};
+    bool profile{}; // TL-27: the campaign gives it an AI player type
 };
 
 // The tactical map's extent as the AI's perception grid covers it (#449, PG-01).
@@ -334,6 +365,7 @@ struct AiPerception {
     bool defender{false};     // Variable_Self.IsDefender (SK-43)
     int base_level{1};        // Variable_Self.BaseLevel (SK-44)
     std::optional<sim::tactical::PlayerId> campaign_defender;
+    std::optional<sim::tactical::PlayerId> campaign_attacker; // PE-06: the conflict's attacking player
 };
 
 // What the goal system did (#449): a line per plan event (the eye check's per-plan timeline and
@@ -620,7 +652,7 @@ struct AiSetup {
     std::function<core::Result<authoritative::TacticalOrder>(sim::tactical::PlayerId)> campaign_retreat_order;
     // WGA-80/81: the campaign owner rebuilds this retained-parent query before
     // child initialization/load resume; it reads without servicing the parent.
-    std::function<std::optional<numeric::LuaNumber>(std::string_view, sim::tactical::PlayerId)> evaluate_in_galactic_context;
+    std::function<GalacticContextAnswer(std::string_view, sim::tactical::PlayerId)> evaluate_in_galactic_context;
     // FD-71: owned authoritative scoring, distinct from the derived results view.
     std::shared_ptr<authoritative::TacticalScoring> scoring;
     // L-55 (#8532): set for a campaign battle; never saved, never part of the closure hash or a replay input.
@@ -649,9 +681,9 @@ struct AiSetup {
     // mode, the galaxy, in a campaign battle). Rebuilt from the campaign plan whenever the child is prepared; never saved, never
     // part of the closure hash or a replay input. Empty in a skirmish, which has no planet objects.
     std::vector<std::uint64_t> galactic_planets;
-    // SSU-11: the campaign's players that hold no side in this battle, by faction (upper case). Find_Player answers them;
+    // SSU-11: the campaign's players that hold no side in this battle. Find_Player answers them by faction;
     // they own nothing here. Rebuilt from the campaign plan whenever the child is prepared, like galactic_planets.
-    std::vector<std::pair<std::string, sim::tactical::PlayerId>> campaign_players;
+    std::vector<AiCampaignPlayer> campaign_players;
     // WST-92: every faction the content defines, upper case, whether or not it plays here. Find_Player ends the script for a
     // name outside it. Empty when the host does not know them: an unknown name then answers nil without a log line.
     // Rebuilt from the content like the rest of the setup; not part of the closure hash or a save.

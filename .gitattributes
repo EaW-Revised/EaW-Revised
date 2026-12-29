@@ -62,6 +62,7 @@ tests/degradation_baseline.json text eol=lf
 tools/revised_build_tray/*.xml text eol=lf
 tools/revised_tweaks/*.xml text eol=lf
 tools/revised_features/*.xml text eol=lf
+tools/revised_fixes/*.xml text eol=lf
 tools/revised_income_breakdown/*.xml text eol=lf
 tools/revised_light_scale/*.xml text eol=lf
 # CRLF on every host, like the shipped layer's other XML (the gift templates keep theirs with -text).

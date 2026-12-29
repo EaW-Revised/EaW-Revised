@@ -9,7 +9,8 @@ using sim::tactical::AbilityKind;
 
 [[nodiscard]] inline bool supported(const AbilityKind kind) noexcept {
     return kind == AbilityKind::leech_shields || kind == AbilityKind::tractor_beam
-        || kind == AbilityKind::energy_weapon || kind == AbilityKind::super_laser;
+        || kind == AbilityKind::energy_weapon || kind == AbilityKind::super_laser
+        || kind == AbilityKind::force_sight || kind == AbilityKind::radioactive_contaminate; // WLAB-85: from land_runs()
 }
 
 // Resolve each ability's own authored event rather than sharing another kind's cue.

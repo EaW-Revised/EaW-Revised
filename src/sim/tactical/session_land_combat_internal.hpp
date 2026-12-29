@@ -21,7 +21,8 @@ inline constexpr bool land_free_occupancy_at_death = true; // Q4: corpse persist
     const detail::CombatUnit& leader, EntityId target);
 
 // LC-31: preview the deployed gun against the same physical target and published fog as combat.
-[[nodiscard]] bool land_deploy_attack(const detail::CombatWorld& world, EntityId member, EntityId target,
+enum class LandDeployAttack : std::uint8_t { refused, walk, engage }; // walk: beyond the reach or inside the minimum
+[[nodiscard]] LandDeployAttack land_deploy_attack(const detail::CombatWorld& world, EntityId member, EntityId target,
     std::uint32_t hardpoint);
 
 // LC-29: the point a squad of `type` attacks and is attacked from when it moves in formation, else nothing. A flying

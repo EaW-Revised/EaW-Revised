@@ -122,6 +122,38 @@ struct HostModDigestWait {
         return out;
     }
 };
+// #9009: what this player's review of the host's mods waits for. The log gets one line when that changes, none per frame.
+enum class ModReviewWait { none, host_message, hashing, prompt_answer, other_box };
+struct ModReviewState {
+    bool joining{};      // a guest that has not received the room from the host yet
+    bool to_compare{};   // a host list is here and not judged yet (before the join, or its refresh after it)
+    bool hashing{};      // that comparison needs this player's digests, and they are not ready
+    bool prompt_open{};  // this review's own question is on screen
+    bool box_open{};     // any message box is on screen; the review does nothing until it is closed
+};
+[[nodiscard]] inline ModReviewWait mod_review_wait(const ModReviewState& state) {
+    if (state.prompt_open) return ModReviewWait::prompt_answer;
+    if (state.to_compare && state.box_open) return ModReviewWait::other_box;
+    if (state.to_compare && state.hashing) return ModReviewWait::hashing;
+    return state.joining ? ModReviewWait::host_message : ModReviewWait::none;
+}
+class ModReviewWaitLog {
+public:
+    [[nodiscard]] std::optional<std::string> step(const ModReviewWait wait) {
+        if (wait == last_) return std::nullopt;
+        last_ = wait;
+        switch (wait) {
+        case ModReviewWait::host_message: return "mod review waits for: the host's message with its mod list";
+        case ModReviewWait::hashing: return "mod review waits for: this player's mod files, still being hashed";
+        case ModReviewWait::prompt_answer: return "mod review waits for: this player's answer to the mod prompt";
+        case ModReviewWait::other_box: return "mod review waits for: another message box to be closed";
+        case ModReviewWait::none: break;
+        }
+        return "mod review no longer waits";
+    }
+private:
+    ModReviewWait last_{ModReviewWait::none};
+};
 inline bool mod_comparison_incomplete(const mods::ModDescription& host, const mods::ModDescription& local) {
     const auto findings = mods::compare_descriptions(host, local);
     return std::any_of(findings.begin(), findings.end(), [](const auto& finding) {
@@ -297,6 +329,7 @@ inline net::GalacticLobbyOptions checkpoint_room_options(net::GalacticLobbyOptio
     options.cheats_permitted = roster.cheats_permitted; // DC-7 #8374: a resumed room shows the save's cheats flag
     options.pending_retreat = roster.pending_retreat; // DEV-43: and the save's retreat rule
     options.untagged_story_events = roster.untagged_story_events; // WST-D1
+    options.space_fleet_grouping = roster.space_fleet_grouping;
     for (const auto& player : roster.players) {
         net::GalacticLobbyRow row{}; row.player = player.player; row.faction_id = player.faction_id;
         row.flags = player.flags; row.faction = player.faction; row.dropout = player.dropout;

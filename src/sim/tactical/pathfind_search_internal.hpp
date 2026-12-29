@@ -9,7 +9,8 @@ namespace eawr::sim::tactical::pathfind_detail {
 // ---- Path finder (AV-10 to AV-14; research E71-01 to E71-11, E71-22, E71-23) ----
 
 struct Config {
-    Fixed max_speed;
+    Fixed max_speed; // Arc speed when straight_cap is set.
+    Fixed straight_cap{};
     Fixed rate_of_turn;
     Fixed radius;
     Fixed x_extent;
@@ -210,7 +211,11 @@ public:
         ++work_.stats.queries;
         std::uint8_t hits = 0;
         if (const auto* view = world_.layers[*layer_]; view != nullptr) {
-            hits = find_in_layer(calc_, *view, world_.interval, query, boxes_, work_.stats, facing);
+            if (world_.ignore_fleet_in_transit) {
+                auto crossing = query;
+                crossing.ignore_group = world_.fleet;
+                hits = find_in_layer(calc_, *view, world_.interval, crossing, boxes_, work_.stats, facing);
+            } else hits = find_in_layer(calc_, *view, world_.interval, query, boxes_, work_.stats, facing);
         }
         if ((config_.mask & 0x3e) != 0 && world_.statics != nullptr) {
             // The static layer's one window; its objects never move, so its frames do not matter.
@@ -230,6 +235,16 @@ private:
             uniform_int(calc_.mul(calc_.sub(position.y, start_.y), signature_scale_)),
             uniform_int(calc_.mul(facing, angle_scale_))};
     }
+
+    [[nodiscard]] Signature cell_for(const Component& step, int op) {
+        auto cell = signature(step.position, step.facing);
+        // Through and turn-ready nodes in the same cell have different successors.
+        if (config_.straight_cap.raw() && op == op_forward && step.velocity != config_.max_speed)
+            cell.z += (std::int64_t{1} << 32);
+        return cell;
+    }
+
+    motion_detail::Straight straight_leg(const Component& parent, const Component& child);
 
     [[nodiscard]] Fixed distance3(const Vec2 position) {
         return calc_.length(calc_.sub(position.x, end_.x), calc_.sub(position.y, end_.y));
@@ -323,7 +338,7 @@ private:
     // with the whole leg's facing.
     template <typename Facing>
     std::uint8_t collision_check(const LinearQuery& query, const int op, const Fixed v, Facing&& facing) {
-        if (op != op_end || !(brake_margin < v)) return dual_layer(query, facing);
+        if (config_.straight_cap.raw() || op != op_end || !(brake_margin < v)) return dual_layer(query, facing);
         const Fixed braking = calc_.div(calc_.mul(v, v), calc_.mul(whole(2), limits_.deceleration));
         const Fixed leg = calc_.length(calc_.sub(query.end.x, query.start.x), calc_.sub(query.end.y, query.start.y));
         if (!(braking < leg)) return dual_layer(query, facing);
@@ -453,7 +468,7 @@ private:
     Vec2 open_{};
     Fixed length_;
     Fixed start_yaw_;
-    std::array<Segment, 3> segments_{};
+    std::array<Segment, 2> segments_{};
     std::size_t segment_count_{};
     std::size_t segment_{};
     std::uint32_t attempt_{};

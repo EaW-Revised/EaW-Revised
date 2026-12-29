@@ -1,6 +1,6 @@
 {
  "schema_version": 1,
- "note": "One row per family of unbound Lua names in tools/lua_api_scan/baseline.json: a family is the names of one host and kind that share a stem (the part before the first dot or underscore). tests/inventory/test_lua_gap_plan.py fails when a baseline name has no row here or a row names something the baseline no longer lists. When a binding fix drops a name from the baseline, drop it from its row (and the row when it empties, renumbering order) in the same change. Order inside owner_lane: severity first (critical = load or start of a script, high = recurring), then score = the sum over the family's names of call sites x mods blocked, highest first. severity, call_sites and mods_blocked (the most mods blocked by any name of the family) come from the scan matrix (python -m tools.lua_api_scan --out-dir, matrix.json, run 2026-11-23 over stock and the nine mod profiles); they are a snapshot, so re-rank from a fresh scan when the next family is picked up.",
+ "note": "One row per family of unbound Lua names in tools/lua_api_scan/baseline.json: a family is the names of one host and kind that share a stem (the part before the first dot or underscore). tests/inventory/test_lua_gap_plan.py fails when a baseline name has no row here or a row names something the baseline no longer lists. When a binding fix drops a name from the baseline, drop it from its row (and the row when it empties, renumbering order) in the same change. Order inside owner_lane: severity first (critical = load or start of a script, high = recurring), then score = the sum over the family's names of call sites x mods blocked, highest first. severity, call_sites and mods_blocked (the most mods blocked by any name of the family) come from the scan matrix (python -m tools.lua_api_scan --out-dir, matrix.json, run 2026-11-23 over stock and the nine mod profiles); they are a snapshot, so re-rank from a fresh scan when the next family is picked up. Names added when the scan learned to read calls on local variables and table fields come from a stock-only run: a row they opened has the stock call sites and 0 mods blocked, and the figures of the other rows are unchanged, until the next scan over the mods.",
  "rows": [
   {
    "id": "galactic_object.member.get",
@@ -50,7 +50,13 @@
     "Is_Affected_By_Laser_Defense",
     "Is_Affected_By_Missile_Shield",
     "Is_Category",
-    "Is_In_Nebula"
+    "Is_Good_Against",
+    "Is_Hero",
+    "Is_In_Asteroid_Field",
+    "Is_In_Ion_Storm",
+    "Is_In_Nebula",
+    "Is_On_Diversion",
+    "Is_Pool_Safe"
    ],
    "owner_lane": "gc",
    "mods_blocked": 10,
@@ -184,7 +190,8 @@
     "Set_Dialog",
     "Set_Event_Parameter",
     "Set_Reward_Parameter",
-    "Set_Sabotage_Tutorial"
+    "Set_Sabotage_Tutorial",
+    "Set_Targeting_Priorities"
    ],
    "owner_lane": "gc",
    "mods_blocked": 10,
@@ -579,7 +586,8 @@
     "Set_Event_Parameter",
     "Set_Importance",
     "Set_Reward_Parameter",
-    "Set_Selectable"
+    "Set_Selectable",
+    "Set_Targeting_Priorities"
    ],
    "owner_lane": "gc",
    "mods_blocked": 9,
@@ -976,15 +984,14 @@
    "kind": "global",
    "family": "is",
    "names": [
-    "Is_Campaign_Game",
     "Is_Multiplayer_Mode"
    ],
    "owner_lane": "gc",
-   "mods_blocked": 4,
-   "order": 60,
+   "mods_blocked": 3,
+   "order": 79,
    "severity": "high",
-   "call_sites": 32,
-   "score": 116
+   "call_sites": 12,
+   "score": 36
   },
   {
    "id": "galactic_ai.member.sample",
@@ -996,7 +1003,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 10,
-   "order": 61,
+   "order": 60,
    "severity": "high",
    "call_sites": 11,
    "score": 110
@@ -1011,7 +1018,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 10,
-   "order": 62,
+   "order": 61,
    "severity": "high",
    "call_sites": 11,
    "score": 110
@@ -1026,7 +1033,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 10,
-   "order": 63,
+   "order": 62,
    "severity": "high",
    "call_sites": 11,
    "score": 110
@@ -1041,7 +1048,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 10,
-   "order": 64,
+   "order": 63,
    "severity": "high",
    "call_sites": 11,
    "score": 110
@@ -1056,7 +1063,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 10,
-   "order": 65,
+   "order": 64,
    "severity": "high",
    "call_sites": 11,
    "score": 110
@@ -1071,7 +1078,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 10,
-   "order": 66,
+   "order": 65,
    "severity": "high",
    "call_sites": 11,
    "score": 110
@@ -1086,7 +1093,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 10,
-   "order": 67,
+   "order": 66,
    "severity": "high",
    "call_sites": 11,
    "score": 110
@@ -1101,7 +1108,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 10,
-   "order": 68,
+   "order": 67,
    "severity": "high",
    "call_sites": 11,
    "score": 110
@@ -1116,7 +1123,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 9,
-   "order": 69,
+   "order": 68,
    "severity": "high",
    "call_sites": 12,
    "score": 108
@@ -1131,7 +1138,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 3,
-   "order": 70,
+   "order": 69,
    "severity": "high",
    "call_sites": 36,
    "score": 108
@@ -1146,7 +1153,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 3,
-   "order": 71,
+   "order": 70,
    "severity": "high",
    "call_sites": 31,
    "score": 93
@@ -1162,7 +1169,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 3,
-   "order": 72,
+   "order": 71,
    "severity": "high",
    "call_sites": 31,
    "score": 87
@@ -1179,7 +1186,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 4,
-   "order": 73,
+   "order": 72,
    "severity": "high",
    "call_sites": 20,
    "score": 64
@@ -1191,35 +1198,25 @@
    "family": "get",
    "names": [
     "Get",
+    "Get_Clan_ID",
+    "Get_Contained_Object_Count",
     "Get_Difficulty",
     "Get_Distance",
     "Get_Event",
+    "Get_Final_Blow_Player",
     "Get_Game_Object",
     "Get_Hull",
+    "Get_Parent_Object",
     "Get_Shield",
+    "Get_Team",
     "Get_XYZ"
    ],
    "owner_lane": "gc",
    "mods_blocked": 6,
-   "order": 74,
+   "order": 73,
    "severity": "high",
    "call_sites": 27,
    "score": 62
-  },
-  {
-   "id": "galactic_story.global.gui",
-   "host": "galactic_story",
-   "kind": "global",
-   "family": "gui",
-   "names": [
-    "GUI_Component_Flash"
-   ],
-   "owner_lane": "gc",
-   "mods_blocked": 1,
-   "order": 145,
-   "severity": "high",
-   "call_sites": 1,
-   "score": 1
   },
   {
    "id": "galactic_object.member.force",
@@ -1231,7 +1228,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 2,
-   "order": 75,
+   "order": 74,
    "severity": "high",
    "call_sites": 27,
    "score": 54
@@ -1247,7 +1244,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 4,
-   "order": 76,
+   "order": 75,
    "severity": "high",
    "call_sites": 15,
    "score": 52
@@ -1266,7 +1263,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 2,
-   "order": 77,
+   "order": 76,
    "severity": "high",
    "call_sites": 20,
    "score": 40
@@ -1281,7 +1278,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 3,
-   "order": 78,
+   "order": 77,
    "severity": "high",
    "call_sites": 13,
    "score": 39
@@ -1298,7 +1295,7 @@
    ],
    "owner_lane": "gc",
    "mods_blocked": 6,
-   "order": 79,
+   "order": 78,
    "severity": "high",
    "call_sites": 9,
    "score": 39
@@ -1309,8 +1306,16 @@
    "kind": "member",
    "family": "is",
    "names": [
+    "Is_Ability_Active",
+    "Is_Ability_Ready",
     "Is_Category",
-    "Is_Human"
+    "Is_Good_Against",
+    "Is_Human",
+    "Is_In_Asteroid_Field",
+    "Is_In_Ion_Storm",
+    "Is_In_Nebula",
+    "Is_On_Diversion",
+    "Is_Pool_Safe"
    ],
    "owner_lane": "gc",
    "mods_blocked": 4,
@@ -1959,7 +1964,8 @@
    "family": "set",
    "names": [
     "Set",
-    "Set_Reward_Parameter"
+    "Set_Reward_Parameter",
+    "Set_Targeting_Priorities"
    ],
    "owner_lane": "gc",
    "mods_blocked": 1,
@@ -2302,6 +2308,21 @@
    "score": 2
   },
   {
+   "id": "galactic_story.global.gui",
+   "host": "galactic_story",
+   "kind": "global",
+   "family": "gui",
+   "names": [
+    "GUI_Component_Flash"
+   ],
+   "owner_lane": "gc",
+   "mods_blocked": 1,
+   "order": 145,
+   "severity": "high",
+   "call_sites": 1,
+   "score": 1
+  },
+  {
    "id": "galactic_ai.global._produceobject",
    "host": "galactic_ai",
    "kind": "global",
@@ -2517,6 +2538,7 @@
    "kind": "member",
    "family": "has",
    "names": [
+    "Has_Ability",
     "Has_Property"
    ],
    "owner_lane": "gc",
@@ -2525,6 +2547,512 @@
    "severity": "high",
    "call_sites": 1,
    "score": 1
+  },
+  {
+   "id": "galactic_ai.member.contains",
+   "host": "galactic_ai",
+   "kind": "member",
+   "family": "contains",
+   "names": [
+    "Contains_Hero",
+    "Contains_Object_Type"
+   ],
+   "owner_lane": "gc",
+   "mods_blocked": 0,
+   "order": 161,
+   "severity": "high",
+   "call_sites": 2,
+   "score": 0
+  },
+  {
+   "id": "galactic_ai.member.destroy",
+   "host": "galactic_ai",
+   "kind": "member",
+   "family": "destroy",
+   "names": [
+    "Destroy_Contained_Objects"
+   ],
+   "owner_lane": "gc",
+   "mods_blocked": 0,
+   "order": 162,
+   "severity": "high",
+   "call_sites": 1,
+   "score": 0
+  },
+  {
+   "id": "galactic_ai.member.is",
+   "host": "galactic_ai",
+   "kind": "member",
+   "family": "is",
+   "names": [
+    "Is_Pool_Safe"
+   ],
+   "owner_lane": "gc",
+   "mods_blocked": 0,
+   "order": 163,
+   "severity": "high",
+   "call_sites": 1,
+   "score": 0
+  },
+  {
+   "id": "galactic_evaluators.member.is",
+   "host": "galactic_evaluators",
+   "kind": "member",
+   "family": "is",
+   "names": [
+    "Is_Pool_Safe"
+   ],
+   "owner_lane": "gc",
+   "mods_blocked": 0,
+   "order": 164,
+   "severity": "high",
+   "call_sites": 1,
+   "score": 0
+  },
+  {
+   "id": "galactic_object.member.divert",
+   "host": "galactic_object",
+   "kind": "member",
+   "family": "divert",
+   "names": [
+    "Divert"
+   ],
+   "owner_lane": "gc",
+   "mods_blocked": 0,
+   "order": 165,
+   "severity": "high",
+   "call_sites": 1,
+   "score": 0
+  },
+  {
+   "id": "galactic_object.member.lock",
+   "host": "galactic_object",
+   "kind": "member",
+   "family": "lock",
+   "names": [
+    "Lock_Current_Orders"
+   ],
+   "owner_lane": "gc",
+   "mods_blocked": 0,
+   "order": 166,
+   "severity": "high",
+   "call_sites": 2,
+   "score": 0
+  },
+  {
+   "id": "galactic_object.member.release",
+   "host": "galactic_object",
+   "kind": "member",
+   "family": "release",
+   "names": [
+    "Release_Unit"
+   ],
+   "owner_lane": "gc",
+   "mods_blocked": 0,
+   "order": 167,
+   "severity": "high",
+   "call_sites": 2,
+   "score": 0
+  },
+  {
+   "id": "galactic_object.member.result",
+   "host": "galactic_object",
+   "kind": "member",
+   "family": "result",
+   "names": [
+    "Result"
+   ],
+   "owner_lane": "gc",
+   "mods_blocked": 0,
+   "order": 168,
+   "severity": "high",
+   "call_sites": 2,
+   "score": 0
+  },
+  {
+   "id": "galactic_object.member.service",
+   "host": "galactic_object",
+   "kind": "member",
+   "family": "service",
+   "names": [
+    "Service_Wrapper"
+   ],
+   "owner_lane": "gc",
+   "mods_blocked": 0,
+   "order": 169,
+   "severity": "high",
+   "call_sites": 2,
+   "score": 0
+  },
+  {
+   "id": "galactic_object.member.should",
+   "host": "galactic_object",
+   "kind": "member",
+   "family": "should",
+   "names": [
+    "Should_Switch_Weapons"
+   ],
+   "owner_lane": "gc",
+   "mods_blocked": 0,
+   "order": 170,
+   "severity": "high",
+   "call_sites": 1,
+   "score": 0
+  },
+  {
+   "id": "galactic_story.member.attack",
+   "host": "galactic_story",
+   "kind": "member",
+   "family": "attack",
+   "names": [
+    "Attack_Move",
+    "Attack_Target"
+   ],
+   "owner_lane": "gc",
+   "mods_blocked": 0,
+   "order": 171,
+   "severity": "high",
+   "call_sites": 4,
+   "score": 0
+  },
+  {
+   "id": "galactic_story.member.divert",
+   "host": "galactic_story",
+   "kind": "member",
+   "family": "divert",
+   "names": [
+    "Divert"
+   ],
+   "owner_lane": "gc",
+   "mods_blocked": 0,
+   "order": 172,
+   "severity": "high",
+   "call_sites": 1,
+   "score": 0
+  },
+  {
+   "id": "galactic_story.member.event",
+   "host": "galactic_story",
+   "kind": "member",
+   "family": "event",
+   "names": [
+    "Event_Object_In_Range"
+   ],
+   "owner_lane": "gc",
+   "mods_blocked": 0,
+   "order": 173,
+   "severity": "high",
+   "call_sites": 1,
+   "score": 0
+  },
+  {
+   "id": "galactic_story.member.guard",
+   "host": "galactic_story",
+   "kind": "member",
+   "family": "guard",
+   "names": [
+    "Guard_Target"
+   ],
+   "owner_lane": "gc",
+   "mods_blocked": 0,
+   "order": 174,
+   "severity": "high",
+   "call_sites": 2,
+   "score": 0
+  },
+  {
+   "id": "galactic_story.member.has",
+   "host": "galactic_story",
+   "kind": "member",
+   "family": "has",
+   "names": [
+    "Has_Ability"
+   ],
+   "owner_lane": "gc",
+   "mods_blocked": 0,
+   "order": 175,
+   "severity": "high",
+   "call_sites": 1,
+   "score": 0
+  },
+  {
+   "id": "galactic_story.member.is",
+   "host": "galactic_story",
+   "kind": "member",
+   "family": "is",
+   "names": [
+    "Is_Ability_Active",
+    "Is_Ability_Ready",
+    "Is_Good_Against",
+    "Is_In_Asteroid_Field",
+    "Is_In_Ion_Storm",
+    "Is_In_Nebula",
+    "Is_On_Diversion",
+    "Is_Pool_Safe"
+   ],
+   "owner_lane": "gc",
+   "mods_blocked": 0,
+   "order": 176,
+   "severity": "high",
+   "call_sites": 10,
+   "score": 0
+  },
+  {
+   "id": "galactic_story.member.lock",
+   "host": "galactic_story",
+   "kind": "member",
+   "family": "lock",
+   "names": [
+    "Lock_Current_Orders"
+   ],
+   "owner_lane": "gc",
+   "mods_blocked": 0,
+   "order": 177,
+   "severity": "high",
+   "call_sites": 2,
+   "score": 0
+  },
+  {
+   "id": "galactic_story.member.release",
+   "host": "galactic_story",
+   "kind": "member",
+   "family": "release",
+   "names": [
+    "Release_Unit"
+   ],
+   "owner_lane": "gc",
+   "mods_blocked": 0,
+   "order": 178,
+   "severity": "high",
+   "call_sites": 2,
+   "score": 0
+  },
+  {
+   "id": "galactic_story.member.service",
+   "host": "galactic_story",
+   "kind": "member",
+   "family": "service",
+   "names": [
+    "Service_Wrapper"
+   ],
+   "owner_lane": "gc",
+   "mods_blocked": 0,
+   "order": 179,
+   "severity": "high",
+   "call_sites": 2,
+   "score": 0
+  },
+  {
+   "id": "galactic_story.member.should",
+   "host": "galactic_story",
+   "kind": "member",
+   "family": "should",
+   "names": [
+    "Should_Switch_Weapons"
+   ],
+   "owner_lane": "gc",
+   "mods_blocked": 0,
+   "order": 180,
+   "severity": "high",
+   "call_sites": 1,
+   "score": 0
+  },
+  {
+   "id": "scoring.member.activate",
+   "host": "scoring",
+   "kind": "member",
+   "family": "activate",
+   "names": [
+    "Activate_Ability"
+   ],
+   "owner_lane": "gc",
+   "mods_blocked": 0,
+   "order": 181,
+   "severity": "high",
+   "call_sites": 10,
+   "score": 0
+  },
+  {
+   "id": "scoring.member.attack",
+   "host": "scoring",
+   "kind": "member",
+   "family": "attack",
+   "names": [
+    "Attack_Move",
+    "Attack_Target"
+   ],
+   "owner_lane": "gc",
+   "mods_blocked": 0,
+   "order": 182,
+   "severity": "high",
+   "call_sites": 4,
+   "score": 0
+  },
+  {
+   "id": "scoring.member.contains",
+   "host": "scoring",
+   "kind": "member",
+   "family": "contains",
+   "names": [
+    "Contains_Hero",
+    "Contains_Object_Type"
+   ],
+   "owner_lane": "gc",
+   "mods_blocked": 0,
+   "order": 183,
+   "severity": "high",
+   "call_sites": 2,
+   "score": 0
+  },
+  {
+   "id": "scoring.member.destroy",
+   "host": "scoring",
+   "kind": "member",
+   "family": "destroy",
+   "names": [
+    "Destroy_Contained_Objects"
+   ],
+   "owner_lane": "gc",
+   "mods_blocked": 0,
+   "order": 184,
+   "severity": "high",
+   "call_sites": 1,
+   "score": 0
+  },
+  {
+   "id": "scoring.member.divert",
+   "host": "scoring",
+   "kind": "member",
+   "family": "divert",
+   "names": [
+    "Divert"
+   ],
+   "owner_lane": "gc",
+   "mods_blocked": 0,
+   "order": 185,
+   "severity": "high",
+   "call_sites": 1,
+   "score": 0
+  },
+  {
+   "id": "scoring.member.event",
+   "host": "scoring",
+   "kind": "member",
+   "family": "event",
+   "names": [
+    "Event_Object_In_Range"
+   ],
+   "owner_lane": "gc",
+   "mods_blocked": 0,
+   "order": 186,
+   "severity": "high",
+   "call_sites": 1,
+   "score": 0
+  },
+  {
+   "id": "scoring.member.guard",
+   "host": "scoring",
+   "kind": "member",
+   "family": "guard",
+   "names": [
+    "Guard_Target"
+   ],
+   "owner_lane": "gc",
+   "mods_blocked": 0,
+   "order": 187,
+   "severity": "high",
+   "call_sites": 2,
+   "score": 0
+  },
+  {
+   "id": "scoring.member.isfinished",
+   "host": "scoring",
+   "kind": "member",
+   "family": "isfinished",
+   "names": [
+    "IsFinished"
+   ],
+   "owner_lane": "gc",
+   "mods_blocked": 0,
+   "order": 188,
+   "severity": "high",
+   "call_sites": 3,
+   "score": 0
+  },
+  {
+   "id": "scoring.member.lock",
+   "host": "scoring",
+   "kind": "member",
+   "family": "lock",
+   "names": [
+    "Lock_Current_Orders"
+   ],
+   "owner_lane": "gc",
+   "mods_blocked": 0,
+   "order": 189,
+   "severity": "high",
+   "call_sites": 2,
+   "score": 0
+  },
+  {
+   "id": "scoring.member.move",
+   "host": "scoring",
+   "kind": "member",
+   "family": "move",
+   "names": [
+    "Move_To"
+   ],
+   "owner_lane": "gc",
+   "mods_blocked": 0,
+   "order": 190,
+   "severity": "high",
+   "call_sites": 4,
+   "score": 0
+  },
+  {
+   "id": "scoring.member.release",
+   "host": "scoring",
+   "kind": "member",
+   "family": "release",
+   "names": [
+    "Release_Unit"
+   ],
+   "owner_lane": "gc",
+   "mods_blocked": 0,
+   "order": 191,
+   "severity": "high",
+   "call_sites": 2,
+   "score": 0
+  },
+  {
+   "id": "scoring.member.result",
+   "host": "scoring",
+   "kind": "member",
+   "family": "result",
+   "names": [
+    "Result"
+   ],
+   "owner_lane": "gc",
+   "mods_blocked": 0,
+   "order": 192,
+   "severity": "high",
+   "call_sites": 2,
+   "score": 0
+  },
+  {
+   "id": "scoring.member.should",
+   "host": "scoring",
+   "kind": "member",
+   "family": "should",
+   "names": [
+    "Should_Switch_Weapons"
+   ],
+   "owner_lane": "gc",
+   "mods_blocked": 0,
+   "order": 193,
+   "severity": "high",
+   "call_sites": 1,
+   "score": 0
   },
   {
    "id": "tactical_story.member.set",
@@ -2676,7 +3204,8 @@
    "kind": "member",
    "family": "enable",
    "names": [
-    "Enable_Advisor_Hints"
+    "Enable_Advisor_Hints",
+    "Enable_Dynamic_LOD"
    ],
    "owner_lane": "sk",
    "mods_blocked": 10,
@@ -2797,6 +3326,9 @@
    "kind": "member",
    "family": "is",
    "names": [
+    "Is_Build_Locked",
+    "Is_Obsolete",
+    "Is_Pool_Safe",
     "Is_Under_Effects_Of_Ability"
    ],
    "owner_lane": "sk",
@@ -2829,6 +3361,7 @@
    "kind": "member",
    "family": "lock",
    "names": [
+    "Lock_Build_Pad_Contents",
     "Lock_Tech"
    ],
    "owner_lane": "sk",
@@ -3336,6 +3869,51 @@
    "severity": "high",
    "call_sites": 1,
    "score": 1
+  },
+  {
+   "id": "tactical_evaluators.member.is",
+   "host": "tactical_evaluators",
+   "kind": "member",
+   "family": "is",
+   "names": [
+    "Is_Pool_Safe"
+   ],
+   "owner_lane": "sk",
+   "mods_blocked": 0,
+   "order": 54,
+   "severity": "high",
+   "call_sites": 1,
+   "score": 0
+  },
+  {
+   "id": "tactical_object.member.is",
+   "host": "tactical_object",
+   "kind": "member",
+   "family": "is",
+   "names": [
+    "Is_Pool_Safe"
+   ],
+   "owner_lane": "sk",
+   "mods_blocked": 0,
+   "order": 55,
+   "severity": "high",
+   "call_sites": 1,
+   "score": 0
+  },
+  {
+   "id": "tactical_plan_space.member.is",
+   "host": "tactical_plan_space",
+   "kind": "member",
+   "family": "is",
+   "names": [
+    "Is_Pool_Safe"
+   ],
+   "owner_lane": "sk",
+   "mods_blocked": 0,
+   "order": 56,
+   "severity": "high",
+   "call_sites": 1,
+   "score": 0
   }
  ]
 }

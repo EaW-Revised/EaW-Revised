@@ -8,6 +8,7 @@
 #include "frame_timer.hpp"
 
 #include "eawr/platform/live_ai.hpp"
+#include "eawr/presentation/live/land_attack_clips.hpp"
 #include "eawr/presentation/live/live_units.hpp"
 #include "eawr/presentation/live/unit_fade.hpp"
 #include "eawr/presentation/ui/production.hpp"
@@ -70,6 +71,51 @@ namespace {
     return iequal(remove, "true") || iequal(remove, "yes");
 }
 
+// UA-08: only a unit whose CategoryMask names Infantry leaves a body for the game constant's time.
+[[nodiscard]] bool infantry_category(const data::EffectiveObject& object) {
+    std::string list = tag_text(object, "CategoryMask");
+    std::replace_if(list.begin(), list.end(), [](const char c) { return c == '|' || c == ','; }, ' ');
+    std::istringstream words(list);
+    for (std::string word; words >> word;) if (iequal(word, "Infantry")) return true;
+    return false;
+}
+
+[[nodiscard]] std::vector<std::string> list_tag(const data::EffectiveObject& object, const std::string_view tag) {
+    std::string list = tag_text(object, tag);
+    std::replace(list.begin(), list.end(), ',', ' ');
+    std::istringstream words(list);
+    return {std::istream_iterator<std::string>(words), std::istream_iterator<std::string>()};
+}
+
+[[nodiscard]] bool has_end_explosion(const data::EffectiveObject& object) {
+    return !list_tag(object, "Death_Explosions_End").empty();
+}
+
+[[nodiscard]] bool has_end_effects(const data::EffectiveObject& object) {
+    return has_end_explosion(object) || !tag_text(object, "Death_SFXEvent_End_Die").empty();
+}
+
+// UA-18: the damage stage at no health: the last one listed, as every threshold is met.
+[[nodiscard]] std::optional<std::uint32_t> wreck_alternate(const data::EffectiveObject& object) {
+    const auto thresholds = list_tag(object, "Land_Damage_Thresholds");
+    const auto alternates = list_tag(object, "Land_Damage_Alternates");
+    std::optional<std::uint32_t> result;
+    for (std::size_t index = 0; index < std::min(thresholds.size(), alternates.size()); ++index) {
+        const auto health = parse_double(thresholds[index]);
+        const auto alternate = parse_u64(alternates[index]);
+        if (health && *health >= 0.0 && alternate && *alternate < 32U) result = static_cast<std::uint32_t>(*alternate);
+    }
+    return result;
+}
+
+[[nodiscard]] std::vector<std::string> death_clone_entries(const data::EffectiveObject& object) {
+    std::vector<std::string> entries;
+    for (const data::EffectiveValue& value : object.values) {
+        if (iequal(value.value.name, "Death_Clone")) entries.push_back(value.value.raw_text);
+    }
+    return entries;
+}
+
 [[nodiscard]] bool tactical_super_weapon(const data::EffectiveObject& object) {
     for (const std::string_view tag : {"Behavior", "SpaceBehavior"}) {
         std::string list = tag_text(object, tag);
@@ -82,14 +128,12 @@ namespace {
     return false;
 }
 
+// `draw` picks among several entries of the kind (UA-07).
 [[nodiscard]] std::optional<std::string> death_clone_of(const data::EffectiveObject& object, bool infantry, bool land,
-    const tactical::DamageKind kind = tactical::DamageKind::unspecified) {
-    std::vector<std::string> entries;
-    for (const data::EffectiveValue& value : object.values) {
-        if (iequal(value.value.name, "Death_Clone")) entries.push_back(value.value.raw_text);
-    }
+    const tactical::DamageKind kind = tactical::DamageKind::unspecified, const std::uint64_t draw = 0) {
+    const auto entries = death_clone_entries(object);
     return animation::death_leftover_type(entries, object.object_id, infantry, remove_upon_death_of(object),
-        !battle_model_path(object, land).empty(), tactical_super_weapon(object), tactical::damage_kind_name(kind));
+        !battle_model_path(object, land).empty(), tactical_super_weapon(object), tactical::damage_kind_name(kind), draw);
 }
 
 // The clip types #81 selects from tactical state, for the report.
@@ -156,7 +200,8 @@ void LiveSessionView::prepare_clips(const vfs::Vfs& filesystem, const data::Cata
 }
 
 std::optional<LiveSessionView::DeathClone> LiveSessionView::prepare_death_clone(const vfs::Vfs& filesystem,
-    const data::Catalog& catalog, const std::size_t source, const std::uint64_t variant_key, const tactical::DamageKind kind) {
+    const data::Catalog& catalog, const std::size_t source, const std::uint64_t variant_key, const tactical::DamageKind kind,
+    const std::optional<std::uint64_t> clone_draw) {
     const auto exists = [&](const std::string& path) { return static_cast<bool>(filesystem.stat(path)); };
     const std::string unit_type = placed_ships_[source].object_id;
     const sim::EntityId entity = placed_ships_[source].live_entity;
@@ -165,7 +210,8 @@ std::optional<LiveSessionView::DeathClone> LiveSessionView::prepare_death_clone(
     const auto object = catalog.resolve_shared(unit_type, data::Category::game_object);
     if (!object) return std::nullopt;
     const bool infantry = land_infantry(*object.value(), options_.land);
-    const auto clone_type = death_clone_of(*object.value(), infantry, options_.land, kind);
+    const auto clone_type = death_clone_of(*object.value(), infantry, options_.land, kind,
+        clone_draw.value_or(options_.land ? variant_key : 0U));
     if (!clone_type) return std::nullopt;
     const auto clone = *clone_type == unit_type ? object : catalog.resolve_shared(*clone_type, data::Category::game_object);
     std::string status = "ready";
@@ -215,13 +261,17 @@ std::optional<LiveSessionView::DeathClone> LiveSessionView::prepare_death_clone(
         death.playback.blend_ticks = static_cast<std::uint32_t>(
             animation::seconds_to_ticks(0.5, tactical::logical_frames_per_second).value_or(0U));
         const double type_persistence = seconds_tag(*clone.value(), "Death_Persistence_Duration", -1.0);
-        const double persistence = options_.death_persistence.value_or(
-            infantry ? infantry_death_persistence_.value_or(type_persistence) : type_persistence);
+        const double persistence = options_.death_persistence.value_or(infantry_category(*object.value())
+            ? infantry_death_persistence_.value_or(type_persistence) : type_persistence);
         if (persistence >= 0.0) {
             death.playback.persistence_ticks = animation::seconds_to_ticks(persistence, tactical::logical_frames_per_second);
         }
         death.playback.fade_ticks = animation::seconds_to_ticks(
             seconds_tag(*clone.value(), "Death_Fade_Time", 0.25), tactical::logical_frames_per_second).value_or(0U);
+        // UA-17: a wreck that ends in an explosion is gone at once, without a fade. Space plays no such explosion (UA-P7).
+        if (options_.land && has_end_explosion(*clone.value())) death.playback.fade_ticks = 0;
+        death.end_effects = has_end_effects(*clone.value());
+        if (options_.land) death.damage_alternate = wreck_alternate(*clone.value());
     }
     death_clone_rows_.push_back("{\"unit\": " + std::to_string(entity) + ", \"type\": "
         + json(unit_type) + ", \"clone\": " + json(*clone_type) + ", \"clip_type\": " + json(clip_type)
@@ -244,12 +294,21 @@ std::optional<LiveSessionView::DeathClone> LiveSessionView::prepare_death_clone(
     return death;
 }
 
-void LiveSessionView::bind_damage_clone(const sim::EntityId unit, const std::size_t source, const tactical::DamageKind kind) {
-    if (kind == tactical::DamageKind::unspecified || source >= placed_ships_.size() || !arrival_slots_.population
+std::uint64_t LiveSessionView::death_clone_draw(const sim::EntityId unit, const std::uint64_t death_tick) const {
+    return live::death_clone_draw(start_ ? start_->setup.seed : 0U, death_tick, unit);
+}
+
+void LiveSessionView::bind_death_clone(const sim::EntityId unit, const std::size_t source, const tactical::DamageKind kind,
+                                       const std::uint64_t death_tick) {
+    if (source >= placed_ships_.size() || !arrival_slots_.population
         || !arrival_slots_.renderer || !arrival_slots_.filesystem || !arrival_slots_.catalog) return;
     const auto object = arrival_slots_.catalog->resolve_shared(placed_ships_[source].object_id, data::Category::game_object);
     if (!object) return;
-    const auto wanted = death_clone_of(*object.value(), land_infantry(*object.value(), options_.land), options_.land, kind);
+    // The prepared clone is an alternative of an ordinary kill: it stands unless there is something to choose.
+    if (kind == tactical::DamageKind::unspecified
+        && animation::death_clone_types(death_clone_entries(*object.value())).size() < 2) return;
+    const auto draw = death_clone_draw(unit, death_tick);
+    const auto wanted = death_clone_of(*object.value(), land_infantry(*object.value(), options_.land), options_.land, kind, draw);
     if (const auto prepared = death_clones_.find(unit); prepared != death_clones_.end()) {
         if (wanted && prepared->second.type == *wanted) return;
         death_clones_.erase(prepared); // the ordinary clone is not this death's, whatever becomes of the other
@@ -259,7 +318,7 @@ void LiveSessionView::bind_damage_clone(const sim::EntityId unit, const std::siz
     auto& renderer = *arrival_slots_.renderer;
     adopt_composed_slots(population.placed_units());
     const auto first = placed_ships_.size();
-    auto clone = prepare_death_clone(*arrival_slots_.filesystem, *arrival_slots_.catalog, source, unit, kind);
+    auto clone = prepare_death_clone(*arrival_slots_.filesystem, *arrival_slots_.catalog, source, unit, kind, draw);
     if (!clone) return;
     auto wreck = placed_ships_.back();
     placed_ships_.pop_back(); // until the scene has it, or a parked one serves
@@ -282,6 +341,15 @@ void LiveSessionView::bind_damage_clone(const sim::EntityId unit, const std::siz
         death_clones_.insert_or_assign(unit, std::move(*clone));
         return;
     }
+    // A launch slot's clone of the same type and colour was composed at load: copy it instead of composing another.
+    if (!recipe) for (const DeathClone& prepared : launch_clones_) {
+        const auto& other = placed_ships_[prepared.ship];
+        if (other.object_id != wreck.object_id || other.clip != wreck.clip || other.team_colour != wreck.team_colour
+            || other.colour_record != wreck.colour_record) continue;
+        recipe = prepared.ship;
+        population.restore_live_ship(renderer, prepared.ship); // a parked clone has no pieces to copy
+        break;
+    }
     // The ordinary clone of the same unit may be on the scene under the mirrored entity: number this one by its slot.
     wreck.live_entity = std::numeric_limits<sim::EntityId>::max() / 2U - first;
     const PlayUploads play_uploads(&renderer, phase_ == Phase::running);
@@ -299,6 +367,52 @@ void LiveSessionView::bind_damage_clone(const sim::EntityId unit, const std::siz
     damage_clone_ships_.push_back(first);
     clone->ship = first;
     death_clones_.insert_or_assign(unit, std::move(*clone));
+}
+
+void LiveSessionView::push_wreck_end(const sim::EntityId unit, const std::string& type, const double presented_tick,
+                                     const BattleScene::LivePose& pose) {
+    // The explosion is an object of its own at that spot: fog there hides it. The wreck belongs to nobody.
+    constexpr auto nobody = std::numeric_limits<tactical::PlayerId>::max();
+    if (!options_.reveal && !snapshot_index_.point_visible(nobody, pose.position, battle_frame_.fog.get())) return;
+    const auto real = [](const sim::math::Fixed value) {
+        return static_cast<double>(value.raw()) / static_cast<double>(sim::math::Fixed::scale);
+    };
+    wreck_ends_.push_back({++wreck_end_sequence_, unit, type, presented_tick,
+        {real(pose.position.x), real(pose.position.y), real(pose.position.z)},
+        real(pose.yaw_degrees), real(pose.roll_degrees), real(pose.pitch_degrees)});
+    if (wreck_ends_.size() > 256) wreck_ends_.erase(wreck_ends_.begin(), wreck_ends_.end() - 256);
+}
+
+void LiveSessionView::record_wreck_end(const BattleScene& population, const ActiveClone& active) {
+    const DeathClone& clone = death_clones_.at(active.unit);
+    if (!clone.end_effects) return;
+    const animation::Player* const player = population.live_clip(clone.ship);
+    const double born = static_cast<double>(active.death_tick) - 1.0;
+    // A wreck without a clip to play is removed as it appears (Remove_Upon_Death).
+    const auto lasted = animation::death_start(player != nullptr, clone.remove_upon_death) == animation::DeathStart::removed
+        ? std::optional<std::uint64_t>(0U)
+        : animation::death_end_tick(clone.playback, player ? player->playable_frames() : 0U,
+            player ? static_cast<std::uint32_t>(player->frames_per_second()) : tactical::logical_frames_per_second,
+            tactical::logical_frames_per_second);
+    if (lasted) push_wreck_end(active.unit, clone.type, born + static_cast<double>(*lasted), active.pose);
+}
+
+void LiveSessionView::record_instant_wreck(const tactical::Event& event, const std::uint64_t tick,
+                                           const BattleScene::LivePose& pose) {
+    if (!arrival_slots_.filesystem || !arrival_slots_.catalog || pose.ship >= placed_ships_.size()) return;
+    const auto& catalog = *arrival_slots_.catalog;
+    const auto object = catalog.resolve_shared(placed_ships_[pose.ship].object_id, data::Category::game_object);
+    if (!object) return;
+    const std::string type = animation::death_clone_type(death_clone_entries(*object.value()),
+        tactical::damage_kind_name(event.damage_kind), death_clone_draw(event.unit, tick)).value_or(object.value()->object_id);
+    const auto wreck = catalog.resolve_shared(type, data::Category::game_object);
+    if (!wreck || !remove_upon_death_of(*wreck.value()) || !has_end_effects(*wreck.value())) return;
+    const auto named = animation::clip_type_index(tag_text(*wreck.value(), "Specific_Death_Anim_Type"));
+    const auto clips = animation::model_clip_paths(battle_model_path(*wreck.value(), options_.land),
+        named.value_or(animation::clip_types::die),
+        [&](const std::string& path) { return static_cast<bool>(arrival_slots_.filesystem->stat(path)); },
+        tag_text(*wreck.value(), "Land_Model_Anim_Override_Name"));
+    if (clips.empty()) push_wreck_end(event.unit, type, static_cast<double>(tick) - 1.0, pose);
 }
 
 std::optional<animation::DeathFrame> LiveSessionView::clone_death_frame(const DeathClone& clone,

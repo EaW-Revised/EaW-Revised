@@ -262,7 +262,7 @@ void start_refusals() {
              {"0.3.15+0123456789ab", "0.3.16+3c9abe19127fa0d57b9647a06422c8fc2010f5e4+gcsync2"},
              {std::string(128, 's'), std::string(128, 'r')}}}) {
         const std::string reason = "populate: EAWR-VIEWER-LIVE-SESSION [error]: live session: EAWR-CKP-0110 [error] (source checkpoint): "
-            "section tactical-host: the saved battle AI is a different record (eawr-tactical-ai-v11, this build reads eawr-tactical-ai-v14): "
+            "section tactical-host: the saved battle AI is a different record (eawr-tactical-ai-v11, this build reads eawr-tactical-ai-v16): "
             "it was written by another EAWR version than the one that loads it. The save was made by EAWR " + saved_build
             + "; this is EAWR " + running_build + ".";
         const auto older_ai = ui::setup_start_refusal(reason, ui::saved_battle_refusal_headline);

@@ -130,6 +130,7 @@ core::Result<LobbyGame> encode_galactic_lobby_game(const GalacticLobbyOptions& o
         << ' ' << options.auto_resolve << ' ' << options.vote_timeout << ' ' << options.cheats_permitted;
     out << ' ' << options.pending_retreat; // DEV-43: the room's retreat rule, one word after the cheats word
     out << ' ' << options.untagged_story_events; // WST-D1
+    out << ' ' << options.space_fleet_grouping;
     out << ' ' << options.custom << ' ' << options.credits << ' ' << options.starting_tech
         << ' ' << options.maximum_tech << ' ' << options.allow_heroes << ' ' << std::quoted(options.difficulty)
         << ' ' << options.rows.size();
@@ -160,6 +161,7 @@ core::Result<GalacticLobbyOptions> decode_galactic_lobby_game(const LobbyGame& g
     std::size_t count{};
     if (!(in >> result.input_delay >> result.seed >> result.auto_resolve >> result.vote_timeout >> result.cheats_permitted)
         || !(in >> result.pending_retreat) || !(in >> result.untagged_story_events)
+        || !(in >> result.space_fleet_grouping)
         || !(in >> result.custom >> result.credits >> result.starting_tech
         >> result.maximum_tech >> result.allow_heroes >> std::quoted(result.difficulty) >> count)
         || count < 2 || count > gc::galactic_max_players) return bad();
@@ -526,6 +528,7 @@ core::Result<gc::MpRoster> galactic_roster_draft(const LobbySnapshot& snapshot, 
     roster.cheats_permitted = value.cheats_permitted; // DC-7 #8374
     roster.pending_retreat = value.pending_retreat; // DEV-43
     roster.untagged_story_events = value.untagged_story_events; // WST-D1
+    roster.space_fleet_grouping = value.space_fleet_grouping;
     roster.pause_orders = true; // #8956: a new room's players give fleet orders while it is paused, as in single player and co-op
     for (const auto& row : value.rows) {
         gc::MpRosterPlayer player;

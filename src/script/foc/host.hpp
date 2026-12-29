@@ -154,6 +154,9 @@ struct Host {
     std::map<std::uint64_t, OrderBlock> order_blocks;
     // SOS-46: immutable after preparation; rejected roots never get attachment retries.
     std::set<std::string> omitted_object_scripts;
+    // HA-03: the objects whose attached script has ended (SOS-31) or never started, ascending. Rebuilt from the scheduler by
+    // every service_objects, before the goals select units; never saved.
+    std::vector<sim::EntityId> ended_object_scripts;
     bool ai_suspended{}; // FD-72: ordered host gate, never written from a Lua worker.
     bool suspension_used{};
     bool in_object_turn{}; // bindings read staged rows; completed-world queries trip a diagnostic

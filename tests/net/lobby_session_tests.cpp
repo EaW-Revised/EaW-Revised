@@ -675,6 +675,97 @@ void admission_kick_close() {
     Room lost_seat; lost_seat.network.open[1] = false; lost_seat.rounds(2);
     expect(lost_seat.host().snapshot().seats.size() == 1, "closed joiner stream frees its stable seat");
 }
+void failed_malformed_frame_refusal() {
+    for (const bool disconnect : {true, false}) {
+        Room room(3);
+        const std::uint8_t damaged[]{0};
+        room.network.deliver(2, 0, damaged);
+        if (disconnect) {
+            // The close becomes visible with the frame, after the host's loss scan.
+            room.network.before_poll = [&](auto peer) { if (peer == 0) room.network.open[2] = false; };
+        } else {
+            room.network.fail_send = [](auto from, auto to, std::span<const std::uint8_t> bytes) {
+                return from == 0 && to == 2 && bytes.front() == net::lobby_rejected_kind;
+            };
+        }
+        const auto pumped = room.host().pump(++room.network.round);
+        expect(room.removed.size() == 1 && room.removed.front().first == 2 && room.host().snapshot().seats.size() == 2,
+            "a failed refusal frees only the sender's seat");
+        expect(pumped && room.host().snapshot().phase == net::LobbyPhase::staging, "a failed refusal keeps the host room open");
+        require(room.client().pump(++room.network.round));
+        expect(room.client().snapshot() == room.host().snapshot(), "the remaining guest receives the updated roster");
+    }
+}
+void damaged_frames_during_departures() {
+    const std::uint8_t damaged[]{0};
+    for (const unsigned gone : {1U, 2U}) {
+        Room room(4);
+        room.all_ready();
+        require(room.host().start(room.revision()));
+        expect(room.host().snapshot().phase == net::LobbyPhase::starting, "Start is announced");
+        for (unsigned i = 0; i < gone; ++i) room.network.deliver(2 + i, 0, damaged);
+        room.network.before_poll = [&](auto peer) {
+            if (peer == 0) for (unsigned i = 0; i < gone; ++i) room.network.open[2 + i] = false;
+        };
+        const auto pumped = room.host().pump(++room.network.round);
+        room.network.before_poll = {};
+        expect(static_cast<bool>(pumped), "a damaged message during Start does not end the room");
+        expect(room.host().snapshot().phase == net::LobbyPhase::staging && room.host().snapshot().seats.size() == 4 - gone,
+            "Start is cancelled for everybody");
+        for (unsigned i = 0; i < 3; ++i) {
+            require(room.host().pump(++room.network.round));
+            require(room.client().pump(room.network.round));
+        }
+        expect(room.client().snapshot() == room.host().snapshot() && room.client().notice().has_value(),
+            "the remaining guest returns to staging with a cancellation notice");
+    }
+
+    // The other guest's queue fills while the host removes the sender.
+    Room other(4);
+    other.network.deliver(2, 0, damaged);
+    other.network.before_poll = [&](auto peer) { if (peer == 0) other.network.open[2] = false; };
+    other.network.fail_send = [](auto from, auto to, auto) { return from == 0 && to == 3; };
+    const auto second = other.host().pump(++other.network.round);
+    expect(second && other.host().snapshot().phase == net::LobbyPhase::staging && other.host().snapshot().seats.size() == 2,
+        "a second loss while publishing the roster keeps the room open");
+    other.network.before_poll = {};
+    other.network.fail_send = {};
+    for (unsigned i = 0; i < 2; ++i) {
+        require(other.host().pump(++other.network.round));
+        require(other.client().pump(other.network.round));
+    }
+    expect(other.client().snapshot() == other.host().snapshot(), "the remaining guest has the final roster");
+}
+void second_departure_during_loss_scan() {
+    enum class Scenario { staging, starting, unread_leave };
+    std::string failures;
+    for (const auto scenario : {Scenario::staging, Scenario::starting, Scenario::unread_leave}) {
+        Room room(4);
+        if (scenario == Scenario::starting) {
+            room.all_ready();
+            require(room.host().start(room.revision()));
+        }
+        if (scenario == Scenario::unread_leave) {
+            // Guest 3 left first. Its stream still looks open until the host polls the queued Leave.
+            require(room.sessions[3].request(net::LobbyAction::leave, room.revision()));
+            room.network.before_poll = [&](auto peer) { if (peer == 0) room.network.open[3] = false; };
+        }
+        room.network.open[2] = false;
+        room.network.fail_send = [](auto from, auto to, auto) { return from == 0 && to == 3; };
+        const auto pumped = room.host().pump(++room.network.round);
+        if (!pumped) {
+            failures += scenario == Scenario::starting ? " Start" : scenario == Scenario::unread_leave ? " unread Leave" : " staging";
+            continue;
+        }
+        expect(room.host().snapshot().phase == net::LobbyPhase::staging && room.host().snapshot().seats.size() == 2,
+            "the loss scan frees both seats and keeps the room open");
+        if (scenario == Scenario::unread_leave)
+            expect(!room.network.open[3] && room.network.inbox[0].empty(), "the host drains the departed guest's Leave");
+        require(room.client().pump(++room.network.round));
+        expect(room.client().snapshot() == room.host().snapshot(), "the remaining guest sees both departures");
+    }
+    expect(failures.empty(), "a second departure failed the host pump during" + failures);
+}
 void concurrent_staging_departures() {
     for (const auto count : {3U, 9U}) {
         Room room(count);
@@ -1990,6 +2081,27 @@ void host_mod_list_not_shared() {
     step = large.step(s0 + std::chrono::seconds(130), 7, 8, 2000);
     expect(!step.give_up, "the bound counts from the last bytes read");
     expect(large.step(s0 + std::chrono::seconds(119 + 120), 7, 8, 2000).give_up, "a read that stops is still given up");
+
+    // #9009: the log says what a guest's mod review waits for, once per change and never per frame.
+    using Wait = eawr::viewer::ModReviewWait;
+    using State = eawr::viewer::ModReviewState;
+    const State joining{.joining = true}, hashing{.to_compare = true, .hashing = true}, judging{.to_compare = true},
+        prompt{.to_compare = true, .prompt_open = true, .box_open = true},
+        parked{.to_compare = true, .hashing = true, .box_open = true}, idle_box{.box_open = true};
+    expect(mod_review_wait(joining) == Wait::host_message && mod_review_wait(hashing) == Wait::hashing
+            && mod_review_wait(judging) == Wait::none && mod_review_wait(prompt) == Wait::prompt_answer
+            && mod_review_wait(parked) == Wait::other_box && mod_review_wait(idle_box) == Wait::none,
+        "each state of the review names what it waits for");
+    eawr::viewer::ModReviewWaitLog review_log;
+    std::vector<std::string> lines;
+    for (const auto& state : {State{}, joining, hashing, prompt, State{}})
+        for (int frame = 0; frame < 50; ++frame)
+            if (auto line = review_log.step(mod_review_wait(state))) lines.push_back(std::move(*line));
+    expect(lines.size() == 4 && lines[0].find("the host's message") != std::string::npos
+            && lines[1].find("still being hashed") != std::string::npos
+            && lines[2].find("answer to the mod prompt") != std::string::npos
+            && lines[3].find("no longer waits") != std::string::npos,
+        "200 frames in four waits write four lines");
 }
 
 // #7198: the wait text and the room's preparation deadline come from one constant; neither carries its own number.
@@ -2070,7 +2182,8 @@ int main() {
         concurrent_campaign_preparation(); concurrent_preparation_locks_once(); concurrent_preparation_cleanup(); preparation_codec(); preparation_manifest_names();
         asynchronous_host_start(); asynchronous_guest_setup();
         revised_layer_join(); early_freeze_cancellation(); cancellation_during_roster_confirmation(); asynchronous_roster_lock(); credential_delivery_retry(); atomic_game_configuration(); ready_rules_per_change_type(); concurrent_guest_choices(); codec(); authority_and_revisions(); chat_contracts(); recovery_and_budgets(); send_failures_and_envelopes();
-        admission_kick_close(); concurrent_staging_departures(); cancel_send_failure(); editable_team_rules(); start_races(); guest_waits_for_own_barrier(); committed_guest_barrier_failure_is_typed(); mesh_refusal_and_start_gate(); retained_transport_maps_room_peers(); early_setup_of_a_cancelled_start_is_dropped();
+        admission_kick_close(); failed_malformed_frame_refusal(); damaged_frames_during_departures(); second_departure_during_loss_scan();
+        concurrent_staging_departures(); cancel_send_failure(); editable_team_rules(); start_races(); guest_waits_for_own_barrier(); committed_guest_barrier_failure_is_typed(); mesh_refusal_and_start_gate(); retained_transport_maps_room_peers(); early_setup_of_a_cancelled_start_is_dropped();
         std::string baseline, nine_baseline, close_three_baseline, close_nine_baseline, late_baseline;
         for (const auto workers : {1U, 2U, 4U, 8U}) {
             for (const bool roster_late : {false, true}) {

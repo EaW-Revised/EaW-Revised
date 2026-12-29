@@ -8,6 +8,7 @@
 #include "eawr/presentation/console/core.hpp"
 #include "eawr/presentation/console/session.hpp"
 #include "eawr/sim/tactical/types.hpp"
+#include "eawr/sim/tactical/motion.hpp"
 
 #include <cstdint>
 #include <optional>
@@ -110,6 +111,8 @@ struct BattleFacts {
     bool navmesh{};             // this screen draws the land path grid now
     std::vector<std::string> navmesh_layers; // the map's movement classes, in its own order (empty in space)
     SequenceSource* sequences{};
+    bool movement_host{};
+    sim::tactical::SpaceMovementRules movement_rules{}, initial_movement{};
 };
 
 // The names a battle offers its commands: `me`, `p<N>` and the faction names; the spawnable types; the visible units.

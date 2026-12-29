@@ -262,9 +262,7 @@ int run(std::vector<fs::path> args) {
             eawr::loadcheck::add(diagnostics, std::string(eawr::assets::diagnostic_codes::loose_icon), note, Severity::warning);
         if (const auto lists = filesystem.value().enumerate(eawr::data::ui::text_list_folder, ".txt"); lists && !lists.value().empty())
             if (const auto texts = eawr::data::ui::load_language_text_database(filesystem.value(), "english"))
-                for (const auto& d : texts.value().diagnostics)
-                    if (d.code == eawr::data::ui::diagnostic_codes::text_list_line)
-                        eawr::loadcheck::add(diagnostics, d.code, d.logical_path.value_or("") + ": " + d.message, d.severity);
+                eawr::loadcheck::add_text_lists(diagnostics, texts.value().diagnostics);
         if (args.size() >= 6) {
             progress("files", 0);
             try {

@@ -105,6 +105,18 @@ void category_order_contracts() {
     };
     expect(listed("excludes unknown type Missing") && listed("unknown type Ghost") && listed("unknown type Phantom"),
         "the ignored exclusion and the skipped inclusion names are listed");
+    // WGA-60/510: a type written again keeps its second entry; an exclusion takes every entry of its type.
+    eawr::script::foc::AiType other; other.type_id = 11; other.name = "OTHER";
+    host.setup.content.types.push_back(other); host.types_by_name.clear();
+    for (const auto& type : host.setup.content.types) host.types_by_name.emplace(type.name, &type);
+    g::PlanDefinitionData repeated; repeated.name = "REPEATED"; repeated.module = "repeated.lua"; repeated.goals = {"ONE"};
+    repeated.teams = {{"Main", {"Unit | Other | unit = 1"}}, {"Excluding", {"Unit | Other | Unit = 1", "-Unit"}}};
+    g::PlanCatalog repeated_catalog; repeated_catalog.plans = {repeated};
+    const auto twice = must(g::materialize_plan_catalog(host, repeated_catalog));
+    using Types = std::vector<eawr::sim::tactical::TypeId>;
+    expect(twice.plans.front().taskforces.at(0).teams.at(0).types == Types{10, 11, 10},
+        "WGA-510 a galactic team keeps a type that its file names twice, in the written order");
+    expect(twice.plans.front().taskforces.at(1).teams.at(0).types == Types{11}, "RGC-61 an exclusion removes every entry of its type");
 }
 bool mentions(const std::vector<std::string>& lines, std::string_view needle) {
     return std::any_of(lines.begin(), lines.end(), [&](const auto& line) { return line.find(needle) != std::string::npos; });

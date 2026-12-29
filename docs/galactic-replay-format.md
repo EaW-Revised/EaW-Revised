@@ -22,6 +22,9 @@ spy targets in the ability host. Ability setup/state encoding 9 adds authored gr
 spy profiles and runtime fields; ability setup encoding 10 adds each profile's initially enabled Galactic_Automatic spies
 (`u8` count, then per spy a text identity, `u64` identity, `i64` duration, `i64` influence range, `u32` mask), which the
 session applies from the live census without persisted state; the observer section owns timed visibility sources. Older project formats are rejected.
+Ability setup encoding 15 ends with the types that carry the authored generic-hero mark (WGCH-52): a `u32` count, then
+ascending unique `u64` type IDs. Checkpoint galaxy section 92 stores it. A recording with an earlier ability setup is refused as
+`ability setup version N was written by an older build (this build reads 15)`, not as an invalid extension.
 
 Format 12 appends each control planet's ground layout after its built structures: a `u32`
 count followed by ascending unique object IDs (`u64`) and marker indices (`u32`). The
@@ -89,7 +92,7 @@ Native effect kind **22** (`story_ai_usage`) records a world actor ID (`u64`) an
 
 Native effect kind **23** (`object_despawn`) records one live actor ID (`u64`), optionally followed by one flag byte. Replay removes the actor through the scripted world-removal path without recording a battle death. Flag `0x01` (written by every current build) says the removal also took the emptied company transports above the actor (a company transport whose last content leaves is destroyed with it); an eight-byte entry replays without that rule, and any other flag value or trailing byte is refused.
 
-Native effect kind **24** (`debug_console`, DC-5) records what an admitted debug-console verb applied through the campaign's debug executor: an operation byte, then little-endian fields. Operation `1` (credits) is the player (`u32`) and the amount as raw fixed-point Q24 (`i64`); replay adds it at multiplier one. Operation `2` (spawn) is the player (`u32`), the planet (`u64`) and the type (`u64`), one entry per object, written only after the placement was staged without writing anything (an unknown player, a builder refusal or a placement without a primary object is refused with no entry); replay places the object through the direct placement path and, as live, accepts a placement that made no primary object. Any other operation or trailing byte is refused. The debug `kill` and `tech` verbs need no kind of their own: they journal through the script removal (kind 23) and the technology write (kind 12).
+Native effect kind **24** (`debug_console`, DC-5) records what an admitted debug-console verb applied through the campaign's debug executor: an operation byte, then little-endian fields. Operation `1` (credits) is the player (`u32`) and the amount as raw fixed-point Q24 (`i64`); replay adds it at multiplier one. Operation `2` (spawn) is the player (`u32`), the planet (`u64`) and the type (`u64`), one entry per object, written only after the placement was staged without writing anything (an unknown player, a builder refusal or a placement without a primary object is refused with no entry); replay places the object through the direct placement path and, as live, accepts a placement that made no primary object. Operation `5` (instant build) is the player (`u32`) and the resulting state (`u8`, 0 off or 1 on): a flip is decided live and never by a replay. Any other operation or trailing byte is refused. The debug `kill` and `tech` verbs need no kind of their own: they journal through the script removal (kind 23) and the technology write (kind 12).
 
 Native effect kind **27** (`story_changes`, WST-33/34) records one telling of a step's credit and starbase changes to the story plots, in little-endian `u64` words: the game tick, the round (0 before the step's events are evaluated, then one more after each run of the rewards), the number of lost starbases, one planet and former owner for each, then one player and whole balance (two's complement) for each changed account. A replay applies a step's rewards before its story service, so it repeats the recorded telling at the same round instead of comparing again. An odd length, an identity out of range, an empty telling or a repeated tick and round is refused.
 
@@ -442,6 +445,10 @@ duplicate or unordered tags fail. The extension payload is:
   repeats the highest identity plus one, or that is the largest uint64. Without it the frontier follows the
   highest object. The current frontier is in the session state and the saved owner, and a restored owner may
   not hold a lower one than this value. Snapshot bytes carry neither.
+- optional uint64 start cut, after the frontier: the first record of the campaign's start that the object budget left
+  out, counted from one over the starting forces and then the multiplayer heroes in placement order. It is written only
+  for such a start, whose frontier is then written too, as zero when the highest object shows it. Zero is refused. Only
+  the story's starting notices read it. State and snapshot bytes do not carry it.
 
 Types and detached identities are strictly ascending. Every live member needs a listed original
 trait. Extension tag 2 also appends these current values to snapshot bytes and conditional state
@@ -1001,3 +1008,7 @@ encodings. Snapshot schema 9 includes the resolved transport byte after its
 schema number. Setup identity v2 and agreement rules v5 also bind campaign rules
 flavour, independently of transport. All checked-in galactic replay corpora and
 their hashes are upgraded together with the C++ corpus generators.
+
+### Fleet grouping
+
+Setup flag 64 records DEV-66 and contributes uint16 9 to canonical setup when present. Absence means off. Campaign staging gc6 and setup offer v11 put the rule after the untagged story event flag. Resumed rooms use the saved value.

@@ -253,7 +253,7 @@ inline void disk_capture(std::string name, const std::filesystem::path& director
             constexpr std::string_view equation = "Empire_Should_Upgrade_Tech";
             const auto value = query(equation, conflict.invader);
             const auto resumed_value = resumed_query(equation, conflict.invader);
-            check(value && resumed_value && value == resumed_value,
+            check(value && resumed_value && value.value == resumed_value.value,
                 "actual stock historical child equation refuses or differs after disk restore");
             check(required(game.save_galactic_ai()).state->components == parent_before
                 && required(restored.session.save_galactic_ai()).state->components == resumed_before,
@@ -262,7 +262,7 @@ inline void disk_capture(std::string name, const std::filesystem::path& director
             witness << "{\"workers\":" << workers << ",\"conflict\":" << conflict.id
                 << ",\"planet\":" << conflict.planet << ",\"child_tick\":" << history->completed_tick
                 << ",\"child_timeline\":" << history->value << ",\"equation\":\"" << equation
-                << "\",\"result_bits\":" << value->repr << ",\"native_bytes_equal\":true}\n";
+                << "\",\"result_bits\":" << value.value->repr << ",\"native_bytes_equal\":true}\n";
             witness.close(); check(static_cast<bool>(witness), "historical child query receipt write failed");
             observed.historical_query_workers.insert(static_cast<std::uint32_t>(workers));
         }

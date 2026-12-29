@@ -4,13 +4,45 @@
 #endif
 #include <windows.h>
 #include "../../src/presentation/godot/ui/bink_protocol.hpp"
+#include "../../src/presentation/shader_stage/helper_role.hpp"
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 using namespace eawr::presentation::godot_backend;
+namespace helper = eawr::presentation::shader_runtime::helper;
+// It offers the role like EAWR.exe, for a build with this name (bink_child_tests.cpp).
+extern const helper::RoleRecord fake_role_record;
+constinit const helper::RoleRecord fake_role_record = helper::role_record("fake-build");
+namespace {
+// What every helper gets (docs/behaviour/shader-helper.md, SHP-04): low integrity and a job with one process.
+bool confined() {
+    HANDLE token{};
+    alignas(TOKEN_MANDATORY_LABEL) unsigned char label[256]{};
+    DWORD size{};
+    if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &token)) return false;
+    const bool read = GetTokenInformation(token, TokenIntegrityLevel, label, sizeof(label), &size) != FALSE;
+    CloseHandle(token);
+    if (!read) return false;
+    const auto sid = reinterpret_cast<const TOKEN_MANDATORY_LABEL*>(label)->Label.Sid;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    return *GetSidSubAuthority(sid, static_cast<DWORD>(*GetSidSubAuthorityCount(sid) - 1)) == SECURITY_MANDATORY_LOW_RID
+        && QueryInformationJobObject(nullptr, JobObjectExtendedLimitInformation, &limits, sizeof(limits), nullptr)
+        && limits.BasicLimitInformation.ActiveProcessLimit == 1;
+}
+} // namespace
 int wmain(int argc, wchar_t** argv) {
-    if (argc != 5) return 2;
+    const volatile std::uint32_t& offered = fake_role_record.role;
+    wchar_t sign[2]{};
+    const bool marked = GetEnvironmentVariableW(helper::role_variable, sign, 2) == 1 && sign[0] == L'1';
+    if (marked && argc == 8 && helper::role_switch == argv[1] && helper::role_number == argv[2] && helper::role_film == argv[3]
+        && offered == helper::role_version) {
+        argv += 3;
+        argc -= 3;
+    } else if (marked) {
+        return 2;
+    }
+    if (argc != 5 || !confined()) return 2;
     auto mapping = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(_wcstoui64(argv[1], nullptr, 10)));
     auto request = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(_wcstoui64(argv[2], nullptr, 10)));
     auto response = reinterpret_cast<HANDLE>(static_cast<std::uintptr_t>(_wcstoui64(argv[3], nullptr, 10)));

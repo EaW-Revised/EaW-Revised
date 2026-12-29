@@ -562,7 +562,8 @@ core::Result<ScriptedGalacticSession> ScriptedGalacticSession::restore_preservin
     }
     for (const auto& [id, sequence] : saved.next_sequence) {
         static_cast<void>(sequence);
-        const auto& seats = world.setup().seats;
+        // The restored world's own table: a human who joined a loaded save (#7869) has a seat there and none in the setup.
+        const auto seats = world.seats();
         if (std::none_of(seats.begin(), seats.end(), [&](const gc::Seat& seat) { return seat.seat_id == id; }))
             return refuse("a saved routing cursor names an unknown seat");
     }

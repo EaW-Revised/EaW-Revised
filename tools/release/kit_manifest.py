@@ -363,7 +363,7 @@ def player_output(manifest: dict) -> dict:
     return outputs[0]
 
 
-SHORT_NAME_MAX = 22  # the Windows 260-character path limit counts the unzipped top folder: owner kits keep it short
+SHORT_NAME_MAX = 36  # <version>-preview.<P>.kit.<N>-<sha8>; the Windows 260-character path limit counts the unzipped top folder
 SHORT_NAME = re.compile(r"[0-9A-Za-z][0-9A-Za-z._-]*-[0-9a-f]{8}")
 
 
@@ -450,6 +450,10 @@ def check_release_land_disabled(receipt):
         raise ValueError("owner rule: releases require land skirmish disabled; host receipt has missing or invalid land_skirmish counts")
     if any(counted[tree] > 0 for tree in ("root", "viewer")):
         raise ValueError(f"owner rule: releases require land skirmish disabled; host counted land skirmish defines {counted!r}")
+
+    grouping = receipt.get("fleet_grouping")
+    if not isinstance(grouping, dict) or any(type(grouping.get(k)) is not int or grouping[k] != 0 for k in ("root", "viewer")):
+        raise ValueError("owner rule: releases require the fleet grouping kit default disabled in both trees")
 
 
 def receipt_problems(manifest: dict, host: dict) -> list[str]:

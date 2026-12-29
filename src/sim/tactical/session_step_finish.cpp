@@ -69,6 +69,18 @@ void session_detail::Tick::publish_special_hardpoints(const LiveUnit& unit) {
     }
 }
 
+bool session_detail::Tick::heal_fully(LiveUnit& unit) {
+    const auto* profile = unit.durability && unit.durability->hull.raw() > 0 ? impl_->health_profile(unit) : nullptr;
+    if (profile == nullptr) return false;
+    // As at the end of a paid repair, only a hardpoint that works again writes its gates (WSW-48, WHD-05).
+    for (const auto slot : restore_full_health(*profile, *unit.durability)) {
+        const auto& point = profile->hardpoints[slot];
+        if (point.allows_special_weapon_use) set_special_hardpoint_gate(unit.state.owner, true);
+        if (!point.special_ability_name.empty()) set_named_hardpoint_gate(unit.state, point.special_ability_name, true);
+    }
+    return true;
+}
+
 void session_detail::Tick::sync_radar_creations(const UnitStage& staged, const EntityId first, const EntityId next) {
     // FC-75: visit only IDs allocated by this creation event, without writing other lifecycle gates.
     if (first == invalid_entity_id || first == next) return;
@@ -218,6 +230,7 @@ void session_detail::Tick::track_victory_change(const UnitState* before, const U
         apply_story_teams(relations);
         domination_transfer(pending_domination_, rules, relations, pending_starbases_,
             {after->entity_id, after->owner}, impl_->land->content.domination_services);
+        note_domination_mark();
         return;
     }
     if (!evaluate || !before || (!all_units && !lost_base)) return;
@@ -1120,7 +1133,8 @@ core::Result<TacticalTick> session_detail::Tick::finish() {
         std::move(instances), std::move(events), std::move(combat_events), impl_->projectiles, impl_->outcome,
         std::move(spinning), std::move(squadron_targets), impl_->squadrons,
         impl_->economy_views(impl_->ledgers, impl_->shares), impl_->pad_views(), impl_->quits, impl_->losses, impl_->productions,
-        impl_->manual_clock_views(), impl_->economy_cues, impl_->ability_spawns, session_.retreat_views(), impl_->garrison_timer_views(), impl_->beacons, impl_->setup.controllers, std::move(tsw_rows), std::move(systems_->predicted_paths), impl_->scan_debug_use(), impl_->land_passenger_views(), impl_->land_beam_views());
+        impl_->manual_clock_views(), impl_->economy_cues, impl_->ability_spawns, session_.retreat_views(), impl_->garrison_timer_views(), impl_->beacons, impl_->setup.controllers, std::move(tsw_rows), std::move(systems_->predicted_paths), impl_->scan_debug_use(), impl_->land_passenger_views(), impl_->land_beam_views(),
+        impl_->land_cues, impl_->land_ability_runs(), impl_->initial_movement, impl_->movement_rules);
     snapshot_scope.reset();
     std::vector<std::pair<EntityId, PlayerId>> deaths;
     if (impl_->setup.first_free_entity_id) {

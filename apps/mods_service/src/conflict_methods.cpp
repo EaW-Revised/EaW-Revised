@@ -7,12 +7,14 @@
 #include "eawr/data/ui/text_database.hpp"
 #include "eawr/mods/conflicts.hpp"
 #include "eawr/mods/game_layout.hpp"
+#include "eawr/mods/steam/paths.hpp"
 
 #include <algorithm>
 #include <array>
 #include <charconv>
 #include <filesystem>
 #include <fstream>
+#include <map>
 #include <random>
 #include <set>
 
@@ -348,22 +350,53 @@ private:
     bool kept_ = false;
 };
 
+// Paths below the mod folder `root` in the letter case of what is there; parts that are not there keep the case given.
+// On a case-sensitive disk a second folder Data would hide the mod's own data, and a second spelling of a file stops the load.
+class ExistingCase {
+public:
+    explicit ExistingCase(fs::path root) : root_(std::move(root)) {}
+    // `relative` starts with Data. Below its one data folder the mount reads every spelling of a folder, so all are searched.
+    fs::path operator()(const fs::path& relative) {
+        auto part = relative.begin();
+        std::vector<fs::path> found{mods::steam::find_child_ci(root_, path_to_utf8(*part)).value_or(root_ / *part)};
+        for (++part; part != relative.end(); ++part) {
+            const auto wanted = lower(path_to_utf8(*part));
+            std::vector<fs::path> matches;
+            for (const auto& folder : found) {
+                const auto& names = children(folder);
+                if (const auto same = names.find(wanted); same != names.end())
+                    matches.insert(matches.end(), same->second.begin(), same->second.end());
+            }
+            if (matches.empty()) break;
+            std::sort(matches.begin(), matches.end()); // the disk lists them in no fixed order
+            found = std::move(matches);
+        }
+        auto out = found.front();
+        for (; part != relative.end(); ++part) out /= *part;
+        return out;
+    }
+
+private:
+    using Names = std::map<std::string, std::vector<fs::path>>; // by lower-case name
+    // Listed once: a request can name thousands of files of one folder.
+    const Names& children(const fs::path& folder) {
+        const auto [entry, fresh] = listed_.try_emplace(folder);
+        std::error_code ec;
+        if (fresh)
+            for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec))
+                entry->second[lower(path_to_utf8(it->path().filename()))].push_back(it->path());
+        return entry->second;
+    }
+    fs::path root_;
+    std::map<fs::path, Names> listed_;
+};
+
 // A file below `root` whatever the letter case of its folders; empty when there is none.
 std::optional<fs::path> existing_path(const fs::path& root, const fs::path& relative) {
-    auto at = root;
+    const auto file = ExistingCase(root)(relative);
+    for (auto at = file; at != root; at = at.parent_path()) if (is_link(at)) return {};
     std::error_code ec;
-    for (const auto& part : relative) {
-        auto next = at / part;
-        if (!fs::exists(fs::symlink_status(next, ec))) {
-            next.clear();
-            for (fs::directory_iterator it(at, ec), end; !ec && it != end; it.increment(ec))
-                if (lower(path_to_utf8(it->path().filename())) == lower(path_to_utf8(part))) { next = it->path(); break; }
-            if (next.empty()) return {};
-        }
-        if (is_link(next)) return {};
-        at = next;
-    }
-    return fs::is_regular_file(at, ec) ? std::optional(at) : std::nullopt;
+    return fs::is_regular_file(file, ec) ? std::optional(file) : std::nullopt;
 }
 
 } // namespace
@@ -398,9 +431,9 @@ Reply method_patches_save(Service& service, const J& params) {
     if (!relative) return invalid("unsafe file name: " + *path);
     const auto copy = existing_path(root, *relative);
     if (!copy) return invalid("the mod has no copy of that file");
-    const auto patch = root / "Data" / "EAWR" / "Patches" / path_from_utf8(*name + ".eawpatch");
+    const auto patch = ExistingCase(root)(fs::path("Data") / "EAWR" / "Patches" / path_from_utf8(*name + ".eawpatch"));
     for (auto at = patch; at != root; at = at.parent_path()) if (is_link(at)) return invalid("the mod holds a link");
-    if (existing_path(root, fs::path("Data") / "EAWR" / "Patches" / patch.filename())) return invalid("the mod already has a patch with that name");
+    if (fs::is_regular_file(patch, ec)) return invalid("the mod already has a patch with that name");
     // The full copy would hide the patch. It stays the author's: it moves out of Data and is never deleted.
     fs::path aside = root / "Edited copies" / *relative;
     for (int number = 2; fs::exists(fs::symlink_status(aside, ec)); ++number) {
@@ -654,6 +687,7 @@ Reply method_patch_copy(Service& service, const J& params) {
     struct Item { fs::path destination, source; std::uint64_t offset{}, size{}; bool archive{}, present{}; const std::string* text{}; };
     std::vector<Item> items;
     std::set<std::size_t> paths;
+    ExistingCase existing_case(*folder);
     for (const auto& id : ids->array) {
         if (id.kind != J::Kind::string) return invalid("copy_ids must be strings");
         const auto ref = parse_copy_id(id.string, tag, index);
@@ -663,7 +697,7 @@ Reply method_patch_copy(Service& service, const J& params) {
         const auto relative = patch_destination(index.rows[ref->path].path, copy.name);
         if (!relative) return invalid("unsafe file name: " + index.rows[ref->path].path);
         Item item;
-        item.destination = *folder / *relative;
+        item.destination = existing_case(*relative);
         for (auto at = item.destination; at != *folder; at = at.parent_path())
             if (is_link(at)) return invalid("the patch mod holds a link: " + index.rows[ref->path].path);
         std::error_code ec;
@@ -695,7 +729,7 @@ Reply method_patch_copy(Service& service, const J& params) {
     if (!dry_run) {
         const auto refused = [] { return Reply::fail(kNotWritable, "the game folder cannot be written; nothing was copied"); };
         Written written;
-        if (!written.directories(*folder / "Data")) return refused();
+        if (!written.directories(existing_case("Data"))) return refused();
         const auto marker = *folder / path_from_utf8(std::string(kMarker));
         if (!fs::exists(marker, probe)) {
             const auto text = "{\"profile\":" + json_quote(profile) + "}\n";

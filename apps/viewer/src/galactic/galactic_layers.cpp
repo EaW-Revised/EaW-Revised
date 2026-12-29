@@ -362,8 +362,9 @@ bool GalacticMode::State::advance_animation(const double elapsed) {
         const bool world = model.layer == 0;
         if (world && std::none_of(galaxy->planets.begin(), galaxy->planets.end(),
                 [&](const auto& planet) { return planet.id == object.id; })) continue;
-        // R-ROT-01: a world planet's model space takes the same quarter turn as its surfaces.
-        const bool turned = world && !fixture_enabled(GalacticHudFixture::Feature::unaligned_planets);
+        // R-ROT-01 / WGP-02c: a planet's model space takes the same quarter turn as its surfaces, on every layer (only
+        // planets reach this point: the check above for the world layer, and nothing else is drawn on the others).
+        const bool turned = !fixture_enabled(GalacticHudFixture::Feature::unaligned_planets);
         const int alternate = world && object.id == seat_flight().planet() ? active_planet_alternate : 0;
         for (const auto& proxy : model.proxies) {
             if (proxy.bone >= poses[index]->bones.size() || !poses[index]->bones[proxy.bone].visible

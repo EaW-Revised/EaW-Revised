@@ -197,6 +197,8 @@ public:
     [[nodiscard]] static std::string describe_checkpoint_room_change(const net::LobbySnapshot& before, const net::LobbySnapshot& after);
     // No file access or owner mutation; returns the saved faction/seat facts for assignment.
     [[nodiscard]] core::Result<CheckpointCandidate> inspect_checkpoint(std::span<const std::uint8_t>) const;
+    // The same inspection of a save the caller has already parsed.
+    [[nodiscard]] core::Result<CheckpointCandidate> inspect_checkpoint(const checkpoint::Checkpoint&) const;
     // The host's "load without old battle history": converts a save whose finished-battle records came from another build
     // into an ordinary save (checkpoint::recover_checkpoint_history). Slow (two restores): run it off the UI thread. The
     // converted bytes are selected like any other file, so every guest receives and restores exactly them.

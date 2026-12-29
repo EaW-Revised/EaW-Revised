@@ -38,6 +38,7 @@ struct ObjectTurnRow {
     EntityId attack_target{}, formation_target{};
     bool moving{}, formation_moving{}, container{}, arriving{};
     bool escort_underway{}; // FH-23b: an escort or guard not yet holding its idle cell at the unit
+    bool combat_cell{};     // PL-21: the squadron records a combat (dogfight) cell
     std::vector<EntityId> members;
     std::optional<std::array<math::Vec3, 2>> proximity_bounds;
     friend bool operator==(const ObjectTurnRow&, const ObjectTurnRow&) = default;

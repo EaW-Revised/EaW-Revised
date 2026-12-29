@@ -4,7 +4,7 @@ The commands of a skirmish battle and of a battle inside a campaign. Each one th
 command (replay opcode 55, [replay format](replay-format.md)): the console resolves names on this machine, then queues a
 typed command through the battle's normal command path. A battle accepts it only when its agreed setup permits debug
 commands (replay header tag 21); a single-player skirmish permits them from the start, and using one marks the battle
-(Load list marker, `CHEATS` label, results screen line). Code: `src/presentation/console/battle.cpp`; verbs 100 to 109 in
+(Load list marker, `CHEATS` label, results screen line). Code: `src/presentation/console/battle.cpp`; verbs 100 to 112 in
 `docs/registries/console-verbs.json`.
 
 | Command | Aliases | Arguments | Effect |
@@ -13,17 +13,24 @@ commands (replay header tag 21); a single-player skirmish permits them from the 
 | `balance` | `credits`, `bal` | `[faction]` | Lists every player's credits with slot, name, human or AI and team; with a faction, only that one. Local: nothing is queued. |
 | `spawn` | `su` | `<type> [count=1] [faction=me] [x y / cursor / camera]` | Creates one eligible company or fixed-pad structure in a single-player land skirmish. In space it creates up to 50 units in a centred grid, 250 world units apart. The cursor is the default point. |
 | `kill` | `destroy` | `[sel / id=sel] [-silent]` | Destroys the selected or named unit: damage far beyond any hull, so it dies as in combat. An ability or retreat that changes how much damage the unit takes makes no difference, except that a unit that takes none at that moment survives. Space battles and single-player land skirmishes. On land a squad is one target: every body of it dies, and a building's occupants fare as when combat destroys it. `-silent` removes the unit with no death, in space only. |
+| `movement` | none | `[part value]` or `reset` | Lists space movement rules. A star marks a value changed since the battle began. Only the host in multiplayer. |
+| `heal` | none | `[sel / id=sel]` | Restores the selected or named unit to full hull and shields, whoever owns it. A squad or squadron is one target: every living member is healed. Every hardpoint is back at full health, a destroyed one too: it works again, its model part shows and its damage effects end. One that waits for its paid repair is repaired at no cost. Space battles and single-player land skirmishes. **Deliberate difference from the original (the project owner's order) (legacy EAWR-13537):** its console has no such command, and no healing there brings a destroyed hardpoint back. Every other healing in this game keeps that rule. |
 | `reveal` | `fow` | `[on / off] [faction=me]` | `on` (the default; also `true`, `1`) reveals the whole map to a faction. `off` (also `false`, `0`) puts the faction's own fog back: every cell its own units hold shows and no other does, with no extra revealed cell; a cell of a lost unit that was still fading is fogged at once. `reveal` again re-reveals. The word may stand before or after the faction. Land battles take it too. |
 | `endbattle` | `endgame` | `[faction=me]` | Ends a space battle or single-player land skirmish immediately for a player who can take orders. Replaces a running countdown and leaves surviving units in place. |
 | `complete` | none | `[player=me]` | Finishes the first build in each of the player's two build queues (units, upgrades) and each structure it is building on a pad, through the normal production rules: the entries are made due now and the same tick's services finish them, so a unit joins the reinforcement pool and an upgrade is held by its station; the next entry of a queue starts its own normal build time. Reinforcement arrival, ability cooldowns and capture timers are untouched. Available in space battles and single-player land skirmishes. On land, supported paid research takes effect after combat and before the landing pass. Eligible console companies and landed members inherit held bonuses. The command cannot unlock disabled cards. |
+| `recharge` | none | `[on / off]` | A standing switch for your own side. While it is on, every running ability recharge of your units ends on the next tick, the rule the original's `complete` uses once for the selected units (RCC-101). With no word the session flips it. Weapon reload, planetary weapons, station manual fire, bombardment and pad cooldowns keep their time. Space battles and single-player land skirmishes. |
+| `instantbuild` | none | `[on / off]` | A standing switch for your own side: what `complete` does once, done every tick after the tick's own orders. A queue finishes one entry per tick, a structure on a pad as soon as its site stands. With no word the session flips it. Prices, limits and prerequisites apply as usual. Space battles and single-player land skirmishes. |
 | `damage` | `ObjectsDamaged` | `[on / off]` | Toggles damage or sets it explicitly. In space battles and single-player land skirmishes a projectile reads the damage setting at the start of its impact tick. A blocked hit is spent. |
 | `ceasefire` | none | `[on / off]` | Toggles the hold on all weapons or sets it explicitly. In space battles and single-player land skirmishes the change applies next tick. Shots in flight continue. |
 | `collision` | none | `[hull / route / parking] [on / off]` | Draws the simulation's own collision shapes on this screen (below). Nothing is queued. |
 | `navmesh` | none | `[layer / sel / on / off] [radius]` | Land: switches the drawing of the path grid for the last selected unit on this screen; a class name, `sel`, `on` and `off` work too (below). Nothing is queued. |
 | `speed` | `sp` | `<factor>` | Sets the battle speed: 0.33, 0.67, 1, 1.5, 2 or 4 times. Presentation only; nothing is queued. |
 
+`recharge` and `instantbuild` belong to the player who typed them and name no other. They act from the tick after the order. Each battle
+starts with both off, also inside a campaign. They pause while an AI plays that side, for example after its player left.
+
 Names come from the loaded content: factions as `me`, `p<N>` or the faction's own name; types by their name; units by the
-numeric id of a unit the local player can see (`sel` is the current selection). `kill` requires visibility. On land a squad goes by its own id, the one a click selects.
+numeric id of a unit the local player can see (`sel` is the current selection). `kill` and `heal` require visibility. On land a squad goes by its own id, the one a click selects.
 
 On land the typed command creates one complete company or one supported structure. In a local skirmish, Tab also lists eligible
 mobile companies from the mounted game and mods beyond the starting forces and production menus. It shows
@@ -85,7 +92,7 @@ A command that cannot run says why with the console's error keys; a creation the
 spawnable, a faction with no ledger) is rejected in the battle log and never ends the battle.
 
 In a battle inside a campaign the types `spawn` offers are not limited to the galactic tech level or to what the battle's own forces
-and menus reach: a battle that permits debug commands and wants the console (a local game with Options > Tweaks > Developer console on, the viewer's default; an online game with the host's cheats flag) also binds every other type of the campaign's loaded content as
+and menus reach: a battle that permits debug commands and wants the console (every local game in the viewer; an online game with the host's cheats flag) also binds every other type of the campaign's loaded content as
 lookup-only content (no roster, victory or rule list takes it in), the same on every peer, so any type the factory can create
 (a squadron, a craft or a type with a footprint, never an upgrade) can be spawned for any player of the battle. Normal production is unchanged.
 
@@ -115,7 +122,7 @@ orange shows through, because the object that closes those cells stands on them.
 |---|---|
 | `navmesh` | Switches the drawing on or off. On, it follows the **last selected unit**: its class and radius, new with every selection, and kept when the selection is cleared or a building is selected. With several units selected it takes the last one of the selection. If no unit was ever selected, nothing is drawn and the console asks for a selection; the first one then shows. |
 | `navmesh on`, `navmesh off` | The same switch, by name. |
-| `navmesh sel` | The unit selected now, whatever is selected later. |
+| `navmesh sel` | Keeps the last unit in the current selection even when the selection changes. |
 | `navmesh <class> [radius]` | One of the map's movement classes, with an optional mover radius. An unknown name lists the classes. A flying class admits almost all ground and `BombingRun` all of it, so those maps are green throughout. |
 
 The console names the class it draws; classes that admit the same ground are named together. A unit's class and radius come
@@ -135,3 +142,15 @@ request, without the 4x step). After each command the console says what it sent 
 opcode 57 kind 6), so any slot can be credited without borrowing its controller's key; crediting yourself with a positive
 amount stays the plain credit grant. Single-player land skirmishes accept both forms. Code: `apps/viewer/src/viewer_host_console.hpp`, `BattleConsole` in `src/presentation/console/battle.cpp`.
 A battle inside a campaign is not attached yet: its console says cheats are not permitted.
+
+## Space movement
+
+Run `movement` to see the current rules. Tab completes part names and choices. For example, `movement formation on` keeps the fleet layout and `movement groupdodge off` lets members cross. Changes apply to the next order or search. Ships already in flight keep their plans. `movement reset` restores this battle's file and toggle values. Nothing changes in player settings. The command needs cheat permission and only the host can use it in multiplayer.
+
+| Part | Values |
+|---|---|
+| `routebox` | `file` restores per-type rules. `off`, `missing_only` and `always` override them for eligible types. Fog and approach distances follow the override. Target range stays fixed. |
+| `parking`, `formation`, `groupdodge`, `formationturn`, `together`, `slowturn` | `on` or `off` |
+| `hullfactor`, `turnfactor` | 0 to 10 |
+| `minturnspeed` | 0.05 to 1 as a share of top speed |
+| `scatter` | 1 to 100 |

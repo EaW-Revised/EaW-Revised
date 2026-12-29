@@ -73,7 +73,7 @@ constexpr std::array<PluginInfo, 63> k_plugins{{
     {48,"LinearRotationRate",PF::modifier,PS::unsupported,"not present in the inventoried V1-converted corpus"},
     {49,"KeyedRotationRate",PF::modifier,PS::cpu,"portable presentation CPU implementation"},
     {50,"OutwardVelocityShape",PF::creator,PS::unsupported,"MIT reference only partially implements this family"},
-    {51,"TerrainBounce",PF::modifier,PS::unsupported,"MIT reference has no behavior implementation"},
+    {51,"TerrainBounce",PF::modifier,PS::cpu,"portable injected-ground presentation CPU implementation"},
     {52,"Kites",PF::renderer,PS::metadata_only,"renderer adapter is deferred to the P1 RenderingServer work"},
     {53,"ColorVariance",PF::modifier,PS::cpu,"portable fixed-seed presentation CPU implementation"},
     {54,"WindAcceleration",PF::modifier,PS::cpu,"portable injected-wind presentation CPU implementation"},
@@ -372,7 +372,7 @@ core::Result<SystemDefinition> parse_v1(const Chunk& root,const std::string& pat
         emitter.lifetime=read_float(props,0x0f,1.0F);emitter.lifetime_variation=read_float(props,0x13);
         // PL-01: the loaded scalar sampler uses its default for a point, saved X bounds otherwise.
         emitter.lifetime_range=scalar_ranges[1];
-        const auto ground=read_u32(props,0x2f);emitter.killer_id=ground==1?21U:19U;emitter.terrain_elasticity=ground==2?read_float(props,0x30,0.2F):ground==3?0.0F:0.0F;
+        const auto ground=read_u32(props,0x2f);emitter.killer_id=ground==1?21U:19U;emitter.ground=ground==2?GroundMode::bounce:ground==3?GroundMode::stop:GroundMode::none;emitter.terrain_elasticity=ground==2?read_float(props,0x30,0.2F):0.0F;
         emitter.blend_mode=read_u32(props,0x04,1);emitter.disable_depth_test=read_bool(props,0x46);emitter.world_oriented=read_bool(props,0x2e);emitter.tail_size=read_float(props,0x42,50.0F);
         // PS-31/PS-32: primitive mode and requested depth sorting are independent.
         emitter.primitive_mode=read_u32(props,0x05,1);emitter.depth_sort=read_bool(props,0x2b);
@@ -393,7 +393,7 @@ core::Result<SystemDefinition> parse_v1(const Chunk& root,const std::string& pat
         emitter.random_rotation_average=emitter.rotation_rate.keys.front().value;
         if(!finite(emitter))return core::Result<SystemDefinition>::failure(error(path,diagnostic_codes::invalid_value,
             "legacy emitter numeric conversion produced a non-finite value",node.offset));
-        emitter.modifier_ids.clear();if(emitter.acceleration.x!=0||emitter.acceleration.y!=0||emitter.acceleration.z!=0)emitter.modifier_ids.push_back(10);if(emitter.inward_acceleration!=0)emitter.modifier_ids.push_back(11);if(emitter.wind_response!=0)emitter.modifier_ids.push_back(54);if(ground==2||ground==3){emitter.modifier_ids.push_back(51);emitter.cpu_ready=false;emitter.unsupported_reason="terrain bounce/stick has no behavior in the MIT reference";}
+        emitter.modifier_ids.clear();if(emitter.acceleration.x!=0||emitter.acceleration.y!=0||emitter.acceleration.z!=0)emitter.modifier_ids.push_back(10);if(emitter.inward_acceleration!=0)emitter.modifier_ids.push_back(11);if(emitter.wind_response!=0)emitter.modifier_ids.push_back(54);if(emitter.ground!=GroundMode::none)emitter.modifier_ids.push_back(51);
         emitter.modifier_ids.push_back(emitter.size.keys.size()==2&&emitter.size.keys[0].value==emitter.size.keys[1].value?57:emitter.size.keys.size()==2?7:15);
         emitter.modifier_ids.push_back(emitter.uv_index.keys.size()==2&&emitter.uv_index.keys[0].value==emitter.uv_index.keys[1].value?14:18);
         emitter.modifier_ids.push_back(emitter.random_rotation?58:49);
@@ -423,7 +423,9 @@ core::Result<SystemDefinition> parse_v1(const Chunk& root,const std::string& pat
             if(target.creator_id!=35){
                 target.creator_id=id;
                 if(id==40){target.inherit_parent_velocity=false;target.bursting=true;target.spawn_interval=1.0F;
-                    target.start_delay=0.0F;target.stop_time=0.5F;}
+                    // One burst on the parent's death. stop_time is one whole interval, not half: the count
+                    // is an unambiguous 1 and does not sit on lround's rounding edge (#13215).
+                    target.start_delay=0.0F;target.stop_time=target.spawn_interval;}
             }
             return true;
         };

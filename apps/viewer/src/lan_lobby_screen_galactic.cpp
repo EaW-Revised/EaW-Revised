@@ -233,6 +233,7 @@ std::optional<std::string> EawrLanLobby::host_galactic_game(const net::GalacticL
     auto options = net::default_galactic_lobby_options(*hostable, galactic_difficulty, seed, options_.input_delay);
     if (!options) return options.error().message;
     // DEV-43 / RF-07: a new room opens with the feature file's retreat and story-event values.
+    options.value().space_fleet_grouping = local_fleet_grouping();
     net::apply_new_room_defaults(options.value(),
         ActiveSettings::features().session_value(model::RevisedFeature::pending_battle_retreat) != 0,
         ActiveSettings::features().session_value(model::RevisedFeature::untagged_story_events_mp) != 0);
@@ -338,14 +339,28 @@ void EawrLanLobby::refresh_galactic_staging() {
 
 void EawrLanLobby::review_host_mods() {
     const auto view = match_->view();
+    // #9009: called wherever this function parks, so the log says what the review waits for.
+    if (!impl_->mod_review_admitted) impl_->mod_review_admitted = impl_->host || match_->galactic_room() || match_->lobby_state();
+    const auto note_wait = [&](const bool hashing) {
+        viewer::ModReviewState state;
+        state.joining = !impl_->mod_review_admitted && view.phase != LanPhase::idle && view.phase != LanPhase::ended;
+        state.to_compare = view.mod_review_pending || impl_->deferred_mod_review.has_value();
+        state.hashing = hashing;
+        state.box_open = impl_->box != nullptr;
+        state.prompt_open = state.box_open && impl_->mod_review_box;
+        if (const auto line = impl_->mod_review_log.step(viewer::mod_review_wait(state)))
+            UtilityFunctions::print(text("EAWR lobby: " + *line));
+    };
     if (!view.mod_review_pending && view.host_mod_refreshes != impl_->seen_host_mod_refreshes) {
         // The host's digests finished after this joiner was admitted: compare again once the local digests are ready too.
         impl_->seen_host_mod_refreshes = view.host_mod_refreshes;
         if (auto refreshed = mods::decode_description(view.host_mod_refresh)) impl_->deferred_mod_review = std::move(refreshed);
     }
     match_->report_mod_prompt(impl_->box != nullptr && impl_->mod_review_box);
+    if (impl_->box) note_wait(false);
     if (impl_->box) { impl_->review_digest_wait.reset(); return; }
     if (!view.mod_review_pending) {
+        note_wait(!mounted_mods_ready());
         impl_->review_digest_wait.reset();
         std::string message;
         std::string caption = "Mods differ";
@@ -378,6 +393,7 @@ void EawrLanLobby::review_host_mods() {
     const auto local = mounted_mod_description();
     const bool cheap_match = host && local && mods::matching_portable_trees(*host, *local);
     if (!cheap_match && !mounted_mods_ready()) {
+        note_wait(true);
         if (!impl_->review_digest_wait) impl_->review_digest_wait = mods::ContentDigests::screen_wait_lease();
         return;
     }
@@ -568,7 +584,7 @@ void EawrLanLobby::refresh_galactic_roster(Impl& impl, PageState& state, Resourc
     }
     if (options) {
         signature += "#" + std::to_string(options->custom) + "," + std::to_string(options->credits) + "," + std::to_string(options->starting_tech)
-            + "," + std::to_string(options->maximum_tech) + "," + std::to_string(options->allow_heroes) + "," + std::to_string(options->auto_resolve) + "," + std::to_string(options->vote_timeout) + "," + std::to_string(options->cheats_permitted) + "," + std::to_string(options->pending_retreat) + "," + std::to_string(options->untagged_story_events) + "," + options->difficulty;
+            + "," + std::to_string(options->maximum_tech) + "," + std::to_string(options->allow_heroes) + "," + std::to_string(options->auto_resolve) + "," + std::to_string(options->vote_timeout) + "," + std::to_string(options->cheats_permitted) + "," + std::to_string(options->pending_retreat) + "," + std::to_string(options->space_fleet_grouping) + "," + std::to_string(options->untagged_story_events) + "," + options->difficulty;
     }
     impl.rows = rows;
     impl.visible_rows = shown_rows;
@@ -903,6 +919,7 @@ void EawrLanLobby::refresh_galactic_roster(Impl& impl, PageState& state, Resourc
             }
             lines.push_back(resolved(resources.text, "TEXT_ALLOW_HEROES") + ": " + (options->allow_heroes ? "On" : "Off"));
             lines.push_back(resolved(resources.text, "TEXT_EAWR_ALLOW_CHEATS") + ": " + (options->cheats_permitted ? "On" : "Off"));
+            lines.push_back(resolved(resources.text, "TEXT_EAWR_SPACE_FLEET_GROUPING") + ": " + (options->space_fleet_grouping ? "On" : "Off"));
             const String retreat_text = resolved(resources.text, "TEXT_EAWR_ALLOW_PENDING_RETREAT") + ": " + (options->pending_retreat ? "On" : "Off");
             lines.push_back(retreat_text);
             impl.retreat_line_tooltip = std::string(resolved(resources.text, "TEXT_EAWR_ALLOW_PENDING_RETREAT_TIP").utf8().get_data());
@@ -967,6 +984,7 @@ bool EawrLanLobby::galactic_item_selected(const int64_t index, const std::string
                 impl.galactic_options->input_delay);
             if (!fresh) { note_chat(model::ChatKind::error, fresh.error().message); break; }
             fresh.value().pending_retreat = impl.galactic_options->pending_retreat; // DEV-43: the room's rule is not a campaign choice
+            fresh.value().space_fleet_grouping = local_fleet_grouping();
             fresh.value().untagged_story_events = ActiveSettings::features().session_value(model::RevisedFeature::untagged_story_events_mp) != 0; // RF-07: the host's file value, not a loaded save's (#10305)
             // #8820: the room is at the seat limit (eight) from the start, LAN and online alike; the picked campaign only bounds admission.
             if (!match_->lobby_galactic_game(fresh.value())) {

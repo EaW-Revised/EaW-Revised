@@ -1243,8 +1243,8 @@ void test_pending_victory_reinforcement() {
         Fixed::from_raw(one * 66 / 100), Fixed::from_raw(one * 12 / 10), Fixed::from_raw(one / 4), Fixed::from_raw(one * 17 / 10),
         Fixed::from_raw(one / 2), Fixed::from_raw(one / 2), 3500, 6, 90, 45, units(50)};
     table.footprints = {{ship_type, tactical::SpaceLayer::corvette, units(10), units(20), units(20), false},
-        {station_type, tactical::SpaceLayer::corvette, units(10), units(20), units(20), true},
-        {craft_type, tactical::SpaceLayer::none, units(3), units(4), units(4), false}};
+        {station_type, tactical::SpaceLayer::corvette, units(10), units(20), units(20), true}};
+    table.squadrons.craft.front().arrival_extents = {units(3), units(4)};
     return table;
 }
 
@@ -1270,6 +1270,15 @@ void test_arrival_lane_sweep() {
     if (!statics) return;
     verdict = statics->reinforcement_point(human, squadron_type, at(-2850, 0));
     expect(verdict && !verdict.value(), "WR-28: same formation sweep still rejects a static obstruction");
+    verdict = statics->reinforcement_point(human, squadron_type, at(-2850, 70));
+    expect(verdict && verdict.value(), "WR-26: narrow members clear the adjacent static obstacle");
+    auto wide = table;
+    wide.squadrons.craft.front().arrival_extents.y = units(40);
+    auto wide_world = session(rules(), wide);
+    if (!wide_world) return;
+    verdict = wide_world->reinforcement_point(human, squadron_type, at(-2850, 70));
+    expect(verdict && !verdict.value() && !wide.footprint(craft_type),
+        "WR-26: member half width plus formation offset blocks the lane without tracking the craft");
     table.footprints[0].layer = tactical::SpaceLayer::none;
     auto unlayered = session(rules(), table);
     if (!unlayered) return;

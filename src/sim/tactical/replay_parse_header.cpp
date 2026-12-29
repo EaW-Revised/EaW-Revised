@@ -268,13 +268,14 @@ core::Result<void> parse_extension_campaign(
         std::uint32_t flags{};
         std::int64_t credits{}, yaw{}, multiplier{}, build_multiplier{}, cap{}, strategic{};
         if (!body.read_u32(p.player) || !body.read_i64(credits) || !body.read_u32(p.population_cap)
-            || !body.read_u32(flags) || flags > 3 || !body.read_i64(yaw)
+            || !body.read_u32(flags) || flags > 7 || !body.read_i64(yaw)
             || !body.read_u32(p.start_tech) || !body.read_u32(p.max_tech)
             || !body.read_i64(multiplier) || !body.read_i64(build_multiplier) || !body.read_i64(cap) || !body.read_i64(strategic)
             || ((flags & 2U) == 0 && strategic != 0))
             return fail<Parsed>(diagnostic_codes::malformed, "invalid campaign account", logical_path);
         p.credits = math::Fixed::from_raw(credits);
         p.ai = (flags & 1U) != 0;
+        p.tutorial = (flags & 4U) != 0; // WST-146
         p.reinforcement_yaw = math::Fixed::from_raw(yaw);
         p.credit_multiplier = math::Fixed::from_raw(multiplier);
         p.ai_build_time_multiplier = math::Fixed::from_raw(build_multiplier);
@@ -695,6 +696,13 @@ core::Result<void> parse_header_extensions(
                 return fail<Parsed>(diagnostic_codes::malformed, "replay header extension tags must increase", logical_path);
             }
             previous_tag = tag;
+            if (tag == replay_extension_space_fleet_grouping) {
+                std::uint32_t version{};
+                if (length != 4 || !reader.read_u32(version) || version != 1)
+                    return fail<Parsed>(diagnostic_codes::malformed, "invalid fleet grouping rule", logical_path);
+                replay.setup.space_fleet_grouping = true;
+                continue;
+            }
             if (tag == replay_extension_debug_permitted) {
                 std::uint32_t debug_version{};
                 if (length != 4 || !reader.read_u32(debug_version) || debug_version != 1)
@@ -1003,7 +1011,7 @@ core::Result<void> parse_header_extensions(
                 && replay.setup.cinematic_seats.empty() && !replay.setup.match_identity
                 && !replay.setup.departure_policy && replay.setup.beacon_rules.empty()
                 && !replay.setup.attract_pool && !replay.setup.native_scene && object_turn_count == 0
-                && replay.setup.domain == BattleDomain::space && !replay.setup.tsw && !replay.setup.debug_permitted && marked_garrisons.empty() && !replay.setup.story && !replay.setup.opening_arrival && replay.paused_frame.empty()
+                && replay.setup.domain == BattleDomain::space && !replay.setup.tsw && !replay.setup.space_fleet_grouping && !replay.setup.debug_permitted && marked_garrisons.empty() && !replay.setup.story && !replay.setup.opening_arrival && replay.paused_frame.empty()
                 && replay.searched_ticks.empty())) {
             return fail<Parsed>(diagnostic_codes::malformed, "invalid replay header extension length", logical_path);
         }

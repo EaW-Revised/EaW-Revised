@@ -1532,23 +1532,25 @@ void test_build_tray_key() {
     expect(ui::set_build_tray_key(settings, "F6") && ui::build_tray_key(settings) == "F6", "a function key binds");
 }
 
-// DC-2 (#8371): the developer console is on by default, its switch and key round trip, and the key refuses what the
+// DC-2 (#8371): the developer console has no switch (owner 12-28); its height and key round trip, and the key refuses what the
 // console's own input line types and what the game and the build tray already use.
 void test_developer_console_settings() {
     ui::PlayerSettings settings;
     expect(settings.gameplay.developer_console_height_permille == 250, "console height defaults to one quarter");
     settings.gameplay.developer_console_height_permille = 625;
     expect(ui::parse_settings(ui::serialize_settings(settings)).settings.gameplay.developer_console_height_permille == 625, "console height round trips");
-    expect(settings.gameplay.developer_console, "the console is on by default (owner decision D1)");
-    expect(ui::parse_settings("eawr-settings 1\n").settings.gameplay.developer_console, "an absent setting keeps the console on");
-    for (const bool enabled : {false, true}) {
-        ui::PlayerSettings value;
-        value.gameplay.developer_console = enabled;
-        const auto loaded = ui::parse_settings(ui::serialize_settings(value)).settings;
-        expect(loaded == value && loaded.gameplay.developer_console == enabled, "the switch round trips");
+    // A file saved while Options > Tweaks still had the switch: on, off or damaged, it loads without a note, the settings around it
+    // are kept, and the next save leaves the switch out.
+    for (const auto* old : {"0", "1", "bogus"}) {
+        const auto loaded = ui::parse_settings(std::string("eawr-settings 1\ngameplay.show_energy_bars=1\ngameplay.developer_console=")
+            + old + "\ntweaks.chosen=developer_console,energy_bars\ngameplay.developer_console_height_permille=500\n");
+        expect(!loaded.defaulted && loaded.notes.empty(), std::string("an old console switch loads cleanly: ") + old);
+        expect(loaded.settings.gameplay.show_energy_bars && loaded.settings.gameplay.developer_console_height_permille == 500
+            && loaded.settings.chosen_tweaks == std::set<std::string>{"energy_bars"}, "the settings beside it are kept");
+        const auto saved_again = ui::serialize_settings(loaded.settings);
+        expect(saved_again.find("developer_console=") == std::string::npos && saved_again.find("tweaks.chosen=energy_bars\n") != std::string::npos,
+            "the next save drops the switch");
     }
-    expect(ui::parse_settings("eawr-settings 1\ngameplay.developer_console=bogus\n").settings.gameplay.developer_console,
-           "an invalid value keeps the default");
 
     expect(ui::console_key(settings) == "QuoteLeft", "the console key is the physical key below Escape by default");
     expect(ui::console_key_usable(settings, "QuoteLeft") && ui::console_key_usable(settings, "F7"), "the default and a free function key bind");

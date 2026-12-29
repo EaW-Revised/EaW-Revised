@@ -40,6 +40,7 @@ inline constexpr std::uint16_t kill = 204;  // args: object u64 (a fleet or a ga
 inline constexpr std::uint16_t tech = 205;  // args: player u32, level i64 (raises the maximum when needed)
 inline constexpr std::uint16_t complete = 206; // RCC-101: player u32
 inline constexpr std::uint16_t victory = 207; // RCC-117: player u32
+inline constexpr std::uint16_t instant_build = 208; // #13445: player u32 (the issuer's own), mode u8 (0 off, 1 on, 2 flip)
 } // namespace debug_verbs
 
 [[nodiscard]] std::span<const DebugVerbInfo> debug_verb_table() noexcept;
@@ -63,6 +64,9 @@ inline constexpr std::uint16_t victory = 207; // RCC-117: player u32
 [[nodiscard]] std::string_view debug_console_admission_problem(
     const GalacticSetup& setup, std::uint16_t verb, std::uint8_t version, std::size_t args) noexcept;
 
+// The verdict that needs the issuing seat's player, taken where the command executes: a standing switch is the issuer's own.
+[[nodiscard]] std::string_view debug_console_issuer_problem(const DebugConsoleCommand& command, PlayerId issuer) noexcept;
+
 // The world-effect verbs (200, 201) are executed by the session as the equivalent opcode-62/63 payload. Returns that payload,
 // or nothing when the verb is not a world-effect verb or its args do not decode.
 [[nodiscard]] std::optional<CommandPayload> debug_console_world_effect(const DebugConsoleCommand& command);
@@ -76,8 +80,12 @@ struct DebugKillArgs { EntityId object{}; friend bool operator==(const DebugKill
 struct DebugTechArgs { PlayerId player{}; std::int64_t level{}; friend bool operator==(const DebugTechArgs&, const DebugTechArgs&) = default; };
 struct DebugCompleteArgs { PlayerId player{}; };
 struct DebugVictoryArgs { PlayerId player{}; };
+inline constexpr std::uint8_t debug_switch_flip = 2; // a switch's mode that turns the state the command finds
+struct DebugInstantBuildArgs { PlayerId player{}; std::uint8_t mode{}; friend bool operator==(const DebugInstantBuildArgs&, const DebugInstantBuildArgs&) = default; };
 [[nodiscard]] DebugConsoleCommand encode_debug_verb(const DebugCompleteArgs&);
 [[nodiscard]] DebugConsoleCommand encode_debug_verb(const DebugVictoryArgs&);
+[[nodiscard]] DebugConsoleCommand encode_debug_verb(const DebugInstantBuildArgs&);
+[[nodiscard]] std::optional<DebugInstantBuildArgs> decode_debug_instant_build(const DebugConsoleCommand&); // mode 0 to 2
 [[nodiscard]] std::optional<DebugCompleteArgs> decode_debug_complete(const DebugConsoleCommand&);
 [[nodiscard]] std::optional<DebugVictoryArgs> decode_debug_victory(const DebugConsoleCommand&);
 [[nodiscard]] DebugConsoleCommand encode_debug_verb(const DebugPlanetOwnerArgs&);

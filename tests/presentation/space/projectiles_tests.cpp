@@ -110,6 +110,40 @@ void test_beam_pill() {
     expect(live::beam_indices == std::array<std::uint32_t, 12>{0, 1, 2, 1, 3, 2, 2, 3, 4, 3, 5, 4}, "BP-08: four triangles cover the pill");
 }
 
+// #8484: the backend takes a projectile stream's kept bounds instead of measuring its vertices, so they must be exact after
+// every vertex, away from the origin too, and start anew when the batch's stream is cleared for the next frame.
+void test_streams_keep_exact_bounds() {
+    namespace particles = eawr::presentation::particles;
+    particles::VertexStream stream;
+    const particles::Color colour{0.5F, 0.25F, 1.0F, 0.75F};
+    const auto push = [&](const auto& corners) {
+        for (const auto& corner : corners) {
+            live::push_vertex(stream, corner.position, colour, corner.u, corner.v);
+            const auto& added = stream.vertices.back();
+            expect(live::LaserVertex{added.position, added.u, added.v} == corner && added.color.x == colour.x
+                && added.color.w == colour.w, "the vertex is stored as given");
+            auto low = stream.vertices.front().position, high = low;
+            for (const auto& [position, tint, u, v] : stream.vertices) {
+                static_cast<void>(tint); static_cast<void>(u); static_cast<void>(v);
+                low = {std::min(low.x, position.x), std::min(low.y, position.y), std::min(low.z, position.z)};
+                high = {std::max(high.x, position.x), std::max(high.y, position.y), std::max(high.z, position.z)};
+            }
+            const auto same = [](const particles::Vec3 a, const particles::Vec3 b) { return a.x == b.x && a.y == b.y && a.z == b.z; };
+            expect(stream.bounds_valid && same(stream.bounds_min, low) && same(stream.bounds_max, high),
+                   "the kept bounds are the exact bounds of the stream's vertices");
+        }
+    };
+    const std::array<float, 2> slot{2.0F, 0.0F};
+    for (const float where : {500.0F, -500.0F}) {
+        expect(!stream.bounds_valid, "an empty stream claims no bounds");
+        push(live::kite_quad({where, where + 20.0F, where - 30.0F}, along, side, 5.0F, 3.0F, slot));
+        push(live::beam_pill({where - 6.0F, where, where}, {where + 6.0F, where, where + 90.0F}, along, side, 2.0F, slot));
+        push(live::kite_quad({where - 40.0F, where, where}, side, along, 5.0F, 3.0F, slot));
+        expect(stream.vertices.size() == 14, "two kites and a beam share the stream");
+        stream.clear();
+    }
+}
+
 void test_lightning_uv() {
     const auto whole = live::lightning_uv(0.5F, 400.0F, 0.0F, 0.0F, 3.0F);
     expect(whole.u == 0.5F && whole.v_near == 0.0F && whole.v_far == 1.0F, "TBF-09: zero repeat spans the bolt once");
@@ -782,6 +816,7 @@ int main() {
     test_engine_brightness();
     test_kite_quad();
     test_beam_pill();
+    test_streams_keep_exact_bounds();
     test_lightning_uv();
     test_lightning_spread();
     test_status_particles();

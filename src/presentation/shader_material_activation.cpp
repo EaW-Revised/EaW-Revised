@@ -458,13 +458,13 @@ activation::Admitted Compiler::admit(const activation::Input&, const activation:
     auto used = budget_->bytes.load();
     do {
         if (used > resident_limit || bytes > resident_limit - used)
-            return {{}, {issue(report::FailureStage::godot_admission, report::Reason::budget_exceeded)}};
+            return {{}, {issue(report::FailureStage::godot_admission, report::Reason::budget_exceeded)}, true};
     } while (!budget_->bytes.compare_exchange_weak(used, used + bytes));
     charge->bytes = bytes;
     ++work_.admissions;
     auto device = prewarm_(program->second);
     if (!device || cancellation.cancelled()) return {};
-    ++work_.prewarms;
+    if (!confirm_) ++work_.prewarms;
     auto resident = std::make_shared<Resident>();
     if (program->second.blend_state) {
         // Both materials of a parameter-set blend switch must be admitted before either can be selected at draw.
@@ -473,16 +473,34 @@ activation::Admitted Compiler::admit(const activation::Input&, const activation:
         blended.blend_state.reset(); blended.blend_on_program.reset();
         resident->device_blend_on = prewarm_(blended);
         if (!resident->device_blend_on || cancellation.cancelled()) return {};
-        ++work_.prewarms;
+        if (!confirm_) ++work_.prewarms;
     }
     resident->program = program->second; resident->technique = variant.technique; resident->device = std::move(device); resident->charge = std::move(charge);
     return {std::move(resident), {}};
 }
+std::vector<activation::Diagnostic> Compiler::confirm(const activation::Artifact& artifact, const activation::Cancellation& cancellation) {
+    if (cancellation.cancelled()) return {issue(report::FailureStage::godot_admission, report::Reason::cancelled)};
+    const auto draws = [&](const std::shared_ptr<const activation::Artifact>& device) {
+        if (!device || !confirm_(*device)) return false;
+        ++work_.prewarms;
+        return true;
+    };
+    const auto* resident = dynamic_cast<const Resident*>(&artifact);
+    // Both materials of a blend switch, as in admit.
+    if (!resident || !draws(resident->device) || (resident->device_blend_on && !draws(resident->device_blend_on)))
+        return {issue(report::FailureStage::godot_admission, report::Reason::admission_failure)};
+    return {};
+}
 activation::Operations Compiler::operations() {
-    return {[this](const auto& input, const auto& cancellation) { return prepare(input, cancellation); },
+    activation::Operations result{[this](const auto& input, const auto& cancellation) { return prepare(input, cancellation); },
         [this](const auto& input, const auto& prepared, auto variant, const auto& cancellation) {
             return admit(input, prepared, variant, cancellation);
         }};
+    if (confirm_) {
+        result.confirm = [this](const auto&, const auto& artifact, const auto& cancellation) { return confirm(artifact, cancellation); };
+        result.together = together_;
+    }
+    return result;
 }
 std::size_t Compiler::resident_bytes() const noexcept { return budget_->bytes.load(); }
 const Resident* find(const activation::Generation& generation, std::string_view effect, std::size_t rank) noexcept {

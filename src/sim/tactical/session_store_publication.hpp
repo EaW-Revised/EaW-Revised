@@ -12,6 +12,7 @@ struct SessionStoreHistory {
     std::shared_ptr<const std::vector<BattleLoss>> losses = std::make_shared<const std::vector<BattleLoss>>();
     std::shared_ptr<const std::vector<BattleProduction>> productions = std::make_shared<const std::vector<BattleProduction>>();
     std::shared_ptr<const std::vector<BattleEconomyCue>> economy_cues = std::make_shared<const std::vector<BattleEconomyCue>>();
+    std::shared_ptr<const std::vector<LandAbilityCue>> land_cues; // WLAB-85: null before the first one; never saved
     std::vector<SnapshotPlayer> snapshot_players;
     std::map<PlayerId, TeamId> teams;
 };

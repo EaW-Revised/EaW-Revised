@@ -1,12 +1,18 @@
 #pragma once
 
 #include "eawr/presentation/particles/render.hpp"
+#include "eawr/presentation/particles/step_clock.hpp"
 
 #include <algorithm>
 #include <deque>
 #include <vector>
 
 namespace eawr::viewer::galactic {
+
+// PS-42: the particles of the campaign map step by the scene clock too. `elapsed` is in real seconds.
+[[nodiscard]] inline float step_seconds(const double elapsed) noexcept {
+    return static_cast<float>(std::max(0.0, elapsed) * presentation::particles::step_clock::per_real_second);
+}
 
 // WGP-03: elapsed is already filtered by animation_elapsed, including the authored
 // animate-during-pause choice. A frozen tick must not age a delayed publication.
@@ -16,7 +22,7 @@ namespace eawr::viewer::galactic {
     if (elapsed <= 0.0) return core::Result<void>::success();
     const auto catch_up = std::max(0.0, logical_age - elapsed);
     if (catch_up <= 0.0) return core::Result<void>::success();
-    const auto advanced = registry.advance(handle, static_cast<float>(catch_up), camera);
+    const auto advanced = registry.advance(handle, step_seconds(catch_up), camera);
     if (!advanced) return core::Result<void>::failure(advanced.error());
     return core::Result<void>::success();
 }

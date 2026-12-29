@@ -1,6 +1,7 @@
 #include "setup_test_support.hpp"
 #include "eawr/net/tcp_transport.hpp"
 #include "eawr/net/lan_credentials.hpp"
+#include "eawr/net/lan_directory.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "fake_transport.hpp"
 #include "../../src/net/platform_socket.hpp"
@@ -10,6 +11,7 @@
 #include <chrono>
 #include <deque>
 #include <iostream>
+#include <optional>
 #include <thread>
 
 namespace {
@@ -34,6 +36,8 @@ struct ByteDelayRelay {
     std::deque<Chunk> to_host, to_client;
     std::uint16_t advertised_port{};
     Bytes bootstrap_bytes;
+    std::uint32_t host_length{}, host_left{};
+    unsigned host_prefix{};
     std::chrono::milliseconds delay;
     ByteDelayRelay(std::uint16_t port, std::chrono::milliseconds duration)
         : listener(net::socket::listen("127.0.0.1", 0)), upstream(net::socket::connect("127.0.0.1", port)), delay(duration) {
@@ -45,6 +49,12 @@ struct ByteDelayRelay {
         std::array<std::uint8_t, 64 * 1024> bytes{};
         const auto received = net::socket::read(stream, bytes);
         if (received.status != net::socket::Status::ready) return;
+        // Follow the host's framing, so that inject can place a message between two of its frames.
+        if (stream == upstream) for (std::size_t at = 0; at < received.count; ++at) {
+            if (host_left) { --host_left; continue; }
+            host_length |= static_cast<std::uint32_t>(bytes[at]) << (host_prefix * 8);
+            if (++host_prefix == 4) { host_left = host_length; host_length = 0; host_prefix = 0; }
+        }
         Bytes chunk(bytes.begin(), bytes.begin() + static_cast<std::ptrdiff_t>(received.count));
         if (!advertised_port || stream != downstream) {
             queue.push_back({std::move(chunk), 0, Clock::now() + latency}); return;
@@ -78,6 +88,15 @@ struct ByteDelayRelay {
         read(upstream, to_client, delay); read(downstream, to_host, std::chrono::milliseconds(0));
         write(upstream, to_host); write(downstream, to_client);
     }
+    // Send one more message to the client in the host's name, once the host's stream stands between two frames.
+    bool inject(const Bytes& message) {
+        if (host_left || host_prefix) return false;
+        Bytes framed(4);
+        for (unsigned byte = 0; byte < 4; ++byte) framed[byte] = static_cast<std::uint8_t>(message.size() >> (byte * 8));
+        framed.insert(framed.end(), message.begin(), message.end());
+        to_client.push_back({std::move(framed), 0, Clock::now()});
+        return true;
+    }
     void drop_streams() {
         net::socket::close(downstream); downstream = net::socket::invalid;
         net::socket::close(upstream); upstream = net::socket::invalid;
@@ -86,16 +105,22 @@ struct ByteDelayRelay {
 };
 struct Mesh {
     std::vector<std::unique_ptr<net::TcpTransport>> peers;
-    explicit Mesh(std::uint32_t count, bool reverse = false, bool wildcard = false) : peers(count) {
+    std::vector<std::unique_ptr<ByteDelayRelay>> relays; // relays[n] carries the host's stream of guest n + 1, when asked for.
+    void pump_relays() { for (auto& relay : relays) relay->pump(); }
+    explicit Mesh(std::uint32_t count, bool reverse = false, bool wildcard = false, bool relayed = false) : peers(count) {
         net::TcpOptions options; options.build_identity = identity().build; options.peers = count;
         options.keepalive = std::chrono::milliseconds(20);
         peers[0] = require(net::TcpTransport::host(wildcard ? "0.0.0.0" : "127.0.0.1", 0, options));
+        if (relayed) for (net::PeerIndex guest = 1; guest < count; ++guest)
+            relays.push_back(std::make_unique<ByteDelayRelay>(peers[0]->port(), std::chrono::milliseconds(0)));
         for (net::PeerIndex position = 1; position < count; ++position) {
             const auto peer = reverse ? count - position : position;
             options.seat = peer;
-            peers[peer] = require(net::TcpTransport::connect("127.0.0.1", peers[0]->port(), options));
+            peers[peer] = require(net::TcpTransport::connect("127.0.0.1",
+                relayed ? relays[peer - 1]->listener.port : peers[0]->port(), options));
         }
         until([&] {
+            pump_relays();
             bool open = true;
             for (auto& transport : peers) {
                 expect(!transport->poll(), "bootstrap controls never become application frames");
@@ -381,8 +406,11 @@ void early_peer_hash() {
     }
     throw std::runtime_error("early mesh peer hash blocked setup agreement");
 }
-std::vector<std::string> battle(std::uint32_t count, std::size_t configuration, bool coop) {
-    Mesh mesh(count);
+// The last seat leaves at tick 20. With a host message, the host sends that to every guest instead and the guests lose the host.
+std::vector<std::string> battle(std::uint32_t count, std::size_t configuration, bool coop, const Bytes& host_message = {}) {
+    const bool host_lost = !host_message.empty();
+    const net::PeerIndex lost = host_lost ? 0U : count - 1;
+    Mesh mesh(count, false, false, host_lost);
     constexpr std::array<std::size_t, 4> workers{1, 2, 4, 8};
     std::vector<std::unique_ptr<eawr::platform::ThreadWorkerAdapter>> executors;
     std::vector<std::unique_ptr<net::DesyncMonitor>> monitors;
@@ -417,6 +445,7 @@ std::vector<std::string> battle(std::uint32_t count, std::size_t configuration, 
     }
     std::uint64_t now{};
     until([&] {
+        mesh.pump_relays();
         ++now; bool ready = true;
         for (auto& session : setup_sessions) {
             require(session.pump(now)); ready = ready && session.phase() == net::SetupPhase::ready;
@@ -442,6 +471,7 @@ std::vector<std::string> battle(std::uint32_t count, std::size_t configuration, 
         }));
     }
     until([&] {
+        mesh.pump_relays();
         ++now; bool complete = true;
         for (net::PeerIndex peer = 0; peer < count; ++peer) {
             if (sessions[peer].adapter().completed_tick() < 20) {
@@ -452,25 +482,134 @@ std::vector<std::string> battle(std::uint32_t count, std::size_t configuration, 
         }
         return complete;
     });
-    mesh.peers.back()->cancel(); // One owner departs; its allies keep their own seats.
+    if (!host_lost) mesh.peers.back()->cancel(); // One owner departs; its allies keep their own seats.
+    std::vector<bool> injected(mesh.relays.size());
     until([&] {
+        for (std::size_t guest = 0; guest < injected.size(); ++guest)
+            if (!injected[guest]) injected[guest] = mesh.relays[guest]->inject(host_message);
+        mesh.pump_relays();
         ++now; bool complete = true;
-        for (net::PeerIndex peer = 0; peer + 1 < count; ++peer) {
+        if (host_lost) static_cast<void>(sessions[0].session().pump(now)); // Alone now, it may end its own match.
+        for (net::PeerIndex peer = 0; peer < count; ++peer) {
+            if (peer == lost) continue;
             auto pumped = require(sessions[peer].session().pump(now));
             if (pumped.completed) hashes[peer].push_back(pumped.completed->state_sha256);
             departures[peer] += static_cast<unsigned>(pumped.departure_events.size());
+            for (const auto& event : pumped.departure_events)
+                expect(event.key.seat == selected.seats[lost].seat && event.reason == net::DepartureReason::disconnect,
+                    "only the lost seat departs, as a lost connection");
             complete = complete && monitors[peer]->agreed_end();
         }
         return complete;
     });
-    for (net::PeerIndex peer = 0; peer + 1 < count; ++peer) {
+    const net::PeerIndex survivor = host_lost ? 1U : 0U;
+    for (net::PeerIndex peer = 0; peer < count; ++peer) {
+        if (peer == lost) continue;
+        for (net::PeerIndex other = 0; other < count; ++other)
+            expect(mesh.peers[peer]->link(other) == (other == lost ? net::LinkState::closed : net::LinkState::open),
+                "survivors lose only the stream of the lost seat");
         expect(departures[peer] == 1, "survivors agree one seat departure exactly once");
-        expect(hashes[peer].size() == 50 && hashes[peer] == hashes[0], "all survivor hashes agree at every tick");
+        expect(hashes[peer].size() == 50 && hashes[peer] == hashes[survivor], "all survivor hashes agree at every tick");
         auto& adapter = dynamic_cast<net::TacticalSessionAdapter&>(sessions[peer].adapter());
         expect(adapter.simulation().record().commands.size() == count + 1, "all owner commands and the departed owner quit remain in the stream");
         expect(adapter.simulation().departure_controls().empty(), "an owner quit without takeover policy creates no departure controls");
     }
-    return hashes[0];
+    return hashes[survivor];
+}
+void wrong_host_messages() {
+    // An unknown message is refused by the stream itself. A wrong mesh control must have the same outcome.
+    std::vector<Bytes> messages{{255}};
+    for (auto kind = static_cast<std::uint8_t>(net::TcpMessage::mesh_join); kind <= static_cast<std::uint8_t>(net::TcpMessage::mesh_open); ++kind)
+        messages.push_back({kind});
+    for (std::size_t index = 0; index < messages.size(); ++index) {
+        std::cerr << "host sends message kind " << static_cast<unsigned>(messages[index].front()) << " to both guests" << std::endl;
+        static_cast<void>(battle(3, index % 4, false, messages[index]));
+    }
+}
+void unexpected_mesh_controls() {
+    const auto address = net::ipv4_text(net::socket::ipv4_loopback);
+    for (const bool staging : {true, false}) {
+        net::TcpOptions options; options.build_identity = identity().build; options.peers = 3;
+        options.staging_capacity = staging;
+        auto host = require(net::TcpTransport::host(address, 0, options));
+        ByteDelayRelay relay(host->port(), std::chrono::milliseconds(0));
+        options.seat = 1;
+        auto sender = require(net::TcpTransport::connect(address, relay.listener.port, options));
+        std::optional<ByteDelayRelay> pair;
+        if (!staging) {
+            pair.emplace(sender->port(), std::chrono::milliseconds(0));
+            relay.advertised_port = pair->listener.port;
+        }
+        options.seat = 2;
+        auto other = require(net::TcpTransport::connect(address, host->port(), options));
+        const auto pump = [&] {
+            relay.pump();
+            if (pair) pair->pump();
+            expect(!host->poll() && !sender->poll() && !other->poll(), "mesh controls stay below application traffic");
+        };
+        until([&] {
+            pump();
+            return host->link(1) == net::LinkState::open && host->link(2) == net::LinkState::open
+                && sender->link(0) == net::LinkState::open && other->link(0) == net::LinkState::open;
+        });
+        relay.to_host.push_back({{1, 0, 0, 0, static_cast<std::uint8_t>(net::TcpMessage::mesh_open)}, 0, Clock::now()});
+        until([&] { pump(); return host->link(1) == net::LinkState::closed; });
+        expect(host->link(2) == net::LinkState::open, staging ? "room keeps the other guest" : "match keeps the other guest");
+        if (staging) expect(host->listening(), "room still accepts guests");
+        if (pair) {
+            expect(other->link(1) == net::LinkState::open, "the guest pair remains connected");
+            pair->to_client.push_back({{1, 0, 0, 0, static_cast<std::uint8_t>(net::TcpMessage::mesh_pair)}, 0, Clock::now()});
+            until([&] { pump(); return other->link(1) == net::LinkState::closed; });
+            expect(other->link(0) == net::LinkState::open, "repeated pair control leaves the guest connected to the host");
+        }
+        const Bytes payload{17, 19};
+        require(host->send(2, payload));
+        until([&] {
+            (void)host->poll();
+            auto received = other->poll();
+            if (!received) return false;
+            expect(received->from == 0 && received->frame == payload, "remaining guest receives host traffic");
+            return true;
+        });
+        if (!staging) continue;
+
+        // The room can give the seat to someone else, also when the sender's stream already ended in the same poll.
+        require(host->close_peer(1));
+        options.seat = 0;
+        ByteDelayRelay leaving(host->port(), std::chrono::milliseconds(0));
+        auto brief = require(net::TcpTransport::connect(address, leaving.listener.port, options));
+        until([&] {
+            leaving.pump(); (void)host->poll(); (void)other->poll(); (void)brief->poll();
+            return host->link(1) == net::LinkState::open && brief->link(0) == net::LinkState::open;
+        });
+        leaving.to_host.clear();
+        leaving.to_host.push_back({{1, 0, 0, 0, static_cast<std::uint8_t>(net::TcpMessage::mesh_open),
+            1, 0, 0, 0, static_cast<std::uint8_t>(net::TcpMessage::close)}, 0, Clock::now()});
+        until([&] { leaving.write(leaving.upstream, leaving.to_host); return leaving.to_host.empty(); });
+        expect(net::socket::shutdown_write(leaving.upstream), "the sender ends its stream behind the control");
+        until([&] { (void)host->poll(); (void)other->poll(); return host->link(1) == net::LinkState::closed; });
+        require(host->close_peer(1));
+        auto next = require(net::TcpTransport::connect(address, host->port(), options));
+        until([&] {
+            (void)host->poll(); (void)other->poll(); (void)next->poll();
+            expect(!next->diagnostic(), "the seat of a refused sender is free again");
+            return host->link(1) == net::LinkState::open && next->link(0) == net::LinkState::open;
+        });
+        expect(host->link(2) == net::LinkState::open, "the other guest stays through both refusals");
+    }
+
+    // Leave the last seat empty so the host cannot legitimately open the mesh yet.
+    net::TcpOptions options; options.build_identity = identity().build; options.peers = 3;
+    auto host = require(net::TcpTransport::host(address, 0, options));
+    ByteDelayRelay relay(host->port(), std::chrono::milliseconds(0));
+    options.seat = 1;
+    auto guest = require(net::TcpTransport::connect(address, relay.listener.port, options));
+    const auto pump = [&] { relay.pump(); (void)host->poll(); (void)guest->poll(); };
+    until([&] { pump(); return guest->self() == 1; });
+    relay.to_client.push_back({{1, 0, 0, 0, static_cast<std::uint8_t>(net::TcpMessage::mesh_open)}, 0, Clock::now()});
+    until([&] { pump(); return guest->link(0) == net::LinkState::closed; });
+    expect(guest->diagnostic() && guest->diagnostic()->code == "EAWR-NET-1301" && !guest->listening(),
+        "premature host open ends the guest's join");
 }
 void unproved_repair_controls() {
     for (const auto injected : {net::TcpMessage::mesh_open, net::TcpMessage::mesh_pair}) {
@@ -789,7 +928,9 @@ void repaired_mesh() {
 }
 int main() {
     try {
+        unexpected_mesh_controls();
         admission();
+        wrong_host_messages();
         unproved_repair_controls();
         candidate_queue_refusal();
         repaired_mesh();

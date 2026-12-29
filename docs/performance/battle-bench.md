@@ -56,6 +56,10 @@ The S fight at seed 601 lasts about 4200 ticks (140 s): the fighters are gone by
   is refused) to stage the benchmark's own roster, positions and orders in the retail
   executable, and `-BattleObserver` to run a bounded timer under the same queue lease
   ([results](#retail-and-remake-same-host-and-fixture-2026-10-12)).
+- Before/after timing: two builds can come from hosts with different compilers. Store both compilers in the timing
+  receipt with `python tools/performance/build_toolset.py pair --before <file> --after <file> --receipt <receipt.json>`
+  (a file is a binary, a `provenance.json`, a `viewer-artifact.json` or a `remake_bench.py` `results.json`). It says
+  `same`, `different` or `unknown`; binaries and receipts without the information read as `unknown`.
 - CTest `path_bench_melee_workers`: size S, the first 600 ticks, hash-identical at 1, 2, 4 and 8
   workers (skipped without the game data).
 - Viewer profile: `path_bench --profile-attach <pid of the viewer> --profile-seconds <n>` samples the

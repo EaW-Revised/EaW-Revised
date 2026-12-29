@@ -138,7 +138,7 @@ void Loader::run(const std::vector<std::string>& types, const std::vector<std::s
             load_priority_sets(*input_.filesystem, priority_ids_, tables_, report_);
         }
         link();
-        {
+        if (!input_.keep_unmatched_switches) {
             // WRB-05: an Enable_Ability matters only for a nested handler some loaded unit authors; the rest
             // (ground abilities, kinds the sim does not model) stay out of the content, and so out of its identity.
             std::set<std::string> handlers;
@@ -229,7 +229,7 @@ void Loader::run(const std::vector<std::string>& types, const std::vector<std::s
         {
             // WPR-12/WBP-15: read the selected difficulty once for credits and pad construction.
             const bool needs_pad = std::any_of(tables_.units.begin(), tables_.units.end(),
-                [](const UnitType& unit) { return unit.capture_point; });
+                [&](const UnitType& unit) { return unit.capture_point || (input_.campaign_scene && unit.build_pad); });
             const auto document = data::load_document(*input_.filesystem, "data/xml/difficultyadjustments.xml");
             bool credits_found = false;
             if (document) {
@@ -442,7 +442,7 @@ static core::Result<UnitTables> load_tables(const LoadInput& input, const bool p
     }
     std::vector<std::string> types = input.types;
     std::vector<std::string> obstacles = input.obstacles;
-    if (types.empty()) {
+    if (types.empty() && !input.types_may_be_empty) {
         for (const auto id : pinned) types.emplace_back(id);
         if (obstacles.empty()) {
             for (const auto id : pinned_obstacles) obstacles.emplace_back(id);

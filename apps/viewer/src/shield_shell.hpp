@@ -90,9 +90,9 @@ inline constexpr std::string_view meshshield_time_binding = "eawr_shield_time";
 }
 
 // The first sub-object named SHIELD, case ignored (BP-17, the debug build), or nullopt.
-[[nodiscard]] inline std::optional<std::uint32_t> shield_mesh_index(const assets::Model& model) {
+[[nodiscard]] inline std::optional<std::uint32_t> shield_mesh_index(const assets::Model& model, std::string_view name = "shield") {
     for (std::uint32_t index = 0; index < model.meshes.size(); ++index) {
-        if (shield_name_equal(model.meshes[index].name, "shield")) return index;
+        if (shield_name_equal(model.meshes[index].name, name)) return index;
     }
     return std::nullopt;
 }

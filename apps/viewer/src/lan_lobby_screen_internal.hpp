@@ -233,6 +233,7 @@ inline constexpr const char* prompt_cancel_button = "EAWR_LOBBY_PROMPT_CANCEL";
     options.slots = selection.slots;
     options.open_slots = selection.open_slots;
     options.match = selection.match;
+    options.space_fleet_grouping = local_fleet_grouping();
     options.cheats_permitted = selection.cheats_permitted; // DC-7 #8374: the host's switch reaches every peer in the staging options
     if (options.match) {
         if (auto condition = sim::tactical::parse_victory_condition(options.match->tactical_win_condition))
@@ -491,6 +492,8 @@ struct EawrLanLobby::Impl final {
     bool refused{};
     bool mod_review_box{};
     std::optional<mods::ModDescription> deferred_mod_review;
+    viewer::ModReviewWaitLog mod_review_log; // #9009: what the review waits for, one line per change
+    bool mod_review_admitted{};              // guest: the host's room arrived
     // Host: the room opened before this process's mod digests finished, so its description still has to be refreshed once.
     bool host_mod_refresh_due{};
     // Host (#8961): the wait for the digests was given up; the list still goes out if they finish while the room stages.

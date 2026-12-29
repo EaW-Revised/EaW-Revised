@@ -7,6 +7,7 @@
 #include "capture_viewport.hpp"
 #include "fog_mode.hpp"
 #include "space_fog_units.hpp"
+#include "lens_flare_view.hpp"
 #include "sky_additive.hpp"
 #include "sky_dome_shader.hpp"
 #include "space_populate.hpp"
@@ -181,26 +182,6 @@ using sky_additive::meshadditive_sky_shader;
 
 // Skydome.fx: its programs and bindings live in sky_dome_shader.hpp, shared with the galaxy view.
 
-// BP-75: FoC draws its background scene (the backdrop planets) first and then clears depth, so every world surface
-// draws over a planet, wherever it stands. The planet body here is opaque and writes depth like a world model; this
-// pass runs after the environment's own layers (priority below every world pass) and, where the drawn depth is this
-// body's own, writes the empty depth back (reverse Z: 0 is the far plane) without touching the colour. The tolerance
-// covers the copy's precision; a world surface that close in front of the planet keeps its colour either way.
-inline constexpr std::string_view background_depth_reset_shader = R"GODOT(shader_type spatial;
-render_mode unshaded, fog_disabled, shadows_disabled, cull_back, blend_mix, depth_draw_always, depth_test_disabled;
-uniform sampler2D eawr_drawn_depth : hint_depth_texture, filter_nearest;
-void fragment() {
-    float drawn = texture(eawr_drawn_depth, SCREEN_UV).r;
-    if (abs(drawn - FRAGCOORD.z) > max(2.0e-7, FRAGCOORD.z * 1.0e-3)) discard;
-    ALBEDO = vec3(0.0);
-    ALPHA = 0.0;
-    DEPTH = 0.0;
-}
-)GODOT";
-// After the sky (-128) and the environment's transparent layers (-127), before every world pass (-16 and up).
-inline constexpr std::int32_t background_depth_reset_priority = -123;
-
-
 // `meshadditive-synthetic` is a labelled control, never the shipped sky: it
 // passes space::meshadditive_material_routes() so an exact MeshAdditive.fx
 // non-billboard surface can be planned and drawn. Tokens after the name are
@@ -365,9 +346,11 @@ private:
         std::string cause;
         sim::AssetId asset{};
         RenderPass pass{RenderPass::opaque};
+        bool backdrop{};
     };
     struct Placed final {
         std::string role;
+        bool backdrop{}; // its type sets In_Background
         std::string object;
         std::optional<std::uint32_t> record;
         std::string model_path;
@@ -388,16 +371,14 @@ private:
     };
 
     void compose_object(const Placed& placed, const std::vector<space::SceneSurface>& surfaces);
-    // SKY-12388: the particle points of a sky model. A still cloud is drawn as one more sky layer; any other point is
-    // listed with why it is not drawn.
+    // SKY-12388: the particle points of a sky model. A still cloud is drawn as one more sky layer, the sun's lens flare by a view
+    // of its own; any other point is listed with why it is not drawn.
     void compose_sky_points(const Placed& placed);
+    // LFL-07: takes a sky point named after a flare of the mounted list. False for any other name.
+    [[nodiscard]] bool compose_lens_flare(const Placed& placed, std::uint32_t bone, Item& item);
     void upload(Item item, const space::SceneSurface& surface, const assets::Model& geometry,
                 const space::Affine& transform, const assets::Model* planned_from,
                 bool sunlight_glow = false, std::optional<std::size_t> idle = std::nullopt);
-    // BP-75: a second draw of an opaque backdrop planet body that puts the depth where the body shows back to empty, so
-    // the world's transparent surfaces draw over the planet wherever they are (FoC clears depth after its background).
-    void upload_background_depth_reset(const Item& body, const assets::Model& geometry, const sim::math::Mat3x4& matrix,
-                                       std::optional<std::size_t> idle);
     [[nodiscard]] std::shared_ptr<const assets::Texture> texture(const std::string& declared, std::string& logical,
                                                          std::string& failure);
     [[nodiscard]] bool fail(std::string message) {
@@ -409,6 +390,8 @@ private:
     }
     void release() {
         if (!renderer_) return;
+        if (lens_flare_) lens_flare_strength_ = lens_flare_->strength(); // the report follows
+        lens_flare_.reset();
         // MT-10. The terminal report follows teardown, which releases the population first.
         if (!filtered_battle_surfaces_) filtered_battle_surfaces_ = renderer_->filtered_battle_surfaces();
         if (!effects_released_ && options_.effects.release) {
@@ -449,6 +432,9 @@ private:
     [[nodiscard]] bool samples_anisotropically(const std::string& effect);
     std::map<std::string, bool> effect_anisotropy_;
     std::unique_ptr<GodotRenderer> renderer_;
+    std::optional<space::LensFlares> lens_flares_; // the mounted list, read at the first sky point no file answers
+    std::unique_ptr<LensFlareView> lens_flare_;
+    float lens_flare_strength_{};
     FixedCamera camera_;
     std::unique_ptr<viewer::MapCameraBridge> bridge_;
     bool camera_user_locked_{};

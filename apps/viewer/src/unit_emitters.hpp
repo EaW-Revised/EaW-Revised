@@ -35,6 +35,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace eawr::presentation::live { struct LiveUnitPose; }
@@ -203,9 +204,14 @@ public:
     [[nodiscard]] const std::array<double, 9>& owner_timings() const noexcept { return owner_timings_; }
     [[nodiscard]] double* clone_retire_timer() noexcept { return measure_owner_ ? &owner_timings_[8] : nullptr; }
     [[nodiscard]] const particles::RegistryTimings& particle_timings() const noexcept { return registry_->timings(); }
+    // WLEN-44: the scene's wind disturbances of the latest game frame (particle owners read them as they step).
+    [[nodiscard]] core::Result<void> set_wind_disturbances(const std::span<const particles::WindDisturbance> disturbances) {
+        return registry_->set_wind_disturbances(disturbances);
+    }
     [[nodiscard]] core::Result<void> set_particle_detail(const particles::ParticleDetail detail) {
         return registry_->set_detail(detail);
     }
+    void set_ground(std::shared_ptr<const particles::GroundTrace> ground) { registry_->set_ground(std::move(ground)); }
     [[nodiscard]] particles::ParticleDetail particle_detail() const noexcept { return registry_->detail(); }
     void measure_preparation(bool enabled) noexcept {
         measure_preparation_ = enabled;

@@ -118,8 +118,8 @@ function main() Count = 1; Sleep(0.1); Count = 2; while true do coroutine.yield(
     const auto content = take(cpn::GalacticObjectScripts::load(files, types));
     expect(content->types().size() == 1 && content->types().at(7) == "data/scripts/gameobject/beacon.lua",
         "object modules resolve authored names without depending on a story plot");
-    expect(content->modules().size() == 5 && content->notes().size() == 1,
-        "the object host pins mounted GameObject and library modules and reports a missing script");
+    expect(content->modules().size() == 6 && content->notes().size() == 1,
+        "the object host pins the mounted modules of its search folders and reports a missing script");
     expect(content->fingerprint() == take(cpn::GalacticObjectScripts::load(files, types))->fingerprint(),
         "object module identity is deterministic");
     std::optional<std::uint64_t> first_stamp_bits;
@@ -1061,7 +1061,8 @@ void pending_call_checkpoint(const std::filesystem::path& root) {
     }
 }
 
-// RGC-192: a sample consumes exactly the same 15-bit step as no-argument GameRandom.
+// RGC-192: a sample consumes exactly the same 15-bit step as no-argument GameRandom (which draws a word of 32767 again; this
+// seed has none in these draws).
 void distribution_draw_bits(const std::filesystem::path& root) {
     auto draws = run_scripted(root, "draw_words", R"LUA(
 function main()
@@ -1185,6 +1186,85 @@ void random_streams(const std::filesystem::path& root) {
     expect(probe("free_none", "GameRandom.Free_Random()").first != base.first, "RGC-195 the no-argument form draws from the game stream");
     expect(probe("float", "GameRandom.Get_Float()").first != base.first, "L-54 Get_Float takes a draw of the game stream");
     expect(probe("float_equal", "GameRandom.Get_Float(2, 2)").first == base.first, "L-54 Get_Float with equal bounds draws nothing");
+    std::optional<std::int64_t> whole_high;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter threaded(workers);
+        auto whole = run_scripted(root, "no_argument", R"LUA(
+function main()
+    Outside = 0
+    High = 0
+    for i = 1, 400 do
+        local value = GameRandom()
+        if value < 0 or value > 32766 then Outside = Outside + 1 end
+        if value > High then High = value end
+    end
+end
+)LUA", false, 4242, threaded);
+        const auto high = integer_global(whole, "High");
+        if (!whole_high) whole_high = high;
+        expect(integer_global(whole, "Outside") == 0 && high > 255 && high == *whole_high,
+            "RGC-198 GameRandom without arguments answers 0 to 32766, equal on 1/2/4/8 workers");
+    }
+    // A stream whose first word is 32767 (a seed searched here): the draw without arguments answers from the second word, for
+    // Free_Random and a first argument that is no number too, and the next draw takes the third.
+    {
+        const auto shape = run_scripted(root, "repeat_id", "function main() end\n");
+        const auto top = [id = shape.instance, tick = shape.first.tick](std::uint64_t seed, std::uint64_t index) { return auth::random_word(seed, tick, id, index) >> 49U; };
+        std::uint64_t seed = 1;
+        while (seed < 10'000'000 && !(top(seed, 0) == 32767 && top(seed, 1) != 32767 && top(seed, 2) != 32767)) ++seed;
+        expect(top(seed, 0) == 32767 && top(seed, 1) != 32767, "RGC-198 a stream that starts with 32767 is found");
+        for (const std::string call : {"GameRandom()", "GameRandom.Free_Random()", "GameRandom(\"x\", 9)"}) {
+            auto run = run_scripted(root, "repeat", "function main() First = " + call + " Next = GameRandom() end\n", false, seed);
+            expect(integer_global(run, "First") == static_cast<std::int64_t>(top(seed, 1))
+                && integer_global(run, "Next") == static_cast<std::int64_t>(top(seed, 2)), "RGC-198 a word of 32767 is drawn again: " + call);
+            expect(run.first.diagnostics.size() == (call.find("()") == std::string::npos ? 1U : 0U),
+                "RGC-195/198 the default span is cut without a report: " + call);
+        }
+    }
+    // RGC-195: a first argument that is no number leaves Free_Random on its own stream, the free one in single player and the game
+    // stream in multiplayer; only the call without any argument takes the game stream in both.
+    // L-54: Get_Float with a first argument that is no number draws 0 to 1 whatever follows, with a second one 0 to the first.
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter threaded(workers);
+        for (const bool multiplayer : {false, true}) {
+            auto run = run_scripted(root, "bad_first", R"LUA(
+function main()
+    Text = GameRandom.Free_Random("x", 9)
+    Nil = GameRandom.Free_Random(nil)
+    Flag = GameRandom.Free_Random(false)
+    None = GameRandom.Free_Random()
+    Free = GameRandom.Free_Random(0, 32766)
+    Next = GameRandom(0, 32766)
+end
+)LUA", multiplayer, 4242, threaded);
+            auth::RandomStream reference(4242, run.first.tick, run.instance);
+            const auto draw = [&](const bool free) {
+                while (true) {
+                    const auto value = static_cast<std::int64_t>((free ? reference.next_free_word() : reference.next_word()) >> 49U);
+                    if (value <= 32766) return value;
+                }
+            };
+            for (const auto& [name, free] : {std::pair{"Text", true}, {"Nil", true}, {"Flag", true}, {"None", false}, {"Free", true}, {"Next", false}})
+                expect(integer_global(run, name) == draw(free && !multiplayer), std::string("RGC-195/196 the stream of the draw ") + name);
+            expect(count_code(run.first, auth::codes::invalid_request) == 3, "RGC-195 each first argument that is no number is reported once");
+        }
+        auto run = run_scripted(root, "bad_float", R"LUA(
+function main()
+    Flag = GameRandom.Get_Float(false, 2)
+    Text = GameRandom.Get_Float("x", 9)
+    Nil = GameRandom.Get_Float(nil)
+    Both = GameRandom.Get_Float({}, "y")
+    Second = GameRandom.Get_Float(5, "y")
+    Next = GameRandom.Get_Float()
+end
+)LUA", false, 4242, threaded);
+        auth::RandomStream reference(4242, run.first.tick, run.instance);
+        using Lua = eawr::script::numeric::LuaNumber;
+        for (const auto& [name, high] : {std::pair{"Flag", 1}, {"Text", 1}, {"Nil", 1}, {"Both", 1}, {"Second", 5}, {"Next", 1}})
+            expect(number_global(run, name) == Lua(high) * Lua(static_cast<std::int64_t>(reference.next_word() >> 49U)) / Lua(32767),
+                std::string("L-54 the range and the word of the Get_Float draw ") + name);
+        expect(count_code(run.first, auth::codes::invalid_request) == 6, "L-54 each argument that is no number is reported once");
+    }
     auto floats = run_scripted(root, "floats", R"LUA(
 function main()
     Inside = true
@@ -1217,8 +1297,8 @@ end
 )LUA");
     expect(integer_global(range, "Low") >= 500 && integer_global(range, "High") <= 750 && integer_global(range, "High") > integer_global(range, "Low") + 50,
         "RGC-195 Free_Random(a, b) covers a..b in either order");
-    expect(integer_global(range, "Whole") >= 0 && integer_global(range, "Whole") <= 32767, "RGC-195 the no-argument draw is 15 bits");
-    expect(integer_global(range, "Bad_First") >= 0 && integer_global(range, "Bad_First") <= 32767, "a non-number first argument still draws over the default range");
+    expect(integer_global(range, "Whole") >= 0 && integer_global(range, "Whole") <= 32766, "RGC-195 the no-argument draw is 0 to 32766");
+    expect(integer_global(range, "Bad_First") >= 0 && integer_global(range, "Bad_First") <= 32766, "a non-number first argument still draws over the default range");
     expect(integer_global(range, "Bad_Second") >= 0 && integer_global(range, "Bad_Second") <= 4, "a non-number second argument still draws over 0..first");
     expect(count_code(range.first, auth::codes::invalid_request) == 2, "RGC-195 each bad argument is reported once");
     expect(range.scripts.retired_instances().empty() && range.first.load_notes.empty(),
@@ -2165,6 +2245,82 @@ void event_submitted_during_publication_survives_save() {
         "and the call runs exactly once");
 }
 
+// #13008, ML-31: an object script's require searches Library, GameObject, FreeStore, Miscellaneous and Story, in that order.
+void object_module_search(const std::filesystem::path& root) {
+    std::filesystem::remove_all(root);
+    const auto scripts = root / "loose" / "scripts";
+    // shared_<n> stands in folder n and every later one; each copy answers its own folder's number.
+    const std::vector<std::string> folders{"library", "gameobject", "freestore", "miscellaneous", "story"};
+    for (std::size_t folder = 0; folder < folders.size(); ++folder)
+        for (std::size_t first = 0; first <= folder; ++first)
+            write(scripts / folders[folder] / ("shared_" + std::to_string(first + 1) + ".lua"),
+                "return " + std::to_string(folder + 1) + "\n");
+    write(scripts / "story" / "unit_table.lua", "Unit_Table = { Bonus = 7 }\n");
+    write(scripts / "ai" / "elsewhere.lua", "return 9\n");
+    write(scripts / "gameobject" / "upgrade.lua", R"LUA(
+require('unit_table')
+Order = 0
+for index = 1, 5 do Order = Order * 10 + require('shared_' .. index) end
+Count = 0
+function Base_Definitions() ServiceRate = 0 end
+function main()
+    while true do Count = Count + Unit_Table.Bonus; coroutine.yield(true) end
+end
+)LUA");
+    write(scripts / "gameobject" / "missing.lua", "require('no_such_module')\nfunction main() end\n");
+    write(scripts / "gameobject" / "outside.lua", "require('elsewhere')\nfunction main() end\n");
+    eawr::vfs::MountSpec mount; mount.layer_id = "object-search"; mount.data_root = root / "loose";
+    const auto files = take(eawr::vfs::Vfs::mount(std::vector<eawr::vfs::MountSpec>{mount}));
+    const std::vector<std::pair<eawr::sim::galactic::TypeId, std::string>> types{{7, "Upgrade"}, {8, "Missing"}, {9, "Outside"}};
+    const auto content = take(cpn::GalacticObjectScripts::load(files, types));
+    const auto actor = [](std::uint64_t id, eawr::sim::galactic::TypeId type) {
+        eawr::sim::galactic::CensusObject made{}; made.id = id; made.original_type = made.current_type = type; return made;
+    };
+    const std::vector actors{actor(41, 8), actor(42, 7), actor(43, 9)};
+    constexpr auto running = cpn::GalacticObjectScripts::instance_base + 42;
+    using Number = eawr::script::numeric::LuaNumber;
+    const auto number = [&](auth::ScriptScheduler& scheduler, std::string_view name) {
+        const auto value = take(scheduler.read_global(running, name));
+        const auto* found = value ? std::get_if<Number>(&value->data) : nullptr;
+        return found ? *found : Number(-1);
+    };
+    std::optional<std::string> reference;
+    for (const std::size_t workers : {std::size_t{1}, std::size_t{2}, std::size_t{4}, std::size_t{8}}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auth::SessionConfig config; config.galactic_clock = true;
+        auto live = take(content->create_scheduler(config));
+        const auto faults = take(content->reconcile(live, actors, executor));
+        const auto names = [&](std::uint64_t id, std::string_view module) {
+            return std::count_if(faults.begin(), faults.end(), [&](const auto& row) {
+                return row.instance == cpn::GalacticObjectScripts::instance_base + id && row.message.find(module) != std::string::npos;
+            }) == 1;
+        };
+        expect(faults.size() == 2 && names(41, "no_such_module") && names(43, "elsewhere"),
+            "#13008 a module in none of the five folders is an error of the script that requires it");
+        const auto instances = live.instances();
+        expect(instances.size() == 1 && instances.front() == running, "#13008 the script with a Story module runs beside the failed ones");
+        if (instances.size() != 1) return;
+        for (std::uint64_t frame = 1; frame <= 3; ++frame)
+            expect(take(content->service(live, frame, executor)).diagnostics.empty(), "#13008 the running script reports nothing");
+        expect(number(live, "Order") == Number(12345), "#13008 a module in several folders comes from the first in search order");
+        const auto before = number(live, "Count");
+        expect(before > Number(0), "#13008 the object thread uses the Story module's table");
+        const auto saved = take(live.save());
+        auto restored = take(content->create_scheduler(config));
+        take(restored.load(saved));
+        expect(take(content->reconcile(restored, actors, executor)).empty(), "#13008 a restore keeps the attachments");
+        for (std::uint64_t frame = 4; frame <= 6; ++frame) {
+            expect(take(content->service(live, frame, executor)).diagnostics.empty()
+                && take(content->service(restored, frame, executor)).diagnostics.empty(), "#13008 both continue without a report");
+            expect(take(live.state_hash()) == take(restored.state_hash()), "#13008 the restored script continues identically");
+        }
+        expect(number(restored, "Count") > before, "#13008 the restored thread still runs with the Story module's table");
+        const auto hash = take(live.state_hash());
+        if (!reference) reference = hash;
+        expect(hash == *reference, "#13008 every worker count gives the same state");
+    }
+}
+
 void object_global_values(const std::filesystem::path& root) {
     const auto data = root / "object_globals" / "loose";
     std::filesystem::remove_all(root / "object_globals");
@@ -2611,6 +2767,7 @@ function main()
     result[1].Despawn()
     Story_Event('Probe', Planet())
     Flag = Check_Story_Flag(Player(), 'missing')
+    Campaign = Is_Campaign_Game()
 end
 Create_Thread('main')
 )LUA"));
@@ -2628,7 +2785,10 @@ Create_Thread('main')
     take(scripts.create_instance(41, "Object.lua"));
     auth::ServiceOptions options; options.time_tick = 1;
     const auto report = take(scripts.service(eawr::sim::InlineExecutor{}, options));
-    expect(report.diagnostics.empty() && log->actions.size() == 3
+    if (!report.diagnostics.empty()) expect(false, report.diagnostics.front().message);
+    const auto campaign = take(scripts.read_global(41, "Campaign"));
+    expect(campaign && std::get<bool>(campaign->data), "Is_Campaign_Game returns true for galactic object scripts");
+    expect(log->actions.size() == 3
         && log->actions[0].starts_with("galactic.spawn_unit")
         && log->actions[1].starts_with("galactic.story_prevent_ai_usage")
         && log->actions[2].starts_with("galactic.object_despawn"),
@@ -3147,6 +3307,73 @@ void scoring_planet_type(const std::filesystem::path& root) {
     std::string noted;
     for (const auto& note : notes) noted += " [" + note + "]";
     expect(seen == "SCORING_PLANET", "the scoring instance reads a planet's type name through Get_Type().Get_Name() (saw '" + seen + "', notes:" + noted + ")");
+}
+
+// GOL-23 (#13009): Can_Move by fleet behaviour and direct parent, over every kind of object, in the story host.
+void story_can_move(const std::filesystem::path& root) {
+    namespace gc = eawr::sim::galactic;
+    using Role = gc::ActorCombatRole;
+    gc::SyntheticGalaxyOptions shape; shape.players = 2; shape.planets = 4;
+    auto world = take(gc::GalacticSession::create(gc::synthetic_galaxy(shape)));
+    const auto base = world.snapshot();
+    const auto planet = base->planets().front().id;
+    constexpr eawr::sim::EntityId orbiting = 5000, flying = 5001, squadron = 5002, transport = 5003, landed = 5004, company = 5005;
+    struct Case { std::string name; eawr::sim::EntityId id; Role role; gc::PlanetId planet; eawr::sim::EntityId container; bool can_move; };
+    const std::vector<Case> cases{ // ascending identity
+        {"Fleet_At_Planet", orbiting, Role::fleet, planet, planet, true},
+        {"Fleet_Between_Planets", flying, Role::fleet, 0, 0, false},
+        {"Squadron_In_Fleet", squadron, Role::squadron, planet, orbiting, false},
+        {"Transport_In_Fleet", transport, Role::transport, planet, orbiting, false},
+        {"Transport_Landed", landed, Role::transport, planet, planet, false},
+        {"Company_In_Transport", company, Role::ordinary, planet, landed, false},
+        {"Company_Member", 5006, Role::ordinary, planet, company, false},
+        {"Ship_In_Orbit", 5007, Role::ordinary, planet, orbiting, false},
+        {"Ship_In_Flight", 5008, Role::ordinary, 0, flying, false},
+        {"Craft_In_Squadron", 5009, Role::ordinary, planet, squadron, false},
+        {"Station", 5010, Role::ordinary, planet, planet, false},
+        {"Fleet_Kind_Squadron_At_Planet", 5011, Role::fleet, planet, planet, true},
+        {"Fleet_Kind_Squadron_In_Fleet", 5012, Role::fleet, planet, orbiting, false},
+        {"Fleet_Held_By_Nothing_At_Planet", 5013, Role::fleet, planet, 0, true},
+    };
+    cpn::GalacticStoryPlayers players{};
+    players.factions = {"Copper", "Indigo"};
+    players.players = {{1, "Copper", "Normal"}, {2, "Indigo", "Normal"}};
+    players.planets = {{"Probe_Planet", planet}};
+    std::vector<gc::CensusObject> actors;
+    std::string body = R"LUA(
+Wrong = ""
+Done = false
+function Check(name, object, want)
+    if object == nil then
+        Wrong = Wrong .. name .. " not found; "
+    elseif object.Can_Move() ~= want or object.Can_Move(1, "more") ~= want
+            or object.Can_Move({extra = 1}) ~= want or object.Can_Move(function() end) ~= want then
+        Wrong = Wrong .. name .. " answered " .. tostring(object.Can_Move()) .. "; "
+    end
+end
+function main()
+    Check("Planet", FindPlanet("Probe_Planet"), false)
+)LUA";
+    gc::TypeId type = 700;
+    for (const auto& row : cases) {
+        gc::CensusObject actor{}; actor.id = row.id; actor.original_type = actor.current_type = ++type; actor.owner = 1;
+        actor.planet = row.planet; actor.container = row.container; actor.combat_role = row.role;
+        actors.push_back(actor);
+        players.types.emplace_back(row.name, type);
+        body += "    Check(\"" + row.name + "\", Find_First_Object(\"" + row.name + "\"), " + (row.can_move ? "true" : "false") + ")\n";
+    }
+    body += "    Done = true\nend\n";
+    gc::NativeSnapshotChanges changes;
+    changes.actors = std::make_shared<const std::vector<gc::CensusObject>>(std::move(actors));
+    const std::shared_ptr<const gc::GalacticSnapshot> published = gc::GalacticSnapshot::native_view(base, std::move(changes));
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto run = run_scripted(root, "can_move_" + std::to_string(workers), body, false, 4242, executor, players, [&] { return published; });
+        const auto wrong = take(run.scripts.read_global(run.instance, "Wrong"));
+        const auto* text = wrong ? std::get_if<std::string>(&wrong->data) : nullptr;
+        expect(flag_global(run, "Done") && text && text->empty() && run.first.diagnostics.empty(),
+            "GOL-23 only a fleet whose direct parent is a planet can move: " + (text ? *text : std::string("no answer")));
+    }
 }
 
 void story_world_reads(const std::filesystem::path& root) {
@@ -4413,6 +4640,7 @@ int case_galactic_story_script_host_tests(int argc, char** argv) {
         engine_requests_callbacks();
         const auto root = argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path("story-script-host");
         object_modules(root / "object-modules");
+        object_module_search(root / "object-module-search");
         host(root);
         pending_call_checkpoint(root);
         scoring_definitions(root / "scoring");
@@ -4439,6 +4667,7 @@ int case_galactic_story_script_host_tests(int argc, char** argv) {
         spawn_bindings(root / "spawn");
         plot_parameter_handles(root / "plot-parameters");
         story_world_reads(root / "world-reads");
+        story_can_move(root / "can-move");
         story_script_evaluators(root / "evaluators");
         scoring_planet_type(root / "scoring-planet");
         thread_and_fleet_assembly(root / "assemble");

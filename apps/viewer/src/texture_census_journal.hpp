@@ -3,6 +3,7 @@
 #include "eawr/presentation/godot/renderer.hpp"
 #include "journal_append.hpp"
 #include "viewer_path.hpp"
+#include "viewer_log_path.hpp"
 
 #include <godot_cpp/classes/os.hpp>
 #include <system_error>
@@ -68,7 +69,7 @@ private:
                 std::error_code ignored;
                 std::filesystem::create_directories(std::filesystem::path(text).parent_path(), ignored);
             }
-            godot::UtilityFunctions::print(godot::String::utf8(("EAWR texture census journal: " + text).c_str()));
+            godot::UtilityFunctions::print("EAWR texture census journal: ", viewer_log_path(text));
             return ViewerPath(text).native();
         }();
         return value;

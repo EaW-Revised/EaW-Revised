@@ -28,6 +28,7 @@ constexpr std::string_view arithmetic_name(Arithmetic operation) {
     case Arithmetic::product: return "eawr_mul";
     case Arithmetic::dot: return "eawr_dot";
     case Arithmetic::power: return "eawr_pow";
+    case Arithmetic::float_bits: return "eawr_bits";
     }
     return {};
 }
@@ -565,7 +566,8 @@ Type Parser::call_type(Token name, const std::vector<std::size_t>& arguments) {
         return {Scalar::floating, 1U};
     }
     // The backend writes a vector normalize as a guarded select on the squared length's bit pattern, so that a zero-length vector
-    // keeps its (zero) value: the bit cast of a float vector is an unsigned vector of the same width.
+    // keeps its (zero) value: the bit cast of a float vector is an unsigned vector of the same width. It is emitted as
+    // eawr_bits: the guard and the reciprocal root must agree on what counts as zero (S-40).
     if (name.text == "floatBitsToUint") {
         arity(1U);
         if (!floating(at(0U))) fail(type, name.offset, "bit cast requires a floating operand");
@@ -1116,6 +1118,7 @@ void Parser::emit_node(std::string& out, std::size_t index, std::size_t depth) {
         if (node.text == "log2") append(out, arithmetic(Arithmetic::logarithm, node.type.width));
         else if (node.text == "inversesqrt") append(out, arithmetic(Arithmetic::reciprocal_root, node.type.width));
         else if (node.text == "pow") append(out, arithmetic(Arithmetic::power, node.type.width));
+        else if (node.text == "floatBitsToUint") append(out, arithmetic(Arithmetic::float_bits, node.type.width));
         else if (node.text == "dot" && !plain_product(node.children[0U], node.children[1U]))
             append(out, arithmetic(Arithmetic::dot, nodes_[node.children[0U]].type.width));
         else append(out, node.text);
@@ -1201,7 +1204,10 @@ std::string arithmetic_source(std::uint32_t used) {
             "float eawr_dot$W($T a, $T b) { $T p = eawr_mul$W(a, b); return $S; }\n"},
         Definition{Arithmetic::power,
             "$T eawr_pow$W($T a, $T b) { return exp2(eawr_mul$W(eawr_log$W(a), b)); }\n",
-            "$T eawr_pow$W($T a, $T b) { return exp2(eawr_mul$W(eawr_log$W(a), b)); }\n"}};
+            "$T eawr_pow$W($T a, $T b) { return exp2(eawr_mul$W(eawr_log$W(a), b)); }\n"},
+        Definition{Arithmetic::float_bits,
+            "uint eawr_bits$W($T v) { return abs(v) < uintBitsToFloat(0x00800000u) ? 0u : floatBitsToUint(v); }\n",
+            "uvec$W eawr_bits$W($T v) { return floatBitsToUint(mix(v, $T(0.0), lessThan(abs(v), $T(uintBitsToFloat(0x00800000u))))); }\n"}};
     std::string out;
     for (const auto& definition : definitions)
         for (std::uint32_t width = 1U; width <= 4U; ++width) {

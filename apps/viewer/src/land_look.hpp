@@ -152,6 +152,8 @@ struct WaterComposition final {
     std::string refused;
     // The plane's asset when its textures move: the battle's ground clock goes to its `eawr_water_time` (LWD-08).
     std::optional<sim::AssetId> clock_asset;
+    // The tracks whose texture moves: the same clock goes to their `eawr_track_time` (TT-10).
+    std::vector<sim::AssetId> track_clock_assets;
 };
 
 // Live terrain and water share one RGB multiplier at zero sight. The diagnostic
@@ -181,7 +183,7 @@ struct WaterComposition final {
 [[nodiscard]] core::Result<WaterComposition> compose_water(
     GodotRenderer& renderer, const assets::Map& map, const terrain::Mesh& mesh,
     const TextureLookup& lookup, sim::AssetId& next_asset, sim::EntityId& next_entity,
-    std::vector<sim::RenderInstance>& instances, bool lit, float flow_time, bool flow_animate,
+    std::vector<sim::RenderInstance>& instances, bool lit, float time,
     bool diagnostic_fog, std::optional<assets::Vec3f> live_fog, const lighting::EffectCloudReaders* clouds = nullptr,
     WaterLook look = WaterLook::standard, assets::Vec3f sky_colour = {0.3F, 0.3F, 1.0F});
 

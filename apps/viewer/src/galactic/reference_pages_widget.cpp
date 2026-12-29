@@ -151,7 +151,7 @@ void ReferencePages::service(GalacticMode::State& state) {
         }
     }
     const Vector2 size(static_cast<float>(state.camera.width), static_cast<float>(state.camera.height));
-    if (model_.visible && Input::get_singleton()->is_action_just_pressed("ui_cancel")) model_.visible = false;
+    if (model_.visible && !state.battle_load_closes_input() && Input::get_singleton()->is_action_just_pressed("ui_cancel")) model_.visible = false;
     root_->set_visible(model_.visible && !state.tactical && !state.loading);
     if (!root_->is_visible()) return;
     state.held.clear(); state.orbiting = state.scrolling = false;

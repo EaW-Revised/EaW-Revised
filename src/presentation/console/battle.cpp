@@ -1,4 +1,5 @@
 #include "eawr/presentation/console/battle.hpp"
+#include "movement_internal.hpp"
 
 #include "eawr/sim/tactical/durability.hpp"
 
@@ -17,6 +18,7 @@ using sim::math::Fixed;
 constexpr unsigned skirmish_and_gc_battle = static_cast<unsigned>(Context::skirmish) | static_cast<unsigned>(Context::gc_battle);
 constexpr std::uint16_t verb_money = 100, verb_spawn = 101, verb_kill = 102, verb_reveal = 103;
 constexpr std::uint16_t verb_damage = 104, verb_ceasefire = 105, verb_victory = 106, verb_endbattle = 107, verb_remove = 108, verb_complete = 109;
+constexpr std::uint16_t verb_recharge = 110, verb_instant_build = 111, verb_heal = 112, verb_movement = 113;
 constexpr std::int64_t money_cap = 1'000'000'000;
 // A normal kill: far beyond any hull (SKI-64), a health bonus included, so the unit dies as in combat. The simulation
 // applies it whole, past the target's damage-taken factor, unless that factor is zero.
@@ -197,6 +199,18 @@ BattleResult run_kill(const ParseResult& parsed, const BattleFacts& facts, const
     return result;
 }
 
+// `heal [sel | id]` (#13483): the named units at full health, whoever owns them. The session restores them, so every peer agrees.
+BattleResult run_heal(const Command& command, const ParseResult& parsed, const BattleFacts& facts) {
+    auto units = parsed.values[0].ids;
+    std::sort(units.begin(), units.end());
+    units.erase(std::unique(units.begin(), units.end()), units.end());
+    if (units.empty() || units.size() > tactical::max_units_per_command) return bad_argument();
+    BattleResult result;
+    result.key = command.help_key;
+    result.commands.push_back(debug_command(facts, facts.me, std::move(units), tactical::BattleCheatPayload{tactical::BattleCheatKind::heal, 0, 0}));
+    return result;
+}
+
 // `restore`: `reveal off` puts the faction's own fog back (the reveal's undo); `reveal` again reveals the map once more.
 BattleResult run_reveal(const ParseResult& parsed, const BattleFacts& facts, const bool restore) {
     const auto target = static_cast<tactical::PlayerId>(*parsed.values[0].id);
@@ -207,15 +221,14 @@ BattleResult run_reveal(const ParseResult& parsed, const BattleFacts& facts, con
     return result;
 }
 
-// `damage` / `ceasefire`: the battle-wide switches. `on` / `off` set the state; with no word the session flips its own state in
+// `damage` / `ceasefire`: the battle-wide switches; `recharge` / `instantbuild`: the typist's own (#13443, #13444). `on` / `off` set the state; with no word the session flips its own state in
 // command order (the echo says `toggled`, never a state guessed from a snapshot that two presses in a row would both read).
-BattleResult run_switch(const ParseResult& parsed, const BattleFacts& facts, const bool damage) {
+BattleResult run_switch(const Command& command, const ParseResult& parsed, const BattleFacts& facts, const tactical::BattleCheatKind kind) {
     const auto word = parsed.values[0].boolean;
     const std::uint32_t next = word ? (*word ? 1U : 0U) : tactical::battle_cheat_flip;
     BattleResult result;
-    result.key = damage ? "TEXT_EAWR_CONSOLE_DAMAGE" : "TEXT_EAWR_CONSOLE_CEASEFIRE";
-    result.commands.push_back(debug_command(facts, facts.me, {}, tactical::BattleCheatPayload{
-        damage ? tactical::BattleCheatKind::objects_damaged : tactical::BattleCheatKind::cease_fire, next, 0}));
+    result.key = command.help_key;
+    result.commands.push_back(debug_command(facts, facts.me, {}, tactical::BattleCheatPayload{kind, next, 0}));
     return result;
 }
 
@@ -320,7 +333,7 @@ BattleResult run_navmesh(const std::vector<std::string>& args, const BattleFacts
     if (flag) {
         draw.follow = true;
     } else if (word == "sel") {
-        draw.unit = facts.selection.front();
+        draw.unit = facts.selection.back();
     } else {
         std::string list;
         std::vector<std::string> matches;
@@ -358,6 +371,10 @@ const std::vector<Command>& battle_commands() {
             "TEXT_EAWR_CONSOLE_REVEAL", skirmish_and_gc_battle, CommandKind::simulation, verb_reveal},
         {"speed", {"sp"}, {{"factor", ArgumentType::number, false, ""}},
             "TEXT_EAWR_CONSOLE_SPEED", skirmish_and_gc_battle, CommandKind::local, {}},
+        {"movement", {}, {{"part", ArgumentType::text, true, ""}, {"value", ArgumentType::text, true, ""}},
+            "TEXT_EAWR_CONSOLE_MOVEMENT", skirmish_and_gc_battle, CommandKind::simulation, verb_movement},
+        {"heal", {}, {{"target", ArgumentType::unit, true, "sel"}},
+            "TEXT_EAWR_CONSOLE_HEAL", skirmish_and_gc_battle, CommandKind::simulation, verb_heal},
         {"selected", {}, {}, "TEXT_EAWR_CONSOLE_SELECTED", skirmish_and_gc_battle, CommandKind::local, {}},
         {"balance", {"credits", "bal"}, {{"faction", ArgumentType::faction, true, ""}},
             "TEXT_EAWR_CONSOLE_BALANCE", skirmish_and_gc_battle, CommandKind::local, {}},
@@ -373,6 +390,10 @@ const std::vector<Command>& battle_commands() {
             "TEXT_EAWR_CONSOLE_REMOVE", skirmish_and_gc_battle, CommandKind::simulation, verb_remove},
         {"complete", {}, {{"player", ArgumentType::faction, true, "me"}},
             "TEXT_EAWR_CONSOLE_COMPLETE", skirmish_and_gc_battle, CommandKind::simulation, verb_complete},
+        {"recharge", {}, {{"shown", ArgumentType::boolean, true, ""}},
+            "TEXT_EAWR_CONSOLE_RECHARGE", skirmish_and_gc_battle, CommandKind::simulation, verb_recharge},
+        {"instantbuild", {}, {{"shown", ArgumentType::boolean, true, ""}},
+            "TEXT_EAWR_CONSOLE_INSTANTBUILD", skirmish_and_gc_battle, CommandKind::simulation, verb_instant_build},
         // Draw-only and local to this screen (#10137): the simulation, saves and replays never see it (no verb).
         {"debug_ids", {}, {{"shown", ArgumentType::boolean, true, ""}},
             "TEXT_EAWR_CONSOLE_DEBUG_IDS", skirmish_and_gc_battle, CommandKind::local, {}},
@@ -428,7 +449,8 @@ BattleResult execute_battle_line(const std::string_view line, const BattleFacts&
     // Refuse unsupported land orders before reserving a sequence on the live scheduler.
     if (!facts.space && command->kind == CommandKind::simulation && command->name != "money"
         && command->name != "complete" && command->name != "reveal" && command->name != "damage"
-        && command->name != "ceasefire" && command->name != "endbattle" && command->name != "spawn" && command->name != "kill")
+        && command->name != "ceasefire" && command->name != "recharge" && command->name != "instantbuild" && command->name != "endbattle" && command->name != "spawn" && command->name != "kill"
+        && command->name != "heal")
         return refuse("TEXT_EAWR_CONSOLE_ERROR_CONTEXT");
     // `balance` sends nothing, but it shows the other players' money: only where cheats are permitted (a multiplayer room's switch).
     if (command->name == "balance" && !facts.permitted) return refuse("TEXT_EAWR_CONSOLE_ERROR_CONTEXT");
@@ -438,6 +460,29 @@ BattleResult execute_battle_line(const std::string_view line, const BattleFacts&
     if ((command->name == "collision" || command->name == "navmesh") && !facts.permitted)
         return refuse("TEXT_EAWR_CONSOLE_ERROR_CONTEXT");
     std::vector<std::string> args(tokens.values.begin() + 1, tokens.values.end());
+    if (command->name == "movement") {
+        if (facts.multiplayer && !facts.movement_host) return refuse("TEXT_EAWR_CONSOLE_MOVEMENT_HOST");
+        BattleResult result;
+        result.key = command->help_key;
+        if (args.empty()) {
+            result.listing = movement::listing(facts.movement_rules, facts.initial_movement);
+            return result;
+        }
+        const auto part = lower(args[0]);
+        const auto found = std::find(movement::parts.begin(), movement::parts.end(), part);
+        if (found == movement::parts.end()) return refuse(command->help_key);
+        const auto error = [&] { return bad_argument(part + " expects " + std::string(movement::range(part))); };
+        if (args.size() != (part == "reset" ? 1U : 2U)) return error();
+        const auto value = part == "reset" ? std::optional<tactical::TypeId>{0} : movement::parse(part, lower(args[1]));
+        if (!value) return error();
+        const tactical::BattleCheatPayload edit{tactical::BattleCheatKind::movement,
+            static_cast<std::uint32_t>(found - movement::parts.begin()), *value};
+        if (!tactical::movement_change(facts.movement_rules, facts.initial_movement, edit)) return error();
+        result.commands.push_back(debug_command(facts, facts.me, {}, edit));
+        result.text = "movement " + part;
+        if (args.size() == 2) result.text += " " + lower(args[1]);
+        return result;
+    }
     if (command->name == "collision") return run_collision(args, facts);
     if (command->name == "navmesh") return run_navmesh(args, facts);
     bool silent = false;
@@ -483,6 +528,7 @@ BattleResult execute_battle_line(const std::string_view line, const BattleFacts&
     if (command->name == "money") return run_money(parsed, facts);
     if (command->name == "spawn") return run_spawn(parsed, facts);
     if (command->name == "kill") return run_kill(parsed, facts, silent);
+    if (command->name == "heal") return run_heal(*command, parsed, facts);
     if (local_reveal) {
         // Only the typist's own screen changes: another faction's fog is not theirs to lift.
         if (static_cast<tactical::PlayerId>(*parsed.values[0].id) != facts.me) return refuse("TEXT_EAWR_CONSOLE_ERROR_CONTEXT");
@@ -500,8 +546,10 @@ BattleResult execute_battle_line(const std::string_view line, const BattleFacts&
         result.debug_ids = parsed.values[0].boolean.value_or(!facts.debug_ids);
         return result;
     }
-    if (command->name == "damage") return run_switch(parsed, facts, true);
-    if (command->name == "ceasefire") return run_switch(parsed, facts, false);
+    if (command->name == "damage") return run_switch(*command, parsed, facts, tactical::BattleCheatKind::objects_damaged);
+    if (command->name == "ceasefire") return run_switch(*command, parsed, facts, tactical::BattleCheatKind::cease_fire);
+    if (command->name == "recharge") return run_switch(*command, parsed, facts, tactical::BattleCheatKind::instant_recharge);
+    if (command->name == "instantbuild") return run_switch(*command, parsed, facts, tactical::BattleCheatKind::instant_build);
     if (command->name == "victory") return run_decide(parsed, facts, true);
     if (command->name == "endbattle") return run_decide(parsed, facts, false);
     if (command->name == "remove") return run_remove(parsed, facts);
@@ -533,6 +581,10 @@ std::string summary(const BattleResult& result, const BattleFacts& facts) {
         switch (cheat->kind) {
         case tactical::BattleCheatKind::objects_damaged: return std::string("damage ") + switch_word(cheat->value);
         case tactical::BattleCheatKind::cease_fire: return std::string("ceasefire ") + switch_word(cheat->value);
+        case tactical::BattleCheatKind::instant_recharge: return std::string("recharge ") + switch_word(cheat->value);
+        case tactical::BattleCheatKind::instant_build: return std::string("instantbuild ") + switch_word(cheat->value);
+        case tactical::BattleCheatKind::movement: return result.text;
+        case tactical::BattleCheatKind::heal: break; // named by its units below
         case tactical::BattleCheatKind::victory: return "victory " + player_name(facts, cheat->value);
         case tactical::BattleCheatKind::end_battle: return "endbattle " + player_name(facts, cheat->value);
         case tactical::BattleCheatKind::remove_type: return "remove " + type_name(facts, cheat->type);
@@ -541,7 +593,8 @@ std::string summary(const BattleResult& result, const BattleFacts& facts) {
             return "money " + std::to_string(static_cast<std::int64_t>(cheat->type) / Fixed::scale) + " " + player_name(facts, cheat->value);
         }
     }
-    std::string text = std::holds_alternative<tactical::ScriptDespawnPayload>(first.payload) ? "kill -silent" : "kill";
+    std::string text = tactical::battle_heal(first.payload) ? "heal"
+        : std::holds_alternative<tactical::ScriptDespawnPayload>(first.payload) ? "kill -silent" : "kill";
     // The units by name: `kill 4012 Stormtrooper (Empire)`; several: the count, the first three and how many more.
     const auto named = [&](const sim::EntityId id) {
         const auto* unit = unit_row(facts, id);

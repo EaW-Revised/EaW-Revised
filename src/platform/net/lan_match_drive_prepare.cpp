@@ -61,7 +61,7 @@ std::optional<DriverResult> TcpLanMatch::drive_prepare(const tactical::TacticalS
             net::DesyncOptions options;
             if (online_options_) options.exchange_every = online_options_->hash_exchange_every;
             // One sink per match, so its limits hold when recovery makes a new monitor; cancel() drops it.
-            if (!diagnostic_sink_) diagnostic_sink_ = desync_bundle_sink(diagnostic_root_);
+            if (!diagnostic_root_.empty() && !diagnostic_sink_) diagnostic_sink_ = desync_bundle_sink(diagnostic_root_);
             options.diagnostic_sink = diagnostic_sink_;
             options.input_delay = offer.input_delay;
             // deferred_compare stays at the shared default; the agreed limit caps a window's deadline.

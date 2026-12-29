@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <initializer_list>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -301,6 +302,12 @@ void failure_contracts() {
     fixture.effect.parameters.clear();
     fixture.program.constants[0].parameter.reset();
     check(!fixture.plan(), "unlinked compiler constants require an explicit compiler default");
+    for (const float open : {std::numeric_limits<float>::infinity(), std::numeric_limits<float>::quiet_NaN()}) {
+        fixture.program.constants[0].defaults = fixture.bytes(floats({2.0F, open, 0.0F, 0.0F}));
+        result = fixture.plan();
+        check(!result && result.error().code == eawr::presentation::shader_bindings::diagnostic_codes::unsupported,
+              "a compiler default that is not finite is refused");
+    }
     fixture.program.constants[0].defaults = fixture.bytes(floats({2.0F, 0.0F, 0.0F, 0.0F}));
     result = fixture.plan();
     check(result && result.value().constants[0].source == ConstantSource::compiler_default

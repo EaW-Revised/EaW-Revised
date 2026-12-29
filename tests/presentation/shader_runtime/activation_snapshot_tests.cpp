@@ -198,7 +198,8 @@ void source_only_effects() {
     REQUIRE(lines.size() == 2 && lines[0].starts_with("line\\x0a0 is not translated: ") && lines[1].ends_with("line\\x0a8 and 1 more"));
     for (const auto& line : lines) REQUIRE(line.find('\n') == std::string::npos);
 }
-// SAC-23: an effect a start did not get through is refused unread by the translator; every other one is marked while it is worked on.
+// SAC-23: an effect that ended a start is refused unread by the translator; every other one is marked while the graphics driver has it,
+// and never while the translator works.
 void guarded_work() {
     Folder folder; folder.write("child", "bad.fxo", "bad"); folder.write("child", "good.fxo", "good"); folder.write("child", "source.fx", "source");
     auto mounted = folder.mount(); Cancellation cancellation;
@@ -207,21 +208,70 @@ void guarded_work() {
     Guard guard;
     guard.failed_before = [](const Input& input) { REQUIRE(input.sha256.size() == 64); return input.bytes.size() == 3; };
     guard.running = [&](const Input&) { ++held; ++begun; return std::shared_ptr<void>(static_cast<void*>(&held), [&held](void*) { --held; }); };
-    const auto freezer = [&](const vfs::AssetRecord&, const Cancellation&) { REQUIRE(held == 1); return shader_runtime::SourcePreparation{}; };
+    const auto freezer = [&](const vfs::AssetRecord&, const Cancellation&) { REQUIRE(held == 0); return shader_runtime::SourcePreparation{}; };
     auto captured = capture(mounted, "chain", layers, {}, {}, freezer, cancellation, {}, {}, nullptr, guard); REQUIRE(captured);
-    REQUIRE(held == 0 && begun == 1); // the source effect only: compiled ones are not worked on yet
+    REQUIRE(held == 0 && begun == 0);
     const auto& bad = captured.value().inputs[0];
     REQUIRE(bad.effect == "data/art/bad" && bad.snapshot_failure->reason == report::Reason::failed_before && bad.bytes.empty());
     REQUIRE(capture_notes(captured.value()).size() == 1);
     std::size_t prepared = 0, admitted = 0;
-    const Operations inner{[&](const Input&, const Cancellation&) { ++prepared; REQUIRE(held == 1); return Prepared{std::make_shared<Payload>(), {{0, 0}, {1, 0}}, {}}; },
+    const Operations inner{[&](const Input&, const Cancellation&) { ++prepared; REQUIRE(held == 0); return Prepared{std::make_shared<Payload>(), {{0, 0}, {1, 0}}, {}}; },
         [&](const Input&, const Prepared&, Variant, const Cancellation&) { ++admitted; REQUIRE(held == 1); return Admitted{std::make_shared<Payload>(), {}}; }};
     Job job(1, "chain", captured.value().inputs, guarded_operations(inner, guard));
     while (job.progress().state == State::running) { job.step(1); REQUIRE(held == 0); }
-    REQUIRE(job.result() && prepared == 1 && admitted == 2 && begun == 4);
-    const Operations throwing{[&](const Input&, const Cancellation&) -> Prepared { throw std::runtime_error("invented"); }, {}};
+    REQUIRE(job.result() && prepared == 1 && admitted == 2 && begun == 2);
+    // SAC-42: with several at the same time one common marker stands from the first admission to the last confirmation; one at a
+    // time, the effect's own marker stands until its confirmation.
+    int common = 0, commons = 0;
+    guard.together = [&] { ++common; ++commons; return std::shared_ptr<void>(static_cast<void*>(&common), [&common](void*) { --common; }); };
+    for (const std::size_t together : {std::size_t{1}, std::size_t{4}}) {
+        const bool several = together > 1U;
+        auto two_steps = inner; two_steps.together = together; commons = 0;
+        two_steps.admit = [&](const Input&, const Prepared&, Variant, const Cancellation&) {
+            REQUIRE(several ? held == 0 && common == 1 : held == 1 && common == 0);
+            return Admitted{std::make_shared<Payload>(), {}};
+        };
+        two_steps.confirm = [&](const Input&, const Artifact&, const Cancellation&) {
+            REQUIRE(several ? held == 0 && common == 1 : held == 1 && common == 0);
+            return std::vector<Diagnostic>{};
+        };
+        Job begun_first(3, "chain", captured.value().inputs, guarded_operations(two_steps, guard));
+        while (begun_first.progress().state == State::running) begun_first.step(1);
+        REQUIRE(begun_first.result() && held == 0 && common == 0 && commons == (several ? 1 : 0));
+        {
+            Job left(4, "chain", captured.value().inputs, guarded_operations(two_steps, guard));
+            left.step(2); // the refused effect, then the preparation: nothing is at work between two steps, so nothing is marked
+            REQUIRE(held + common == 0);
+            left.step(1); // begins the first program
+            REQUIRE(held + common == 1);
+        }
+        REQUIRE(held + common == 0); // a load that is given up leaves no marker
+    }
+    const Operations throwing{inner.prepare, [&](const Input&, const Prepared&, Variant, const Cancellation&) -> Admitted {
+        REQUIRE(held == 1); throw std::runtime_error("invented"); }};
     Job failed(2, "chain", captured.value().inputs, guarded_operations(throwing, guard)); failed.step(100);
     REQUIRE(failed.progress().state == State::failed && held == 0); // an error the program survives leaves no marker
+}
+// SAC-42: the effect that is prepared while begun programs are at the graphics driver has no marker of its own.
+void prepared_beside_begun_ones() {
+    Folder folder; folder.write("child", "first.fxo", "first"); folder.write("child", "second.fxo", "second");
+    auto mounted = folder.mount(); Cancellation cancellation;
+    const std::array layers{LayerPolicy{"child", true, Policy::allowed}};
+    int own = 0, common = 0, prepared = 0;
+    const auto marker = [](int& count) { ++count; return std::shared_ptr<void>(static_cast<void*>(&count), [&count](void*) { --count; }); };
+    Guard guard;
+    guard.running = [&](const Input&) { return marker(own); };
+    guard.together = [&] { return marker(common); };
+    auto captured = capture(mounted, "chain", layers, {}, {}, {}, cancellation, {}, {}, nullptr, guard); REQUIRE(captured);
+    Operations inner{[&](const Input&, const Cancellation&) {
+            REQUIRE(own == 0 && common == prepared);
+            ++prepared; return Prepared{std::make_shared<Payload>(), {{0, 0}}, {}};
+        }, [&](const Input&, const Prepared&, Variant, const Cancellation&) { REQUIRE(own == 0 && common == 1); return Admitted{std::make_shared<Payload>(), {}}; }};
+    inner.together = 4U;
+    inner.confirm = [&](const Input&, const Artifact&, const Cancellation&) { REQUIRE(own == 0 && common == 1); return std::vector<Diagnostic>{}; };
+    Job job(1, "chain", captured.value().inputs, guarded_operations(inner, guard));
+    while (job.progress().state == State::running) job.step(1);
+    REQUIRE(job.result() && job.progress().admitted == 2U && prepared == 2 && own == 0 && common == 0);
 }
 void cache_identity_controls() {
     Folder folder; folder.write("child", "invented.fxo", "synthetic compiled content");
@@ -380,6 +430,6 @@ void terrain_folder_reaches_the_translator() {
 }
 }
 int main() {
-    try { effective_inventory_and_policies(); source_closure_and_failures(); restricted_inventory(); source_only_effects(); guarded_work(); cache_identity_controls(); lower_technique_is_named(); terrain_folder_reaches_the_translator(); }
+    try { effective_inventory_and_policies(); source_closure_and_failures(); restricted_inventory(); source_only_effects(); guarded_work(); prepared_beside_begun_ones(); cache_identity_controls(); lower_technique_is_named(); terrain_folder_reaches_the_translator(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

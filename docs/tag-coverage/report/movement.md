@@ -4,11 +4,11 @@
 
 | Status | Pairs |
 |---|---:|
-| applied | 141 |
-| partial | 224 |
-| todo | 1304 |
-| &nbsp;&nbsp;todo: checked and missing | 113 |
-| &nbsp;&nbsp;todo: not checked yet | 1191 |
+| applied | 142 |
+| partial | 225 |
+| todo | 1302 |
+| &nbsp;&nbsp;todo: checked and missing | 112 |
+| &nbsp;&nbsp;todo: not checked yet | 1190 |
 | presentation-later | 0 |
 | foc-ignores | 32 |
 | deferred | 18 |
@@ -126,7 +126,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Min_Speed | partial | squadron (src/sim/tactical/session_cmd_lanes.cpp); missing: land formation and path-corner consumers, squadron escort formation upkeep; ship: foc-ignores | WMV-41, WMV-48 | 649 | src/sim/tactical/session_cmd_lanes.cpp | WMV-48: the resolved runtime container supplies the group merge minimum only (row pacing uses the craft's minimum); absent is zero, inherited/overridden values are retained. Ordinary layered ship paths have no minimum-speed floor (WMV-41); full escort formation upkeep and land consumers remain separate.; WMV-48; ship: debug build: ordinary layered ship path flight has no Min_Speed floor; the coordinator fetches it but uses minimum-speed ratios only in its no-layer formation merge branch (docs/behaviour/walks/movement.md WMV-41).; basis: reviewed |
 | Movement_Animation_Speed | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | MovementPredictionInterval | todo | application not recorded | — | 3776 | — | no land reader found; basis: reviewed |
-| OccupationStyle | partial | land formation origins and static paths (src/sim/tactical/land_path.cpp); land company members and team containers (src/units/unit_tables_land.cpp); missing: objects outside adapted land companies | WLPA-06, WLPA-14; WLPA-06 | 3776 | src/sim/tactical/land_path.cpp; src/units/unit_tables_land.cpp | Square occupation grids for ground movement. Other style encodings remain unverified.; basis: reviewed |
+| OccupationStyle | partial | land formation origins and static paths (src/sim/tactical/land_path.cpp); land company members and team containers (src/units/unit_tables_land.cpp); missing: objects outside adapted land companies | WLPA-06, WLPA-14; WLPA-06 | 3776 | src/sim/tactical/land_path.cpp; src/units/unit_tables_land.cpp | Size class for ground movement: 1x1 is one cell, None admits none, other names are ignored with a note.; basis: reviewed |
 | Override_Acceleration | foc-ignores | application not recorded | — | — | — | DB-NOTAG |
 | Override_Deceleration | foc-ignores | application not recorded | — | — | — | DB-NOTAG |
 | OverrideAcceleration | partial | land company members (include/eawr/skirmish/land_content.hpp); missing: objects outside adapted land companies | MV-01 | 1450 | include/eawr/skirmish/land_content.hpp |  Authored land-company adapter applies this value; raw passability bits, collision ordering and animation completion are explicit gates (docs/behaviour/land-content-adapter.md).; basis: reviewed |
@@ -240,7 +240,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
-| Random_Rotate | todo | application not recorded | — | 649 | — | family: vfx-models; no loader or consumer.; basis: reviewed |
+| Random_Rotate | todo | application not recorded | — | 11893 | — | Read for the Decal class by src/presentation/terrain/ground_marks.cpp (LGM-03) into the land ground mark model (LGM-07, LGM-08); nothing draws the marks yet (legacy &#35;11893).; basis: reviewed |
 
 ## Dummy
 
@@ -341,7 +341,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
 | Auto_Rotate_For_Space_Targeting | applied | whole class (src/sim/tactical/combat_aim.cpp) | A-05 | — | src/sim/tactical/combat_aim.cpp | basis: reviewed |
-| Base_Shield_Speed_Modifier | todo | application not recorded | — | 11892 | — | No reader: land battles have no base shield effect on units.; basis: reviewed |
+| Base_Shield_Speed_Modifier | applied | land units on a base shield dome's edge (include/eawr/skirmish/land_content.hpp); land units on a base shield dome's edge (src/sim/tactical/session_land_abilities.cpp) | LBS-08; LBS-08 | — | include/eawr/skirmish/land_content.hpp; src/sim/tactical/session_land_abilities.cpp | basis: reviewed |
 | BetweenFormationSpacing | applied | whole class (src/sim/tactical/land_formation.cpp) | LMF-03 | — | src/sim/tactical/land_formation.cpp | basis: reviewed |
 | CloseEnoughAngleForMoveStart | todo | application not recorded | — | 649 | — | Land content consumes the stock value (180 degrees) as a literal where the type does not author Close_Enough_Angle_For_Move_Start (include/eawr/skirmish/land_content.hpp, build_land_bindings); a land game-constants reader, like the camera and fog readers of gameconstants.xml, is a follow-up, so a mod that changes this constant is ignored by land movement.; basis: reviewed |
 | Corruption_Hyperspace_Bonus | applied | galactic travel (src/campaign/fleets.cpp) | WGM-27 | — | src/campaign/fleets.cpp | basis: reviewed |
@@ -423,7 +423,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 
 | Tag | Status | Object kinds / missing kinds | Rule IDs | Ticket | Code paths | Note / evidence |
 |---|---|---|---|---|---|---|
-| Custom_Hard_XExtent_Deployed | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: PF.; basis: auto |
+| Custom_Hard_XExtent_Deployed | partial | land targets that deploy or stand deployed: the attack range and minimum range tests (src/units/unit_motion.cpp); missing: the movement and overlap box of a deployed unit | A-07 | 13311 | src/units/unit_motion.cpp | A positive value times Scale_Factor is the target's half length in the range tests. It also switches the movement box to the deployed values, which is not applied; no surveyed object authors it.; basis: reviewed |
 | Walker_Acceleration_Magic_Number | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 
 ## GC_Dummy
@@ -465,7 +465,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Max_Lift | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Min_Speed | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | MinimumPushReturnDistance | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| OccupationStyle | partial | land formation origins and static paths (src/sim/tactical/land_path.cpp); land company members and team containers (src/units/unit_tables_land.cpp); missing: objects outside adapted land companies | WLPA-06, WLPA-14; WLPA-06 | 3776 | src/sim/tactical/land_path.cpp; src/units/unit_tables_land.cpp | Square occupation grids for ground movement. Other style encodings remain unverified.; basis: reviewed |
+| OccupationStyle | partial | land formation origins and static paths (src/sim/tactical/land_path.cpp); land company members and team containers (src/units/unit_tables_land.cpp); missing: objects outside adapted land companies | WLPA-06, WLPA-14; WLPA-06 | 3776 | src/sim/tactical/land_path.cpp; src/units/unit_tables_land.cpp | Size class for ground movement: 1x1 is one cell, None admits none, other names are ignored with a note.; basis: reviewed |
 | OverrideAcceleration | partial | land company members (include/eawr/skirmish/land_content.hpp); ship (src/units/unit_motion.cpp); missing: GenericHeroUnit objects outside adapted land companies | MV-01; MV-01 | 1450 | include/eawr/skirmish/land_content.hpp; src/units/unit_motion.cpp |  Authored land-company adapter applies this value; raw passability bits, collision ordering and animation completion are explicit gates (docs/behaviour/land-content-adapter.md).; basis: reviewed |
 | OverrideDeceleration | partial | land company members (include/eawr/skirmish/land_content.hpp); ship (src/units/unit_motion.cpp); missing: GenericHeroUnit objects outside adapted land companies | MV-01; MV-01 | 1450 | include/eawr/skirmish/land_content.hpp; src/units/unit_motion.cpp |  Authored land-company adapter applies this value; raw passability bits, collision ordering and animation completion are explicit gates (docs/behaviour/land-content-adapter.md).; basis: reviewed |
 | Primary_Locomotor_Name | partial | land types that use a secondary locomotor (include/eawr/skirmish/land_content.hpp); missing: the jump locomotor profile and its movement (land movement ticket) | WLAB-16 | 7084 | include/eawr/skirmish/land_content.hpp | The land loader keeps the names and the content marks the types that use a secondary locomotor; JET_PACK records the switch (WLAB-16). No locomotor profile is bound for the secondary one yet.; basis: reviewed |
@@ -859,7 +859,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | MaxSecondaryTurnROTCoefficient | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Min_Speed | todo | application not recorded | — | 3776 | — | read in profile decode (unit_tables_profiles.cpp:374); the applied twin is space fighters only; basis: reviewed |
 | MinSecondaryTurnROTCoefficient | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| OccupationStyle | partial | land formation origins and static paths (src/sim/tactical/land_path.cpp); land company members and team containers (src/units/unit_tables_land.cpp); missing: objects outside adapted land companies | WLPA-06, WLPA-14; WLPA-06 | 3776 | src/sim/tactical/land_path.cpp; src/units/unit_tables_land.cpp | Square occupation grids for ground movement. Other style encodings remain unverified.; basis: reviewed |
+| OccupationStyle | partial | land formation origins and static paths (src/sim/tactical/land_path.cpp); land company members and team containers (src/units/unit_tables_land.cpp); missing: objects outside adapted land companies | WLPA-06, WLPA-14; WLPA-06 | 3776 | src/sim/tactical/land_path.cpp; src/units/unit_tables_land.cpp | Size class for ground movement: 1x1 is one cell, None admits none, other names are ignored with a note.; basis: reviewed |
 | OverrideAcceleration | partial | land company members (include/eawr/skirmish/land_content.hpp); missing: objects outside adapted land companies | MV-01 | 1450 | include/eawr/skirmish/land_content.hpp |  Authored land-company adapter applies this value; raw passability bits, collision ordering and animation completion are explicit gates (docs/behaviour/land-content-adapter.md).; basis: reviewed |
 | OverrideDeceleration | partial | land company members (include/eawr/skirmish/land_content.hpp); missing: objects outside adapted land companies | MV-01 | 1450 | include/eawr/skirmish/land_content.hpp |  Authored land-company adapter applies this value; raw passability bits, collision ordering and animation completion are explicit gates (docs/behaviour/land-content-adapter.md).; basis: reviewed |
 | SecondaryTurnAngle | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
@@ -1099,11 +1099,11 @@ and are plain numbers. Code locations are repository paths without identifier an
 | FormationGrouping | todo | application not recorded | — | 3776 | — | no land reader of FormationGrouping found on origin/main; basis: reviewed |
 | FormationOrder | todo | application not recorded | — | 3776 | — | no land reader of FormationOrder found on origin/main; basis: reviewed |
 | FormationRaggedness | todo | application not recorded | — | 3776 | — | no land reader of FormationRaggedness found on origin/main; basis: reviewed |
-| FormationSpacing | applied | whole class (src/sim/tactical/land_placement.cpp) | LP-20, WLPA-24, WLPA-27 | 3776 | src/sim/tactical/land_placement.cpp | FormationSpacing x20 drives landing slot spacing and nearest-open padding (session_land.cpp slot spacing, land_placement_padding); formation-move slot geometry is a separate F5 item; basis: reviewed |
+| FormationSpacing | applied | whole class (src/sim/tactical/land_placement.cpp) | LP-20, WLPA-24, WLPA-27 | 3776 | src/sim/tactical/land_placement.cpp | FormationSpacing x20 drives landing slot spacing and the distance the nearest-open search keeps to other bodies (session_land.cpp slot spacing, land_placement_padding); formation-move slot geometry is a separate F5 item; basis: reviewed |
 | Mass | todo | application not recorded | — | 3776 | — | no land reader found; basis: reviewed |
 | MaxSecondaryTurnROTCoefficient | todo | application not recorded | — | 3776 | — | no land reader found; basis: reviewed |
 | MinSecondaryTurnROTCoefficient | todo | application not recorded | — | 3776 | — | no land reader found; basis: reviewed |
-| OccupationStyle | partial | land formation origins and static paths (src/sim/tactical/land_path.cpp); land company members and team containers (src/units/unit_tables_land.cpp); missing: objects outside adapted land companies | WLPA-06, WLPA-14; WLPA-06 | 3776 | src/sim/tactical/land_path.cpp; src/units/unit_tables_land.cpp | Square occupation grids for ground movement. Other style encodings remain unverified.; basis: reviewed |
+| OccupationStyle | partial | land formation origins and static paths (src/sim/tactical/land_path.cpp); land company members and team containers (src/units/unit_tables_land.cpp); missing: objects outside adapted land companies | WLPA-06, WLPA-14; WLPA-06 | 3776 | src/sim/tactical/land_path.cpp; src/units/unit_tables_land.cpp | Size class for ground movement: 1x1 is one cell, None admits none, other names are ignored with a note.; basis: reviewed |
 | OverrideAcceleration | applied | whole class (src/units/unit_motion.cpp) | MV-01 | — | src/units/unit_motion.cpp | basis: auto |
 | OverrideDeceleration | applied | whole class (src/units/unit_motion.cpp) | MV-01 | — | src/units/unit_motion.cpp | basis: auto |
 | SecondaryTurnAngle | todo | application not recorded | — | 3776 | — | no land reader found; basis: reviewed |
@@ -2349,7 +2349,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Movement_Directions_Count | todo | application not recorded | — | 3776 | — | no land reader found; basis: reviewed |
 | MovementBoxExpansionFactor | todo | application not recorded | — | 3776 | — | no land reader found; basis: reviewed |
 | MovementPredictionInterval | todo | application not recorded | — | 3776 | — | no land reader found; basis: reviewed |
-| OccupationStyle | partial | land formation origins and static paths (src/sim/tactical/land_path.cpp); land company members and team containers (src/units/unit_tables_land.cpp); missing: objects outside adapted land companies | WLPA-06, WLPA-14; WLPA-06 | 3776 | src/sim/tactical/land_path.cpp; src/units/unit_tables_land.cpp | Square occupation grids for ground movement. Other style encodings remain unverified.; basis: reviewed |
+| OccupationStyle | partial | land formation origins and static paths (src/sim/tactical/land_path.cpp); land company members and team containers (src/units/unit_tables_land.cpp); missing: objects outside adapted land companies | WLPA-06, WLPA-14; WLPA-06 | 3776 | src/sim/tactical/land_path.cpp; src/units/unit_tables_land.cpp | Size class for ground movement: 1x1 is one cell, None admits none, other names are ignored with a note.; basis: reviewed |
 | Prepare_Strafe_Height | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Primary_Locomotor_Name | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Retreat_Self_Destruct_Explosion | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |

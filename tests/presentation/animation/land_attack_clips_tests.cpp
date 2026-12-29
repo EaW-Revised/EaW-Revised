@@ -1,10 +1,12 @@
 #include "eawr/presentation/live/land_attack_clips.hpp"
+#include "eawr/presentation/live/land_casts.hpp"
 
 #include <array>
 #include <cstdint>
 #include <iostream>
 #include <optional>
 #include <string_view>
+#include <vector>
 
 namespace {
 int failures{};
@@ -48,6 +50,16 @@ int main() {
     expect(apart > shots * 2 / 3 - 150 && apart < shots * 2 / 3 + 150, "two soldiers firing together share their draws");
     expect(land_attack_variant(77, 5, 9, 1) == 0 && land_attack_variant(77, 5, 9, 0) == 0, "a single clip needs no draw");
 
+    // UA-07: three death clones come up about equally often, whether one unit or many die, and alike in every view.
+    std::array<int, 3> fallen{};
+    for (int death = 0; death < shots; ++death) {
+        const auto unit = static_cast<eawr::sim::EntityId>(40 + 3 * death);
+        const auto draw = death_clone_draw(77, 900, unit);
+        ++fallen[static_cast<std::size_t>(draw % fallen.size())];
+        expect(death_clone_draw(77, 900, unit) == draw, "the same death draws the same clone in every view");
+    }
+    for (const int count : fallen) expect(count > shots / 3 - 150 && count < shots / 3 + 150, "the clones are not equally likely");
+
     // UA-15: a 21-frame clip at 30 fps, fired in step 50. Tick 51 completes that step, first shows the bolt and is
     // already three frames in, as measured on the original's AT-ST.
     const auto frame = [](const std::uint64_t tick) -> std::optional<double> {
@@ -71,5 +83,41 @@ int main() {
     }
     expect(!land_attack_layer(63, latest, 20, 30.0F), "the last shot of a volley outlives its clip");
     expect(!land_attack_layer(51, 50, 0, 30.0F) && !land_attack_layer(51, 50, 20, 0.0F), "an empty clip layers");
+
+    // WLAB-87: which look and clip a row of the snapshot has.
+    using Kind = eawr::sim::tactical::AbilityKind;
+    using Row = eawr::sim::tactical::LandBeamView;
+    static_assert(land_cast_clip(Kind::force_lightning) == animation::clip_types::force_lightning_attack);
+    static_assert(land_cast_clip(Kind::targeted_hack) == animation::clip_types::hacking);
+    static_assert(land_cast_clip(Kind::targeted_repair) == animation::clip_types::repairing && !land_cast_clip(Kind::drain_life));
+    const auto row = [](const std::uint32_t caster, const std::uint32_t victim, const std::uint64_t started, const Kind kind) {
+        Row result;
+        result.caster = caster; result.victim = victim; result.started = started; result.kind = kind;
+        return result;
+    };
+    auto drain = row(1, 2, 10, Kind::drain_life);
+    expect(land_cast_form(drain) == LandCastForm::drain, "a button's drain takes the other drain's look");
+    drain.directed = true;
+    expect(land_cast_form(drain) == LandCastForm::directed_drain
+        && land_cast_form(row(1, 2, 10, Kind::force_lightning)) == LandCastForm::lightning
+        && land_cast_form(row(1, 2, 10, Kind::targeted_hack)) == LandCastForm::hack
+        && land_cast_form(row(1, 2, 10, Kind::targeted_repair)) == LandCastForm::repair, "a cast takes another ability's look");
+
+    // A cast starts once, on its first victim, in the first snapshot that shows its bolts.
+    LandCastStarts starts;
+    std::vector<std::uint32_t> heard;
+    const auto visit = [&](const std::vector<Row>& rows, const std::uint64_t completed) {
+        heard.clear();
+        starts.visit(rows, completed, [&](const Row& first) { heard.push_back(static_cast<std::uint32_t>(first.victim)); });
+        return heard;
+    };
+    const std::vector<Row> cast{row(1, 9, 10, Kind::force_lightning), row(1, 4, 10, Kind::force_lightning), row(2, 5, 12, Kind::targeted_hack)};
+    using Victims = std::vector<std::uint32_t>;
+    expect(visit(cast, 10).empty(), "a cast sounds before its bolts");
+    expect(visit(cast, 11) == Victims{9}, "a chain sounds once, on its first victim");
+    expect(visit(cast, 12).empty(), "a running cast sounds again");
+    expect(visit(cast, 14) == Victims{5}, "a skipped tick loses the start of a cast");
+    expect(visit({row(1, 7, 20, Kind::force_lightning)}, 21) == Victims{7}, "a new cast of the same caster is silent");
+    expect(visit({}, 22).empty() && visit({row(1, 7, 30, Kind::force_lightning)}, 31) == Victims{7}, "a cast after a rest is silent");
     return failures == 0 ? 0 : 1;
 }

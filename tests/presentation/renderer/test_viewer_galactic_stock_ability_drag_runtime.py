@@ -357,10 +357,16 @@ func _process(delta):
 
 def sandbox(tree, name):
     """The sandbox campaign node, its active faction, that faction's first starting planet and the other factions' planets."""
-    campaign = next(node for node in tree if node.get("Name") == name)
-    active = campaign.findtext("Starting_Active_Player").strip()
+    campaign = next((node for node in tree if node.get("Name") == name), None)
+    if campaign is None:
+        raise AssertionError("%s has no campaign %s" % (CAMPAIGN_FILE, name))
+    active = (campaign.findtext("Starting_Active_Player") or "").strip()
+    if not active:
+        raise AssertionError("%s names no Starting_Active_Player" % name)
     rows = [[value.strip() for value in node.text.split(",")] for node in campaign.iter("Starting_Forces")]
-    mine = next(row[1] for row in rows if row[0] == active)
+    mine = next((row[1] for row in rows if row[0] == active), None)
+    if mine is None:
+        raise AssertionError("%s has no Starting_Forces row of %s" % (name, active))
     enemies = {}
     for row in rows:
         if row[0] != active and row[1] not in enemies.setdefault(row[0], []):
@@ -412,7 +418,8 @@ class GalacticStockAbilityDragRuntime(unittest.TestCase):
             components = Corpus(pathlib.Path(support.GAME_ROOT)).read_effective("foc", "data/xml/commandbarcomponents.xml")
             self.assertIsNotNone(components)
             shell = ET.fromstring(components.data)
-            template = next(row for row in shell if row.get("Name") == "g_special_ability")
+            template = next((row for row in shell if row.get("Name") == "g_special_ability"), None)
+            self.assertIsNotNone(template, "commandbarcomponents.xml has no g_special_ability")
             for tag, value in slot_style.items():
                 node_ = template.find(tag)
                 (node_ if node_ is not None else ET.SubElement(template, tag)).text = value

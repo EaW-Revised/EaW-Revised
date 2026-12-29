@@ -214,6 +214,7 @@ enum class OrderKind : std::uint8_t {
     script_force_weather = 61, // WLEN-13 Lua Force_Weather: replay opcode 71, no unit order.
     script_debit = 60, // WGA-100 (#10169): a script's debit of any player, replay opcode 70, no unit order.
     script_enable_behavior = 62, // TL-29 Lua Enable_Behavior(number, state): replay opcode 72, no unit order.
+    land_strike = 63, // LC-60/LC-64: a land strike call at a point, replay opcode 74, no unit list.
 };
 
 // The order a unit last accepted: a move or face keeps its point in `destination`, an attack its
@@ -663,6 +664,15 @@ struct LandUnloadPayload {
     friend constexpr bool operator==(const LandUnloadPayload&, const LandUnloadPayload&) noexcept = default;
 };
 
+// LC-60/LC-64: a player's call of a land strike at a world point (replay opcode 74). No units: the issuer's strike of that kind
+// flies or fires. A refused call changes nothing.
+enum class LandStrikeKind : std::uint8_t { bombing_run = 1, bombardment = 2 };
+struct LandStrikePayload {
+    LandStrikeKind kind{LandStrikeKind::bombardment};
+    math::Vec3 target{};
+    friend constexpr bool operator==(const LandStrikePayload&, const LandStrikePayload&) noexcept = default;
+};
+
 // TSW-10: the Death Star switch (docs/behaviour/space-tactical-superweapon.md). One listed unit, the object with the
 // tactical super weapon behaviour; the stage is the transition the click or the script asks for. `ai_object` marks the
 // script call (an AI admission, never a human wire command).
@@ -878,10 +888,14 @@ struct ScriptCancelHyperspacePayload {
 };
 
 // The debug console's battle verbs that need the session itself (replay opcode 57, only inside the debug wrapper).
-// Land skirmishes take both switches, end_battle, complete and grant_credits. `value` is 0 or 1 for a toggle, or 2 to flip in command order (so a
+// Land skirmishes take the four switches, end_battle, complete, grant_credits and heal. `value` is 0 or 1 for a toggle, or 2 to flip in command order (so a
 // console press never works from a stale prediction), and the winning player for `victory` and `end_battle`; `type` is
-// the object type `remove_type` names. No units: the session picks its own targets in its own deterministic order.
+// the object type `remove_type` names. No units except for heal: the session picks its own targets in its own deterministic order.
+enum class MovementPart : std::uint32_t {
+    reset, routebox, parking, hullfactor, turnfactor, formation, groupdodge, formationturn, together, slowturn, minturnspeed, scatter
+};
 enum class BattleCheatKind : std::uint32_t {
+    movement = 10, // value selects MovementPart, type carries the enum, boolean or unsigned Q24 raw value.
     objects_damaged = 0, // value 1: objects take damage (the default); 0: nothing takes damage
     cease_fire = 1,      // value 1: no weapon fires (hardpoints included); 0: weapons fire as usual
     victory = 2,         // value = winner: every object hostile to it is removed, the battle is decided for it at once
@@ -889,9 +903,12 @@ enum class BattleCheatKind : std::uint32_t {
     remove_type = 4,     // the first live object (ascending id) of purchase type `type`, whoever owns it, is removed with no death (a squadron with its craft, a carrier with its passengers)
     complete = 5,        // value = a declared player (#9996): the first entry of each of its build queues and each structure it is building on a pad is made due now; the same tick's normal services finish them
     grant_credits = 6,   // value = the commandable player whose ledger changes; `type` holds the signed Q24 amount (two's complement, never zero, at most battle_cheat_credit_cap whole credits either way). Issued under the typist's own key, so any slot can be credited
+    instant_recharge = 7, // #13443: value 1: every recharge of the ISSUER's units ends on the next tick, for as long as it is on; 0: off
+    instant_build = 8,    // #13444: value 1: what `complete` does once, done every tick for the ISSUER; 0: off
+    heal = 9,             // #13483: the only kind with a unit list: each listed unit, whoever owns it, is back at full health, destroyed hardpoints too (restore_full_health); a squad or squadron with every living member
 };
 inline constexpr std::uint32_t battle_cheat_flip = 2; // a toggle's `value` that flips the state in the session
-inline constexpr std::uint32_t battle_cheat_kind_count = 7;
+inline constexpr std::uint32_t battle_cheat_kind_count = 11;
 // The most whole credits one console grant moves, either way.
 inline constexpr std::int64_t battle_cheat_credit_cap = 1'000'000'000;
 struct BattleCheatPayload {
@@ -951,12 +968,25 @@ struct ScriptForceWeatherPayload {
 using CommandPayload = std::variant<StopPayload, MovePayload, AttackPayload, DamagePayload, FacePayload,
     AttackMovePayload, GuardPayload, AbilityPayload, BuyPayload, CancelPayload, ReinforcePayload, PadBuildPayload,
     CreditGrantPayload, QuitPayload, PadSellPayload, AreaAbilityPayload, ManualTargetPayload, RevealAllPayload,
-    RepairHardpointPayload, AiReservationDebitPayload, SpecialFirePayload, CampaignCreditReleasePayload, RetreatPayload, RetreatCinematicPayload, BeaconPayload, GiftPayload, BattleControlPayload, ScriptInvulnerablePayload, LandGarrisonPayload, LandUnloadPayload, TacticalSuperweaponPayload, ScriptCreateObjectPayload, ScriptTeleportPayload, ScriptHoldFirePayload, ScriptPreventAiPayload, ScriptChangeOwnerPayload, ScriptDespawnPayload, ScriptTeleportPositionPayload, ScriptHidePayload, ScriptHyperspaceInPayload, ScriptSelectablePayload, ScriptCancelHyperspacePayload, ScriptSuspendLocomotorPayload, ScriptCannotBeKilledPayload, ScriptMaxSpeedOverridePayload, ScriptCaptureDisablePayload, ScriptTargetingSetPayload, ScriptGarrisonSpawnPayload, BattleCheatPayload, ScriptStoryPayload, ScriptRechargePayload, ScriptStancePayload, ScriptFaceImmediatePayload, ScriptResetAbilityCounterPayload, ScriptPreventOpportunityFirePayload, AttackDetourPayload, ScriptFogRevealPayload, ScriptPollCreationsPayload, ScriptDebitPayload, ScriptForceWeatherPayload, ScriptEnableBehaviorPayload>;
+    RepairHardpointPayload, AiReservationDebitPayload, SpecialFirePayload, CampaignCreditReleasePayload, RetreatPayload, RetreatCinematicPayload, BeaconPayload, GiftPayload, BattleControlPayload, ScriptInvulnerablePayload, LandGarrisonPayload, LandUnloadPayload, TacticalSuperweaponPayload, ScriptCreateObjectPayload, ScriptTeleportPayload, ScriptHoldFirePayload, ScriptPreventAiPayload, ScriptChangeOwnerPayload, ScriptDespawnPayload, ScriptTeleportPositionPayload, ScriptHidePayload, ScriptHyperspaceInPayload, ScriptSelectablePayload, ScriptCancelHyperspacePayload, ScriptSuspendLocomotorPayload, ScriptCannotBeKilledPayload, ScriptMaxSpeedOverridePayload, ScriptCaptureDisablePayload, ScriptTargetingSetPayload, ScriptGarrisonSpawnPayload, BattleCheatPayload, ScriptStoryPayload, ScriptRechargePayload, ScriptStancePayload, ScriptFaceImmediatePayload, ScriptResetAbilityCounterPayload, ScriptPreventOpportunityFirePayload, AttackDetourPayload, ScriptFogRevealPayload, ScriptPollCreationsPayload, ScriptDebitPayload, ScriptForceWeatherPayload, ScriptEnableBehaviorPayload, LandStrikePayload>;
 
 // Battle-wide switches take effect through the command history, without a ledger or a unit.
+[[nodiscard]] constexpr bool movement_command(const CommandPayload& payload) noexcept {
+    const auto* cheat = std::get_if<BattleCheatPayload>(&payload);
+    return cheat && cheat->kind == BattleCheatKind::movement;
+}
+
+// The switches take effect through the command history, without a ledger or a unit: two for the whole battle, two for the issuer.
 [[nodiscard]] constexpr bool battle_switch(const CommandPayload& payload) noexcept {
     const auto* cheat = std::get_if<BattleCheatPayload>(&payload);
-    return cheat && (cheat->kind == BattleCheatKind::objects_damaged || cheat->kind == BattleCheatKind::cease_fire);
+    return cheat && (cheat->kind == BattleCheatKind::objects_damaged || cheat->kind == BattleCheatKind::cease_fire
+        || cheat->kind == BattleCheatKind::instant_recharge || cheat->kind == BattleCheatKind::instant_build);
+}
+
+// The console's `heal`: like its `kill`, an order on the listed units, whoever owns them.
+[[nodiscard]] constexpr bool battle_heal(const CommandPayload& payload) noexcept {
+    const auto* cheat = std::get_if<BattleCheatPayload>(&payload);
+    return cheat && cheat->kind == BattleCheatKind::heal;
 }
 
 // Whether a command acts on the issuer's economy (#530) rather than on units.
@@ -1008,12 +1038,15 @@ struct DebugUse {
     // and CeaseFire on.
     bool objects_off{};
     bool cease_fire{};
-    friend constexpr bool operator==(const DebugUse&, const DebugUse&) noexcept = default;
+    // The players whose instant recharge / instant build switch is on, ascending; read off the same way (#13443, #13444).
+    std::vector<PlayerId> instant_recharge;
+    std::vector<PlayerId> instant_build;
+    friend bool operator==(const DebugUse&, const DebugUse&) = default;
 };
 
 // DC-7 #8374: one executed debug command, read off the recorded commands in execution order (never stored as state).
 // `ordinal` counts the battle's debug commands from 0; `verb` is the console word of what it did (a fixed ASCII word,
-// "money", "spawn", "kill", "reveal", "damage", "ceasefire", "victory", "endbattle", "remove", "complete", or "cheat" for the rest).
+// "money", "spawn", "kill", "reveal", "damage", "ceasefire", "victory", "endbattle", "remove", "complete", "recharge", "instantbuild", "heal", or "cheat" for the rest).
 struct DebugUseRecord {
     std::uint64_t ordinal{};
     std::uint64_t tick{};       // the tick the command was keyed to
@@ -1076,6 +1109,7 @@ struct PlayerCommand {
     if (std::holds_alternative<TacticalSuperweaponPayload>(payload)) return OrderKind::tactical_superweapon;
     if (std::holds_alternative<LandGarrisonPayload>(payload)) return OrderKind::land_garrison;
     if (std::holds_alternative<LandUnloadPayload>(payload)) return OrderKind::land_unload;
+    if (std::holds_alternative<LandStrikePayload>(payload)) return OrderKind::land_strike;
     if (std::holds_alternative<ScriptInvulnerablePayload>(payload)) return OrderKind::script_invulnerable;
     if (std::holds_alternative<ScriptDespawnPayload>(payload)) return OrderKind::script_despawn;
     if (std::holds_alternative<GiftPayload>(payload)) return OrderKind::gift;

@@ -50,7 +50,7 @@ struct Link final : BattleLink {
     std::vector<std::uint32_t> speeds;
     CollisionDraw collision;
     NavmeshDraw navmesh;
-    bool selected{true};
+    std::vector<eawr::sim::EntityId> selection{10};
     bool ever_selected{true}; // a unit was selected at some moment of this battle
 
     bool facts(BattleFacts& out) override {
@@ -62,7 +62,7 @@ struct Link final : BattleLink {
         out.players = {{1, "FACTION_A", true}, {2, "FACTION_B", second_commandable}};
         out.types = {{1, "TYPE_A", true}};
         out.units = {{10, "TYPE_A"}, {20, "TYPE_A"}};
-        if (selected) out.selection = {10};
+        out.selection = selection;
         out.collision = collision;
         out.navmesh = navmesh.shown;
         if (!space) out.navmesh_layers = {"LayerA", "LayerB", "Other"};
@@ -124,6 +124,34 @@ std::string last_line(const Session& session) {
 } // namespace
 
 int main() {
+    {
+        Link link;
+        Host host(link);
+        Session session;
+        BattleFacts facts;
+        link.facts(facts);
+        facts.movement_rules.keep_formation = true;
+        const auto printed = execute_battle_line("movement", facts);
+        check(!printed.refused && printed.commands.empty() && printed.listing.find("formation on *") != std::string::npos
+            && printed.listing.find("groupdodge on *") == std::string::npos, "movement marks only changed rules");
+        const auto result = execute_battle_line("movement minturnspeed 0.125", facts);
+        check(result.commands.size() == 1 && result.commands.front().debug
+            && std::get<tactical::BattleCheatPayload>(result.commands.front().payload).type == Fixed::scale / 8,
+            "movement journals raw Q24");
+        check(execute_battle_line("movement reset", facts).commands.size() == 1
+            && execute_battle_line("movement routebox missing_only", facts).commands.size() == 1, "reset and route box");
+        for (auto line : {"movement parking 2", "movement scatter 101", "movement hullfactor 10.1",
+            "movement minturnspeed 0.04", "movement routebox bogus", "movement reset on", "movement turnfactor -1"})
+            check(execute_battle_line(line, facts).refused, "invalid movement command refused");
+        check(session.completion("movement routebox mi", host).matches.size() == 1
+            && session.completion("movement parking ", host).matches.size() == 2, "movement offers relevant choices");
+        facts.multiplayer = true;
+        check(execute_battle_line("movement reset", facts).refused, "guest cannot reset movement");
+        facts.movement_host = true;
+        check(!execute_battle_line("movement reset", facts).refused, "host can reset movement");
+        facts.space = false;
+        check(execute_battle_line("movement", facts).refused, "movement requires space");
+    }
     // Single-player skirmish: the battle commands are offered and cheats are permitted (on main the viewer offered neither).
     {
         Link link;
@@ -447,11 +475,13 @@ int main() {
         nav("navmesh oth", layer("Other"), "TEXT_EAWR_CONSOLE_NAVMESH_ON Other");
         nav("navmesh", {}, "TEXT_EAWR_CONSOLE_NAVMESH_OFF");
         nav("navmesh sel", unit(10), "TEXT_EAWR_CONSOLE_NAVMESH_ON 10, LayerB / Other");
+        link.selection = {10, 20};
+        nav("navmesh sel", unit(20), "TEXT_EAWR_CONSOLE_NAVMESH_ON 20, LayerB / Other");
         const auto kept = link.navmesh;
         nav("navmesh layer", kept, "TEXT_EAWR_CONSOLE_ERROR_ARGUMENT: LayerA, LayerB, Other");
         for (const char* line : {"navmesh other -1", "navmesh other 1001", "navmesh sel 5", "navmesh on 5", "navmesh off 5", "navmesh other 1 2"})
             nav(line, kept, "TEXT_EAWR_CONSOLE_ERROR_ARGUMENT");
-        link.selected = false;
+        link.selection.clear();
         nav("navmesh sel", kept, "TEXT_EAWR_CONSOLE_ERROR_NO_SELECTION");
         nav("navmesh on", follow, "TEXT_EAWR_CONSOLE_NAVMESH_FOLLOW LayerB / Other");
         nav("navmesh off", {}, "TEXT_EAWR_CONSOLE_NAVMESH_OFF");
@@ -563,6 +593,23 @@ int main() {
         const auto all = execute_battle_line("kill", facts);
         check(!all.refused && all.commands.size() == 1 && all.commands.front().units.size() == 3, "kill takes every selected unit in one command");
 
+        // #13483: `heal` names its targets like `kill`, in space and on land, as one journalled order.
+        for (const bool space : {true, false}) {
+            auto where = facts;
+            where.space = space;
+            for (const char* line : {"heal", "heal sel", "heal 11"}) {
+                const auto healed = execute_battle_line(line, where);
+                check(!healed.refused && healed.commands.size() == 1 && healed.commands.front().debug && healed.commands.front().key.player_id == where.me
+                        && healed.commands.front().payload == tactical::CommandPayload{tactical::BattleCheatPayload{tactical::BattleCheatKind::heal, 0, 0}}
+                        && healed.commands.front().units.size() == (std::string_view(line) == "heal 11" ? 1U : 3U),
+                    std::string(line) + " is one heal order for its targets: " + healed.key);
+            }
+            check(execute_battle_line("heal 99", where).refused, "heal refuses an unknown id");
+            where.selection.clear();
+            check(execute_battle_line("heal", where).key == "TEXT_EAWR_CONSOLE_ERROR_NO_SELECTION", "bare heal with nothing selected says so");
+            where.permitted = false;
+            check(execute_battle_line("heal 11", where).refused, "heal needs permission");
+        }
         // The echoes through the console: `Name (pN)` and the unit's name.
         struct EchoLink final : BattleLink {
             EchoLink(const BattleFacts& value, Sequences& seq) : lent(value), seq_(seq) {}
@@ -602,6 +649,8 @@ int main() {
             "kill names the units it took: " + last_line(echo_session));
         echo_session.execute("kill 12", echo_host);
         check(last_line(echo_session) == "TEXT_EAWR_CONSOLE_QUEUED kill 12 TYPE_C (Rebel Alliance)", "kill by id names the unit: " + last_line(echo_session));
+        echo_session.execute("heal 12", echo_host);
+        check(last_line(echo_session) == "TEXT_EAWR_CONSOLE_QUEUED heal 12 TYPE_C (Rebel Alliance)", "heal names the unit: " + last_line(echo_session));
         echo_session.execute("selected", echo_host);
         check(last_line(echo_session).find("12 TYPE_C (Rebel Alliance)") != std::string::npos, "selected prints through the console: " + last_line(echo_session));
 
@@ -622,6 +671,24 @@ int main() {
         check(!hold.refused && cheat_of(hold).kind == tactical::BattleCheatKind::cease_fire && cheat_of(hold).value == tactical::battle_cheat_flip, "ceasefire with no word asks the session to flip its own state");
         check(cheat_of(execute_battle_line("CeaseFire", facts)).value == tactical::battle_cheat_flip && cheat_of(execute_battle_line("ceasefire on", facts)).value == 1,
             "CeaseFire is the retail name; an explicit word keeps working");
+        // #13443, #13444: the typist's own standing switches take the same words and never name a player.
+        for (const auto& [word, kind] : {std::pair{"recharge", tactical::BattleCheatKind::instant_recharge},
+                 std::pair{"instantbuild", tactical::BattleCheatKind::instant_build}}) {
+            const std::string name = word;
+            for (const bool space : {true, false}) {
+                auto where = facts;
+                where.space = space;
+                check(cheat_of(execute_battle_line(name, where)) == tactical::BattleCheatPayload{kind, tactical::battle_cheat_flip, 0}
+                        && cheat_of(execute_battle_line(name + " on", where)) == tactical::BattleCheatPayload{kind, 1, 0}
+                        && cheat_of(execute_battle_line(name + " off", where)) == tactical::BattleCheatPayload{kind, 0, 0}
+                        && execute_battle_line(name, where).commands.front().key.player_id == facts.me,
+                    name + " flips, sets and clears the typist's own switch");
+                check(execute_battle_line(name + " p2", where).refused && execute_battle_line(name + " on p2", where).refused,
+                    name + " takes no player");
+                where.permitted = false;
+                check(execute_battle_line(name, where).refused && execute_battle_line(name, where).commands.empty(), name + " needs permission");
+            }
+        }
         const auto won = execute_battle_line("victory rebel", facts);
         check(!won.refused && cheat_of(won).kind == tactical::BattleCheatKind::victory && cheat_of(won).value == 2, "victory names the winning faction");
         check(execute_battle_line("Victory 2", facts).commands.size() == 1, "Victory is the retail name");
@@ -679,6 +746,10 @@ int main() {
         check(last_line(echo_session) == "TEXT_EAWR_CONSOLE_QUEUED damage off", "damage echoes the new state: " + last_line(echo_session));
         echo_session.execute("ceasefire", echo_host);
         check(last_line(echo_session) == "TEXT_EAWR_CONSOLE_QUEUED ceasefire toggled", "ceasefire with no word echoes a toggle: " + last_line(echo_session));
+        echo_session.execute("recharge", echo_host);
+        check(last_line(echo_session) == "TEXT_EAWR_CONSOLE_QUEUED recharge toggled", "recharge with no word echoes a toggle: " + last_line(echo_session));
+        echo_session.execute("instantbuild on", echo_host);
+        check(last_line(echo_session) == "TEXT_EAWR_CONSOLE_QUEUED instantbuild on", "instantbuild echoes the new state: " + last_line(echo_session));
         echo_session.execute("victory rebel", echo_host);
         check(last_line(echo_session) == "TEXT_EAWR_CONSOLE_QUEUED victory Rebel Alliance (p2)", "victory names the faction: " + last_line(echo_session));
         echo_session.execute("endgame", echo_host);

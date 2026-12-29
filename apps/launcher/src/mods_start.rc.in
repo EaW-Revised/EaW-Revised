@@ -25,7 +25,7 @@ BEGIN
             VALUE "InternalName", "Revised Launcher"
             VALUE "OriginalFilename", "Revised Launcher.exe"
             VALUE "ProductName", "Empire at War Revised"
-            VALUE "ProductVersion", "@PROJECT_VERSION@"
+            VALUE "ProductVersion", "@EAWR_LAUNCHER_VERSION@"
         END
     END
     BLOCK "VarFileInfo"

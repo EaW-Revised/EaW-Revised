@@ -170,7 +170,8 @@ void StoryTextWidget::redraw(GalacticMode::State& state) {
                         lengths.push_back(viewer::galactic::wide_length({wrapped.ptr(), static_cast<std::size_t>(wrapped.length())}));
                         shown.text.push_back(std::move(wrapped));
                     }
-                    shown.reveal.begin(lengths, line.teletype && reveal_rate_.has_value() && old == previous.end(), wall_now);
+                    shown.reveal.begin(lengths, line.teletype && reveal_rate_.has_value() && old == previous.end(), wall_now,
+                        static_cast<float>(line.shown_seconds), reveal_rate_.value_or(0.0F));
                 }
                 const auto colour = colour_of(colours_.of(line));
                 for (const auto& text : shown.text) {
@@ -215,6 +216,7 @@ void StoryTextWidget::redraw(GalacticMode::State& state) {
 
 void StoryTextWidget::reset() {
     model_ = {};
+    watch_ = std::make_shared<platform::LiveStoryTextWatch>();
     cursor_ = 0; ticks_ = 0;
     drawn_.clear();
     revealed_.clear();
@@ -226,20 +228,9 @@ void StoryTextWidget::reset() {
 void StoryTextWidget::service(GalacticMode::State& state) {
     if (!state.game || !state.galaxy || !state.hud) return;
     if (!root_) build(state);
-    const auto published = state.game->story_presentation_after(cursor_, sim::SeatId{state.galaxy->local.seat});
-    if (published.incomplete) {
-        // The feed dropped events this reader had not seen: rebuild the objective list from the published state and skip
-        // the events (the state already includes them).
-        model_.resync(published.objectives.value_or(story::GoalsState{}));
-    } else {
-        for (const auto& row : published.events) {
-            cursor_ = row.cursor;
-            static_cast<void>(model_.apply(row.event));
-        }
-    }
-    cursor_ = std::max(cursor_, published.through);
+    const auto published = state.game->read_story_presentation(watch_, model_.shown(), cursor_, sim::SeatId{state.galaxy->local.seat});
     const auto now = godot::Time::get_singleton()->get_ticks_msec();
-    model_.advance(ticks_ ? static_cast<double>(now - ticks_) / 1000.0 : 0.0);
+    model_.read(published, cursor_, ticks_ ? static_cast<double>(now - ticks_) / 1000.0 : 0.0);
     ticks_ = now;
     redraw(state);
 }

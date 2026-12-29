@@ -575,6 +575,19 @@ Landed in `include/eawr/net/mesh_incident.hpp`, `src/net/mesh_incident.cpp`, `Lo
   ordinary departure's proposal and restart over the smaller set, and only a proposal that stays deferred behind another running
   agreement for the whole incident ends with 1780, and an ordinary departure that runs
   alongside an incident pauses its timeout through the unconfirmed repair/decision window; confirmed settlement keeps its bounded timeout.
+- **An ordinary vote needs an own sign (legacy EAWR-12403).** One seat's ordinary departure proposal is only its word, in a room and on a LAN. A seat
+  joins the vote when it knows by itself that the target is gone: the target's stream is closed here, its quit arrived, it is already
+  held for its return, or the match has waited here for its input or hash (or its link measurements stood still without a frame) for
+  half of `completeness_timeout_ms`. Two seats with a checked vote about the same target are a sign as well: an honest seat starts one
+  only with its own sign, and one modified seat cannot make two. Until then the vote waits in its sender's queue, nothing is sent and
+  play goes on. A voter seals no input while its vote runs, so a voter that plays on has taken its vote back: its waiting frames are
+  dropped with the first new batch that it cannot have sealed before the vote. There is no plain time limit, because an honest voter's
+  clock stands still during an incident. The voter gives up after the whole completeness time, so a seat whose link never reads closed
+  still answers in time. When a seat never gets any sign, nobody is removed: the vote expires and the voter's match ends as a lost
+  connection, and so does the match of the seat that waits for the voter's input, with the same limit from a few ticks later, unless
+  the voter's links close first. **Decided:** the wait of up to half the time is accepted, and an honest starter may lose its match
+  only when exactly one seat lost the target. A closed pair that a waiting vote explains starts no incident. Tests:
+  `departures_need_an_own_sign`, `attack_lone_departure_vote`, `departure_votes_between_seats`, `quit_behind_a_silent_link`.
 - **Decider loss.** The policy has one decider and one pledge per seat, so nobody continues on a different survivor set. If the
   decider drops after seats pledged, nobody receives a confirmation. A pledged survivor whose own pair to the decider closes leaves
   at once (1781); a pledged victim, who does not read the survivors' pairs, gives up at the agreed cutoff plus the 10 s decision

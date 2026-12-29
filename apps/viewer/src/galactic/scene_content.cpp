@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <initializer_list>
 #include <numbers>
 #include <set>
 #include <limits>
@@ -369,26 +370,60 @@ SceneLayer galactic_particle_layer(const data::Catalog& catalog, const std::stri
     if (fields.flag("In_Midforeground")) return SceneLayer::midforeground;
     return SceneLayer::world;
 }
-DestructionEffectArt load_destruction_effect_art(const data::Catalog& catalog,
-    const std::string_view source_type, const std::string_view ability_name) {
-    DestructionEffectArt result;
-    const auto effective = catalog.resolve(source_type, data::Category::game_object);
-    if (!effective) return result;
+namespace {
+// The type's first (or `last`) effective ability block of one of these element names and that Name attribute; null when it authors
+// none. The node is the catalog's.
+[[nodiscard]] const data::XmlNode* authored_ability(const data::Catalog& catalog, const std::string_view type,
+    const std::initializer_list<std::string_view> elements, const std::string_view ability_name,
+    const bool last = false) {
+    const auto effective = catalog.resolve(type, data::Category::game_object);
+    if (!effective) return nullptr;
     std::vector<const data::Definition*> layers;
     for (const auto& name : effective.value().chain)
         if (const auto* definition = catalog.find(name, data::Category::game_object)) layers.push_back(definition);
-    const data::XmlNode* selected = nullptr;
-    for (const auto* block : data::retail::list(layers, "Abilities", data::retail::ListRule::replace_in_variant)) {
+    const data::XmlNode* found = nullptr;
+    for (const auto* block : data::retail::list(layers, "Abilities", data::retail::ListRule::replace_in_variant))
         for (const auto& ability : block->children) {
-            if (folded(ability.name) != "planet_destruction_ability") continue;
+            if (std::none_of(elements.begin(), elements.end(), [&](const auto element) { return folded(ability.name) == folded(element); })) continue;
             for (const auto& attribute : ability.attributes)
                 if (folded(attribute.name) == "name" && folded(attribute.value) == folded(ability_name)) {
-                    selected = &ability; break;
+                    if (!last) return &ability;
+                    found = &ability;
                 }
-            if (selected) break;
         }
-        if (selected) break;
+    return found;
+}
+} // namespace
+
+std::string load_type_sound(const data::Catalog& catalog, const presentation::audio::GalacticTypeSound& sound,
+    const std::string_view type_name, const sim::galactic::GalacticAbilityProfile* profile) {
+    using Source = presentation::audio::GalacticTypeSound::Source;
+    if (sound.source == Source::death) {
+        const Fields type(catalog, type_name, data::Category::game_object);
+        data::tag_trace::used(type.node("Death_SFXEvent_Start_Die"));
+        return type.text("Death_SFXEvent_Start_Die");
     }
+    const data::XmlNode* ability = nullptr;
+    if (sound.ability == sim::galactic::AbilityKind::hero_neutralization && profile && profile->neutralize)
+        ability = authored_ability(catalog, type_name, {"Neutralize_Hero_Ability"}, profile->neutralize->name);
+    else if (sound.ability == sim::galactic::AbilityKind::credit_siphon && profile && profile->siphon)
+        ability = authored_ability(catalog, type_name, {"Siphon_Credits_Ability"}, profile->siphon->name);
+    else if (sound.ability == sim::galactic::AbilityKind::corruption && profile && profile->corruption) {
+        // The block our campaign setup took (live_setup.cpp): the last of either form with the routed name. Only the older form has
+        // a sound.
+        ability = authored_ability(catalog, type_name, {"Corrupt_Planet_Ability", "Corruption_Ability"}, profile->corruption->name, true);
+        if (ability && folded(ability->name) != "corrupt_planet_ability") ability = nullptr;
+    }
+    if (!ability) return {};
+    for (const auto& value : ability->children)
+        if (folded(value.name) == "sfxevent_activate") data::tag_trace::used(value);
+    return Fields(*ability).text("SFXEvent_Activate");
+}
+
+DestructionEffectArt load_destruction_effect_art(const data::Catalog& catalog,
+    const std::string_view source_type, const std::string_view ability_name) {
+    DestructionEffectArt result;
+    const auto* selected = authored_ability(catalog, source_type, {"Planet_Destruction_Ability"}, ability_name);
     if (!selected) return result;
     const Fields ability(*selected);
     result.target_sfx = ability.text("SFXEvent_Target_Affected");

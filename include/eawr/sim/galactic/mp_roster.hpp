@@ -64,6 +64,7 @@ struct MpRoster {
     // WST-D1: the host's rule "story events without the `Multiplayer` flag run too"; one 0/1 byte after the retreat rule in every
     // setup offer (version 9).
     bool untagged_story_events{};
+    bool space_fleet_grouping{};
     std::vector<MpRosterPlayer> players; // strictly ascending player ID
     std::vector<Seat> seats;             // strictly ascending seat ID; humans first by convention, AI/script seats after
     std::vector<TeamLead> teams;         // strictly ascending human side ID

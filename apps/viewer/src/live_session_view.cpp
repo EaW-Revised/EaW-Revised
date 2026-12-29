@@ -106,6 +106,13 @@ void LiveSessionView::attach_projectile_models(BattleEffects& effects) {
     projectile_models_ = &effects;
 }
 
+std::optional<std::array<double, 3>> LiveSessionView::clone_point(const sim::EntityId unit) const {
+    const auto clone = std::ranges::find(active_clones_, unit, &ActiveClone::unit);
+    if (clone == active_clones_.end()) return std::nullopt;
+    const auto& at = clone->pose.position;
+    return std::array<double, 3>{to_float(at.x), to_float(at.y), to_float(at.z)};
+}
+
 std::optional<BattleEffects::UnitFrame> LiveSessionView::unit_frame(const sim::EntityId entity) const {
     const auto found = unit_frames_.find(entity);
     return found == unit_frames_.end() ? std::nullopt : std::optional(found->second);

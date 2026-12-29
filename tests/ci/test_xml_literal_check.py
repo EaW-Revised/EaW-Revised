@@ -290,7 +290,8 @@ class LiteralGateTests(unittest.TestCase):
                     with self.subTest(reference=reference.groups(), marked=marked):
                         self.assertTrue(gate.reference_is_backed(ROOT, reference.groups(), marked, tags))
                     checked.add(reference.group(2))
-        self.assertEqual(checked, {'fog_looks', 'battle_message_looks', 'shell_bar', 'minimap_settings'})
+        self.assertEqual(checked, {'fog_looks', 'battle_message_looks', 'shell_bar', 'minimap_settings', 'read_track_kinds',
+                                   'read_decal_slot_count'})
 
     def test_explicit_reference_tracks_the_missing_arm_and_load_result(self):
         marker = 'double d{300.0}; // xml-fallback: Volume_Saturation_Distance; load: src/loader.cpp#load\n'

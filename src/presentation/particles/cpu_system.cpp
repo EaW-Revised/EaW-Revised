@@ -370,6 +370,7 @@ void CpuSystem::reset(const std::uint32_t seed) {
         state.next_spawn = definition_.emitters[index].start_delay;
         state.active = initial_active_[index] != 0;
         state.started = state.frozen = false;
+        state.schedule_index = 0;
         state.submesh = state.vertex = state.next_slot = state.live = 0;
         state.elapsed = 0; state.dropped = 0; state.free_slots.clear();
     }
@@ -659,13 +660,26 @@ void CpuSystem::update_particle(Particle& particle,const EmitterDefinition& emit
     }else if(!emitter.random_rotation)particle.rotation+=delta*particle.rotation_direction*sample_track(emitter.rotation_rate,relative,0);
 }
 
+std::optional<WindDisturbance> object_wind_disturbance(const Vec3 position,const Vec3 forward,const Vec3 previous,
+                                                       const Vec3 before_previous,const WindDisturbanceSource& source){
+    if(!finite(position)||!finite(forward)||!finite(previous)||!finite(before_previous)||!std::isfinite(source.strength)||
+       !std::isfinite(source.radius)||source.radius<=0)return std::nullopt;
+    const Vec3 moved=previous-before_previous;
+    const float distance=std::sqrt(moved.x*moved.x+moved.y*moved.y+moved.z*moved.z);
+    const float ground=std::sqrt(forward.x*forward.x+forward.y*forward.y);
+    if(distance==0||!std::isfinite(distance)||ground==0||!std::isfinite(ground))return std::nullopt;
+    // The sphere alpha is clamped to [-1, 1]; a value below -1 or not a number reads as -1.
+    const float limit=source.sphere_alpha>=-1.0F?std::min(source.sphere_alpha,1.0F):-1.0F;
+    return WindDisturbance{position,{forward.x/ground*distance,forward.y/ground*distance,0},source.radius,source.strength,limit};
+}
+
 core::Result<void> CpuSystem::set_wind_disturbances(const std::span<const WindDisturbance> disturbances){
-    if(disturbances.size()>64U||std::any_of(disturbances.begin(),disturbances.end(),[](const auto& item){
+    if(disturbances.size()>max_wind_disturbances||std::any_of(disturbances.begin(),disturbances.end(),[](const auto& item){
         return !finite(item.position)||!finite(item.velocity)||!std::isfinite(item.radius)||item.radius<=0||
             !std::isfinite(item.factor)||!std::isfinite(item.angular_limit);
     }))return core::Result<void>::failure({std::string(diagnostic_codes::invalid_value),core::Severity::error,
         "wind disturbances require finite values, positive radii and at most 64 samples",{},{},{},{}});
-    if(!disturbances.empty()&&disturbances_.capacity()<64U)disturbances_.reserve(64U);
+    if(!disturbances.empty()&&disturbances_.capacity()<max_wind_disturbances)disturbances_.reserve(max_wind_disturbances);
     disturbances_.assign(disturbances.begin(),disturbances.end());
     return core::Result<void>::success();
 }
@@ -700,10 +714,24 @@ core::Result<void> CpuSystem::set_pinched_cylinder(const float radius,const floa
 
 void CpuSystem::move_particle(Particle& particle,const EmitterDefinition& emitter,const float delta,const bool birth){
     particle.previous_position=particle.position;
+    if(particle.stopped)return;
+    // PS-48: the test looks 1.1 steps ahead along the velocity alone, before this step's acceleration.
+    if(emitter.ground!=GroundMode::none&&ground_&&detail_.local>0.7F){
+        if(const auto contact=ground_->contact(particle.position,particle.position+particle.velocity*(delta*1.1F))){
+            if(emitter.ground==GroundMode::stop){
+                particle.position.z=std::max(particle.position.z,contact->point.z+particle.size);
+                particle.previous_position=particle.position;particle.stopped=true;
+                return;
+            }
+            // A particle that already leaves the ground keeps its way.
+            const float into=dot(contact->normal,particle.velocity);
+            if(into<0)particle.velocity+=contact->normal*(-into*(1+emitter.terrain_elasticity));
+        }
+    }
     // PS-24/PS-25: the bulk path gates the complete acceleration block;
     // births and wind/collision updates use the ordinary per-particle path.
     const auto modifiers=emitters_[particle.emitter_index].motion_modifiers;
-    const bool simple=!birth&&emitter.wind_response==0&&emitter.killer_id!=21;
+    const bool simple=!birth&&emitter.wind_response==0&&emitter.killer_id!=21&&emitter.ground==GroundMode::none;
     const bool accelerate=!simple||std::abs(emitter.gravity)>0.01F||dot(emitter.acceleration,emitter.acceleration)>0.01F;
     particle.acceleration={};
     if(accelerate){
@@ -858,6 +886,7 @@ void CpuSystem::process_events(std::vector<ParentEvent>& events,AdvanceStats& st
                 }else if(detail_.local>0.7F&&draw_eligible(event.parent)){
                     auto& state=emitters_[index];
                     state.next_spawn=schedules_before_[index].next_spawn;state.started=schedules_before_[index].started;
+                    state.schedule_index=schedules_before_[index].schedule_index;
                     schedule_emitter(index,&event.parent,update_delta_,update_before_,stats,events);
                 }
                 if(!child_instances_.back().active){--active_instances;child_instances_.pop_back();}
@@ -1027,7 +1056,7 @@ void CpuSystem::step_segment(const float delta_seconds,AdvanceStats& stats,const
     update_origin_start_=sampled_origin_;update_basis_start_=sampled_basis_;
     // PS-16: dependent start phase captures one clock for every parent segment.
     for(std::size_t index=0;index<emitters_.size();++index)
-        schedules_before_[index]={emitters_[index].next_spawn,emitters_[index].started};
+        schedules_before_[index]={emitters_[index].next_spawn,emitters_[index].started,emitters_[index].schedule_index};
     for(auto& instance:child_instances_)instance.segment_scheduled=false;
     time_+=delta_seconds;const EmitterMotion motion=emitter_motion();
     // MD-07: sample the attached frame independently of render-only following.
@@ -1085,6 +1114,7 @@ void CpuSystem::step_segment(const float delta_seconds,AdvanceStats& stats,const
         auto& state=emitters_[instance.emitter_index];
         state.next_spawn=schedules_before_[instance.emitter_index].next_spawn;
         state.started=schedules_before_[instance.emitter_index].started;
+        state.schedule_index=schedules_before_[instance.emitter_index].schedule_index;
         schedule_emitter(instance.emitter_index,&instance.parent_snapshot,delta_seconds,before,stats,events);
         if(!state.active)instance.active=false;
     }
@@ -1154,7 +1184,7 @@ void CpuSystem::schedule_emitter(const std::size_t index,const Particle* parent,
     // updates enter strictly beyond an interval and visit inclusive event times.
     if(!state.started){
         if(time_<state.next_spawn)return;
-        emit(state.next_spawn,true);state.started=true;state.next_spawn+=interval;
+        emit(state.next_spawn,true);state.started=true;state.next_spawn+=interval;++state.schedule_index;
         if(!std::isfinite(state.next_spawn))state.active=false;
         return;
     }
@@ -1163,13 +1193,22 @@ void CpuSystem::schedule_emitter(const std::size_t index,const Particle* parent,
     if(time_-state.next_spawn>=emitter.lifetime){
         const double skipped=std::floor((static_cast<double>(time_)-emitter.lifetime-state.next_spawn)/interval)+1;
         state.next_spawn=static_cast<float>(state.next_spawn+skipped*interval);
+        state.schedule_index+=static_cast<long>(skipped);
     }
+    // PS-09: a burst count maps to stop_time = count * interval. The event at index
+    // == count is the (count+1)th burst and must not fire, so the stop is tested
+    // before the event, not after it. The index is carried in state.schedule_index and
+    // raised by one per event (and by the number skipped above), never recomputed from
+    // the accumulated float next_spawn, which drifts: at intervals such as 0.0333 a
+    // recomputed index can round the wrong way and leak or lose a burst at a given step
+    // size. start_delay only shifts next_spawn, so a delayed emitter keeps its full
+    // count. stop_time == 0 means no limit.
+    const long allowed_bursts=emitter.stop_time>0?std::lround(emitter.stop_time/interval):0;
     while(state.active&&state.next_spawn<=time_&&count++<max_events){
+        if(emitter.stop_time>0&&state.schedule_index>=allowed_bursts){state.active=false;break;}
         const float event_time=state.next_spawn;
         emit(event_time,false);
-        const float elapsed=event_time-emitter_start_[index]-emitter.start_delay;
-        if(emitter.stop_time>0&&elapsed>=emitter.stop_time){state.active=false;break;}
-        state.next_spawn+=interval;
+        state.next_spawn+=interval;++state.schedule_index;
         if(!(state.next_spawn>event_time)||!std::isfinite(state.next_spawn)){state.active=false;break;}
     }
     if(count>=max_events)state.active=false;

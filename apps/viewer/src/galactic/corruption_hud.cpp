@@ -199,6 +199,20 @@ void GalacticMode::State::open_corruption_information(const sim::galactic::Plane
 void GalacticMode::State::update_corruption_hud() {
     auto& state = corruption_menu;
     if (!state.blocker || !displayed_snapshot) return;
+    // Begin can hold the order after the menu has opened. Retry even on an unchanged frame,
+    // using the planet that opened the dialog, independent of the current menu facts.
+    const auto send_open_notice = [&] {
+        if (!state.pending_notice || state.fixture || !game) return;
+        OrderDispatch result{};
+        submit_order(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat},
+            sim::galactic::CorruptionDialogOpened{*state.pending_notice}, {}}, &result);
+        if (result == OrderDispatch::held) return;
+        state.pending_notice.reset();
+        if (result == OrderDispatch::refused) return;
+        ++state.open_notices_submitted;
+        state.blocker->set_meta("open_notices_submitted", static_cast<int64_t>(state.open_notices_submitted));
+    };
+    send_open_notice();
     const auto publication = state.fixture ? state.fixture : displayed_snapshot;
     const auto* actor_menu = publication->corruption_menu();
     if (!actor_menu || actor_menu->preparation != state.dismissed_preparation)
@@ -240,10 +254,8 @@ void GalacticMode::State::update_corruption_hud() {
     // WGCH-121: opening either dialog emits once, never on a requirement refresh or resize.
     if (opening && !state.notified && !state.fixture && game) {
         state.notified = true;
-        submit_order(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat},
-            sim::galactic::CorruptionDialogOpened{state.facts->planet}, {}});
-        ++state.open_notices_submitted;
-        state.blocker->set_meta("open_notices_submitted", static_cast<int64_t>(state.open_notices_submitted));
+        state.pending_notice = state.facts->planet;
+        send_open_notice();
     }
     state.blocker->set_visible(available && enabled && !state.closed);
     const auto placement = state.panel->placement();

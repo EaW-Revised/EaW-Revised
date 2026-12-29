@@ -86,6 +86,18 @@ struct PoolPopulation {
     std::uint32_t for_slots{};
 };
 
+// LC-46..48: the population a skirmish player may field right now: what the held objects grant (`rules.capacities`), never more
+// than the faction's own curve. `held` answers whether a unit's owner counts for the player.
+template <typename Rules, typename Units, typename Held>
+[[nodiscard]] std::int64_t land_population_ceiling(const Rules& rules, const Units& units, const std::int64_t curve, Held held) {
+    std::int64_t capacity = rules.base_capacity;
+    for (const auto& unit : units) {
+        const auto granted = rules.capacity(unit.type_id);
+        if (granted != 0 && held(unit.owner) && !(unit.durability && unit.durability->hull.raw() <= 0)) capacity += granted;
+    }
+    return std::min(capacity, curve);
+}
+
 [[nodiscard]] inline PoolPopulation land_pool_population(const sim::tactical::EconomyView& economy,
     const std::uint64_t in_flight, const std::optional<std::int64_t> curve, const sim::math::Fixed allow_fraction) {
     const auto used = economy.population + static_cast<std::uint32_t>(std::min<std::uint64_t>(

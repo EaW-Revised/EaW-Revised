@@ -134,6 +134,9 @@ older mapped image after a filename replacement. Independent Runtime owners
 retain separate module references. It does not search PATH, the working
 directory or mod directories.
 
+When another program holds one of the package's own folders open for writing, the loader tries once more after a quarter of a
+second (one such wait for the whole package). After that the package is refused, with Windows error 32 in the reason.
+
 This path check covers only the optional compiler package and its ancestors.
 It does not inspect the game root or mod roots. A legitimate junction/symlink
 above the compiler install is refused with a diagnostic that says which one it
@@ -165,14 +168,20 @@ What a player kit needs so that translation works in it (every cut takes the pac
 - **Pinning:** every file's size and SHA-256 is in `third_party/shader_runtime/lock.json`. The packager refuses any other file
   set and records the manifest hash in the player manifest; the viewer hashes the files again before it loads them.
 - **Place:** `<player>/shader-runtime` beside `<player>/godot`, the only folder the viewer looks in.
-- **Helper program:** `project/common/eawr_shader_helper.exe`, which the viewer build makes. It loads the libraries; without it nothing
-  new is translated ([the translator's own process](behaviour/shader-helper.md)).
+- **Helper program:** `EAWR.exe`, which the game starts a second time in its helper role. It loads the libraries; without it nothing
+  new is translated ([the translator's own process](behaviour/shader-helper.md), SHP-10). A source tree and the graphics hosts use
+  `project/common/eawr_shader_helper.exe`, which the viewer build makes.
 - **Kit tooling:** `cut_kit.py` takes the package that fits the commit's lock from the folder `shaderRuntimeRoot`
   ([host paths](host-paths.md)), checks it, sends it to the package host and passes it on. Without a fitting package it refuses the
   cut. `--shader-runtime <folder>` names another folder, `--no-shader-runtime` cuts without the package. `finish_kit.py` compares
-  every file with the lock and refuses a kit that lacks one, that lacks the helper program, or that has the package although the cut
+  every file with the lock and refuses a kit that lacks one, whose `EAWR.exe` does not offer the helper role for this kit, or that has the package although the cut
   did not name it. A new file of the package is one new entry in the lock.
-- **Signing:** the helper program is signed, and `required_in_player` makes a release without it fail. The libraries stay unsigned in a public release, because a signature would change the pinned bytes.
+- **Test runs on the graphics hosts:** `tools/rig/Invoke-RigViewer.ps1` and `Invoke-RigSuite.ps1` put the package of the checkout's lock
+  beside the engine of the lane, taken from `shaderRuntimeRoot`, so every run draws as an installed game does. It is copied only when the lane
+  holds none or another version, `rig.json` names it as `shaderPackage`, and a run fails when its viewer says that the translator cannot be
+  used. `-WithoutShaderPackage` takes it away for a run that measures or compares our own shaders on purpose. A file is only ever removed
+  when a known lock names it with that content; a folder with anything else in it is left alone and stops the run.
+- **Signing:** `EAWR.exe` is signed, and `required_in_player` makes a release without it fail. The libraries stay unsigned in a public release, because a signature would change the pinned bytes.
   `config/signing-targets.json` names each of them under `never_sign`; a new library of the package needs its own line there.
 - **Linux and macOS:** there is no package. The packager refuses the option for both, and the viewer reports the runtime as
   unavailable, so `gaps` and `off` draw the same there.

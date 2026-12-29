@@ -63,6 +63,7 @@ std::map<std::string, std::u16string, std::less<>> layered_texts(const vfs::Vfs&
             const auto [owner, first] = set_by.try_emplace(key, record->layer_id);
             if (!first && result.at(key) != value) {
                 core::Diagnostic note = failed;
+                note.code = std::string(diagnostic_codes::text_list_replaced);
                 note.severity = core::Severity::info;
                 note.message = "'" + key + "': the text of " + record->layer_id + " replaces the one of " + owner->second;
                 diagnostics.push_back(std::move(note));

@@ -5,6 +5,7 @@
 #include "eawr/sim/galactic/economy_corruption.hpp"
 
 #include <algorithm>
+#include <initializer_list>
 #include <limits>
 
 namespace eawr::sim::galactic {
@@ -69,18 +70,18 @@ void GalacticSession::Impl::execute_spy(const GameCommand& command, const Census
     });
     // WGCH-108: registration follows the attempt, including insertion refusal.
     auto* retained = find(ability_host->actors, actor.id, [](const auto& row) { return row.actor; });
-    if (!retained) { failed = true; return; }
+    if (!retained) return stop("the spy's ability actor is missing");
     const auto at = std::lower_bound(retained->spy_targets.begin(), retained->spy_targets.end(), target);
     if (at == retained->spy_targets.end() || *at != target) retained->spy_targets.insert(at, target);
     if (success && ground_ability_story_handler) {
         const auto told = ground_ability_story_handler(actor.owner, target, ability.text_identity);
-        if (!told) { failed = true; return; }
+        if (!told) return stop(told.error());
     }
     if (success && defeat) {
         consuming_spy = actor.id;
         const auto consumed = ability_consumption_handler(*defeat);
         consuming_spy = 0;
-        if (!consumed) { failed = true; return; }
+        if (!consumed) return stop(consumed.error());
     }
     AbilityResult result{ability_host->next_request++, 0, actor.id, target, actor.owner, 0,
         success ? AbilityOutcome::purchased : AbilityOutcome::refused};
@@ -147,12 +148,11 @@ void GalacticSession::Impl::execute_siphon(const GameCommand& command, const Cen
         }
     }
     // WGCH-39: a generic actor on a planet that auto-captures minor heroes is captured instead: scheduled and removed,
-    // no siphon, deployment false. A planet with no authored flag does not capture (unverified omission default).
-    const auto* content = find(setup.ability_host->theft_planets, target, [](const auto& row) { return row.planet; });
-    if (!original->named && content && content->auto_capture_minor.value_or(false)) {
+    // no siphon, deployment false. A planet with no authored flag does not capture (off by default, debug build).
+    if (planet_captures(actor, target)) {
         auto captured = prepare_ability_defeat(actor, {}, true);
         if (!captured || !ability_consumption_handler) return reject();
-        if (!ability_consumption_handler(*captured)) { failed = true; return; }
+        if (auto lost = ability_consumption_handler(*captured); !lost) return stop(lost.error());
         AbilityResult result{ability_host->next_request++, 0, actor.id, target, actor.owner, 0, AbilityOutcome::refused};
         result.kind = AbilityKind::credit_siphon;
         put(ability_host->results, std::move(result), [](const auto& row) { return row.actor; });
@@ -166,37 +166,41 @@ void GalacticSession::Impl::execute_siphon(const GameCommand& command, const Cen
     if (ability.cycles && cycle > (std::numeric_limits<std::uint64_t>::max() - clock.galactic_frame) / ability.cycles) return reject();
     // WGCH-39: sample Min..Max (a synchronized draw, taken even for a fixed percentage as the stock smuggler authors).
     auto draw = economy_draw(*economy_corruption, setup.seed);
-    if (!draw) { failed = true; return; }
+    if (!draw) return stop(draw.error());
     dirty[static_cast<std::size_t>(StateSection::economy_corruption)] = true;
     auto width = math::subtract(ability.maximum, ability.minimum);
-    if (!width) { failed = true; return; }
+    if (!width) return reject(); // #13514: percentages too far apart for our numbers install nothing, and the hero stays
     auto scaled = math::multiply(width.value(), draw.value());
-    if (!scaled) { failed = true; return; }
+    if (!scaled) return stop(scaled.error());
     auto fraction = math::add(ability.minimum, scaled.value());
-    if (!fraction) { failed = true; return; }
+    if (!fraction) return stop(fraction.error());
     if (defeat && absence_sampled) {
         auto second = economy_draw(*economy_corruption, setup.seed);
-        if (!second) { failed = true; return; }
+        if (!second) return stop(second.error());
         auto span = math::subtract(ability.respawn_maximum, ability.respawn_minimum);
-        if (!span) { failed = true; return; }
+        if (!span) return stop(span.error());
         auto scaled_absence = math::multiply(span.value(), second.value());
-        if (!scaled_absence) { failed = true; return; }
+        if (!scaled_absence) return stop(scaled_absence.error());
         auto sampled = math::add(ability.respawn_minimum, scaled_absence.value());
-        if (!sampled) { failed = true; return; }
+        if (!sampled) return stop(sampled.error());
         defeat->seconds = sampled.value();
     }
     if (ground_ability_story_handler) {
         const auto told = ground_ability_story_handler(actor.owner, target, ability.text_identity);
-        if (!told) { failed = true; return; }
+        if (!told) return stop(told.error());
     }
     economic->siphon.active = true; economic->siphon.recipient = actor.owner; economic->siphon.fraction = fraction.value();
     economic->siphon.end = clock.galactic_frame + cycle * ability.cycles;
+    // WGCH-105: the source leaves, so the record keeps what a later neutralization needs of it.
+    economic->siphon.source_type = actor.current_type; economic->siphon.company_type = parent->second.original_type;
     // The deployment is the committed fact: an income service or a later status icon reads the planetary record.
-    if (defeat && !ability_consumption_handler(*defeat)) { failed = true; return; }
+    if (defeat) if (auto lost = ability_consumption_handler(*defeat); !lost) return stop(lost.error());
     AbilityResult result{ability_host->next_request++, 0, actor.id, target, actor.owner, 0, AbilityOutcome::purchased};
     result.kind = AbilityKind::credit_siphon;
     put(ability_host->results, std::move(result), [](const auto& row) { return row.actor; });
     touch_abilities(); ++ability_work.executions;
+    // WGCH-207: the bearer's activation reaches every human player, whoever acts; only the text line below is private.
+    show_ability_effect(AbilityKind::credit_siphon, target, events.size(), false, &actor);
     // WGUI-187-S8: the begun siphon names the planet, in the planet owner's colour, to the acting hero's owner.
     advise_planet_action(GalacticFeedbackNotice::Advisor::siphon_begin, AbilityKind::credit_siphon, actor.owner, target, events.size());
     event.kind = GalacticEventKind::ability_settled; events.push_back(event);
@@ -216,6 +220,26 @@ std::vector<const TheftTechnology*> theft_offer_candidates(const GalacticAbility
     }
     return result;
 }
+namespace {
+// What a curve gives at `x`. `evaluate_income_curve` refuses a value only where the distance between the two points around `x`,
+// or the difference of their values, does not fit our numbers. The value then lies somewhere between those two.
+struct CurveRange { Fixed low, high; };
+CurveRange curve_range(const std::vector<AbilityCurvePoint>& curve, const Fixed x) {
+    if (const auto value = evaluate_income_curve(curve, x)) return {value.value(), value.value()};
+    const auto upper = std::lower_bound(curve.begin(), curve.end(), x, [](const auto& point, const Fixed at) { return point.x < at; });
+    const auto [low, high] = std::minmax((upper - 1)->y, upper->y);
+    return {low, high};
+}
+// The exact sum, clamped to 0..1 (WGCH-33). No part sum can leave the number range: the halves of each term are added apart.
+Fixed clamped_sum(const std::initializer_list<Fixed> terms) {
+    constexpr std::int64_t low_half = 0xffff'ffff;
+    std::int64_t high = 0, low = 0;
+    for (const auto term : terms) { high += term.raw() >> 32; low += term.raw() & low_half; }
+    high += low >> 32; low &= low_half;
+    if (high < 0) return {};
+    return Fixed::from_raw(high > 0 ? Fixed::scale : std::min(low, std::int64_t{Fixed::scale}));
+}
+} // namespace
 void GalacticSession::Impl::prepare_theft(const GameCommand& command, const CensusObject& actor,
     const GalacticAbilityProfile& profile, std::uint64_t tick, std::vector<GalacticEvent>& events) {
     const auto target = std::get<PrepareGalacticAbility>(command.payload).planet;
@@ -236,13 +260,31 @@ void GalacticSession::Impl::prepare_theft(const GameCommand& command, const Cens
     const auto* purchaser = find(economy_corruption->players, actor.owner, [](const auto& p) { return p.player; });
     if (allied || !owner || !owner->playable || !player || !account || !purchaser) return reject();
     const auto& ability = *profile.theft;
-    auto availability = evaluate_income_curve(ability.availability, content->availability);
-    auto difficulty = evaluate_income_curve(ability.difficulty, content->difficulty);
-    auto ground = Fixed::from_integer(planet->ground_base.level), space = Fixed::from_integer(planet->starbase.level);
-    if (!availability || !difficulty || !ground || !space) { failed = true; return; }
-    auto ground_chance = evaluate_income_curve(ability.ground, ground.value());
-    auto space_chance = evaluate_income_curve(ability.space, space.value());
-    if (!ground_chance || !space_chance) { failed = true; return; }
+    const auto availability = evaluate_income_curve(ability.availability, content->availability);
+    const auto difficulty = curve_range(ability.difficulty, content->difficulty);
+    // A base level always fits our numbers.
+    const auto ground_chance = curve_range(ability.ground, Fixed::from_integer(planet->ground_base.level).value());
+    const auto space_chance = curve_range(ability.space, Fixed::from_integer(planet->starbase.level).value());
+    const auto price_of = [&](const TheftTechnology& type, const bool affinity) -> std::optional<Fixed> {
+        if (!availability) return {};
+        const auto factor = math::add(availability.value(), affinity ? ability.affinity_price : Fixed{});
+        if (!factor) return {};
+        const auto price = math::multiply(type.price, factor.value());
+        if (!price) return {};
+        const auto scaled = math::multiply(price.value(), purchaser->tech_purchase_multiplier);
+        if (!scaled) return {};
+        return std::max(Fixed{}, scaled.value());
+    };
+    const auto chance_of = [&](const TheftTechnology& type, const bool affinity) -> std::optional<Fixed> {
+        const auto& base = type.space ? space_chance : ground_chance;
+        const auto adjustment = affinity ? ability.affinity_chance : Fixed{};
+        const auto one = Fixed::from_raw(Fixed::scale);
+        // #13565: a sum too large for our numbers is certain success, one too small certain failure. A curve value that cannot be
+        // worked out leaves no chance either, unless every value it can have clamps to the same one.
+        const auto least = clamped_sum({one, base.low, difficulty.low, adjustment});
+        if (least != clamped_sum({one, base.high, difficulty.high, adjustment})) return {};
+        return least;
+    };
     AbilityPreparation prepared; prepared.actor = actor.id; prepared.planet = target;
     prepared.kind = AbilityKind::technology_theft; prepared.open = true;
     // WGCH-54: registration order, exact current player affiliation and locks.
@@ -250,19 +292,11 @@ void GalacticSession::Impl::prepare_theft(const GameCommand& command, const Cens
     for (const auto* offered : theft_offer_candidates(*setup.ability_host, *production, *player, actor.owner, account->current_tech)) {
         const auto& type = *offered;
         const bool affinity = std::binary_search(content->affinity_types.begin(), content->affinity_types.end(), type.type);
-        auto factor = math::add(availability.value(), affinity ? ability.affinity_price : Fixed{});
-        if (!factor) { failed = true; return; }
-        auto price = math::multiply(type.price, factor.value());
-        if (!price) { failed = true; return; }
-        price = math::multiply(price.value(), purchaser->tech_purchase_multiplier);
-        auto chance = math::add(Fixed::from_raw(Fixed::scale), type.space ? space_chance.value() : ground_chance.value());
-        if (!chance || !price) { failed = true; return; }
-        chance = math::add(chance.value(), difficulty.value());
-        if (!chance) { failed = true; return; }
-        chance = math::add(chance.value(), affinity ? ability.affinity_chance : Fixed{});
-        if (!chance) { failed = true; return; }
-        prepared.theft_choices.push_back({type.type, std::max(Fixed{}, price.value()),
-            std::clamp(chance.value(), Fixed{}, Fixed::from_raw(Fixed::scale)), {}, false});
+        // #13514: a price too large for our numbers, or a chance that cannot be worked out, disables the row. It stays in the list, so the others gain no free
+        // advancement by it (WGCH-64).
+        const auto price = price_of(type, affinity), chance = chance_of(type, affinity);
+        const bool workable = price && chance;
+        prepared.theft_choices.push_back({type.type, workable ? *price : unworkable_price, workable ? *chance : Fixed{}, {}, false});
     }
     // WGCH-101: ordinary empty-list admission cannot grant free advancement.
     if (prepared.theft_choices.empty()) return reject();
@@ -271,7 +305,7 @@ void GalacticSession::Impl::prepare_theft(const GameCommand& command, const Cens
     std::vector<std::uint32_t> affordable;
     if (!purchaser->human) {
         for (std::uint32_t i = 0; i < prepared.theft_choices.size(); ++i)
-            if (account->credits >= prepared.theft_choices[i].price) affordable.push_back(i);
+            if (affords(account->credits, prepared.theft_choices[i].price)) affordable.push_back(i);
         if (affordable.empty()) return reject();
     }
     Fixed absence;
@@ -279,13 +313,13 @@ void GalacticSession::Impl::prepare_theft(const GameCommand& command, const Cens
         && static_cast<std::size_t>(account->current_tech) < ability.absence_min.size()) {
         const auto slot = static_cast<std::size_t>(account->current_tech);
         auto draw = economy_draw(*economy_corruption, setup.seed);
-        if (!draw) { failed = true; return; }
+        if (!draw) return stop(draw.error());
         auto width = math::subtract(ability.absence_max[slot], ability.absence_min[slot]);
-        if (!width) { failed = true; return; }
+        if (!width) return stop(width.error());
         auto scaled = math::multiply(width.value(), draw.value());
-        if (!scaled) { failed = true; return; }
+        if (!scaled) return stop(scaled.error());
         auto sampled = math::add(ability.absence_min[slot], scaled.value());
-        if (!sampled) { failed = true; return; }
+        if (!sampled) return stop(sampled.error());
         absence = sampled.value(); dirty[static_cast<std::size_t>(StateSection::economy_corruption)] = true;
     }
     for (auto& choice : prepared.theft_choices) { choice.absence = absence; choice.advance = prepared.theft_choices.size() == 1; }
@@ -296,7 +330,7 @@ void GalacticSession::Impl::prepare_theft(const GameCommand& command, const Cens
     std::optional<std::uint32_t> selected;
     if (!purchaser->human) {
         auto draw = economy_draw(*economy_corruption, setup.seed);
-        if (!draw) { failed = true; return; }
+        if (!draw) return stop(draw.error());
         dirty[static_cast<std::size_t>(StateSection::economy_corruption)] = true;
         const auto pick = std::min<std::size_t>(affordable.size() - 1,
             static_cast<std::size_t>(draw.value().raw() * static_cast<std::int64_t>(affordable.size()) / Fixed::scale));
@@ -325,32 +359,31 @@ void GalacticSession::Impl::execute_theft(const GameCommand& command, const Cens
     const auto* original = find(setup.ability_host->profiles, actor.original_type, [](const auto& p) { return p.type; });
     const auto* target = find(setup.ability_host->theft_planets, prepared.planet, [](const auto& p) { return p.planet; });
     const auto* technology = find(production->technology_types, prepared.theft.technology, [](const auto& t) { return t.type; });
-    if (!account || !player || !original || !target || !technology || account->credits < prepared.price) return reject();
+    if (!account || !player || !original || !target || !technology || !affords(account->credits, prepared.price)) return reject();
     // WGCH-100: no fresh affiliation, locks, tech, opposing or price filters.
-    if (!original->named && !target->auto_capture_minor) return reject(); // omission default remains a named provider seam
-    const bool captured = !original->named && *target->auto_capture_minor;
+    const bool captured = planet_captures(actor, prepared.planet);
     auto defeat = prepare_ability_defeat(actor, captured ? Fixed{} : prepared.absence, true);
     if (!defeat) return reject();
     bool success = false, pay = false;
     int failure_branch = 0; // WGUI-187-S8: 1 captured, 2 escaped detection, 3 cheated (the roll's failure draw)
     if (!captured) {
         auto draw = economy_draw(*economy_corruption, setup.seed);
-        if (!draw) { failed = true; return; }
+        if (!draw) return stop(draw.error());
         // WGCH-34/35: synchronized bounded choices; counter-stream equivalence
         // remains the same explicit fidelity seam as the market owner.
         const auto outcome = draw.value().raw() * 1000 / Fixed::scale;
         auto sampled = Fixed::from_ratio(outcome, 1000);
-        if (!sampled) { failed = true; return; }
+        if (!sampled) return stop(sampled.error());
         success = sampled.value() < prepared.theft.chance; pay = success;
         if (!success) {
             auto failure = economy_draw(*economy_corruption, setup.seed);
-            if (!failure) { failed = true; return; }
+            if (!failure) return stop(failure.error());
             const auto branch = 1 + failure.value().raw() * 3 / Fixed::scale;
             failure_branch = static_cast<int>(branch);
             pay = branch == 3;
             if (branch == 1) {
                 auto doubled = math::add(defeat->seconds, defeat->seconds);
-                if (!doubled) { failed = true; return; }
+                if (!doubled) return stop(doubled.error());
                 defeat->seconds = doubled.value();
             }
         }
@@ -358,10 +391,10 @@ void GalacticSession::Impl::execute_theft(const GameCommand& command, const Cens
     }
     if (pay) {
         auto balance = math::subtract(account->credits, prepared.price), delta = math::negate(prepared.price);
-        if (!balance || !delta) { failed = true; return; }
+        if (!balance || !delta) return stop(balance ? delta.error() : balance.error());
         if (credit_notification_handler) {
             auto notice = credit_notification_handler({CreditNotification::Kind::windfall, actor.owner, balance.value(), delta.value(), {}});
-            if (!notice) { failed = true; return; }
+            if (!notice) return stop(notice.error());
         }
         account->credits = balance.value(); dirty[static_cast<std::size_t>(StateSection::players)] = true;
     }
@@ -371,12 +404,12 @@ void GalacticSession::Impl::execute_theft(const GameCommand& command, const Cens
         dirty[static_cast<std::size_t>(StateSection::production)] = true;
         if (prepared.theft.advance && account->current_tech < account->maximum_tech) {
             auto advanced = assign_technology({actor.owner, account->current_tech + 1, true, true});
-            if (!advanced) { failed = true; return; }
+            if (!advanced) return stop(advanced.error());
         }
     }
     // WGCH-102: false ordinary outcomes also consume; scheduling precedes loss.
     auto consumed = ability_consumption_handler(*defeat);
-    if (!consumed) { failed = true; return; }
+    if (!consumed) return stop(consumed.error());
     auto* retained = find(ability_host->preparations, actor.id, [](const auto& p) { return p.actor; });
     retained->open = false;
     AbilityResult result{ability_host->next_request++, prepared.preparation, actor.id, prepared.planet,

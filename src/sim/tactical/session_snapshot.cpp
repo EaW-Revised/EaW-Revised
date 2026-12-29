@@ -289,8 +289,10 @@ TacticalSnapshot::TacticalSnapshot(
     std::optional<BattleControllerPolicy> controllers,
     std::vector<TswView> tsw_views,
     std::vector<SnapshotPredictedPath> predicted_paths,
-    DebugUse debug_use, std::vector<LandPassengerView> passengers, std::vector<LandBeamView> land_beams)
-    : debug_use_(debug_use), predicted_paths_(std::move(predicted_paths)), completed_tick_(completed_tick), players_(std::move(players)), instances_(std::move(instances)),
+    DebugUse debug_use, std::vector<LandPassengerView> passengers, std::vector<LandBeamView> land_beams,
+    std::shared_ptr<const std::vector<LandAbilityCue>> land_cues, std::vector<LandAbilityRun> land_runs,
+    SpaceMovementRules initial_movement, SpaceMovementRules movement)
+    : initial_movement_(initial_movement), movement_(movement), debug_use_(std::move(debug_use)), predicted_paths_(std::move(predicted_paths)), completed_tick_(completed_tick), players_(std::move(players)), instances_(std::move(instances)),
       events_(std::move(events)), combat_events_(std::move(combat_events)), projectiles_(std::move(projectiles)),
       outcome_(outcome), spinning_(std::move(spinning)), squadron_targets_(std::move(squadron_targets)),
       squadrons_(std::move(squadrons)), economy_(std::move(economy)), pads_(std::move(pads)), quits_(std::move(quits)),
@@ -301,6 +303,8 @@ TacticalSnapshot::TacticalSnapshot(
     ability_spawns_ = std::move(ability_spawns);
     passengers_ = std::move(passengers);
     land_beams_ = std::move(land_beams);
+    land_cues_ = std::move(land_cues);
+    land_runs_ = std::move(land_runs);
     garrison_timers_ = std::move(garrison_timers);
     beacons_ = std::move(beacons);
     controllers_ = std::move(controllers);
@@ -598,7 +602,8 @@ std::vector<std::uint8_t> TacticalSnapshot::canonical_bytes() const {
             bytes.push_back(turret.ready ? 1 : 0);
             bytes.push_back(turret.rest_started_frame ? 1 : 0);
             sim::detail::append_u64(bytes, turret.rest_started_frame.value_or(0));
-            bytes.push_back(turret.returning_to_rest ? 1 : 0);
+            bytes.push_back(static_cast<std::uint8_t>((turret.returning_to_rest ? 1U : 0U) | (turret.power_up_left != 0 ? 2U : 0U)));
+            if (turret.power_up_left != 0) sim::detail::append_u32(bytes, turret.power_up_left);
         }
     }
     for (const auto& instance : instances_) manual_count += instance.manual_weapons.size() + instance.hardpoint_turrets.size();

@@ -455,10 +455,12 @@ func _process(delta):
                         self.assertFalse(data["radar_hud"]["advanced"])
 
     def test_pending_choice_allows_zoom_outside_prompt(self):
+        # The enlarged planet view opens only over a planet with a known owner and a reachable surface, so
+        # this choice stands over such a planet ("battle-choice" has neither).
         for focused in (False, True):
             for inward in (False, True):
                 with self.subTest(focused=focused, inward=inward):
-                    data, _ = self.run_wheel("empty", fixture="battle-choice", inward=inward, focused=focused)
+                    data, _ = self.run_wheel("empty", fixture="battle-choice-surface", inward=inward, focused=focused)
                     if not focused and not inward:
                         self.assertEqual(data["flights"][0]["state"], "overview")
                     else:

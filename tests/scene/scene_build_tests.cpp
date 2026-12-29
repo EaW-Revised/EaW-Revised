@@ -1,10 +1,72 @@
 #include "scene_test_support.hpp"
 #include "eawr/scene/space_population.hpp"
+#include "eawr/presentation/camera/story_cinematic.hpp"
 #include "eawr/presentation/space/environment_scene.hpp"
+#include "../../apps/viewer/src/story_attachment.hpp"
 
 namespace eawr::tests::scene_tests {
 
+namespace {
+
+// #13338 (TSC-06): where a story camera tied to a posed craft stands, its offset turned with the craft.
+[[nodiscard]] std::array<double, 3> story_eye(const double yaw, const double pitch, const double roll, const Fixed scale,
+                                              const std::array<double, 3>& offset) {
+    namespace camera = eawr::presentation::camera;
+    eawr::presentation::live::LiveUnitPose pose;
+    pose.position = {1000.0, -500.0, 100.0};
+    pose.yaw_degrees = yaw;
+    pose.pitch_degrees = pitch;
+    pose.roll_degrees = roll;
+    const auto read = [&](std::uint64_t) -> std::optional<camera::StoryAttachment> {
+        camera::StoryAttachment attached;
+        attached.position = pose.position;
+        attached.transform = eawr::presentation::live::drawn_model_axes(pose, scale);
+        expect(attached.transform.has_value(), "TSC-06: a finite pose has a drawn transform");
+        return attached;
+    };
+    const camera::StoryAttachmentReader reader(read);
+    camera::StoryKeyInput key;
+    key.distance = offset[0]; // without euler the three numbers are the offset itself
+    key.pitch = offset[1];
+    key.yaw = offset[2];
+    key.object = 1;
+    key.use_object_rotation = true;
+    camera::StoryCinematic cinematic;
+    cinematic.start(0.0, {0, 0, 0}, {0, 0, 0});
+    cinematic.set_camera_key(0.0, key);
+    const auto shown = cinematic.pose(1.0, reader);
+    expect(shown.has_value(), "TSC-06: the cinematic has a pose");
+    if (!shown) return {};
+    return {shown->eye[0] - pose.position[0], shown->eye[1] - pose.position[1], shown->eye[2] - pose.position[2]};
+}
+
+void story_attachment_contracts() {
+    const auto is = [](const std::array<double, 3>& at, const std::array<double, 3>& wanted) {
+        return std::abs(at[0] - wanted[0]) < 0.01 && std::abs(at[1] - wanted[1]) < 0.01 && std::abs(at[2] - wanted[2]) < 0.01;
+    };
+    const Fixed one = Fixed::from_raw(Fixed::scale), half = Fixed::from_raw(Fixed::scale / 2);
+    // Level: the yaw plus the model's quarter turn, and the scale, as before the craft's other angles were read.
+    for (const double yaw : {0.0, 30.0, -135.0, 180.0}) {
+        const double turn = (yaw + 90.0) * 3.14159265358979323846 / 180.0;
+        const double c = std::cos(turn) * 0.5, s = std::sin(turn) * 0.5;
+        expect(is(story_eye(yaw, 0.0, 0.0, half, {300.0, -15.0, 145.0}), {c * 300.0 + s * 15.0, s * 300.0 - c * 15.0, 72.5}),
+               "TSC-06: a level craft turns the offset by its yaw and the quarter turn alone");
+    }
+    // The model's -Y is the nose, its +X the left side, its +Z up. At yaw 0 the nose looks along world +X, left is +Y.
+    expect(is(story_eye(0.0, 0.0, 90.0, one, {0.0, 0.0, 40.0}), {0.0, -40.0, 0.0}),
+           "TSC-06: a camera above a craft that banks by 90 degrees stands at its right side");
+    expect(is(story_eye(0.0, 0.0, 90.0, one, {40.0, -10.0, 0.0}), {10.0, 0.0, 40.0}),
+           "TSC-06: the bank lifts its left side and leaves the nose where it is");
+    expect(is(story_eye(0.0, -90.0, 0.0, one, {0.0, -40.0, 0.0}), {0.0, 0.0, 40.0}),
+           "TSC-06: a camera ahead of a craft that climbs straight up stands above it");
+    expect(is(story_eye(90.0, -90.0, 0.0, half, {0.0, 0.0, 40.0}), {0.0, -20.0, 0.0}),
+           "TSC-06: and one above it stands behind it, turned by the yaw and shortened by the scale");
+}
+
+} // namespace
+
 void conversion_contracts() {
+    story_attachment_contracts();
     const auto raw = [](const float value) -> std::optional<std::int64_t> {
         auto converted = eawr::scene::fixed_from_binary32(value);
         if (!converted) return std::nullopt;
@@ -194,6 +256,25 @@ void scene_contracts() {
                && rebuilt.placements.front().team_colour_status == "owner_absent"
                && eawr::scene::canonical_text(rebuilt) == eawr::scene::canonical_text(one),
                "a live ship without a TED owner retains its pose, surfaces and absent colour");
+        // A ship built at one pose and moved to another has the transform a build at that pose gives it, to the bit.
+        const auto same = [](const std::optional<eawr::scene::Transform>& left, const std::optional<eawr::scene::Transform>& right) {
+            return left && right && left->position_raw == right->position_raw && left->yaw_degrees_raw == right->yaw_degrees_raw
+                && left->scale_raw == right->scale_raw && left->matrix == right->matrix;
+        };
+        expect(same(eawr::scene::transform_at(one.placements.front(), synthetic.placements.front()), one.placements.front().transform),
+               "a placement's own pose gives its own transform");
+        auto moved = synthetic;
+        moved.placements.front().position = eawr::assets::SourceVec3{-4384.21F, 4776.945F, -82.8F};
+        moved.placements.front().orientation_degrees = eawr::assets::SourceVec3{0.0F, 0.0F, -147.582F};
+        moved.placements.front().orientation_status = eawr::assets::OrientationStatus::yaw_only;
+        auto moved_input = live;
+        moved_input.map = &moved;
+        const auto anew = eawr::scene::build_placements(moved_input);
+        expect(anew.size() == 1 && same(eawr::scene::transform_at(one.placements.front(), moved.placements.front()), anew.front().transform)
+               && !same(anew.front().transform, one.placements.front().transform),
+               "another pose gives the transform of a build at that pose");
+        moved.placements.front().position = eawr::assets::SourceVec3{std::numeric_limits<float>::infinity(), 0.0F, 0.0F};
+        expect(!eawr::scene::transform_at(one.placements.front(), moved.placements.front()), "a pose that does not convert gives none");
         expect(eawr::scene::build_placements({}).empty(), "a missing map has no transient placements");
         std::size_t named = 0;
         for (const auto& placement : built.placements) {
@@ -355,6 +436,35 @@ void scene_contracts() {
                 expect(!bare.attachment_owner && has(bare, Cause::model_has_no_surface) && !bare.transform
                            && !bare.composable(),
                        "#8526: a skeleton-only model without attached art keeps model_has_no_surface");
+            }
+        }
+    }
+    {
+        const std::vector<Record> targets{
+            {"EAWR_SCENE_AIM", std::array<float, 3>{7, 8, 9}},
+            {"EAWR_SCENE_PROJECTILE", std::array<float, 3>{1, 2, 3}},
+        };
+        const auto target_bytes = ted(targets);
+        auto target_source = source;
+        target_source.stored_size = target_bytes.size();
+        auto target_map = eawr::assets::load_map(target_bytes, target_source, types);
+        expect(static_cast<bool>(target_map), "#13635 space marker fixture loads");
+        if (target_map) {
+            target_map.value().kind = eawr::assets::MapKind::space;
+            auto target_input = input;
+            target_input.map = &target_map.value();
+            target_input.live_objects = true;
+            expect(eawr::scene::placement_model_path(catalog, input.access, "EAWR_SCENE_AIM", target_map.value().kind).empty(),
+                   "#13635 read-ahead skips the space marker's collision model");
+            const auto placed = eawr::scene::build_placements(target_input);
+            expect(placed.size() == 2, "#13635 both live placements remain");
+            if (placed.size() == 2) {
+                const auto& aim = placed[0];
+                expect(aim.marker && aim.resolved() && aim.transform && aim.transform->scale_raw == 100 * eawr::sim::math::Fixed::scale
+                           && aim.model_path.empty() && aim.surfaces.empty() && aim.effects.empty() && !aim.composable(),
+                       "#13635 the barrage marker keeps its transform without showing its collision model");
+                expect(!placed[1].marker && placed[1].drawable(),
+                       "#13635 the same model stays visible for a projectile with only a land marker behaviour");
             }
         }
     }

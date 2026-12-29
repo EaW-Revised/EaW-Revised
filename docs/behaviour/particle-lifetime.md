@@ -47,7 +47,7 @@ Automatic unit-proxy and map attachment capacity uses the effective sampler's
 larger bound for independent continuous shape or random mesh emitters. A positive
 freeze time bounds ordinary accumulation, with an allowance for admitted initial
 prewarm. Each emitter includes one birth plus one scheduling step of slack:
-1/30 second for cold streams, 0.1 second for prewarmed streams. The independent
+1/30 second for cold streams (their step is 0.03 second, PS-42), 0.1 second for prewarmed streams. The independent
 production ceiling remains 5003 per emitter before the system sum, and the caller
 bounds that sum. Scheduling slack is a presentation runtime allowance, separate
 from the original-game allocation rule.

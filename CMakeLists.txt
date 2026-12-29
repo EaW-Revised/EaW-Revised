@@ -18,6 +18,10 @@ if(EAWR_ENABLE_SHADER_BRIDGE_GATE)
 endif()
 # Land skirmish (#3776 L3): the skirmish setup and LAN lobby list land maps and start a land battle. OFF in
 # release builds, so the shipped setup screen stays byte-identical; ON only in the dev-land preset or with -D.
+option(EAWR_ENABLE_KIT_FLEET_GROUPING "Default Keep fleets together on in owner kits" OFF)
+if(EAWR_ENABLE_KIT_FLEET_GROUPING)
+    add_compile_definitions(EAWR_KIT_FLEET_GROUPING=1)
+endif()
 option(EAWR_ENABLE_LAND_SKIRMISH "Offer land maps in the skirmish setup and LAN lobby" OFF)
 if(EAWR_ENABLE_LAND_SKIRMISH)
     add_compile_definitions(EAWR_LAND_SKIRMISH=1)

@@ -566,7 +566,10 @@ int main(int argc, char** argv) {
               << text(turn) << ", first shot " << text(quiet.first_shot) << '\n';
     // A-05 (AT-02, AT-12; retail staging #668): the frigate astern is its target, not an ordered
     // one, and nothing turns it before the AI orders it.
-    expect(quiet.target.size() > 1 && quiet.target[1] == content->nebulon && !quiet.direct[1],
+    // Its first scan (FC-06) is due by tick 45.
+    const auto took = static_cast<std::size_t>(std::find_if(quiet.target.begin(), quiet.target.end(),
+        [](const auto id) { return id != 0; }) - quiet.target.begin());
+    expect(took <= 45 && took < quiet.target.size() && quiet.target[took] == content->nebulon && !quiet.direct[took],
         "idle: the Acclamator takes the frigate astern as its own, not ordered, target");
     expect(order.has_value() && quiet.first_order_player == 2, "idle: the Empire AI orders the Acclamator");
     expect(!moved || (order && *moved > *order), "A-05: the Acclamator keeps its heading until the AI's first order");

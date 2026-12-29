@@ -1,10 +1,13 @@
 #pragma once
 
+#include "fleet_stacks.hpp"
 #include "fleet_traits.hpp"
 #include "eawr/sim/galactic/fleet_intelligence.hpp"
 
 #include <algorithm>
 #include <cstdint>
+#include <functional>
+#include <map>
 #include <memory>
 #include <optional>
 #include <span>
@@ -284,6 +287,47 @@ private:
     bool last_full_{};
     std::vector<sim::galactic::PlanetId> last_changed_;
     Receipts receipts_;
+};
+
+// #8428: every planet's stack icons. A planet's icons read only its own cards and presence, so an update recomputes the
+// planets the projection updates noted since the last one changed, and every planet after a full projection or with
+// another stack texture count.
+class FleetIconCache {
+public:
+    using Icons = std::map<sim::galactic::PlanetId, std::vector<FleetStackIcon>>;
+
+    // Called after every projection update; several may come before the next icon update.
+    void note(const IncrementalFleetProjection& projection) {
+        if (projection.last_full()) all_dirty_ = true;
+        dirty_.insert(dirty_.end(), projection.last_changed().begin(), projection.last_changed().end());
+    }
+    // `by_planet` maps each planet with a card to its cards; `icons_for(planet, cards)` answers its icons.
+    template<class CardsByPlanet, class IconsFor>
+    const Icons& update(const std::size_t textures, const CardsByPlanet& by_planet, const IconsFor& icons_for) {
+        if (textures != textures_) { textures_ = textures; all_dirty_ = true; }
+        if (all_dirty_) {
+            icons_.clear();
+            for (const auto& [planet, cards] : by_planet) icons_.emplace(planet, icons_for(planet, cards));
+        } else {
+            std::sort(dirty_.begin(), dirty_.end());
+            dirty_.erase(std::unique(dirty_.begin(), dirty_.end()), dirty_.end());
+            for (const auto planet : dirty_) {
+                const auto cards = by_planet.find(planet);
+                if (cards == by_planet.end()) icons_.erase(planet);
+                else icons_.insert_or_assign(planet, icons_for(planet, cards->second));
+            }
+        }
+        all_dirty_ = false; dirty_.clear();
+        return icons_;
+    }
+    [[nodiscard]] const Icons& icons() const noexcept { return icons_; }
+    void reset() { icons_.clear(); dirty_.clear(); textures_ = 0; all_dirty_ = true; }
+
+private:
+    Icons icons_;
+    std::vector<sim::galactic::PlanetId> dirty_;
+    std::size_t textures_{};
+    bool all_dirty_{true};
 };
 
 } // namespace eawr::viewer::galactic

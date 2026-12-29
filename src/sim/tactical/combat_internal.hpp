@@ -147,6 +147,8 @@ struct CombatUnit {
     const CombatUnit* barrage_point{}; // WLAB-35, transient marker owned by the land combat step
     bool barrage_turning{}; // the marker can drive the turret before the body is planted
     bool barrage_pivot{}; // stationary articulated turn, eligible for turret tracking fire
+    math::Fixed fixed_gun_yaw{}; // LC-31: turns from the visible hull to the body's own heading (UseSecondaryFacing)
+    bool body_holds_fire{}; // LC-31: the body has yet to turn its fixed gun to the target, or it moves
     std::optional<bool> allow_target_diminishing_firepower{};
     bool alternate_projectile{}; // WLAB-19/71, object weapon only
     EntityId barrage_target{};
@@ -175,6 +177,7 @@ struct CombatUnit {
     // WWP-21: only a specialized formation-team locomotor supplies ideal
     // geometry. Ordinary space team movement leaves this absent (A-07).
     std::optional<TargetFootprint> formation_footprint{};
+    bool deployed_extents{}; // A-07: it deploys or stands deployed, so the range tests read its deployed extents
     // LC-29: the squad position of a land soldier whose squad moves in formation. Its squad attacks and is attacked
     // from there: reach is one answer for the whole squad (land_in_reach).
     std::optional<math::Vec3> squad_position{};
@@ -242,6 +245,9 @@ struct CombatWorld {
     std::optional<std::array<math::Fixed, shot_category_count>> weather_scatter{};
     std::vector<PlayerId> weather_immune{};
     math::Fixed squad_spread{}; // no soldier stands farther from its squad position, for the scan's broad phase
+    // LBS-05: the land units whose base shield dome is up, ascending ID: the index in `units`, and the upgraded flag.
+    struct Dome { std::uint32_t unit{}; bool upgraded{}; };
+    std::vector<Dome> domes{};
 };
 
 // R-09 / LC-28: a scanner's priority for `target` through its resolved set (lower wins); a scanner without a
@@ -368,7 +374,7 @@ struct ObjectTurretPose {
 // the soft radius; centre aim uses the hard extent along the incoming bearing.
 [[nodiscard]] math::Fixed target_soft_radius(const MotionTable* motion, const CombatUnit& target) noexcept;
 // A-07 / AT-10: the single-axis hard extents (X along bow/stern, Y across) the targeting range tests read.
-[[nodiscard]] std::pair<math::Fixed, math::Fixed> targeting_extents(const TargetFootprint& footprint) noexcept;
+[[nodiscard]] std::pair<math::Fixed, math::Fixed> targeting_extents(const TargetFootprint& footprint, bool deployed) noexcept;
 // WWP-21: the soft radius of a unit of `type_id` outside a formation, from the same tables the
 // combat world reads (squadron craft and team containers included).
 [[nodiscard]] math::Fixed type_soft_radius(const CombatTable& table, const MotionTable* motion, TypeId type_id) noexcept;
@@ -420,6 +426,7 @@ struct ProjectileStep {
     // the unit it reached was tested by its meshes rather than its box.
     std::uint32_t mesh_hardpoint{no_hardpoint};
     bool meshed{};
+    bool dome{};                    // LBS-05: `hit` is a base shield whose raised dome stopped it
     math::Vec3 contact{};
     math::Vec3 from{};              // its position at the start of the frame
     bool expired{};

@@ -24,6 +24,10 @@ def identity(commit: str) -> bytes:
     return f"\x001.2.3+{commit}+gcsync2\x00".encode()
 
 
+def manifest(commit: str) -> str:
+    return f'{{"tag": "v1.2.3", "version": "1.2.3", "build_id": "{commit}"}}'
+
+
 class UploadReleaseTest(unittest.TestCase):
     def setUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -33,7 +37,7 @@ class UploadReleaseTest(unittest.TestCase):
     def release(self, windows: str):
         with zipfile.ZipFile(self.root / "win.zip", "w") as archive:
             archive.writestr("eawr_mods_service.exe", identity(windows))
-        (self.root / "update-manifest.json").write_text(f'{{"build_id": "{windows}"}}', encoding="utf-8")
+        (self.root / "update-manifest.json").write_text(manifest(windows), encoding="utf-8")
         (self.root / "SHA256SUMS.txt").write_text("sums", encoding="utf-8")
         (self.root / "notes.md").write_text("not an asset", encoding="utf-8")
 
@@ -96,9 +100,17 @@ class UploadReleaseTest(unittest.TestCase):
 
     def test_a_manifest_of_another_build_refuses_and_uploads_nothing(self):
         self.release(ONE)
-        (self.root / "update-manifest.json").write_text(f'{{"build_id": "{OTHER}"}}', encoding="utf-8")
+        (self.root / "update-manifest.json").write_text(manifest(OTHER), encoding="utf-8")
         self.assertEqual(self.run_main(), 3)
         self.run.assert_not_called()
+
+    def test_plain_programs_under_a_preview_tag_are_not_uploaded(self):
+        self.release(ONE)
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as err, \
+                mock.patch.object(upload.subprocess, "run") as run:
+            self.assertEqual(upload.main(["v1.2.3-preview.1", str(self.root), "--repo", "o/r", "--without-mac"]), 3)
+        run.assert_not_called()
+        self.assertIn("calls itself 1.2.3, not 1.2.3-preview.1", err.getvalue())
 
     def test_dry_run_uploads_nothing(self):
         self.release(ONE)

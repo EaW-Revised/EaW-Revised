@@ -1023,9 +1023,10 @@ void global_value_admission_contracts() {
         out.arguments = {auth::Value::text(std::move(key)), std::move(value)};
         return out;
     };
-    const auto write = [&](Owner& owner, std::string key, auth::Value value) {
+    const auto write = [&](Owner& owner, std::string key, auth::Value value,
+                           std::size_t retained_limit = lifecycle::global_value_max_retained_bytes) {
         auth::ServiceReport report; report.commands.push_back(command(std::move(key), std::move(value)));
-        owner.engine->commit_global_values(report); return report;
+        owner.engine->commit_global_values(report, retained_limit); return report;
     };
     constexpr auto text_limit = lifecycle::native_state_max_text_bytes;
     {
@@ -1077,27 +1078,30 @@ void global_value_admission_contracts() {
         owner.begin(fixture_snapshot(), executor, selected);
         ai::GoalStateContributor state(owner.engine, fixture_identity());
         auth::ServiceReport batch;
-        // One bounded batch crosses the aggregate budget without quadratic rehashes.
-        const auto chunks = foc::galactic_ai::native_state_max_bytes / text_limit;
+        // Cross a small aggregate budget with individually legal strings.
+        constexpr std::size_t chunks = 4;
+        constexpr auto budget = chunks * text_limit;
+        constexpr auto retained_limit = budget - lifecycle::native_record_archive_reserve;
         for (std::size_t index = 0; index < chunks; ++index)
             batch.commands.push_back(command("chunk_" + std::to_string(index), auth::Value::text(std::string(text_limit, 'x'))));
-        owner.engine->commit_global_values(batch);
-        expect(!batch.load_notes.empty() && bool(state.record_sync_hash()), "aggregate retained-byte refusal is safe");
-        const auto remaining = foc::galactic_ai::native_state_max_bytes - state.record_byte_upper_bound();
+        owner.engine->commit_global_values(batch, retained_limit);
+        expect(batch.load_notes.size() == 1 && bool(state.record_sync_hash()), "aggregate retained-byte refusal is safe");
+        const auto used = state.record_byte_upper_bound();
+        const auto remaining = used < budget ? budget - used : 0;
         const std::string key = "fill";
         const auto framing = 2 * (8 + key.size()) + 9;
-        expect(remaining > framing + 4 && remaining - framing <= text_limit, "fixture leaves a bounded scalar-sized remainder");
-        if (remaining > framing + 4 && remaining - framing <= text_limit) {
+        expect(remaining > framing + 4 && remaining - framing < text_limit, "fixture leaves a bounded scalar-sized remainder");
+        if (remaining > framing + 4 && remaining - framing < text_limit) {
             const auto length = remaining - framing;
-            expect(write(owner, key, auth::Value::text(std::string(length, 'f'))).load_notes.empty()
-                && state.record_byte_upper_bound() == foc::galactic_ai::native_state_max_bytes,
+            expect(write(owner, key, auth::Value::text(std::string(length, 'f')), retained_limit).load_notes.empty()
+                && state.record_byte_upper_bound() == budget,
                 "aggregate admission accepts exactly the native record budget");
             const auto full = must(state.record_sync_hash());
-            expect(write(owner, key, auth::Value::text(std::string(length + 1, 'g'))).load_notes.size() == 1
+            expect(write(owner, key, auth::Value::text(std::string(length + 1, 'g')), retained_limit).load_notes.size() == 1
                 && must(state.record_sync_hash()) == full, "one-past aggregate replacement preserves the prior bytes and hash");
             expect(bool(state.capture()), "registry admitted at the aggregate bound still checkpoints");
-            write(owner, key, auth::Value{});
-            expect(write(owner, "refill", auth::Value::text(std::string(length - 4, 'r'))).load_notes.empty(),
+            write(owner, key, auth::Value{}, retained_limit);
+            expect(write(owner, "refill", auth::Value::text(std::string(length - 4, 'r')), retained_limit).load_notes.empty(),
                 "delete credits aggregate bytes before the next admission");
         }
         auto phase = must(state.begin_phase()); must(phase->commit());

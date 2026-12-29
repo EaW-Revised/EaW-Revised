@@ -34,7 +34,7 @@ own value.
 
 | ID | Rule |
 |---|---|
-| SMP-01 | Every address and every `<find>` matches exactly once. `matches="5"` or `matches="all"` (at least one) says otherwise. |
+| SMP-01 | Every address and every `<find>` matches exactly once. `matches="5"` or `matches="all"` (at least one) says otherwise. Where one match is wanted, places that overlap count each: two equal lines stand twice in a run of three. A higher number and `all` count places that do not overlap, because only those can all be replaced. |
 | SMP-02 | White space does not count when values, addresses and texts are compared; upper and lower case do not count for XML. Every byte a change does not name stays as it is, with the file's own line ends. |
 | SMP-03 | A value or text that is already the wanted one is done, with a note. That includes an insertion whose `<find>` still matches inside the text that `<put>` would give. A `<remove>` that finds nothing fails. |
 | SMP-04 | A submod changes the file as the layers from its own downwards have it. Patches are merged from the weakest layer to the strongest, and within a layer by file name. |

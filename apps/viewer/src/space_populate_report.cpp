@@ -454,11 +454,11 @@ void SpacePopulation::write_report(std::ostream& output, const std::string_view 
     output << (decisions_.empty() ? "" : "\n    ") << "]},\n";
 
     output << "  \"lighting\": {\"policy\": " << json(lighting::to_string(options_.policy))
-           << ", \"composed\": " << (options_.policy != lighting::Policy::off ? "true" : "false")
+           << ", \"composed\": " << (options_.policy != lighting::Policy::off && options_.sets_light ? "true" : "false")
            << ", \"shadows\": " << (options_.shadows ? "true" : "false")
            << ", \"environment\": " << json(options_.environment_source)
            << ", \"shadow_max_distance\": " << shadow_max_distance_;
-    if (options_.policy != lighting::Policy::off) {
+    if (options_.policy != lighting::Policy::off && options_.sets_light) {
         output << ", \"shadow_mode\": " << json(to_string(lighting_.shadow_layout))
                << ", \"shadow_atlas_size\": " << lighting_.shadow_atlas_size
                << ", \"shadow_filter\": " << json(to_string(lighting_.shadow_filter))
@@ -476,6 +476,7 @@ void SpacePopulation::write_report(std::ostream& output, const std::string_view 
            << ", \"shadow_variant_failures\": " << shadow_variant_failures_
            << ", \"cause\": " << json(options_.policy == lighting::Policy::off
                ? "no lighting policy requested: hulls keep the P0 legacy material constants"
+               : !options_.sets_light ? "the land map sets the light: see lighting.applied of the map"
                : "the land lighting policy applied to the populated space scene: one directional sun from the "
                  "environment and its SH irradiance on every hull; the sky adapter stays unshaded and casts no shadow")
            << "},\n";

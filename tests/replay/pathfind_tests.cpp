@@ -47,6 +47,7 @@ constexpr std::int64_t one = std::int64_t{1} << 24;
 constexpr tactical::TypeId corvette_type = 2011;
 constexpr tactical::TypeId frigate_type = 2012;
 constexpr tactical::TypeId pad_type = 2013; // SPACE_OBSTACLE in the static layer, no motion
+constexpr tactical::TypeId transport_type = 2014; // the corvette's limits and footprint (AV-24)
 
 [[nodiscard]] Fixed units(const std::int64_t value) { return Fixed::from_raw(value * one); }
 [[nodiscard]] Fixed decimal(const std::string_view text) { return Fixed::from_decimal(text).value(); }
@@ -125,6 +126,12 @@ void test_validation() {
     far.footprints[0].radius = units(20);
     expect(!tactical::validate_motion(far), "the bound follows the increment: 20 at 1024 is rejected (10456 points)");
     expect(foc_table().footprint(pad_type) != nullptr && foc_table().footprint(99) == nullptr, "footprints are found by type");
+    auto submits = foc_table();
+    submits.special_submit_types = {frigate_type, corvette_type};
+    expect(!tactical::validate_motion(submits), "AV-24: special submit types must increase");
+    std::swap(submits.special_submit_types[0], submits.special_submit_types[1]);
+    expect(static_cast<bool>(tactical::validate_motion(submits)) && submits.special_submit(corvette_type)
+        && !submits.special_submit(pad_type), "AV-24: special submit types are found by type");
 }
 
 [[nodiscard]] tactical::TrackedLeaf leaf(const eawr::sim::EntityId id, const Vec2 start, const Vec2 end, const Fixed x,
@@ -765,6 +772,165 @@ void test_same_tick_destruction() {
     for (const std::size_t workers : {std::size_t{2}, std::size_t{4}, std::size_t{8}}) {
         const auto other = run(destroyed, workers, true, durability);
         expect(other && other->hashes == with->hashes, std::to_string(workers) + " workers hash like 1 after the destruction");
+    }
+}
+
+// AV-24: a transport (a corvette-layer type with Use_Special_Submit_Rules) is never in a tracking
+// layer. A corvette flies through a held transport as through empty space and a second transport
+// sent onto the first one's destination keeps it; the transport's own search still avoids a held
+// corvette, and the other units fly as if the transport were absent. `flagged` false is the same
+// type without the tag: an ordinary tracked corvette.
+[[nodiscard]] tactical::MotionTable transport_table(const bool flagged) {
+    auto table = foc_table();
+    auto profile = corvette();
+    profile.type_id = transport_type;
+    table.profiles.push_back(profile);
+    auto footprint = table.footprints.front();
+    footprint.type_id = transport_type;
+    table.footprints.push_back(footprint);
+    if (flagged) table.special_submit_types = {transport_type};
+    return table;
+}
+
+[[nodiscard]] std::optional<Run> run_with(const tactical::TacticalReplay& replay, const tactical::MotionTable& table,
+    const std::size_t workers = 1) {
+    auto created = tactical::TacticalSession::from_replay(replay, {}, {}, table);
+    if (!created) std::cerr << created.error().message << '\n';
+    if (!created) return std::nullopt;
+    auto session = std::move(created).value();
+    const eawr::platform::ThreadWorkerAdapter executor(workers);
+    Run result;
+    for (std::uint64_t tick = 0; tick < replay.final_tick_count; ++tick) {
+        auto stepped = session.step(executor);
+        if (!stepped) {
+            std::cerr << stepped.error().message << '\n';
+            return std::nullopt;
+        }
+        result.hashes.push_back(stepped.value().state_sha256);
+        result.units.push_back(session.units());
+    }
+    return result;
+}
+
+[[nodiscard]] bool same_track(const Run& left, const Run& right, const eawr::sim::EntityId id) {
+    if (left.units.size() != right.units.size()) return false;
+    for (std::size_t tick = 0; tick < left.units.size(); ++tick) {
+        const auto* a = unit_of(left.units[tick], id);
+        const auto* b = unit_of(right.units[tick], id);
+        if (a == nullptr || b == nullptr || a->position != b->position || a->rotation != b->rotation) return false;
+    }
+    return true;
+}
+
+void test_special_submit() {
+    const auto flagged = transport_table(true);
+    const auto plain = transport_table(false);
+    expect(static_cast<bool>(tactical::validate_motion(flagged)), "AV-24: the transport table is valid");
+
+    // A corvette ordered through a held transport.
+    tactical::TacticalReplay pass;
+    pass.setup = setup({
+        {1, corvette_type, 1, at(-1800, -1500, -20), yaw(0), {}},
+        {2, transport_type, 1, at(-400, -1500, -20), yaw(90), {}},
+    });
+    pass.final_tick_count = 600;
+    pass.commands = {command(30, 0, 1, tactical::MovePayload{at(1000, -1500, 0)})};
+    auto alone = pass;
+    alone.setup.units.pop_back();
+    const auto through = run_with(pass, flagged);
+    const auto around = run_with(pass, plain);
+    const auto empty = run_with(alone, flagged);
+    expect(through && around && empty, "AV-24: the pass sessions run");
+    if (through && around && empty) {
+        expect(same_track(*through, *empty, 1), "AV-24: a corvette flies through a held transport as through empty space");
+        expect(!same_track(*around, *empty, 1), "AV-24: without the tag the corvette flies around the held ship");
+    }
+
+    // The transport's own search: it flies around a held corvette as an ordinary corvette does.
+    tactical::TacticalReplay avoid;
+    avoid.setup = setup({
+        {1, transport_type, 1, at(-1800, -1500, -20), yaw(0), {}},
+        {2, corvette_type, 1, at(-400, -1500, -20), yaw(90), {}},
+    });
+    avoid.final_tick_count = 600;
+    avoid.commands = {command(30, 0, 1, tactical::MovePayload{at(1000, -1500, 0)})};
+    auto open = avoid;
+    open.setup.units.pop_back();
+    const auto avoiding = run_with(avoid, flagged);
+    const auto ordinary = run_with(avoid, plain);
+    const auto unblocked = run_with(open, flagged);
+    expect(avoiding && ordinary && unblocked, "AV-24: the avoid sessions run");
+    if (avoiding && ordinary && unblocked) {
+        expect(same_track(*avoiding, *ordinary, 1), "AV-24: the transport's own search is the ordinary corvette's");
+        expect(!same_track(*avoiding, *unblocked, 1), "AV-24: the transport flies around the held corvette");
+    }
+
+    // Two transports onto one point (the Bespin convoy): the second flies as if the first were absent.
+    tactical::TacticalReplay pair;
+    pair.setup = setup({
+        {1, transport_type, 1, at(-1800, -1700, -20), yaw(0), {}},
+        {2, transport_type, 1, at(-1800, -1300, -20), yaw(0), {}},
+    });
+    pair.final_tick_count = 1100;
+    pair.commands = {
+        command(30, 0, 1, tactical::MovePayload{at(1000, -1500, 0)}),
+        command(30, 1, 2, tactical::MovePayload{at(1000, -1500, 0)}),
+    };
+    auto single = pair;
+    single.setup.units.erase(single.setup.units.begin());
+    single.commands.erase(single.commands.begin());
+    single.commands.front().key.sequence = 0;
+    const auto kept = run_with(pair, flagged);
+    const auto moved = run_with(pair, plain);
+    const auto lone = run_with(single, flagged);
+    expect(kept && moved && lone, "AV-24: the pair sessions run");
+    if (kept && moved && lone) {
+        const auto at_end = [](const Run& run) {
+            const auto* unit = unit_of(run.units.back(), 2);
+            return unit == nullptr ? std::string("none")
+                : std::to_string(unit->position.x.raw() / one) + "," + std::to_string(unit->position.y.raw() / one);
+        };
+        expect(same_track(*kept, *lone, 2),
+            "AV-24: the second transport flies as if the first were absent (ends at " + at_end(*kept) + ", alone " + at_end(*lone) + ")");
+        expect(!same_track(*moved, *lone, 2),
+            "AV-24: without the tag the first craft moves the second one's destination (ends at " + at_end(*moved) + ")");
+    }
+
+    // A transport held in a corvette's way, then moved, stopped and moved again, beside a held
+    // corvette: the two corvettes fly as in the same battle without the transport.
+    tactical::TacticalReplay mixed;
+    mixed.setup = setup({
+        {1, corvette_type, 1, at(-1800, -1500, -20), yaw(0), {}},
+        {2, corvette_type, 1, at(400, -1250, -20), yaw(90), {}},
+        {3, transport_type, 1, at(-700, -1500, -20), yaw(90), {}},
+    });
+    mixed.final_tick_count = 900;
+    mixed.commands = {
+        command(30, 0, 1, tactical::MovePayload{at(1000, -1500, 0)}),
+        command(120, 1, 3, tactical::MovePayload{at(800, -1300, 0)}),
+        command(200, 2, 3, tactical::StopPayload{}),
+        command(240, 3, 3, tactical::MovePayload{at(-1000, -1100, 0)}),
+        command(250, 4, 1, tactical::MovePayload{at(600, -1000, 0)}),
+    };
+    auto without = mixed;
+    without.setup.units.pop_back();
+    without.commands = {
+        command(30, 0, 1, tactical::MovePayload{at(1000, -1500, 0)}),
+        command(250, 1, 1, tactical::MovePayload{at(600, -1000, 0)}),
+    };
+    const auto with_transport = run_with(mixed, flagged);
+    const auto without_transport = run_with(without, flagged);
+    const auto with_corvette = run_with(mixed, plain);
+    expect(with_transport && without_transport && with_corvette, "AV-24: the mixed sessions run");
+    if (with_transport && without_transport && with_corvette) {
+        expect(same_track(*with_transport, *without_transport, 1) && same_track(*with_transport, *without_transport, 2),
+            "AV-24: the corvettes fly as without the transport");
+        expect(!same_track(*with_corvette, *without_transport, 1), "AV-24: without the tag the held ship is in the corvette's way");
+        for (const std::size_t workers : {std::size_t{2}, std::size_t{4}}) {
+            const auto other = run_with(mixed, flagged, workers);
+            expect(other && other->hashes == with_transport->hashes,
+                "AV-24: " + std::to_string(workers) + " workers hash like 1");
+        }
     }
 }
 
@@ -1689,6 +1855,7 @@ int main(const int argc, char** argv) {
     test_map_edge();
     test_session();
     test_same_tick_destruction();
+    test_special_submit();
     test_clipped_fixture(fixtures, regenerate);
     if (failures != 0) {
         std::cerr << failures << " failure(s)\n";

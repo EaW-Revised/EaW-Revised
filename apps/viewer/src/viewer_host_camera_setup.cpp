@@ -251,6 +251,10 @@ void ViewerHost::_input(const Ref<InputEvent>& event) {
             return;
         }
     }
+    if (galactic_mode_ && galactic_mode_->battle_load_takes(event)) { // #12690: before the HUD, the menus and the map see it
+        get_viewport()->set_input_as_handled();
+        return;
+    }
     if (galactic_mode_ && galactic_mode_->story_lock_drops(event)) { // HCB-69: before the HUD and the map see it
         get_viewport()->set_input_as_handled();
         return;

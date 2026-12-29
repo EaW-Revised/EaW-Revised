@@ -78,6 +78,7 @@ core::Result<void> validate_squadron_table(const SquadronTable& table) {
         const auto label = "craft type " + std::to_string(craft.type_id);
         if (!rate(craft.max_speed, true) || !rate(craft.min_speed, false) || !rate(craft.rate_of_turn, true)
             || !rate(craft.lift, false) || !rate(craft.thrust, true) || !rate(craft.roll_rate, false)
+            || !distance(craft.arrival_extents.x) || !distance(craft.arrival_extents.y)
             || !distance(craft.strafe_distance)
             || !distance(craft.follow_distance) || !distance(craft.attack_distance)
             || craft.out_of_combat_defense.raw() > Fixed::scale

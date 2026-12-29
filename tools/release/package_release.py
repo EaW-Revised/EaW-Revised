@@ -150,6 +150,12 @@ def read_kit_label(path: Path = KIT_LABEL_FILE) -> str:
     return label
 
 
+def release_label(version: str) -> str:
+    """The label a package must carry: kit-label.txt's, or in a tree without that file (the public tag, where the Mac app is
+    built) the version of the release tag. A build that got no label would report plain 0.3.16 for v0.3.16-preview.2."""
+    return read_kit_label() or (version[1:] if version.startswith("v") else "")
+
+
 def verify_kit_label(label: str, binaries: list[tuple[Path, bool]]) -> None:
     """A cut that carries a kit label must ship binaries whose identity starts with it (a warm tree keeps an old one)."""
     if not label:
@@ -440,6 +446,8 @@ def build_player(stem: str, spec: dict, out: Path, godot: Path, launcher: Option
                 continue
             if relative.parts[0] == "bin" and path.name != spec["extension"] and not (debug and path == extension_pdb):
                 continue  # another platform's extension, or build leftovers
+            if relative.as_posix() in ("common/eawr_bink_helper.exe", "common/eawr_shader_helper.exe"):
+                continue  # a source tree's; an installed game starts EAWR.exe for them (docs/behaviour/shader-helper.md, SHP-10)
             (project / relative).parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(path, project / relative)
         (folder / "godot").mkdir()
@@ -680,7 +688,7 @@ def package_macos_app(version: str, out: Path, godot: Path, expect_identity: Opt
     if with_mods_manager:
         programs_built += [mods_service, mods_service and launcher_artifact.load_check_helper(mods_service)]
     require_portable_macos_binaries([path for path in programs_built if path is not None])
-    verify_kit_label(read_kit_label(), [(path, False) for path in programs_built if path is not None])
+    verify_kit_label(release_label(version) if public else read_kit_label(), [(path, False) for path in programs_built if path is not None])
     out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="eawr-macos-") as temporary:
         if with_mods_manager:

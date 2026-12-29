@@ -736,6 +736,79 @@ void test_group_move() {
         expect(tiny && tiny.value()[0].speed == units(2),
             "WMV-42: a tiny nonbinding side correction does not overflow the ceiling quotient");
     }
+    // SMS-02: a lone squadron flies at each craft's own maximum, unless its team's speed override paces it.
+    {
+        std::vector<tactical::LaneMember> lone(1);
+        lone[0].lane.direction = at(1, 0);
+        lone[0].max_speed = units(2);
+        const auto own = tactical::formation_lane_flight(lone, Fixed{}, units(1));
+        expect(own && own.value()[0].individual_speed, "SMS-02: a lone squadron without an override flies its craft's own speed");
+        lone[0].paced = true;
+        const auto paced = tactical::formation_lane_flight(lone, Fixed{}, units(1));
+        expect(paced && !paced.value()[0].individual_speed && paced.value()[0].speed == units(2),
+            "SMS-02: a lone squadron under its team's speed override flies at that speed");
+    }
+    // SMS-02: a team's override and the space speed multiplier reach the lane through lane preparation, and a lane's
+    // maximum speed is never negative.
+    {
+        std::vector<tactical::LaneMember> lone(1);
+        lone[0].lane.direction = at(1, 0);
+        lone[0].max_speed = units(-1);
+        lone[0].paced = true;
+        expect(!tactical::formation_lane_flight(lone, Fixed{}, units(1)),
+            "SMS-02: a lane with a negative maximum speed is refused");
+        const auto lone_team = [](const std::optional<Fixed> override_speed, const Fixed multiplier) {
+            Session fixture;
+            fixture.setup.seed = seed;
+            fixture.setup.players = players();
+            fixture.motion = motion();
+            fixture.motion.rules.speed_multiplier = multiplier;
+            fixture.durability = durability(1000000);
+            fixture.setup.units = {unit(10, single_type, empire, at(-600, 0)), unit(11, craft_type, empire, at(-600, 0))};
+            fixture.setup.squadrons.push_back({10, {11}});
+            if (override_speed) fixture.orders.push_back({empire, 10, tactical::ScriptMaxSpeedOverridePayload{true, *override_speed}});
+            fixture.orders.push_back({empire, 10, tactical::MovePayload{at(600, 0)}, {}, 2});
+            return fixture;
+        };
+        const auto travel = [](const Session& fixture, bool& laned) {
+            double moved = -1;
+            laned = false;
+            const auto hashes = run(fixture, 1, 120, [&](const auto& session, const auto& tick) {
+                if (tick.completed_tick == 60) {
+                    const auto state = session.squadron_state(10);
+                    laned = state && state->lane;
+                }
+                if (tick.completed_tick != 120) return;
+                if (const auto where = position_of(*tick.snapshot, 11)) moved = distance(*where, at(-600, 0));
+            });
+            return std::pair{moved, hashes};
+        };
+        bool laned_free = false, laned_doubled = false, laned_two = false;
+        const auto [free_moved, free_hashes] = travel(lone_team(std::nullopt, units(2)), laned_free);
+        const auto doubled_fixture = lone_team(units(1), units(2));
+        const auto [doubled_moved, doubled_hashes] = travel(doubled_fixture, laned_doubled);
+        const auto [two_moved, two_hashes] = travel(lone_team(units(2), units(1)), laned_two);
+        expect(laned_free && laned_doubled && laned_two, "SMS-02: a lone team's move flies a lane");
+        expect(doubled_moved > 0 && doubled_moved < free_moved,
+            "SMS-02: a lone team under its override moves, slower than at its craft's own speed");
+        expect(doubled_moved == two_moved,
+            "SMS-02: the multiplier scales the team's override in its lane (1 at multiplier 2 flies as 2 at multiplier 1)");
+        expect_workers(doubled_fixture, 120, doubled_hashes, "SMS-02 paced lone team");
+        for (const auto bad : {units(-1), Fixed{}}) {
+            auto refused = lone_team(units(1), bad);
+            std::vector<tactical::SensorProfile> sensors{{craft_type, units(8000)}, {single_type, units(8000)}};
+            std::sort(sensors.begin(), sensors.end(), [](const auto& x, const auto& y) { return x.type_id < y.type_id; });
+            expect(!tactical::TacticalSession::create(refused.setup, sensors, refused.durability, refused.motion, std::nullopt,
+                       refused.weapons),
+                "SMS-02: a session refuses a table whose space speed multiplier is not positive");
+            auto unbound = refused.motion;
+            unbound.footprints.clear();
+            eawr::core::LoadNoteBuffer notes;
+            const auto owned = tactical::prepare_motion(unbound, notes);
+            expect(owned && owned.value().rules.speed_multiplier == Fixed::from_raw(1),
+                "SMS-02: normalization raises a non-positive multiplier of a squadron-only table to the least positive value");
+        }
+    }
     {
         std::vector<tactical::LaneMember> lanes(2);
         for (auto& lane : lanes) {

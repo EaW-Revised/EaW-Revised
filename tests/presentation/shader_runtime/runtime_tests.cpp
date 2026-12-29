@@ -9,6 +9,7 @@
 #include <iostream>
 #include <iterator>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -271,6 +272,23 @@ int main(int argc, char** argv) {
                     "no file stays locked after the check, and a missing one is refused");
             require(runtime.open(inert, identity) == Status::load_failure, "native load failure differs from missing export");
             require(runtime.verified_lock_sha256().empty(), "refused runtime has no pin attestation");
+            const auto hold = [&] {
+                const auto handle = CreateFileW(inert.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                                nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+                require(handle != INVALID_HANDLE_VALUE, "hold the package directory open for writing");
+                return handle;
+            };
+            const auto held = hold();
+            const auto busy = runtime.open(inert, identity);
+            CloseHandle(held);
+            require(busy == Status::integrity_failure, "a held package directory is refused");
+            require(runtime.diagnostic().find("another program is using the translator package's folder") != std::string::npos
+                    && runtime.diagnostic().ends_with("Windows error 32"), "a busy directory names its Windows error");
+            const auto brief = hold();
+            std::thread release([brief] { Sleep(20); CloseHandle(brief); });
+            const auto second = runtime.open(inert, identity);
+            release.join();
+            require(second == Status::load_failure, "a directory that is busy for a moment is tried once more");
         }
         if (argc == 4) {
             const std::filesystem::path fake(argv[1]);

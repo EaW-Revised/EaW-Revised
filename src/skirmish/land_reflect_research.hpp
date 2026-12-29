@@ -20,12 +20,13 @@ namespace eawr::skirmish::detail {
 void bind_land_command_sources(sim::tactical::EconomyRules& rules, const sim::tactical::TacticalSetup& setup,
     std::span<const units::UnitTables* const> tables);
 
-// WRB-05. Only a single exact switch can proceed to physical binding.
+// WRB-05. Only a single named switch can proceed to physical binding. It lists its
+// types; a category beside them adds nothing.
 inline bool land_reflector_upgrade(const units::UnitType& type) {
     const auto& p = type.production;
     if (p.ability_enables.size() != 1) return false;
     const auto& rule = p.ability_enables.front();
-    return !rule.ability_name.empty() && !rule.types.empty() && rule.categories.empty() && rule.all_allies
+    return !rule.ability_name.empty() && !rule.types.empty() && rule.all_allies
         && p.current_allies == 1U && type.inactive_abilities.size() == 1 && core::iequals(p.production_queue, "Tactical_Upgrades")
         && !p.increments_tech && !p.level_up && p.next_level.empty() && p.combat_bonuses.empty()
         && p.income.empty() && p.income_bonuses.empty() && p.bounties.empty() && p.stealth_duration_bonuses.empty()
@@ -43,7 +44,7 @@ inline void bind_land_reflectors(LandStart& land) {
     if (std::none_of(rules.upgrades.begin(), rules.upgrades.end(),
             [](const auto& row) { return !row.ability_enables.empty(); })) return;
 
-    // Include future company purchases for each actual side. Decoding the
+    // Include future company purchases and pad buildings for each actual side. Decoding the
     // other factions' factories in the same pad table gives them no army.
     std::map<PlayerId, std::set<TypeId>> members;
     for (const auto& player : land.start.setup.players) {
@@ -55,12 +56,21 @@ inline void bind_land_reflectors(LandStart& land) {
         for (const auto& unit : land.start.setup.units)
             if (unit.owner == player.player_id) companies.insert(unit.type_id);
         for (const auto& menu : rules.menus) {
-            if (!menu.station_producer || menu.faction != player.faction_id) continue;
-            for (const auto& option : menu.options)
-                if (option.kind == BuildKind::unit && option.available) companies.insert(option.type);
+            if (menu.faction != player.faction_id) continue;
+            for (const auto& option : menu.options) {
+                if (!option.available) continue;
+                if (menu.station_producer) {
+                    if (option.kind == BuildKind::unit) companies.insert(option.type);
+                } else if (option.kind == BuildKind::structure) {
+                    // WBP-16: a pad's choice is the unfinished type; its result is the body that stands.
+                    if (const auto* child = rules.pads.child(option.type)) types.insert(child->constructed);
+                }
+            }
         }
-        for (const auto& company : content.land.companies) if (companies.contains(company.type))
+        for (const auto& company : content.land.companies) if (companies.erase(company.type))
             for (const auto& member : company.members) types.insert(member.type);
+        // What remains stands on the map as itself: a building or another single body.
+        types.insert(companies.begin(), companies.end());
     }
 
     const auto handler_for = [&](const AbilityEnableRule& rule, TypeId id) -> const SpecialAbilityProfile* {
@@ -140,7 +150,7 @@ inline void bind_land_reflectors(LandStart& land) {
         if (!menu.station_producer || std::none_of(rule.applicable.begin(), rule.applicable.end(),
                 [&](TypeId id) { return eligible(menu.faction, rule, id); })) {
             option.available = false;
-            option.disabled_reason = "This battle has no eligible vehicle and opposing projectile for this research.";
+            option.disabled_reason = "This battle has no eligible target and opposing projectile for this research.";
             continue;
         }
         // WPR-22: only sell a replacement when it improves the resolved
@@ -163,7 +173,7 @@ inline void bind_land_reflectors(LandStart& land) {
             });
         if (!improves) {
             option.available = false;
-            option.disabled_reason = "This level cannot improve the previous vehicle block in this battle.";
+            option.disabled_reason = "This level cannot improve the previous block in this battle.";
         }
     }
 }

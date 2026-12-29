@@ -19,8 +19,10 @@ using Input = shader_bindings::EngineInput;
 // What one part of a register holds.
 // number: the program itself holds it. point: part `lane` of the untouched position. row: part `lane` of row `screen` of the whole
 // transform to the screen. placed: that position taken through all of row `screen`. open: anything else. Rows count from 1.
+// The same in two steps, as every program for meshes with bones does it: world_row: a row of the object's own transform.
+// in_world: part `lane` of the position taken through it. view_row: a row of the transform from the world to the screen.
 struct Part final {
-    enum class Kind : std::uint8_t { open, number, point, row, placed } kind{};
+    enum class Kind : std::uint8_t { open, number, point, row, placed, world_row, in_world, view_row } kind{};
     std::uint32_t lane{}, screen{};
     float number{};
 };
@@ -80,13 +82,17 @@ private:
             if (binding.register_set != assets::EffectRegisterSet::floating4) continue;
             const auto& shape = binding.shape;
             // Packed by columns, a register makes one part of the result from the whole vertex. Another input behind the same name is
-            // not known.
-            const bool rows = binding.engine_input == Input::world_view_projection && shape.elements == 1U && shape.rows == 4U
-                && shape.columns == 4U && shape.value_class == assets::EffectValueCategory::column_matrix
+            // not known. The table of bones holds the object's own transform in each of its places, in three rows, because the
+            // vertices are posed before the program runs (SAC-27).
+            const bool bones = binding.engine_input == Input::skin_palette, whole = shape.elements == 1U && shape.columns == 4U;
+            const auto kind = binding.engine_input == Input::world_view_projection && whole ? Kind::row
+                : binding.engine_input == Input::view_projection && whole ? Kind::view_row
+                : (binding.engine_input == Input::world && whole) || (bones && shape.columns == 3U) ? Kind::world_row : Kind::open;
+            const bool rows = kind != Kind::open && shape.rows == 4U && shape.value_class == assets::EffectValueCategory::column_matrix
                 && std::ranges::all_of(uniform.operand.parameters,
                     [&](const auto& item) { return !item.engine_input || item.engine_input == binding.engine_input; });
             for (std::uint32_t index = 0U; index < binding.register_count; ++index)
-                constants_[binding.first_register + index] = rows ? vector(Kind::row, index + 1U, 4U) : Register{};
+                constants_[binding.first_register + index] = rows ? vector(kind, (bones ? index % 3U : index) + 1U, 4U) : Register{};
         }
         for (const auto& preshader : plan.preshaders)
             for (const auto& target : preshader.targets) for (const auto& uniform : plan.uniforms) {
@@ -126,17 +132,22 @@ private:
     }
     static Part dot(const Register& a, const Register& b, const std::uint32_t count) {
         // The three parts of the position, each once and with its own part of one row, and the shift of that row once.
-        const auto placed = [&](const Register& row, const Register& held) {
+        const auto through = [&](const Register& row, const Kind rows, const Register& held, const Kind position) {
             std::uint32_t lanes{};
             for (std::size_t lane = 0U; lane < 3U; ++lane) {
-                if (row[lane].kind != Kind::row || row[lane].screen != row[0U].screen || held[lane].kind != Kind::point
+                if (row[lane].kind != rows || row[lane].screen != row[0U].screen || held[lane].kind != position
                     || held[lane].lane != row[lane].lane) return false;
                 lanes |= 1U << row[lane].lane;
             }
-            return lanes == 7U && row[3U].kind == Kind::row && row[3U].screen == row[0U].screen && row[3U].lane == 3U && is(held[3U], 1.0F);
+            // The fourth part of a position in the world is 1 too, also when the fourth row of the object's transform made it.
+            const bool one = is(held[3U], 1.0F) || (held[3U].kind == Kind::in_world && position == Kind::in_world && held[3U].lane == 3U);
+            return lanes == 7U && row[3U].kind == rows && row[3U].screen == row[0U].screen && row[3U].lane == 3U && one;
         };
-        if (count == 4U) for (const auto& [row, held] : {std::pair{&a, &b}, std::pair{&b, &a}})
-            if (placed(*row, *held)) return {Kind::placed, 0U, (*row)[0U].screen, 0.0F};
+        if (count == 4U) for (const auto& [row, held] : {std::pair{&a, &b}, std::pair{&b, &a}}) {
+            if (through(*row, Kind::row, *held, Kind::point) || through(*row, Kind::view_row, *held, Kind::in_world))
+                return {Kind::placed, 0U, (*row)[0U].screen, 0.0F};
+            if (through(*row, Kind::world_row, *held, Kind::point)) return {Kind::in_world, (*row)[0U].screen - 1U, 0U, 0.0F};
+        }
         Part sum = times(a[0U], b[0U]);
         for (std::size_t lane = 1U; lane < count; ++lane) sum = plus(sum, times(a[lane], b[lane]));
         return sum;

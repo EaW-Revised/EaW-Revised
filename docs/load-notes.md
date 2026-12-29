@@ -33,16 +33,17 @@ game-specific limits. These helpers use arithmetic types; fixed-point consumers
 can pass their integer representation. Runtime callers append their note through
 `runtime` after applying their consumer's degradation.
 
-Unit-table notes (motion, hangar, durability, damage and their rules) and the notes about a type or a part this
-content leaves out (0251, 0451) take their `file`, `line` and layer from the
-type's own definition, or from the GameConstants node of a rule; a rule left at its default names the
-GameConstants file without a line. A value the type inherits (`Variant_Of_Existing_Type`) or takes from a
-hardpoint definition (EAWR-LOAD-0458) still names the type's own definition, not the node that authored
-the value. A tactical economy note (0350 to 0365) about a type's capture radius or time, pad rebuild time, build
-attachment, build time or respawn time names the node that authored the effective value, so a tag a mod's layer or a
-variant's base supplies is attributed to that file; its other notes name the type's definition. Notes about a player
-(difficulty multipliers, credits, unit cap) carry no source. A note stamped once keeps its source. That provenance is diagnostic only and stays out of
-content identity.
+Unit-table notes carry the layer, file and line of the authored value. Durability and damage notes
+follow inherited fields through `Variant_Of_Existing_Type` and use the hardpoint's own health or repair
+node for a part. Tactical economy notes (0350 to 0365) follow the selected price, income, bounty, bonus,
+capture, build, placement height, prevention radius or respawn field. When the builder skips an ability,
+later notes still name the corresponding authored row. A price note follows the campaign or multiplayer
+cost used by that purchase, including a pad's fallback to multiplayer cost.
+
+Motion, hangar (including 0458), omitted types or parts (0251, 0451), and fields without a recorded
+node use the type definition. Rules use the GameConstants node, or its file without a line for a missing
+rule. Player notes (difficulty multipliers, credits, unit cap) have no source. A note stamped once keeps
+its source. This provenance is diagnostic only and stays out of content identity.
 
 `bind_load_note_layers` resolves a source layer ID to its zero-based mounted mod
 position or stock. Supply mod IDs and stock layer IDs separately. A mod ID takes

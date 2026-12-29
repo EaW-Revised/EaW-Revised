@@ -11,6 +11,7 @@
 #include "eawr/presentation/audio/hardpoint_loss.hpp"
 #include "eawr/presentation/audio/unit_loss.hpp"
 #include "eawr/presentation/audio/health_warning.hpp"
+#include "eawr/presentation/audio/land_notices.hpp"
 #include "eawr/presentation/audio/land_response.hpp"
 #include "eawr/presentation/audio/load_waits.hpp"
 #include "eawr/presentation/live/unit_fade.hpp"
@@ -47,6 +48,33 @@ void expect(const bool condition, const std::string& message) {
 
 [[nodiscard]] bool near(const double a, const double b, const double tolerance = 1.0e-9) {
     return std::abs(a - b) <= tolerance;
+}
+
+// BA-L-04: which faction line a land notice asks for.
+void land_notices() {
+    using Notice = sim::tactical::LandNotice;
+    std::map<std::string, audio::SfxEvent> events;
+    const auto line = [&](const std::string& side, const std::string& seconds) {
+        return &events["SFXEvent_HUD_Reinforcement_Point_" + side + "_" + seconds + "_Seconds"];
+    };
+    const auto cues = audio::bind_land_notice_cues([&](const std::string_view key) -> const audio::SfxEvent* {
+        return &events[std::string(key)];
+    });
+    expect(events.size() == 13, "all thirteen faction tags are read");
+    for (const auto& [seconds, text] : {std::pair{60U, "60"}, std::pair{30U, "30"}, std::pair{15U, "15"}, std::pair{5U, "05"}}) {
+        const Notice mark{Notice::Kind::domination_mark, 1, {}, seconds};
+        expect(audio::land_notice_cue(mark, cues, true, true, false) == line("Owned", text), "the holder hears its own line");
+        expect(audio::land_notice_cue(mark, cues, false, true, false) == line("Ally_Owned", text), "an ally hears the ally line");
+        expect(audio::land_notice_cue(mark, cues, false, false, false) == line("Enemy_Owned", text), "an enemy hears the enemy line");
+    }
+    expect(events.size() == 13, "no line was asked for that is not a tag");
+    expect(!audio::land_notice_cue({Notice::Kind::domination_mark, 1, {}, 29}, cues, true, true, false), "other times are silent");
+    const Notice contested{Notice::Kind::point_contested, 1, 20, 0};
+    expect(audio::land_notice_cue(contested, cues, true, true, true) == &events["SFXEvent_HUD_Reinforcement_Point_Contested"],
+        "the owner of a reinforcement point hears that it is contested");
+    expect(!audio::land_notice_cue(contested, cues, false, true, true), "an ally does not");
+    expect(!audio::land_notice_cue(contested, cues, true, true, false), "another kind of capture point is silent");
+    expect(!audio::land_notice_cue(contested, {}, true, true, true), "a missing line is silent");
 }
 
 void health_warnings() {
@@ -777,7 +805,7 @@ void wave_files() {
            "EXTENSIBLE without a sub-format is refused");
 
     // Formats this decoder does not read are refused with the format and bit depth named.
-    expect(!audio::parse_wav(riff(fmt_body(1, 1, 3, 24), {0, 0, 0}), error) && error.find("24 bits") != std::string::npos,
+    expect(!audio::parse_wav(riff(fmt_body(1, 1, 3, 24), {0, 0, 0}), error) && error.starts_with("24-bit PCM ("),
            "24-bit PCM refused");
     expect(!audio::parse_wav(riff(fmt_body(3, 1, 4, 32), {0, 0, 0, 0}), error) && error.find("format 3") != std::string::npos,
            "float refused");
@@ -928,6 +956,54 @@ void missing_sounds_reach_the_ledger() {
     const auto files = row(audio::unusable_file_code);
     expect(files.source == "workshop:1" && files.objects == 1 && files.example_object == "Data\\Audio\\gone.wav"
                && files.example_detail == "missing: EAWR-VFS-0002", "a missing file is named with its cause");
+    ledger::reset_for_tests();
+}
+
+// #9189: a file that is there and that the reader refuses is named in the summary with its reason, once.
+void refused_samples_are_named_in_the_summary() {
+    namespace ledger = eawr::core::degradation;
+    ledger::reset_for_tests();
+    // A loader of the viewer: it reads a file at its first use and keeps the answer, also a refusal.
+    std::map<std::string, bool> kept;
+    const auto play = [&](const std::string& name, const std::vector<std::byte>& bytes) {
+        if (kept.contains(name)) return kept.at(name);
+        std::string error;
+        const bool read = audio::parse_wav(bytes, error).has_value();
+        audio::record_refused_file(name, error);
+        return kept.emplace(name, read).first->second;
+    };
+    const auto extensible = [](const std::uint16_t format, const std::uint16_t bits) {
+        auto fmt = fmt_body(0xFFFE, 1, static_cast<std::uint16_t>(bits / 8U), bits, {22, 0, 0, 0, 0, 0, 0, 0});
+        for (const int shift : {0, 8}) fmt.push_back(static_cast<std::uint8_t>((format >> shift) & 0xffU));
+        fmt.resize(40);
+        return fmt;
+    };
+    expect(play("good.wav", wav(1, 16, 1, 4)) && ledger::snapshot().classes.empty(), "a good 16-bit file reports nothing");
+    for (int time = 0; time < 3; ++time) {
+        expect(!play("Deep.wav", riff(fmt_body(1, 1, 3, 24), {0, 0, 0})), "24-bit PCM stays refused");
+        expect(!play("deep_extensible.wav", riff(extensible(1, 24), {0, 0, 0})), "also inside EXTENSIBLE");
+        expect(!play("deeper.wav", riff(fmt_body(1, 1, 4, 32), {0, 0, 0, 0})), "32-bit PCM stays refused");
+        expect(!play("other.wav", riff(fmt_body(0x55, 1, 1, 0), {0})), "an unknown format tag stays refused");
+        expect(!play("broken.wav", std::vector<std::byte>(20, std::byte{7})), "a broken header stays refused");
+        expect(!play("odd_ima.wav", riff(fmt_body(0x11, 1, 8, 3), {0})), "another ADPCM depth stays refused");
+    }
+    // The battle names a file through its own cause text; a missing file is counted under the same code, not listed.
+    audio::record_unusable_file("Deep.wav", "undecodable: 24-bit PCM (8/16-bit PCM or 4-bit IMA ADPCM expected)");
+    audio::record_unusable_file("absent.wav", "missing: EAWR-VFS-0002");
+    const auto snapshot = ledger::snapshot();
+    expect(snapshot.classes.size() == 1 && snapshot.classes.front().code == audio::unusable_file_code, "one class");
+    if (snapshot.classes.empty()) return;
+    const auto& entry = snapshot.classes.front();
+    expect(entry.objects == 7 && entry.occurrences == 8, "each file is recorded once by a loader, not at each play");
+    const std::string expected = " (8/16-bit PCM or 4-bit IMA ADPCM expected)";
+    expect(entry.listed == std::vector<ledger::ListedObject>{
+               {"Deep.wav", "undecodable: 24-bit PCM" + expected},
+               {"broken.wav", "undecodable: not a RIFF WAVE file"},
+               {"deep_extensible.wav", "undecodable: 24-bit PCM" + expected},
+               {"deeper.wav", "undecodable: 32-bit PCM" + expected},
+               {"odd_ima.wav", "undecodable: 3-bit IMA ADPCM" + expected},
+               {"other.wav", "undecodable: format 85 with 0 bits" + expected}},
+           "every refused file has its line with the reason");
     ledger::reset_for_tests();
 }
 
@@ -1427,6 +1503,22 @@ void music() {
         "unmapped land selector keeps one authored pair and identifies the fallback");
     expect(audio::land_music_lists(std::span(lists).first(2), "Space").ambient.empty(),
         "a land battle cannot borrow the space music playlist");
+    const auto defaults = audio::parse_music_event("Defaults", {});
+    expect(defaults.loop && near(defaults.fade_in_seconds, 2.0) && near(defaults.fade_out_previous_seconds, 2.0),
+           "missing music tags enable looping and two-second fades");
+    const auto custom = audio::parse_music_event("Custom", std::vector<Field>{
+        {"Loop", "No"}, {"Fade_In_Seconds", "0"}, {"Fade_Out_Previous_Seconds", "0.75"}});
+    expect(!custom.loop && near(custom.fade_in_seconds, 0.0) && near(custom.fade_out_previous_seconds, 0.75),
+           "explicit music tags override each default independently");
+    const auto invalid = audio::parse_music_event("Invalid", std::vector<Field>{
+        {"Loop", " "}, {"Fade_In_Seconds", "bad"}, {"Fade_Out_Previous_Seconds", ""}});
+    expect(!invalid.loop && near(invalid.fade_in_seconds, 0.0) && near(invalid.fade_out_previous_seconds, 0.0),
+           "blank or unreadable music tags keep the non-looping, immediate fallback");
+    const auto repeated = audio::parse_music_event("Repeated", std::vector<Field>{
+        {"Fade_In_Seconds", "1.5"}, {"Fade_In_Seconds", "bad"}});
+    expect(near(repeated.fade_in_seconds, 1.5) && near(repeated.fade_out_previous_seconds, 2.0),
+           "an unreadable repeat preserves the earlier fade and leaves the other fade at its default");
+
     const audio::MusicEvent ambient = audio::parse_music_event(
         "Space_Ambient", std::vector<Field>{{"Files", " Imperial_Attack_1.MP3, Beginning_The_Approach.MP3 "},
                                             {"Volume_Percent", "55"}, {"Fade_In_Seconds", "2.0"},
@@ -1598,6 +1690,62 @@ void script_music() {
     static_cast<void>(director.script(&theme));
     cue = director.result(true, &win);
     expect(cue && cue->file == "Win.MP3" && director.mode() == Mode::victory, "the result music replaces a script's music");
+}
+
+// #12828: without Loop an event ends after one file, its next start plays the next file, and the music next in line goes on.
+void music_without_loop() {
+    const auto parse = [](const char* name, const char* files, const char* loop) {
+        return audio::parse_music_event(name, std::vector<Field>{{"Files", files}, {"Loop", loop}});
+    };
+    using Mode = audio::MusicDirector::Mode;
+    const auto calm = parse("Calm", "Calm1.MP3, Calm2.MP3", "Yes");
+    const auto fight = parse("Fight", "F1.MP3, F2.MP3, F3.MP3", "No");
+    const auto sting = parse("Sting", "S1.MP3, S2.MP3, S3.MP3", "No");
+    const auto win = parse("Win", "W1.MP3, W2.MP3", "No");
+    audio::Random random(11);
+    const auto is = [](const std::optional<audio::MusicDirector::Cue>& cue, const audio::MusicEvent& event,
+                       const std::string_view file, const Mode mode) {
+        return cue && cue->event == &event && cue->file == file && cue->mode == mode;
+    };
+
+    // Battle music: one file per fight; the quiet count brings the ambient playlist back after it. The fourth start wraps.
+    audio::MusicDirector battle({&calm}, {&fight}, 2);
+    expect(is(battle.begin(random), calm, "Calm1.MP3", Mode::ambient), "the battle opens with ambient music");
+    const std::array fight_files{"F1.MP3", "F2.MP3", "F3.MP3", "F1.MP3"};
+    for (std::size_t start = 0; start < fight_files.size(); ++start) {
+        expect(is(battle.tick(true, random), fight, fight_files[start], Mode::battle), "each fight plays the next file");
+        expect(!battle.track_ended(random) && !battle.track_ended(random), "battle music without a loop ends after one file");
+        expect(battle.next_file(fight) == fight_files[(start + 1) % 3], "the ended event keeps its index");
+        expect(!battle.tick(false, random), "not quiet for long enough");
+        expect(is(battle.tick(false, random), calm, start % 2 == 0 ? "Calm2.MP3" : "Calm1.MP3", Mode::ambient),
+               "ambient music goes on after the one battle file");
+    }
+
+    // Ambient music without a loop: one file, then the next shot is heard, and peace plays the next file.
+    audio::MusicDirector quiet({&sting}, {&fight}, 1);
+    expect(is(quiet.begin(random), sting, "S1.MP3", Mode::ambient) && !quiet.track_ended(random), "one ambient file");
+    expect(is(quiet.tick(true, random), fight, "F1.MP3", Mode::battle), "a shot starts battle music after the ambient file");
+    expect(is(quiet.tick(false, random), sting, "S2.MP3", Mode::ambient) && !quiet.track_ended(random), "peace plays the next one");
+
+    // A script's music: one file per call. A shot or a resume is heard afterwards.
+    audio::MusicDirector script({&calm}, {&fight}, 2);
+    static_cast<void>(script.begin(random));
+    const std::array sting_files{"S1.MP3", "S2.MP3", "S3.MP3", "S1.MP3"};
+    for (std::size_t start = 0; start < sting_files.size(); ++start) {
+        expect(is(script.script(&sting), sting, sting_files[start], Mode::script), "each call plays the next file");
+        expect(!script.track_ended(random) && script.mode() == Mode::none, "a script's event without a loop ends after one file");
+        if (start % 2 == 0) expect(is(script.tick(true, random), fight, fight_files[start / 2], Mode::battle), "the next shot is heard");
+        else expect(is(script.resume(random), calm, start == 1 ? "Calm2.MP3" : "Calm1.MP3", Mode::ambient), "a resume is heard");
+    }
+
+    // The super weapon's activation: one file, then the battle playlist takes over; and the result: one file.
+    audio::MusicDirector weapon({&calm}, {&fight}, 2);
+    expect(is(weapon.superweapon(&sting, nullptr), sting, "S1.MP3", Mode::superweapon), "the activation's first file");
+    expect(is(weapon.track_ended(random), fight, "F1.MP3", Mode::superweapon), "the battle playlist goes on after one file");
+    static_cast<void>(weapon.resume(random));
+    expect(is(weapon.superweapon(&sting, nullptr), sting, "S2.MP3", Mode::superweapon), "the next activation plays the next file");
+    expect(is(weapon.result(true, &win), win, "W1.MP3", Mode::victory) && !weapon.track_ended(random), "the result plays one file");
+    expect(weapon.next_file(win) == "W2.MP3", "the result event keeps its index");
 }
 
 // OPC-19, OPC-24: the words of the script audio calls and the voice switches.
@@ -1902,6 +2050,7 @@ int main() {
     }
     expect(audio::command_cue_on_press(audio::CommandCue::stop, false), "stop cue does not depend on selection or mode");
     expect(!audio::command_cue_on_press(audio::CommandCue::none, true), "executing a world order has no button cue");
+    expect(!audio::command_cue_on_press(audio::CommandCue::repair, true), "a repair is confirmed by its order, not by a mode");
     const int asteroid = 1, nebula = 2, group = 3, ordinary = 4, assist = 5;
     expect(audio::move_response(true, true, true, &asteroid, &nebula, &group, &ordinary) == &asteroid,
            "asteroid wins overlapping hazard destinations");
@@ -1940,6 +2089,7 @@ int main() {
     expect(!chains.complete(0).cue, "explicit cancellation removes pending assist");
     registry_and_presets();
     health_warnings();
+    land_notices();
     hardpoint_loss();
     unit_losses();
     event_lifecycle();
@@ -1951,6 +2101,7 @@ int main() {
     stream_selection_cache_and_diagnostics();
     falloff_and_listener();
     missing_sounds_reach_the_ledger();
+    refused_samples_are_named_in_the_summary();
     project_distance_floor();
     voice_rules();
     level_sound_order();
@@ -1962,6 +2113,7 @@ int main() {
     speakers();
     music();
     script_music();
+    music_without_loop();
     script_audio_calls();
     announcements();
     sighting_service_timing();

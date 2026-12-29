@@ -202,6 +202,8 @@ void EawrLanLobby::open_staging(const bool host, const std::string& game, const 
     impl.logged_start_reason.clear();
     impl.refused = false;
     impl.mod_review_box = false;
+    impl.mod_review_log = {};
+    impl.mod_review_admitted = false;
     impl.deferred_mod_review.reset();
     // The host's mod-refresh state and its "mod list not shared" notice are set by host_galactic_game just before this runs: leave
     // them alone here, or a notice raised at room open (an unsendable mod list) would be dropped before it is shown (#6468).

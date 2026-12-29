@@ -3,11 +3,16 @@
 #include "../support/env.hpp"
 #include "../support/result.hpp"
 #include "galactic_support.hpp"
+#include "../../src/campaign/galactic_ai_lane_inbox.hpp"
 #include "galactic_ai_actions.hpp"
+#include "galactic_ai_intent_commit.hpp"
+#include "galactic_ai_outbox.hpp"
+#include "galactic_ai_outbox_state.hpp"
 #include "galactic_ai_movement_runtime.hpp"
 #include "galactic_ai_world.hpp"
 #include "eawr/sim/galactic/raid.hpp"
 #include "eawr/campaign/live_setup.hpp"
+#include "eawr/campaign/story_rewards_live.hpp"
 #include "eawr/campaign/auto_resolve_live.hpp"
 #include "eawr/campaign/conflict_policy.hpp"
 #include "eawr/checkpoint/game.hpp"
@@ -17,6 +22,7 @@
 #include "eawr/campaign/tactical_return.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <exception>
@@ -565,6 +571,355 @@ void native_invasion_reopen() {
             "it is the pending front of the queue again, ready for the normal admission");
         expect(!take(world->reopen_native_invasion(conflict)), "a second reopen finds nothing in a conflict");
         if (baseline.empty()) baseline = world->state_sha256(); else expect(baseline == world->state_sha256(), "reopened invasion state equal on 1/2/4/8");
+    }
+}
+// Faction 1 is the AI's, faction 2 a human's (seat 2).
+void with_taken_seats(gc::GalacticSetup& setup) {
+    setup.seats = {{gc::SeatId{1}, 1, gc::SeatKind::ai, 0, true, 0}, {gc::SeatId{2}, 2, gc::SeatKind::human, 1, true, 1}};
+    setup.seat_control.emplace();
+    setup.seat_control->teams = {{1, gc::SeatId{2}, false}};
+    setup.seat_control->controllers = {{1, gc::FactionControl::ai, gc::FactionControl::ai, {}, {}},
+        {2, gc::FactionControl::human, gc::FactionControl::ai, {}, {}}, {3, gc::FactionControl::ai, gc::FactionControl::ai, {}, {}}};
+    setup.networked_transport = true;
+}
+// Faction 1 has a human (seat 3) who can leave it to the AI and come back.
+void with_returning_human(gc::GalacticSetup& setup) {
+    setup.seats.front().active = false;
+    setup.seats.push_back({gc::SeatId{3}, 1, gc::SeatKind::human, 0, true, 2});
+    setup.seat_control->teams.push_back({2, gc::SeatId{3}, false});
+    setup.seat_control->controllers.front().kind = gc::FactionControl::human;
+}
+// WGS-P10 (#13153): a human takes faction 1 from its AI while invasions of that faction wait. Fleets 10, 11 and 12 of faction 1 carry
+// transports over planet 1, which faction 2 (a human) defends.
+gc::GalacticSetup taken_invader_fixture() {
+    auto setup = fixture(); setup.planets.front().owner = 2; setup.control->planets.front().ground_base = {2, 1};
+    setup.fleets = {{10, 1, 1, {{21, 2}, {22, 2}}}, {11, 1, 1, {{23, 2}}}, {12, 1, 1, {{24, 2}}}};
+    setup.control->ground_capability_types = {{1, f(1), false, false}, {2, {}, true, false}};
+    setup.movement->contents = {{21, {{30, 1}}}, {22, {{31, 1}}}, {23, {{32, 1}}}, {24, {{33, 1}}}};
+    with_taken_seats(setup);
+    return setup;
+}
+bool dropped(const gc::GalacticSession& world, const std::uint64_t request) {
+    const auto* row = world.native_invasion(request);
+    return row && row->state == gc::GalacticSession::NativeInvasion::State::completed && !row->success && row->transports.empty();
+}
+bool holds_fleet(const gc::GalacticSession& world, const gc::FleetId id, const std::vector<gc::FleetMember>& members) {
+    const auto snapshot = world.snapshot();
+    return std::any_of(snapshot->fleets().begin(), snapshot->fleets().end(), [&](const auto& row) {
+        return row.id == id && row.orbit == 1 && std::vector<gc::FleetMember>(row.members.begin(), row.members.end()) == members; });
+}
+// The galaxy alone: the human comes back to the faction (SeatRejoin). The invasion that is a battle goes on, the AI's waiting one fails,
+// and one a story script or a person ordered behind it still starts when the battle ends.
+void takeover_drops_the_waiting_ai_invasion() {
+    for (const bool person : {false, true}) {
+        const std::string what = person ? "a person's order behind it: " : "a story order behind it: ";
+        std::vector<std::uint8_t> reference;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            auto setup = taken_invader_fixture();
+            with_returning_human(setup);
+            auto world = take(gc::GalacticSession::create(setup));
+            world.enable_native_invasions(true); world.enable_conflict_requests(true);
+            done(world.submit({{world.completed_tick(), {3}, 1}, gc::SeatLeave{}})); (void)take(world.step(executor));
+            expect(world.seat_control()->control.controllers.front().kind == gc::FactionControl::ai, what + "the AI has the faction");
+            const auto battle = take(world.admit_native_invasion(1, 10)), planned = take(world.admit_native_invasion(1, 11));
+            const std::vector<eawr::sim::EntityId> own{24};
+            if (person) {
+                const auto ordered = take(world.admit_native_invasion_by_command(1, 12, own));
+                done(world.retire_native_invasion_by_command(ordered.request));
+            } else expect(take(cp::land_scripted_invasion(world, 1, 1, own)), what + "the story order is queued");
+            const auto conflict = world.next_entity_id() - 1;
+            done(world.dispatch_native_invasion(battle.request, conflict));
+            (void)take(world.step(executor));
+            const auto* waiting = world.native_invasion(planned.request);
+            expect(battle.queued && planned.queued && waiting && waiting->state == gc::GalacticSession::NativeInvasion::State::pending
+                && world.pending_native_invasion() == world.native_invasion(battle.request), what + "the AI's second invasion waits behind the battle");
+
+            done(world.submit({{world.completed_tick(), {3}, 2}, gc::SeatRejoin{}})); (void)take(world.step(executor));
+            expect(dropped(world, planned.request) && holds_fleet(world, 11, {{23, 2}}), what + "the waiting AI invasion fails and its transport stays with its fleet");
+            expect(world.pending_native_invasion() && world.pending_native_invasion()->request == battle.request
+                && world.pending_native_invasion()->state == gc::GalacticSession::NativeInvasion::State::conflict, what + "the battle goes on");
+            done(world.retire_native_invasion(planned.request)); // the AI's plan is given up at its next window
+            expect(!world.native_invasion(planned.request), what + "nothing is left of the dropped request once the plan lets go of it");
+
+            if (!person) {
+                auto recording = world.record();
+                auto replay = take(gc::GalacticSession::from_replay(std::move(recording)));
+                replay.enable_native_invasions(true); replay.enable_conflict_requests(true);
+                replay.set_native_effect_replayer(gc::NativeEffectKind::story_reward, [](auto& owner, const auto& effect, const auto&) {
+                    return cp::replay_scripted_invasion(owner, effect); });
+                for (;;) {
+                    done(replay.replay_native_barrier(executor)); done(replay.replay_native_invasion_service());
+                    if (replay.completed_tick() >= world.completed_tick()) break;
+                    (void)take(replay.step(executor));
+                }
+                expect(replay.canonical_state_bytes() == world.canonical_state_bytes(), what + "the recording drops the same invasion");
+            }
+            // The human orders the freed fleet away.
+            done(world.submit({{world.completed_tick(), {3}, 3}, gc::MoveFleet{11, {1, 2}, std::nullopt}})); (void)take(world.step(executor));
+            const auto events = world.snapshot()->events();
+            expect(std::any_of(events.begin(), events.end(), [](const auto& row) { return row.kind == gc::GalacticEventKind::command_executed && row.producer == gc::SeatId{3}; })
+                && !holds_fleet(world, 11, {{23, 2}}), what + "the human can order the freed fleet");
+            done(world.finish_native_invasion(conflict, 2));
+            const auto* next = world.pending_native_invasion();
+            expect(next && next->fleet == 12 && next->transports == std::vector<gc::FleetMember>{{24, 2}}
+                && next->state == gc::GalacticSession::NativeInvasion::State::pending, what + "it is next when the battle has ended");
+            if (next) done(world.dispatch_native_invasion(next->request, 0));
+            const auto& landed = world.snapshot()->control()->planets.front().landed;
+            expect(!world.pending_native_invasion() && landed.size() == 1 && landed.front().id == 24, what + "it starts, and no invasion of the AI does");
+            if (reference.empty()) reference = world.canonical_state_bytes();
+            expect(world.canonical_state_bytes() == reference, what + "equal on 1, 2, 4 and 8 workers");
+        }
+    }
+}
+// The AI's plan ends before the takeover while its invasion still waits: nobody reads a result any more, but the order is still the AI's.
+// The mark goes through a save and a recording, and the row leaves with the order.
+void takeover_drops_the_invasion_of_an_ended_plan() {
+    for (const bool taken : {true, false}) {
+        const std::string what = taken ? "an ended plan, a takeover: " : "an ended plan, no takeover: ";
+        std::vector<std::uint8_t> reference;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            auto setup = taken_invader_fixture();
+            with_returning_human(setup);
+            const auto open = [](gc::GalacticSession& world) { world.enable_native_invasions(true); world.enable_conflict_requests(true); };
+            auto world = take(gc::GalacticSession::create(setup)); open(world);
+            done(world.submit({{world.completed_tick(), {3}, 1}, gc::SeatLeave{}})); (void)take(world.step(executor));
+            const auto battle = take(world.admit_native_invasion(1, 10)), planned = take(world.admit_native_invasion(1, 11));
+            const std::vector<eawr::sim::EntityId> own{24};
+            expect(take(cp::land_scripted_invasion(world, 1, 1, own)), what + "the story order is queued");
+            const auto conflict = world.next_entity_id() - 1;
+            done(world.dispatch_native_invasion(battle.request, conflict));
+            (void)take(world.step(executor));
+            done(world.retire_native_invasion(planned.request));
+            const auto* waiting = world.native_invasion(planned.request);
+            expect(waiting && waiting->reader_released && waiting->origin == gc::GalacticSession::NativeInvasion::Origin::ai_plan && waiting->state == gc::GalacticSession::NativeInvasion::State::pending,
+                what + "the order still waits and is known as the AI's");
+            const auto saved = take(world.save_checkpoint_state());
+            auto loaded = take(gc::GalacticSession::from_replay(world.record())); open(loaded);
+            loaded.set_native_effect_replayer(gc::NativeEffectKind::story_reward, [](auto& owner, const auto& effect, const auto&) {
+                return cp::replay_scripted_invasion(owner, effect); });
+            done(loaded.load_checkpoint_state(saved));
+            const auto* mark = loaded.native_invasion(planned.request);
+            expect(mark && mark->origin == gc::GalacticSession::NativeInvasion::Origin::ai_plan && loaded.canonical_state_bytes() == world.canonical_state_bytes(), what + "a save keeps the mark");
+            for (auto* const owner : {&world, &loaded}) {
+                if (taken) done(owner->submit({{owner->completed_tick(), {3}, 2}, gc::SeatRejoin{}}));
+                (void)take(owner->step(executor));
+                expect(static_cast<bool>(owner->native_invasion(planned.request)) != taken, what + "the row is there exactly while the order stands");
+            }
+            expect(loaded.canonical_state_bytes() == world.canonical_state_bytes(), what + "the loaded game goes on the same");
+            auto replay = take(gc::GalacticSession::from_replay(world.record())); open(replay);
+            replay.set_native_effect_replayer(gc::NativeEffectKind::story_reward, [](auto& owner, const auto& effect, const auto&) {
+                return cp::replay_scripted_invasion(owner, effect); });
+            for (;;) {
+                done(replay.replay_native_barrier(executor)); done(replay.replay_native_invasion_service());
+                if (replay.completed_tick() >= world.completed_tick()) break;
+                (void)take(replay.step(executor));
+            }
+            expect(replay.canonical_state_bytes() == world.canonical_state_bytes(), what + "the recording gives the same queue");
+            done(world.finish_native_invasion(conflict, 2));
+            const auto* next = world.pending_native_invasion();
+            expect(next && next->fleet == (taken ? 12U : 11U), what + (taken ? "the story order is next" : "the ended plan's order is next, as before"));
+            if (reference.empty()) reference = world.canonical_state_bytes();
+            expect(world.canonical_state_bytes() == reference, what + "equal on 1, 2, 4 and 8 workers");
+        }
+    }
+}
+// Fleet 10 of faction 1 raids planet 3 and waits there with a direct AI invasion behind it, then a human takes the faction. The AI's own
+// raid ends too: its fleet stands in orbit without the marker, and with an enemy fleet there the ordinary conflict follows. A person's
+// raid goes on as a raid: the direct order of the same fleet must not take its marker along.
+void takeover_and_a_waiting_raid() {
+    struct Case { bool person, enemy; const char* what; };
+    for (const auto& row : {Case{false, false, "the AI's raid: "}, Case{false, true, "the AI's raid, an enemy fleet in orbit: "}, Case{true, false, "a person's raid: "}}) {
+        const std::string what = row.what;
+        std::vector<std::uint8_t> reference;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            auto setup = raid_fixture(); setup.fleets.front().orbit = 2;
+            if (row.enemy) {
+                setup.fleets.push_back({12, 2, 3, {{25, 1}}});
+                for (auto& access : setup.movement->access) if (access.player == 1 && access.planet == 3) access.potential_conflict = true;
+            }
+            with_taken_seats(setup); with_returning_human(setup);
+            const auto open = [](gc::GalacticSession& world) { world.enable_native_invasions(true); world.enable_conflict_requests(true); };
+            auto world = take(gc::GalacticSession::create(setup)); open(world);
+            std::uint64_t sequence{};
+            const auto send = [&](gc::CommandPayload payload) { done(world.submit({{world.completed_tick(), {3}, ++sequence}, std::move(payload)})); (void)take(world.step(executor)); };
+            const gc::MoveFleet order{10, {2, 3}, {}, true};
+            if (row.person) send(order);
+            else { send(gc::SeatLeave{}); expect(take(world.admit_native_fleet(1, order)).admitted, what + "it sets out"); }
+            for (unsigned tick = 0; tick < 200 && !world.pending_native_invasion(); ++tick) (void)take(world.step(executor));
+            const auto fleet = [&](const gc::GalacticSession& owner) {
+                const auto snapshot = owner.snapshot();
+                return *std::find_if(snapshot->fleets().begin(), snapshot->fleets().end(), [](const auto& value) { return value.id == 10; });
+            };
+            const auto* raid = world.pending_native_invasion();
+            expect(raid && raid->fleet == 10 && raid->planet == 3 && raid->reader_released && fleet(world).raid_destination == 3
+                && raid->origin == (row.person ? gc::GalacticSession::NativeInvasion::Origin::other : gc::GalacticSession::NativeInvasion::Origin::ai_raid), what + "it has arrived, waits, and is known for whose it is");
+            if (!raid) return;
+            const auto waiting = raid->request;
+            if (row.person) send(gc::SeatLeave{});
+            const auto direct = take(world.admit_native_invasion(1, 10));
+            expect(direct.admitted && direct.queued, what + "the same fleet has a direct AI invasion too");
+            // The waiting raid goes through a save; both games go on alike.
+            auto loaded = take(gc::GalacticSession::from_replay(world.record())); open(loaded);
+            done(loaded.load_checkpoint_state(take(world.save_checkpoint_state())));
+            for (auto* const owner : {&world, &loaded}) {
+                done(owner->submit({{owner->completed_tick(), {3}, sequence + 1}, gc::SeatRejoin{}})); (void)take(owner->step(executor));
+                expect(dropped(*owner, direct.request), what + "the direct order ends");
+                const auto* kept = owner->pending_native_invasion();
+                if (row.person) expect(kept && kept->request == waiting && kept->transports.size() == 2 && fleet(*owner).raid_destination == 3, what + "it still waits as a raid");
+                else expect(!kept && !owner->native_invasion(waiting) && !fleet(*owner).raid_destination && fleet(*owner).orbit == 3 && fleet(*owner).members.size() == 2,
+                    what + "it ends, and its fleet stands in orbit with its transports");
+                (void)take(owner->step(executor));
+                const auto snapshot = owner->snapshot();
+                const auto conflicts = std::count_if(snapshot->events().begin(), snapshot->events().end(), [](const auto& event) {
+                    return event.kind == gc::GalacticEventKind::movement_conflict && event.subject == 10 && event.value == 3; });
+                expect(conflicts == (row.enemy ? 1 : 0), what + (row.enemy ? "the fleets in orbit meet" : "no battle starts"));
+            }
+            expect(loaded.canonical_state_bytes() == world.canonical_state_bytes(), what + "the loaded game goes on the same");
+            auto replay = take(gc::GalacticSession::from_replay(world.record())); open(replay);
+            for (;;) {
+                done(replay.replay_native_barrier(executor)); done(replay.replay_native_invasion_service());
+                if (replay.completed_tick() >= world.completed_tick()) break;
+                (void)take(replay.step(executor));
+            }
+            expect(replay.canonical_state_bytes() == world.canonical_state_bytes(), what + "the recording gives the same orbit");
+            if (reference.empty()) reference = world.canonical_state_bytes();
+            expect(world.canonical_state_bytes() == reference, what + "equal on 1, 2, 4 and 8 workers");
+        }
+    }
+}
+// The AI's invasion is a battle when the human takes the faction, so it goes on. If that battle can never begin and goes back to
+// arbitration, the old order ends there; without a takeover it is arbitrated again, as before.
+void takeover_and_a_battle_that_never_begins() {
+    for (const bool taken : {true, false}) for (const auto workers : {1U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto setup = taken_invader_fixture(); with_returning_human(setup);
+        auto world = take(gc::GalacticSession::create(setup));
+        world.enable_native_invasions(true); world.enable_conflict_requests(true);
+        done(world.submit({{world.completed_tick(), {3}, 1}, gc::SeatLeave{}})); (void)take(world.step(executor));
+        const auto battle = take(world.admit_native_invasion(1, 10));
+        const auto conflict = world.next_entity_id() - 1;
+        done(world.dispatch_native_invasion(battle.request, conflict));
+        (void)take(world.step(executor));
+        if (taken) { done(world.submit({{world.completed_tick(), {3}, 2}, gc::SeatRejoin{}})); (void)take(world.step(executor)); }
+        expect(world.native_invasion(battle.request)->state == gc::GalacticSession::NativeInvasion::State::conflict, "a takeover leaves the battle alone");
+        expect(take(world.reopen_native_invasion(conflict)), "a battle that cannot begin is settled");
+        expect(taken ? !world.pending_native_invasion() && dropped(world, battle.request) && holds_fleet(world, 10, {{21, 2}, {22, 2}})
+            : world.pending_native_invasion() && world.pending_native_invasion()->request == battle.request,
+            taken ? "after a takeover the AI's order ends there" : "without one it is arbitrated again");
+    }
+}
+// Player 1's AI orders an invasion in the shared script phase after player 2's turn, so the pending intent belongs to player 2. A human
+// takes one of the two factions and leaves it again before the order falls due: only player 1's takeover makes the order void.
+void short_human_turn_and_the_shared_phase() {
+    for (const gc::PlayerId taken : {0U, 1U, 2U}) for (const bool saved : {false, true}) {
+        const std::string what = (taken ? "a short human turn on faction " + std::to_string(taken) : std::string("no human turn")) + (saved ? ", saved in between: " : ": ");
+        std::vector<std::uint8_t> reference;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            auto setup = taken_invader_fixture(); with_returning_human(setup); // humans: seat 3 on faction 1, seat 2 on faction 2
+            setup.seats.push_back({gc::SeatId{4}, 2, gc::SeatKind::ai, 1, false, 0});
+            auto world = take(gc::GalacticSession::create(setup));
+            world.enable_native_invasions(true); world.enable_conflict_requests(true);
+            std::uint64_t sequence{};
+            const auto send = [&](const std::uint32_t seat, gc::CommandPayload payload) { done(world.submit({{world.completed_tick(), {seat}, ++sequence}, std::move(payload)})); };
+            send(2, gc::SeatLeave{}); send(3, gc::SeatLeave{}); (void)take(world.step(executor));
+            cp::GalacticAiTakeovers takeovers;
+            world.set_faction_taken_handler([&](const gc::PlayerId player) { takeovers.note(player, 1); }); // the window below is cut at AI tick 0
+            ga::IntentOutbox outbox(ga::standard_async_schedule);
+            const auto from = outbox.begin_batch(0, {world.next_entity_id(), world.next_native_invasion_id()});
+            {
+                const std::array<gc::PlayerId, 2> players{1, 2};
+                gc::GalacticSession::NativeBarrierOptions options;
+                options.first_id = from.id; options.first_invasion = from.invasion; options.intent_sink = outbox.sink(); options.lane = true;
+                options.id_end = outbox.frontier().id; options.invasion_end = outbox.frontier().invasion;
+                done(world.reserve_native_frontiers(world.next_entity_id(), options.id_end, world.next_native_invasion_id(), options.invasion_end));
+                auto barrier = take(world.begin_native_barrier(players, 64, std::move(options)));
+                done(barrier->begin_players());
+                outbox.begin_virtual_tick(1);
+                done(barrier->select_player(2)); done(barrier->begin_tail());
+                expect(take(world.admit_native_invasion(1, 10)).admitted, what + "the AI orders the invasion");
+                done(barrier->discard());
+            }
+            outbox.end_batch();
+            expect(outbox.pending_intents() > 0 && !world.pending_native_invasion(), what + "the order waits for its tick");
+            const std::uint32_t seat = taken == 1 ? 3U : 2U;
+            if (taken) { send(seat, gc::SeatRejoin{}); if (saved) (void)take(world.step(executor)); }
+            if (saved) {
+                auto decoded = take(ga::decode_outbox_state(take(ga::encode_outbox_state(outbox, 1))));
+                outbox.restore(decoded.frontier, decoded.floor, std::move(decoded.slices));
+                std::vector<std::uint8_t> kept; takeovers.encode(kept); takeovers = {};
+                expect(take(takeovers.restore_prefix(kept)) == kept.size(), what + "the takeovers go through the save");
+            }
+            if (taken) send(seat, gc::SeatLeave{}); // unsaved: in the tick of the return
+            (void)take(world.step(executor));
+            for (const auto& row : world.seat_control()->control.controllers) expect(row.kind == gc::FactionControl::ai, what + "every faction is the AI's when the order falls due");
+            ga::IntentCommitOptions options; options.refuse_stale_identities = true; options.identity_floor = outbox.lane_floor();
+            options.invasion_floor = outbox.lane_invasion_floor();
+            for (auto& slice : outbox.take_due(1000)) {
+                options.stood_down.clear();
+                for (const gc::PlayerId player : {1U, 2U}) if (takeovers.voids(player, slice.snapshot_tick)) options.stood_down.push_back(player);
+                expect(options.stood_down == (taken ? std::vector<gc::PlayerId>{taken} : std::vector<gc::PlayerId>{}), what + "the takeover is known");
+                (void)take(ga::commit_ordered_intents(world, std::move(slice.intents), executor, options));
+            }
+            const auto* waiting = world.pending_native_invasion();
+            expect(taken == 1 ? !waiting : waiting && waiting->invader == 1 && waiting->fleet == 10,
+                what + (taken == 1 ? "the old invasion does not come" : "the invasion goes ahead"));
+            if (reference.empty()) reference = world.canonical_state_bytes();
+            expect(world.canonical_state_bytes() == reference, what + "every worker count gives the same world");
+        }
+    }
+}
+// The campaign: the save holds a battle and the AI's second invasion behind it, a player joins on the faction as it loads (SeatAdmit).
+// Saved again before the battle ends, and played back from its recording, the second invasion never starts.
+void joiner_drops_the_waiting_ai_invasion() {
+    std::string reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        const auto setup = taken_invader_fixture();
+        gc::GalacticSession* world{};
+        const auto content = [](const cp::ConflictRecord&) { return eawr::core::Result<eawr::sim::tactical::TacticalContent>::success({}); };
+        const auto configure = [&](cp::GameSession& game) {
+            game.set_conflict_service({}, content, {}, cp::ScriptRequirement::none);
+            game.set_conflict_gate([](const auto&) { return false; });
+            cp::GameSession::ConflictLayerServices land;
+            land.content = content; land.script_requirement = cp::ScriptRequirement::none; land.native_admission = fixture_invasion_provider();
+            if (auto installed = game.install_conflict_layer(cp::BattleLayer::land, std::move(land)); !installed) return installed;
+            return game.configure_native_replay_owners([&](auto& owner) { world = &owner; return eawr::core::Result<void>::success(); });
+        };
+        const auto build = eawr::checkpoint::game_identities(setup);
+        eawr::checkpoint::GameLoadOptions load; load.script_requirement = cp::ScriptRequirement::none;
+        load.configure_session = configure; load.content = content;
+        auto first = take(cp::GameSession::create(setup)); done(configure(first));
+        const auto battle = take(world->admit_native_invasion(1, 10)), planned = take(world->admit_native_invasion(1, 11));
+        for (unsigned frame = 0; frame < 3; ++frame) (void)take(first.step(executor));
+        expect(first.pending_conflict() && world->native_invasion(planned.request)
+            && world->native_invasion(planned.request)->state == gc::GalacticSession::NativeInvasion::State::pending, "the second invasion waits behind the battle");
+        const auto bytes = take(eawr::checkpoint::save_game_checkpoint(first, build));
+
+        auto taken = take(eawr::checkpoint::load_game_checkpoint(bytes, build, load, executor));
+        auto* const played = world;
+        done(taken.session.admit_human_seats(std::vector<gc::PlayerId>{1}));
+        expect(dropped(*played, planned.request) && holds_fleet(*played, 11, {{23, 2}}), "the joiner's faction does not run its AI's waiting invasion");
+        expect(taken.session.pending_conflict() && played->native_invasion(battle.request)->state == gc::GalacticSession::NativeInvasion::State::conflict,
+            "the invasion that is a battle goes on");
+        (void)take(taken.session.step(executor));
+        const auto saved = take(eawr::checkpoint::save_game_checkpoint(taken.session, build));
+        auto again = take(eawr::checkpoint::load_game_checkpoint(saved, build, load, executor));
+        auto* const reloaded = world;
+        expect(again.session.state_sha256() == taken.session.state_sha256(), "a save between the takeover and the end of the battle loads");
+        const auto replayed = take(eawr::checkpoint::replay_game_checkpoint_for_testing(saved, build, load, executor, bytes));
+        expect(replayed.session.state_sha256() == taken.session.state_sha256(), "the recording drops the same invasion");
+        (void)take(taken.session.step(executor)); (void)take(again.session.step(executor));
+        expect(again.session.state_sha256() == taken.session.state_sha256(), "and the loaded game goes on the same");
+        for (auto* const owner : {played, reloaded}) {
+            done(owner->finish_native_invasion(owner->native_invasion(battle.request)->conflict, 2));
+            expect(!owner->pending_native_invasion() && holds_fleet(*owner, 11, {{23, 2}}), "no invasion waits when the battle has ended");
+        }
+        if (reference.empty()) reference = played->state_sha256();
+        expect(played->state_sha256() == reference && reloaded->state_sha256() == reference, "the takeover is equal on 1, 2, 4 and 8 workers");
     }
 }
 void invasion_retention() {
@@ -1391,7 +1746,7 @@ int case_galactic_ai_movement_tests(int argc, char** argv) {
     try {
         window_reads();
         if (argc == 2 && std::string_view(argv[1]) == "--installed") installed();
-        else { raid_script_and_movement(); raid_capability_lost_before_commit(); raid_native_disk(); shared_movement_block(); exited_plan_keeps_its_registered_movement(); movement_associations(); taskforce_containment(); invasion_queue_disk(); native_invasion_reopen(); invasion_retention(); equal_owner_invasion_block(); summary_hold_survives_undefended_resume(); summary_hold_refuses_a_story_pause_toggle(); native_journal_disk(); contracts(); changed_path(); bribed_traversal_without_owner(); skipped_arrival_polls(); arrival_then_conflict_before_poll(); packed_remnant_hash(); native_management_gate(); population_memo_equality(); }
+        else { raid_script_and_movement(); raid_capability_lost_before_commit(); raid_native_disk(); shared_movement_block(); exited_plan_keeps_its_registered_movement(); movement_associations(); taskforce_containment(); invasion_queue_disk(); native_invasion_reopen(); takeover_drops_the_waiting_ai_invasion(); takeover_drops_the_invasion_of_an_ended_plan(); takeover_and_a_waiting_raid(); takeover_and_a_battle_that_never_begins(); short_human_turn_and_the_shared_phase(); joiner_drops_the_waiting_ai_invasion(); invasion_retention(); equal_owner_invasion_block(); summary_hold_survives_undefended_resume(); summary_hold_refuses_a_story_pause_toggle(); native_journal_disk(); contracts(); changed_path(); bribed_traversal_without_owner(); skipped_arrival_polls(); arrival_then_conflict_before_poll(); packed_remnant_hash(); native_management_gate(); population_memo_equality(); }
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

@@ -1,3 +1,4 @@
+#include "campaign_battle_globals.hpp"
 #include "game_session_impl.hpp"
 #include "eawr/core/text.hpp"
 #include "story_battle.hpp"
@@ -5,7 +6,9 @@
 #include "story_tray.hpp"
 #include "game_session_diagnostic.hpp"
 #include "eawr/campaign/story_gui_request.hpp"
+#include "eawr/campaign/story_plots.hpp"
 #include "eawr/campaign/story_rewards_live.hpp"
+#include "eawr/campaign/galactic_world_immediate_host.hpp"
 #include "eawr/campaign/tactical_return.hpp"
 #include "eawr/core/sha256.hpp"
 #include "eawr/core/trace_file.hpp"
@@ -26,6 +29,7 @@
 #include <span>
 #include <sstream>
 #include <algorithm>
+#include <set>
 #include <exception>
 #include <map>
 #include <system_error>
@@ -449,7 +453,12 @@ core::Result<void> GameSession::Impl::apply_story_rewards(const unsigned depth) 
                     if (!selected) { finish_locks(); return core::Result<void>::failure(selected.error()); }
                     declined = !selected.value();
                 }
-                else if (replaying) record.outcome = "replayed from the native journal";
+                else if (record.reward_type == "FORCE_RESPAWN") declined = !story_force_respawn(record, replaying); // WST-143: the return queue, in a replay too
+                else if (replaying) {
+                    record.outcome = "replayed from the native journal";
+                    pass_repeated_technology_reward(world(), record, story_factions, story_types); // WST-126: its entry is not a script's
+                    pass_repeated_fleet_reward(world(), record, story_planets); // #13340: nor are these
+                }
                 else if (record.reward_type == "LOAD_CAMPAIGN") declined = !campaign_switch_request(record); // WST-95: the host acts on it
                 else if (record.reward_type == "SCREEN_TEXT") declined = !story_text_request(record); // WST-48: the HUD shows the line
                 else if (record.reward_type == "COMMANDBAR_MOVIE" || record.reward_type == "STOP_COMMANDBAR_MOVIE")
@@ -460,8 +469,9 @@ core::Result<void> GameSession::Impl::apply_story_rewards(const unsigned depth) 
                 else if (record.reward_type == "FLASH_GUI" || record.reward_type == "LOCK_CONTROLS" || record.reward_type == "SCROLL_LOCK"
                     || record.reward_type == "FLASH_PLANET_GUI" || record.reward_type == "FLASH_PRODUCTION_CHOICE"
                     || record.reward_type == "HIDE_TUTORIAL_CURSOR" || record.reward_type == "POSITION_CAMERA"
-                    || record.reward_type == "ZOOM_OUT")
-                    declined = !story_hud_request(record); // WST-75, WST-76, WST-124: local HUD state, never simulation state
+                    || record.reward_type == "ZOOM_OUT" || record.reward_type == "ZOOM_IN" || record.reward_type == "ENABLE_FLEET_COMBINE"
+                    || record.reward_type == "LOCK_PLANET_SELECTION" || record.reward_type == "SHOW_SPECIAL_SLOT")
+                    declined = !story_hud_request(record); // WST-75, WST-76, WST-124, WST-142, WST-145, WST-147: local HUD state, never simulation state
                 else if (!story_rewards || !executor) { record.outcome = "refused: no reward provider is bound"; declined = true; }
                 else {
                     world().note_native_output_published();
@@ -895,7 +905,10 @@ core::Result<std::optional<GameSession::StoryBattleHooks>> GameSession::Impl::st
     using R = core::Result<std::optional<StoryBattleHooks>>;
     auto& impl = *this;
     impl.child_story.reset();
-    if (!record.tactical.story || !impl.story_engine) return R::success(std::nullopt);
+    // WGT-31: a battle the story did not launch (no LINK_TACTICAL, no corruption mission) loads the battle objectives plot.
+    const bool sandbox = record.layer == BattleLayer::space && record.story_plot.empty() && !record.corruption_mission
+        && !impl.world().multiplayer();
+    if ((!record.tactical.story && !sandbox) || !impl.story_engine) return R::success(std::nullopt);
     StoryBattleRuntime::Spec spec;
     spec.config = impl.story_config;
     const auto load = [&](const std::string& file, std::optional<galactic::PlayerId> owner) {
@@ -920,6 +933,9 @@ core::Result<std::optional<GameSession::StoryBattleHooks>> GameSession::Impl::st
         auto text = "story battle loads the plot " + asked.file + " (WST-35)";
         if (impl.story_reported.insert(text).second) impl.story_notes.push_back(std::move(text));
     }
+    const auto loaded_before_sandbox = spec.subplots.size();
+    if (sandbox && impl.story_missions.contains(galactic::story::upper(sandbox_plot_file)))
+        static_cast<void>(load(std::string(sandbox_plot_file), std::nullopt));
     if (spec.subplots.empty()) return R::success(std::nullopt);
     spec.flags = impl.story_engine->state().flags;
     // A reward naming a faction acts on the battle's own side of that faction. The galactic table holds the lowest active player of
@@ -936,6 +952,20 @@ core::Result<std::optional<GameSession::StoryBattleHooks>> GameSession::Impl::st
     for (const auto& seat : impl.world().snapshot()->seats())
         if (seat.kind == galactic::SeatKind::human && seat.active) { spec.owner = seat.player; break; }
     if (!spec.owner) return R::success(std::nullopt);
+    if (spec.subplots.size() > loaded_before_sandbox) {
+        // WGT-31: the primary objective is to defend when the local player defends, else to attack; it is complete when the
+        // local player's faction wins.
+        namespace st = galactic::story;
+        const auto& sub = spec.subplots[loaded_before_sandbox].name;
+        const auto text = std::string("TEXT_TACTICAL_PRIMARY_SPACE_") + (record.defender == spec.owner ? "DEFEND" : "ATTACK");
+        std::string faction;
+        for (const auto& [name, player] : spec.config.factions) if (player == spec.owner) { faction = name; break; }
+        using Op = st::PlotCommand::Op;
+        auto& edits = spec.config.sandbox_objectives;
+        edits.push_back({Op::reward_param, sub, "SANDBOX_OBJECTIVE_1", 0, {text}});
+        edits.push_back({Op::reward_param, sub, "SANDBOX_OBJECTIVE_1_COMPLETE", 0, {text}});
+        if (!faction.empty()) edits.push_back({Op::event_param, sub, "SANDBOX_OBJECTIVE_1_COMPLETE", 0, {faction}});
+    }
     auto runtime = StoryBattleRuntime::create(std::move(spec));
     if (!runtime) return R::failure(runtime.error());
     impl.child_story = runtime.value();
@@ -1008,10 +1038,40 @@ core::Result<void> GameSession::Impl::story_speech_done(const galactic::story::S
 // seat. Like FORCE_CLICK_GUI they are local presentation input: never saved, hashed or replayed, so a locked HUD or a
 // flashing button can never change a simulation result or consume Lua's random numbers. A request the original would not
 // act on (no component, no integer) is refused with the reason, never an abort; a component the HUD does not have is
-// reported by the HUD. DUAL_FLASH and the other WST-49 HUD rewards stay declined until their effects are read (WST-U09).
+// reported by the HUD. ENABLE_FLEET_COMBINE (WST-142, parameter 1 an integer, zero disables, none enables) and
+// LOCK_PLANET_SELECTION (WST-147, parameter 1 an integer like LOCK_CONTROLS) are two more.
+// DUAL_FLASH and the other WST-49 HUD rewards stay declined until their effects are read (WST-U09).
 bool GameSession::Impl::story_hud_request(galactic::story::Triggered& record) {
     namespace st = galactic::story;
     const auto first = [&](std::size_t slot) { return record.reward_params[slot].empty() ? std::string() : core::trim(record.reward_params[slot].front()); };
+    // WST-145: SHOW_SPECIAL_SLOT (1 planet type, 2 slot keyword, 3 optional integer: zero clears) shows that ability slot
+    // on the planet's display, whatever is dragged, until a plot clears it. The keyword is matched as spelled; a number
+    // that does not parse counts as zero, as the original reads it.
+    if (record.reward_type == "SHOW_SPECIAL_SLOT") {
+        static constexpr std::array<std::string_view, 7> slots{"RAID_SLOT", "SMUGGLE_SLOT", "STEAL_SLOT", "BLACK_MARKET_SLOT",
+            "SABOTAGE_SLOT", "CORRUPTION_SLOT", "REMOVE_CORRUPTION_SLOT"};
+        const auto planet = first(0), slot = first(1), flag = first(2);
+        if (planet.empty() || slot.empty()) {
+            record.outcome = "refused: SHOW_SPECIAL_SLOT needs a planet and a slot type";
+            return false;
+        }
+        if (std::none_of(story_planets.begin(), story_planets.end(), [&](const auto& row) { return core::iequals(row.second, planet); })) {
+            record.outcome = "refused: SHOW_SPECIAL_SLOT names no planet: " + planet;
+            return false;
+        }
+        if (std::find(slots.begin(), slots.end(), slot) == slots.end()) {
+            record.outcome = "refused: SHOW_SPECIAL_SLOT names no slot type: " + slot;
+            return false;
+        }
+        std::int64_t value{1};
+        if (!flag.empty()) {
+            const auto* begin = flag.data() + (flag.front() == '+' ? 1 : 0);
+            if (std::from_chars(begin, flag.data() + flag.size(), value).ec != std::errc{}) value = 0;
+        }
+        story_presentation.push_back({record.owner, st::ConsumerRequest{st::Consumer::gui, "SHOW_SPECIAL_SLOT", {planet, slot, value != 0 ? "1" : "0"}}});
+        record.outcome = "applied";
+        return true;
+    }
     // WST-124: the tutorial cursor. FLASH_PLANET_GUI (1 planet type, 2 region keyword, 3 index, 4 label, 5 keep) and
     // FLASH_PRODUCTION_CHOICE (1 object type, 2 label) put an arrow on a planet or a build button; HIDE_TUTORIAL_CURSOR
     // (1 label, optional) takes one away.
@@ -1030,11 +1090,13 @@ bool GameSession::Impl::story_hud_request(galactic::story::Triggered& record) {
         return true;
     }
     // WST-76: the camera and selection rewards. POSITION_CAMERA (1 object, 2 x,y,z offset) moves the galaxy camera to the
-    // object, SELECT_PLANET (1 planet) selects it, ZOOM_OUT has no parameter. An empty parameter 1 of POSITION_CAMERA
-    // uses the event's Reward_Position (the origin when the event has none), which travels as a third parameter.
-    if (record.reward_type == "POSITION_CAMERA" || record.reward_type == "SELECT_PLANET" || record.reward_type == "ZOOM_OUT") {
+    // object, SELECT_PLANET (1 planet) selects it, ZOOM_OUT and ZOOM_IN (WST-142) have no parameter. An empty parameter 1
+    // of POSITION_CAMERA uses the event's Reward_Position (the origin when the event has none), which travels as a third
+    // parameter.
+    const bool zoom = record.reward_type == "ZOOM_OUT" || record.reward_type == "ZOOM_IN";
+    if (record.reward_type == "POSITION_CAMERA" || record.reward_type == "SELECT_PLANET" || zoom) {
         std::vector<std::string> parameters;
-        if (record.reward_type != "ZOOM_OUT") {
+        if (!zoom) {
             parameters.push_back(first(0));
             if (parameters.front().empty() && record.reward_type == "SELECT_PLANET") {
                 record.outcome = "refused: " + record.reward_type + " needs its object as parameter 1";
@@ -1065,7 +1127,10 @@ bool GameSession::Impl::story_hud_request(galactic::story::Triggered& record) {
         if (auto aux = first(1); !aux.empty()) parameters.push_back(std::move(aux));
         story_presentation.push_back({record.owner, st::ConsumerRequest{st::Consumer::gui, "FLASH_GUI", std::move(parameters)}});
     } else {
-        const auto text = first(0);
+        // WST-142: ENABLE_FLEET_COMBINE without a parameter enables combining. It holds no lock of its plot: a plot that
+        // ends leaves combining as it set it.
+        const bool combine = record.reward_type == "ENABLE_FLEET_COMBINE";
+        const auto text = combine && first(0).empty() ? std::string("1") : first(0);
         std::int64_t value{};
         const auto* begin = text.data();
         const auto* end = begin + text.size();
@@ -1076,6 +1141,7 @@ bool GameSession::Impl::story_hud_request(galactic::story::Triggered& record) {
             return false;
         }
         story_presentation.push_back({record.owner, st::ConsumerRequest{st::Consumer::control, record.reward_type, {value != 0 ? "1" : "0"}}});
+        if (combine) { record.outcome = "applied"; return true; }
         // The lock belongs to the plot that set it; an explicit unlock from any plot clears the claim.
         std::erase_if(story_locks, [&](const auto& held) { return std::get<0>(held) == record.owner && std::get<2>(held) == record.reward_type; });
         if (value != 0) story_locks.emplace(record.owner, record.subplot, record.reward_type);
@@ -1098,6 +1164,27 @@ core::Result<bool> GameSession::Impl::story_select_planet(galactic::story::Trigg
         break;
     }
     return core::Result<bool>::success(true);
+}
+
+// WST-143: FORCE_RESPAWN (1 hero type) makes every queued return of that type due now, wherever it waits; the next
+// return service brings the hero back as at its own time. The queue is campaign state with no journal entry, so the
+// reward changes it in a replay too. A type nobody waits for changes nothing; a missing or unknown type is refused.
+bool GameSession::Impl::story_force_respawn(galactic::story::Triggered& record, const bool replaying) {
+    const auto name = trimmed_token(record, 0);
+    if (name.empty()) { record.outcome = "refused: FORCE_RESPAWN needs a hero type as parameter 1"; return false; }
+    std::set<galactic::TypeId> types;
+    for (const auto& [id, type] : story_types) if (core::iequals(type, name)) types.insert(id);
+    if (types.empty()) { record.outcome = "refused: FORCE_RESPAWN names no type: " + name; return false; }
+    const auto now = world().clock().galactic_frame;
+    std::size_t due{};
+    for (auto& row : return_state.heroes) {
+        if (!types.contains(row.type)) continue;
+        row.deadline = std::max({now, row.start_frame, std::uint64_t{1}});
+        ++due;
+    }
+    if (due != 0) world().sync_victory_hero_returns(return_state.heroes);
+    record.outcome = std::string(replaying ? "applied (replay)" : "applied") + ": " + std::to_string(due) + " queued return(s) due now";
+    return true;
 }
 
 // #236: a lock never outlives the plot that set it. When the plot has been suspended or is gone, the seat gets the same
@@ -1833,6 +1920,11 @@ core::Result<std::string> GameSession::Impl::hash() {
         constexpr std::string_view domain = "eawr-debug-used-v1";
         std::vector<std::uint8_t> bytes(domain.begin(), domain.end()); put_digest(bytes, digest);
         put(bytes, debug_used.first_tick, 8); put(bytes, debug_used.count, 4); put(bytes, debug_used.last_verb, 2);
+        if (const auto& holders = world().instant_build_players(); !holders.empty()) { // #13445
+            constexpr std::string_view standing = "eawr-instant-build-v1";
+            bytes.insert(bytes.end(), standing.begin(), standing.end()); put(bytes, holders.size(), 4);
+            for (const auto player : holders) put(bytes, player, 4);
+        }
         const bool ai_sync = digest.rfind("ea470101", 0) == 0; // keep the sync-ABI prefix a timeline digest carries
         digest = core::sha256_hex(bytes);
         if (ai_sync) digest.replace(0, 8, "ea470101");
@@ -2531,9 +2623,16 @@ GalacticParentQueryFactory GameSession::conflict_parent_queries(BattleLayer laye
     };
 }
 void GameSession::set_auto_resolve_registry_reset(AutoResolveRegistryReset reset) { impl_->auto_resolve_reset = std::move(reset); }
-void GameSession::set_child_globals(ChildGlobals globals) { *impl_->child_globals = std::move(globals); }
+void GameSession::set_child_globals(ChildGlobals globals) {
+    *impl_->child_globals = std::move(globals);
+    if (impl_->late_globals) impl_->late_globals->bind(impl_->child_globals->link);
+}
 std::function<std::shared_ptr<script::foc::CampaignGlobals>()> GameSession::child_globals() const {
-    return [globals = impl_->child_globals] { return globals->link; };
+    if (!impl_->late_globals) impl_->late_globals = std::make_shared<LateCampaignGlobals>();
+    return [globals = impl_->child_globals, late = impl_->late_globals]() -> std::shared_ptr<script::foc::CampaignGlobals> {
+        if (globals->link) return globals->link;
+        return late;
+    };
 }
 void GameSession::set_auto_resolver(AutoResolver resolve) { impl_->auto_resolver = std::move(resolve); }
 void GameSession::set_conflict_viability(ConflictViability viability) { impl_->conflict_viability = std::move(viability); }
@@ -2650,6 +2749,9 @@ SessionMode GameSession::mode() const noexcept { return impl_->child ? SessionMo
 const galactic::GalacticSession& GameSession::galaxy() const noexcept { return impl_->world(); }
 const galactic::DebugUsedLatch& GameSession::debug_used() const noexcept { return impl_->debug_used; }
 void GameSession::restore_debug_used(const galactic::DebugUsedLatch& latch) noexcept { impl_->debug_used = latch; }
+void GameSession::restore_instant_build(const std::span<const galactic::PlayerId> players) {
+    for (const auto player : players) impl_->world().set_instant_build(player, true);
+}
 galactic::story::RewardResult GameSession::apply_story_reward(const galactic::story::Reward& reward,
     const sim::PartitionExecutor& executor) {
     return impl_->apply_victory_reward(reward, executor);
@@ -2853,7 +2955,8 @@ core::Result<void> GameSession::install_story(galactic::story::Config config, st
         });
     // WST-111/113: the black-market and sabotage moments reach every plot: the menus opening as STORY_GENERIC
     // ("open_black_market_menu", "open_galactic_sabotage_menu"), a purchase as STORY_BUY_BLACK_MARKET (the item's name) and a
-    // sabotaged structure as STORY_GALACTIC_SABOTAGE (its type). Installed only when a plot holds one of those events, or one
+    // sabotaged structure as STORY_GALACTIC_SABOTAGE (its type); WST-141: a begun corruption or removal as STORY_GENERIC
+    // ("increase_corruption", "decrease_corruption"). Installed only when a plot holds one of those events, or one
     // that hears a hero action land (WGCH-134); with only the latter the other moments stay untold.
     const bool ability_texts = installed.has_event_type("STORY_GENERIC") || installed.has_event_type("STORY_BUY_BLACK_MARKET")
         || installed.has_event_type("STORY_GALACTIC_SABOTAGE");
@@ -2878,6 +2981,8 @@ core::Result<void> GameSession::install_story(galactic::story::Config config, st
                 notice = {galactic::story::Text::generic, "hero_neutralized", std::nullopt};
                 break;
             }
+            case Kind::corruption_begun: notice = {galactic::story::Text::generic, "increase_corruption", std::nullopt}; break; // WST-141
+            case Kind::corruption_removal_begun: notice = {galactic::story::Text::generic, "decrease_corruption", std::nullopt}; break;
             case Kind::black_market_bought:
                 if (moment.subject == 0 || moment.subject > owner->story_market_items.size()) return core::Result<void>::success();
                 notice = {galactic::story::Text::black_market, owner->story_market_items[moment.subject - 1], std::nullopt};
@@ -3015,7 +3120,7 @@ core::Result<void> GameSession::connect_story_link(const std::shared_ptr<Galacti
             std::vector<GuiRequest> requests;
             std::unordered_map<std::string, std::size_t> latest; // issuer + coalescing key -> index in `requests`
             for (const auto& command : report.presentation) {
-                if (command.verb != verb_story_gui || command.arguments.size() < 3) continue;
+                if (command.verb != verb_story_gui || command.arguments.size() < 2) continue;
                 const auto* name = std::get_if<std::string>(&command.arguments[0].data);
                 if (!name) continue;
                 std::vector<std::string> parameters;
@@ -3092,19 +3197,30 @@ core::Result<void> GameSession::connect_story_link(const std::shared_ptr<Galacti
                 // other two as list moves of their own). A replay carries them in the native journal, so a replayed script applies nothing.
                 const auto& args = command.arguments;
                 const auto text = [&](std::size_t at) { const auto* value = at < args.size() ? std::get_if<std::string>(&args[at].data) : nullptr; return value ? *value : std::string{}; };
-                if (args.size() != 4 || impl->repeats_recording()) return true;
+                if (args.size() != 4) return true;
                 galactic::story::Triggered record;
                 record.event = "SCRIPT_" + text(0);
                 record.reward_type = text(0);
                 record.owner = static_cast<galactic::story::Player>(std::strtoull(text(1).c_str(), nullptr, 10));
                 for (std::size_t slot = 0; slot < 2; ++slot) if (!text(2 + slot).empty()) record.reward_params[slot] = {text(2 + slot)};
+                if (impl->repeats_recording()) {
+                    const auto name = text(2), level = text(3);
+                    pass_repeated_script_technology(impl->world(), {record.reward_type, record.owner, name, level});
+                    return true;
+                }
+                // WST-126: the call kept the entry of its write. Without an ordered world host nothing was kept, and a full journal
+                // refuses the write here: it must not end the session.
+                impl->world().take_reserved_journal_entry();
                 if (!impl->story_rewards || !impl->executor) {
                     impl->story_notes.push_back(record.reward_type + " from a script not applied: no reward provider is bound");
                     return true;
                 }
-                impl->world().note_native_output_published();
-                auto applied = impl->story_rewards(impl->world(), record, *impl->executor);
-                const auto note = !applied ? applied.error().message : (applied.value().applied ? std::string{} : applied.value().note);
+                std::string note = "the galactic command journal is full";
+                if (impl->world().native_journal_room() != 0) {
+                    impl->world().note_native_output_published();
+                    auto applied = impl->story_rewards(impl->world(), record, *impl->executor);
+                    note = !applied ? applied.error().message : (applied.value().applied ? std::string{} : applied.value().note);
+                }
                 if (!note.empty()) {
                     auto line = record.reward_type + " from a script not applied: " + note;
                     if (impl->story_reported.insert(line).second) impl->story_notes.push_back(std::move(line));

@@ -15,7 +15,10 @@ viewer (the DLL is swapped in this job's private project; every engine process e
   test_evolving_* all-AI captures (one logical step per frame, forced seed): 3600 steps with captures at step 1800 and
                   3600, so the HUD facts, command bar and weapon HUD go through thousands of publications in which
                   owners, levels, production and income change. Twice per viewer; byte-identical across all four.
-  test_cost       30 s unpaused runs, repeated and interleaved; per-phase ms/frame of both viewers.
+  test_cost       30 s unpaused runs, repeated and interleaved; per-phase ms/frame of both viewers. cost-toolsets.json and
+                  every line of cost-summary.json name the compiler of both viewers and say when they differ or one is unknown
+                  (build_toolset.py). A cross-built DLL does not name its compiler itself, so pass the viewer-artifact.json
+                  files of both builds as extra artifacts too: EAWR_JOB_BASE_VIEWER_RECORD, EAWR_JOB_HEAD_VIEWER_RECORD.
 """
 import hashlib
 import json
@@ -30,6 +33,7 @@ from pathlib import Path
 
 ROOT = next(p for p in Path(__file__).resolve().parents if (p / "tools/performance").is_dir())
 sys.path.insert(0, str(ROOT / "tools/performance"))
+import build_toolset  # noqa: E402
 import gc_scale_probe_gen as gen  # noqa: E402
 import gc_scale_probe_gpu as gpu  # noqa: E402
 
@@ -37,6 +41,7 @@ RUNTIME = os.environ.get("EAWR_GODOT_VIEWER_RUNTIME_TEST")
 GAME_ROOT = os.environ.get("EAWR_EAW_GAME_ROOT")
 BASE_DLL = os.environ.get("EAWR_JOB_BASE_VIEWER_DLL")
 BASE_SHA = os.environ.get("EAWR_JOB_BASE_VIEWER_SHA256")
+RECORDS = {"base": os.environ.get("EAWR_JOB_BASE_VIEWER_RECORD"), "head": os.environ.get("EAWR_JOB_HEAD_VIEWER_RECORD")}
 SECONDS = int(os.environ.get("EAWR_JOB_HUDFACTS_SECONDS", "30"))
 REPEATS = int(os.environ.get("EAWR_JOB_HUDFACTS_REPEATS", "3"))
 STEPS = int(os.environ.get("EAWR_JOB_HUDFACTS_STEPS", "3600"))
@@ -119,7 +124,7 @@ class HudFactsPair(unittest.TestCase):
             assert cls.head_sha != BASE_SHA.lower(), "HEAD and BASE are the same DLL"
         xml = gen.extract_effective_xml(Path(GAME_ROOT), cls.directory / "stock-xml")
         cls.mod = cls.directory / "mod-250-12"
-        gen.generate(gen.Stock(xml), cls.mod, 250, 12, 4286, "even")
+        gen.generate(gen.Stock(xml), cls.mod, 250, 12, 4286)
         # All-AI captures need an AI controller for the local faction too: the same galaxy with Underworld AI-controlled.
         cls.mod_all_ai = cls.directory / "mod-250-12-all-ai"
         shutil.copytree(cls.mod, cls.mod_all_ai)
@@ -335,12 +340,21 @@ class HudFactsPair(unittest.TestCase):
                 "hud_work": data["hud_work"], "planets": len(data["planets"]), "fleets": len(data["fleets"]),
                 "session": {k: data.get("live_session", {}).get(k) for k in ("session_tick", "galactic_frame", "snapshots_presented")}}
 
+    def write_toolsets(self):
+        """The compilers of the two viewers, kept beside the timings: a difference is a possible cause of the delta."""
+        found = {label: build_toolset.read(library, RECORDS[label]) for label, library in self.libraries.items()}
+        toolsets = build_toolset.compare(found.get("base"), found["head"])
+        (self.directory / "cost-toolsets.json").write_text(json.dumps(toolsets, indent=1), encoding="utf-8")
+        print("HUD_FACTS_TOOLSETS", json.dumps(toolsets), flush=True)
+        return toolsets
+
     def test_cost(self):
         picked = os.environ.get("EAWR_JOB_HUDFACTS_CASE_IDS")
         cases = ((SYNTH, self.mod, "on", "off"), (SYNTH, self.mod, "off", "off"), (SYNTH, self.mod, "on", "on"),
                  (SYNTH, self.mod, "off", "on"), (STOCK, None, "off", "on"), (STOCK, None, "on", "on"))
         if picked:
             cases = tuple(cases[int(i)] for i in picked.split(","))
+        toolsets = self.write_toolsets()
         rows = []
         labels = ("head",) if HEAD_ONLY else ("base", "head")
         extra = [n for n in os.environ.get("EAWR_JOB_HUDFACTS_PHASES", "").split(",") if n]
@@ -363,7 +377,7 @@ class HudFactsPair(unittest.TestCase):
                     (self.directory / "cost-matrix.json").write_text(json.dumps(rows, indent=1), encoding="utf-8")
         summary = []
         for campaign, mod, reveal, ai in cases:
-            line = {"campaign": campaign, "reveal": reveal, "ai": ai}
+            line = {"campaign": campaign, "reveal": reveal, "ai": ai, "toolsets": toolsets}
             for label in labels:
                 chosen = [r for r in rows if (r["campaign"], r["reveal"], r["ai"], r["label"]) == (campaign, reveal, ai, label)]
                 names = sorted({n for r in chosen for n in r["phases"] if r["phases"][n]["calls"]})

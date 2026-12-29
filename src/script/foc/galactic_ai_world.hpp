@@ -40,6 +40,9 @@ struct GalacticPlayerFacts {
     std::string faction, difficulty;
     bool neutral{}, ai{}, human{};
     galactic::PlanetId home{};
+    // The campaign assigns this player an AI player type, so its perception can be asked (WGA-80). `ai` says that the computer gives
+    // its orders. Derived from the campaign's data: neither saved nor part of the content identity.
+    bool profile{};
 };
 struct GalacticIndigenousPotential {
     tactical::TypeId type{};
@@ -609,6 +612,9 @@ public:
     }
     [[nodiscard]] std::optional<Real> perception(const Engine&, const Equation&, const Context&, AiRandom&) const override;
     [[nodiscard]] std::optional<Real> perception_read_only(const Engine&, const Equation&, const Context&, AiRandom&) const;
+    // The player has an AI player type, so its perception can be asked; and the computer gives its orders from the start.
+    [[nodiscard]] bool has_profile(tactical::PlayerId) const;
+    [[nodiscard]] bool seated_ai(tactical::PlayerId owner) const { const auto* seat = player(owner); return seat && seat->ai; }
     [[nodiscard]] std::optional<Real> evaluate_read_only(const Engine&, std::string_view, tactical::PlayerId, const Target*) const;
     [[nodiscard]] std::optional<Real> evaluate_read_only(const Engine&, std::string_view, const Context&) const;
     [[nodiscard]] std::optional<Real> reconstruction_enemy_space(const DerivedExecutionRestore&, const Context&) const;
@@ -639,6 +645,7 @@ public:
     [[nodiscard]] std::vector<Target> new_targets(const Engine&) const override;
     [[nodiscard]] bool target_alive(const Target&) const override;
     [[nodiscard]] std::string_view goal_mode() const noexcept override { return "GALACTIC"; }
+    [[nodiscard]] tactical::TypeId script_type(sim::EntityId, tactical::TypeId shown) const override;
     [[nodiscard]] std::span<const tactical::Player> players() const noexcept override { return players_; }
     [[nodiscard]] const tactical::EconomyRules& economy() const noexcept override { return economy_; }
     [[nodiscard]] const tactical::EconomyView* account(tactical::PlayerId) const override;
@@ -1073,7 +1080,7 @@ struct GalacticParentContext {
     std::shared_ptr<const campaign::ModeTimelineSnapshot> timeline{};
     std::optional<int> timeline_value{}; // copied fixed-mode reader value, no allocation
 };
-[[nodiscard]] std::optional<Real> evaluate_in_galactic_context(const GalacticParentContext&,
+[[nodiscard]] GalacticContextAnswer evaluate_in_galactic_context(const GalacticParentContext&,
     std::string_view equation, tactical::PlayerId player);
 
 class GalacticFindTargetQueries final : public FindTargetQueries {

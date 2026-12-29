@@ -28,3 +28,5 @@ and space. Tags may appear in any order; the last occurrence wins.
 An invalid XML file, root, tag, or value reports `EAWR-LIGHT-0101` and uses
 identity scales. The [schema](mod-light-scale.xsd) describes the file. The change
 affects rendering only and is not stored in saves or simulation state.
+
+See also [space route boxes](mod-revised-fixes.md).

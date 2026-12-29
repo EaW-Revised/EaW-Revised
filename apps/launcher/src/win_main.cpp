@@ -1,6 +1,7 @@
 // EAWR.exe: the quiet first-run launcher. A GUI-subsystem program (no console window, ever):
 // finds the player's Forces of Corruption install, starts the bundled Godot
 // runtime with no console window and reports problems in readable dialogs. See launcher_flow.cpp.
+#include "helper_role.hpp"
 #include "instance.hpp"
 #include "launcher_flow.hpp"
 #include "launcher_state.hpp"
@@ -24,14 +25,14 @@ std::optional<fs::path> environment_path(const wchar_t* name) {
     return fs::path(value);
 }
 
-fs::path module_directory() {
+fs::path module_file() {
     std::wstring buffer(MAX_PATH, L'\0');
     for (;;) {
         const DWORD length = GetModuleFileNameW(nullptr, buffer.data(), static_cast<DWORD>(buffer.size()));
         if (length == 0) return {};
         if (length < buffer.size()) {
             buffer.resize(length);
-            return fs::path(buffer).parent_path();
+            return fs::path(buffer);
         }
         buffer.resize(buffer.size() * 2);
     }
@@ -69,10 +70,13 @@ const char* const kUsage =
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+    // Before everything else: a start as the shader translator's helper never becomes the launcher (SHP-10).
+    if (const auto code = run_as_helper()) return *code;
     const HRESULT com = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
 
     Options options = parse_command_line(command_line_arguments());
-    options.launcher_dir = module_directory();
+    options.launcher_program = module_file();
+    options.launcher_dir = options.launcher_program.parent_path();
     if (options.user_data.empty()) options.user_data = default_user_data_dir();
     if (!options.game_root) options.game_root = environment_path(L"EAWR_EAW_GAME_ROOT");
     if (!options.godot) options.godot = environment_path(L"EAWR_GODOT_EXECUTABLE");

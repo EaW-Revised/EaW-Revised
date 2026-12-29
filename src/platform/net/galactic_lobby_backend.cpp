@@ -921,17 +921,22 @@ core::Result<GalacticLobbyBackend::CheckpointCandidate> GalacticLobbyBackend::in
     if (!ensure()) return unavailable<CheckpointCandidate>(load_error());
     auto parsed = checkpoint::parse_checkpoint(bytes);
     if (!parsed) return Result::failure(parsed.error());
+    return inspect_checkpoint(parsed.value());
+}
+core::Result<GalacticLobbyBackend::CheckpointCandidate> GalacticLobbyBackend::inspect_checkpoint(const checkpoint::Checkpoint& saved) const {
+    using Result = core::Result<CheckpointCandidate>;
+    if (!ensure()) return unavailable<CheckpointCandidate>(load_error());
     // #10814: an older or newer save is refused as that, whatever else in it this build cannot read.
-    if ((parsed.value().header.flags & checkpoint::flag_galaxy) != 0)
-        if (auto version = checkpoint::check_galaxy_save_version(parsed.value()); !version) return Result::failure(version.error());
-    auto source = platform::save_detail::decode_campaign(parsed.value());
+    if ((saved.header.flags & checkpoint::flag_galaxy) != 0)
+        if (auto version = checkpoint::check_galaxy_save_version(saved); !version) return Result::failure(version.error());
+    auto source = platform::save_detail::decode_campaign(saved);
     if (!source) return Result::failure(source.error());
     if (!source.value() || !source.value()->multiplayer) return resume_refusal<CheckpointCandidate>("multiplayer_campaign_metadata_required");
-    auto setup = checkpoint::inspect_game_setup(parsed.value());
+    auto setup = checkpoint::inspect_game_setup(saved);
     if (!setup) return Result::failure(setup.error());
-    auto metadata = checkpoint::inspect_game_resume(parsed.value());
+    auto metadata = checkpoint::inspect_game_resume(saved);
     if (!metadata) return Result::failure(metadata.error());
-    auto saved_timeout = checkpoint::inspect_game_vote_timeout(parsed.value());
+    auto saved_timeout = checkpoint::inspect_game_vote_timeout(saved);
     if (!saved_timeout) return Result::failure(saved_timeout.error());
     // Saved co-op games may use an SP entry; the ordinary new-game list remains MP-only.
     const auto saved_campaigns = campaign::list_all_lobby_campaigns(*local_.data, local_.ai_levels);
@@ -945,6 +950,7 @@ core::Result<GalacticLobbyBackend::CheckpointCandidate> GalacticLobbyBackend::in
     roster.cheats_permitted = setup.value().debug_commands; // DC-7 #8374: the save's own cheats flag, shown and kept on resume
     roster.pending_retreat = setup.value().pending_retreat_allowed; // DEV-43: the save's own retreat rule (a save made before it: off)
     roster.untagged_story_events = setup.value().untagged_story_events; // WST-D1: and its story-event rule
+    roster.space_fleet_grouping = setup.value().space_fleet_grouping;
     // #8956: the save's own rule for orders while paused (a versus game made before the rule keeps the retail refusal).
     roster.pause_orders = setup.value().fleet_control && setup.value().fleet_control->pause == sim::galactic::PausePolicy::admit_all();
     if (source.value()->custom) {

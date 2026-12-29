@@ -285,6 +285,10 @@ private:
 Loader::Loader(const LoadInput& input, UnitTables& tables, Report& report, const bool placement_index)
         : input_(input), tables_(tables), report_(report), placement_index_(placement_index),
           models_(std::make_shared<FrameCache>()) {
+    if (input.filesystem && input.domain == sim::tactical::BattleDomain::space) {
+        fixes_ = std::make_shared<RevisedFixes>(read_revised_fixes(*input.filesystem, input.catalog));
+        for (const auto& note : fixes_->notes) report.note("RevisedFixes.xml", "Space_Route_Box", "", note);
+    }
     auto digests = std::make_shared<std::map<std::string, std::string>>();
     for (const auto& file : input.catalog->registry_files())
         if (file.source && file.input_sha256) digests->emplace(file.source->logical_path, *file.input_sha256);
@@ -293,7 +297,7 @@ Loader::Loader(const LoadInput& input, UnitTables& tables, Report& report, const
 
 Loader::Loader(const Loader& parent, UnitTables& tables, Report& report, ModelDesk& desk)
         : input_(parent.input_), tables_(tables), report_(report), placement_index_(parent.placement_index_), helper_(true), desk_(&desk),
-          xml_digests_(parent.xml_digests_), models_(parent.models_) {}
+          fixes_(parent.fixes_), xml_digests_(parent.xml_digests_), models_(parent.models_) {}
 
 Loader::~Loader() = default;
 

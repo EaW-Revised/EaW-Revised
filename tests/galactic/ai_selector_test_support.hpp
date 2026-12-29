@@ -15,6 +15,7 @@
 #include "eawr/core/sha256.hpp"
 #include "eawr/platform/sim_workers.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <map>
@@ -176,7 +177,9 @@ struct EngineContractAccess {
         e.native_records_changed(p.player, {4}); e.native_record_changed(p.player, 23, block);
         e.mark_native_state_changed();
         Block b; b.id = block; b.instance = plan.instance; b.taskforce = tf; b.kind = Block::Kind::produce; player(e).blocks[block] = b;
-        BuildTask task; task.taskforce = tf; task.block = block; task.type = 100; task.source = 2; task.producer = 10; p.tasks = {task};
+        BuildTask task; task.taskforce = tf; task.block = block; task.type = 100; task.source = 2; task.producer = 10;
+        task.allocated = true; // WGA-345: the reservation gave out the price of the plan's own purchase, as Produce_Force records it
+        p.tasks = {task};
         e.rebuild_runtime_index();
     }
     static void release_twice(Engine& e) { auto& p = player(e); e.release(p, p.active.front()); e.release(p, p.active.front()); }
@@ -189,8 +192,23 @@ struct EngineContractAccess {
         e.host_->types.clear();
         for (const auto& row : e.host_->setup.content.types) e.host_->types.emplace(row.type_id, &row);
     }
-    static void carrier_fixture(Engine& e) {
-        auto type = e.host_->setup.content.types.front(); type.type_id = 102; type.name = "CARRIER";
+    static void weigh_target(Engine& e, bool free_store) { e.plans_.front().ignore_target = false; e.plans_.front().allow_free_store = free_store; }
+    // #13232: the selection the player remembers as stopped, if any.
+    static std::shared_ptr<const GalacticStoppedSelection> stopped_selection(Engine& e) {
+        const auto& rows = player(e).stopped_selections;
+        return rows.empty() ? nullptr : rows.front().second;
+    }
+    static void two_equal_teams(Engine& e) { auto& teams = e.plans_.front().taskforces.front().teams; teams.push_back(TeamDef(teams.front())); }
+    // Copies of the plan under other indices: each is a plan of its own for the memory of stopped selections.
+    static void plan_copies(Engine& e, std::size_t count) { e.plans_.assign(count, PlanDef(e.plans_.front())); }
+    // One selection of the proposed goal with the plan of this index, from a given place in the player's random stream.
+    static PotentialPlan selection_of(Engine& e, std::size_t plan, std::uint32_t seed) {
+        player(e).sync.set_seed(seed); player(e).proposed.front().potential->plan = plan;
+        return selection(e);
+    }
+    static void carrier_fixture(Engine& e) { add_type(e, 102, "CARRIER"); }
+    static void add_type(Engine& e, gc::TypeId id, std::string name) {
+        auto type = e.host_->setup.content.types.front(); type.type_id = id; type.name = std::move(name);
         e.host_->setup.content.types.push_back(type);
         e.host_->types.clear();
         for (const auto& row : e.host_->setup.content.types) e.host_->types.emplace(row.type_id, &row);
@@ -199,6 +217,93 @@ struct EngineContractAccess {
     static void second_carried_team(Engine& e, std::int32_t minimum) {
         auto& force = e.plans_.front().taskforces.front();
         auto team = force.teams.front(); team.types = {101}; team.min_count = minimum; force.teams.push_back(team);
+    }
+    // WGA-443: a fleet plan. Two to four of type 100 (category 2, required) and at most one capital ship, type 102 (category 1).
+    static void fleet_fixture(Engine& e, std::int32_t minimum_size) {
+        carrier_fixture(e);
+        auto& plan = e.plans_.front(); auto& force = plan.taskforces.front();
+        force.teams.front().min_count = 2; force.teams.front().max_count = 4; force.minimum_size = minimum_size;
+        auto capital = force.teams.front(); capital.types = {102}; capital.min_count = 0; capital.max_count = 1;
+        force.teams.push_back(capital);
+        plan.required_categories = {2};
+        for (auto& row : e.host_->setup.content.types) row.category_bits = row.type_id == 102 ? 1 : 2;
+    }
+    // WGA-60: up to four of type 100, up to four of 102 or 103, and one of 104.
+    static void team_order_fixture(Engine& e) {
+        carrier_fixture(e); add_type(e, 103, "SECOND_CARRIER"); add_type(e, 104, "SCOUT");
+        auto& teams = e.plans_.front().taskforces.front().teams;
+        teams = {{0, 4, 0, false, {100}}, {0, 4, 0, false, {102, 103}}, {0, 1, 0, false, {104}}};
+    }
+    // Half the money for type 100. The minimum size is out of reach, so the plan always wants another unit.
+    static void percentage_fixture(Engine& e) {
+        carrier_fixture(e);
+        auto& force = e.plans_.front().taskforces.front();
+        force.teams = {{0, 0, 50, true, {100}}}; force.minimum_size = 100;
+    }
+    static PlanDef& plan(Engine& e) { return e.plans_.front(); }
+    // A plan that weighs its units against the target's strength: every type has power 10 and counts fully against category 1.
+    static void strength_fixture(Engine& e) {
+        auto& definition = e.plans_.front(); definition.ignore_target = false;
+        definition.max_contrast = definition.min_contrast = real(1);
+        for (auto& row : e.host_->setup.content.types) {
+            row.combat_power = real(10);
+            e.host_->contrast[1].push_back({0, row.type_id, real(1)});
+        }
+    }
+    // One team of up to two units of type 100 in the main TaskForce, and one in an escort TaskForce.
+    static void escort_fixture(Engine& e, std::int32_t main_minimum, std::int32_t escort_minimum) {
+        strength_fixture(e);
+        auto& forces = e.plans_.front().taskforces;
+        forces.front().teams = {{main_minimum, 2, 0, false, {100}}}; forces.front().minimum_size = 0;
+        auto escort = forces.front(); escort.name = "Escort"; escort.escort = true; escort.required = false;
+        escort.teams.front().min_count = escort_minimum; forces.push_back(escort);
+    }
+    // Selects the proposed goal and attaches its plan: the recorded TaskForce of each unit, then each made TaskForce with its types.
+    struct Attached {
+        PotentialPlan selected;
+        std::vector<std::pair<std::string, std::vector<gc::TypeId>>> forces;
+        std::vector<std::size_t> stored; // taskforce_of_unit after the attachment
+    };
+    static Attached attached_selection(Engine& e, auth::ScriptScheduler& scripts, std::uint64_t& sequence) {
+        const auto write = e.native_record_scope();
+        auto& p = player(e);
+        Attached out;
+        out.selected = selection(e);
+        e.native_records_changed(p.player, {2, 3}); e.mark_native_state_changed();
+        p.active.push_back(std::move(p.proposed.front())); p.proposed.clear();
+        auto& goal = p.active.back();
+        goal.active = goal.potential->reserved = goal.potential->funded = true;
+        must(e.attach_plan(p, goal, scripts, sequence));
+        for (const auto id : p.running.at(goal.plan).taskforces) out.forces.emplace_back(p.taskforces.at(id).name, p.taskforces.at(id).types);
+        out.stored = goal.potential->taskforce_of_unit;
+        return out;
+    }
+    // Selects, reserves and pays for the proposed goal as maintenance does, and attaches its plan. Answers the plan.
+    static const Plan* reserve_and_attach(Engine& e, auth::ScriptScheduler& scripts, std::uint64_t& sequence) {
+        if (!selected_reservation(e)) return nullptr;
+        const auto write = e.native_record_scope();
+        auto& p = player(e);
+        e.native_records_changed(p.player, {2, 3}); e.mark_native_state_changed();
+        p.active.push_back(std::move(p.proposed.front())); p.proposed.clear();
+        p.active.back().active = true;
+        must(e.attach_plan(p, p.active.back(), scripts, sequence));
+        return &p.running.at(p.active.back().plan);
+    }
+    // Attaches the plan of the goal that maintenance took up last.
+    static const Plan* attach_newest(Engine& e, auth::ScriptScheduler& scripts, std::uint64_t& sequence) {
+        const auto write = e.native_record_scope();
+        auto& p = player(e);
+        e.native_records_changed(p.player, {2, 3}); e.mark_native_state_changed();
+        must(e.attach_plan(p, p.active.back(), scripts, sequence));
+        const auto found = p.running.find(p.active.back().plan);
+        return found == p.running.end() ? nullptr : &found->second;
+    }
+    static void hang_guard_limit(Engine& e, std::size_t picks) { e.endless_selections_.limit = picks; }
+    // One selection of the proposed goal, whether or not its plan stands. Each call draws the team starts again.
+    static PotentialPlan selection(Engine& e) {
+        auto& p = player(e); auto& g = p.proposed.front();
+        static_cast<void>(e.select_units(p, g, *g.potential));
+        return *g.potential;
     }
     // Where the player's random stream stands: equal after equal draws.
     static std::uint32_t stream_state(Engine& e) { return player(e).sync.seed(); }
@@ -271,6 +376,34 @@ struct EngineContractAccess {
         e.begin_galactic_maintenance(p);
         std::vector<Goal> kept; e.maintain_category(p, "OFFENSIVE", kept);
         p.active = std::move(kept); p.proposed.clear();
+    }
+    struct WaitingOutcome { std::size_t kept{}; std::int64_t failures{}; bool waiting_kept{}; };
+    // GS-31 / WGA-21: one waiting goal for planet 20, proposed at `quote`, beside the running goal, whose plan is protected so
+    // that it takes its budget before any proposal. `blocked` puts a twin of the running goal before the waiting one, which ends
+    // pass 1 at once. Answers how many goals are kept, the activation failures and whether the waiting goal went in.
+    static WaitingOutcome waiting_goal_maintenance(Engine& e, bool blocked, Real quote) {
+        const auto write = e.native_record_scope();
+        auto& p = player(e);
+        e.native_records_changed(p.player, {2, 3, 22}); e.mark_native_state_changed();
+        p.running.at(p.active.front().plan).removable = false;
+        p.proposed.clear();
+        const auto propose = [&](std::uint64_t target, Real desire, Real cost) {
+            auto proposed = p.active.front(); proposed.id = p.next_goal_id++; proposed.target = target;
+            proposed.plan = 0; proposed.active = false; proposed.exclusions_registered = false; proposed.desire = desire;
+            proposed.potential->id = *e.allocate_plan_id(p); proposed.potential->valid = true;
+            proposed.potential->reserved = proposed.potential->funded = false; proposed.potential->cost = cost;
+            p.proposed.push_back(std::move(proposed));
+        };
+        if (blocked) propose(p.active.front().target, real(3), real(100));
+        propose(e.target_of_object(20)->id, real(2), quote);
+        const auto waiting = p.proposed.back().id;
+        e.begin_galactic_maintenance(p);
+        std::vector<Goal> kept; e.maintain_category(p, "OFFENSIVE", kept);
+        std::int64_t failures = 0;
+        for (const auto& [goal, history] : p.activations) failures += e.recent_failures(&history);
+        p.active = std::move(kept); p.proposed.clear();
+        return {p.active.size(), failures,
+            std::any_of(p.active.begin(), p.active.end(), [&](const Goal& goal) { return goal.id == waiting; })};
     }
     static void zero_desire_maintenance(Engine& e, bool competing, unsigned scenario) {
         const auto write = e.native_record_scope();
@@ -392,12 +525,14 @@ struct EngineContractAccess {
         if (escape == 2) team.min_count = 1;
         if (escape == 3) force.minimum_force = real(1);
     }
-    static void total_force_fixture(Engine& e, bool attempted) {
+    // Type 100 has power 1 and counts against the total force; with `classified` also against category 1.
+    static void total_force_fixture(Engine& e, bool classified) {
         auto& definition = e.plans_.front();
         definition.ignore_target = false;
         definition.max_contrast = definition.min_contrast = real(1);
         definition.galactic_contrast_qualified = true;
-        definition.galactic_contrast[0] = {{0, 100, attempted ? real(1) : Real{}}};
+        definition.galactic_contrast[0] = {{0, 100, real(1)}};
+        if (classified) definition.galactic_contrast[1] = {{0, 100, real(1)}};
         e.host_->setup.content.types.front().combat_power = real(1);
     }
     static void plan_contrast_fixture(Engine& e) {

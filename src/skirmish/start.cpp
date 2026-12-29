@@ -1,6 +1,7 @@
 #include "eawr/units/content_selection.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/skirmish/start.hpp"
+#include "eawr/units/revised_fixes.hpp"
 #include "eawr/skirmish/setup.hpp"
 #include "eawr/core/text.hpp"
 
@@ -1315,7 +1316,6 @@ std::map<sim::tactical::TypeId, std::string> map_object_type_names(const std::ve
 }
 
 std::vector<sim::tactical::SensorProfile> sensor_table(const units::UnitTables& tables, core::LoadNoteBuffer* load_notes) {
-    (void)load_notes;
     const units::ContentTypeSelection type_selection(tables);
     std::map<sim::tactical::TypeId, sim::tactical::SensorProfile> profiles;
     for (const auto& type : tables.units) {
@@ -1331,15 +1331,15 @@ std::vector<sim::tactical::SensorProfile> sensor_table(const units::UnitTables& 
         profile.dense_multiplier = type.kind == units::UnitKind::squadron
             ? type.team_dense_fow_multiplier : type.dense_fow_multiplier;
         profile.multisample = type.multisample_fow;
-        profile.box_offset = {type.fog_box_offset.x, type.fog_box_offset.y};
         const auto scale = type.scale_factor.value_or(Fixed::from_raw(Fixed::scale));
-        const auto extent = [&](const std::optional<Fixed> custom, const std::optional<Fixed> model) {
-            return sim::math::multiply(custom && custom->raw() > 0 ? *custom : model.value_or(Fixed{}), scale).value();
-        };
-        if (type.footprint.collision_x || (type.footprint.custom_hard_x && type.footprint.custom_hard_y
+        profile.box_offset = {sim::math::multiply(type.fog_box_offset.x, scale).value(),
+            sim::math::multiply(type.fog_box_offset.y, scale).value()};
+        if (type.footprint.route_box != units::RouteBoxMode::off && type.kind != units::UnitKind::craft) {
+            profile.half_extents = units::scaled_route_box(type, load_notes);
+        } else if (type.footprint.collision_x || (type.footprint.custom_hard_x && type.footprint.custom_hard_y
             && type.footprint.custom_hard_x->raw() > 0 && type.footprint.custom_hard_y->raw() > 0)) {
-            profile.half_extents = {extent(type.footprint.custom_hard_x, type.footprint.collision_x),
-                extent(type.footprint.custom_hard_y, type.footprint.collision_y)};
+            const auto [along, across] = units::route_box_extents(type.footprint, false);
+            profile.half_extents = {sim::math::multiply(along, scale).value(), sim::math::multiply(across, scale).value()};
         }
         if (type.collision) {
             // V-19: the model box's centre is added without unit yaw.
@@ -1393,6 +1393,7 @@ core::Result<SkirmishStart> build_selected_start(const Fixture& fixture, const S
 
 sim::tactical::TacticalSetup recording_setup(const Fixture& fixture, const SkirmishStart& start) {
     auto setup = start.setup;
+    setup.space_fleet_grouping = setup.domain == sim::tactical::BattleDomain::space && fixture.space_fleet_grouping;
     setup.match_identity = start.identity;
     sim::tactical::ReplaySkirmishSetup metadata;
     metadata.map = start.map;
@@ -1452,6 +1453,7 @@ core::Result<Fixture> replay_fixture(const Fixture& base, const StartInputs& inp
         return core::Result<Fixture>::failure(valid.error());
     auto fixture = base;
     fixture.seed = setup.seed;
+    fixture.space_fleet_grouping = setup.space_fleet_grouping;
     fixture.match = replay_match_options(setup, inputs.match_defaults);
     if (setup.skirmish) {
         fixture.map = setup.skirmish->map;

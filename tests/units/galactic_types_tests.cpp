@@ -163,6 +163,54 @@ void build_level_fixup() {
         "both levels nonzero clears the starbase level");
 }
 
+// WTA-36 (#13359): Is_Hero reads the first company unit of every company class, then the first squadron unit, then the type.
+void built_hero() {
+    const auto root = std::filesystem::temp_directory_path() /
+        ("eawr-built-hero-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(root / "XML");
+    struct Cleanup { std::filesystem::path path; ~Cleanup() { eawr::testing::remove_temp_directory(path); } } cleanup{root};
+    write(root / "XML/GameObjectFiles.xml", "<Game_Object_Files><File>A.xml</File></Game_Object_Files>");
+    write(root / "XML/HardpointDataFiles.xml", "<Hard_Point_Files/>");
+    write(root / "XML/FactionFiles.xml", "<Faction_Files/>");
+    write(root / "XML/CampaignFiles.xml", "<Campaign_Files/>");
+    write(root / "XML/SFXEventFiles.xml", "<SFXEvent_Files/>");
+    write(root / "XML/A.xml", R"xml(<Types>
+      <GroundInfantry Name="Trooper"/>
+      <GenericHeroUnit Name="Generic"><Is_Generic_Hero>Yes</Is_Generic_Hero></GenericHeroUnit>
+      <GenericHeroUnit Name="Named"><Is_Named_Hero>Yes</Is_Named_Hero></GenericHeroUnit>
+      <GenericHeroUnit Name="Named_Child"><Variant_Of_Existing_Type>Named</Variant_Of_Existing_Type></GenericHeroUnit>
+      <SpaceUnit Name="Weapon"><Is_Special_Weapon_In_Space>Yes</Is_Special_Weapon_In_Space><Tech_Level>1</Tech_Level></SpaceUnit>
+      <GroundCompany Name="Plain_Squad"><Company_Units>Trooper, Trooper</Company_Units><Tech_Level>1</Tech_Level></GroundCompany>
+      <GroundCompany Name="Commander_Squad"><Variant_Of_Existing_Type>Plain_Squad</Variant_Of_Existing_Type><Company_Units>Named_Child, Trooper</Company_Units></GroundCompany>
+      <GroundCompany Name="Commander_Copy"><Variant_Of_Existing_Type>Commander_Squad</Variant_Of_Existing_Type><Tech_Level>2</Tech_Level></GroundCompany>
+      <GroundCompany Name="Named_Wrapper"><Is_Named_Hero>Yes</Is_Named_Hero><Company_Units>Named</Company_Units></GroundCompany>
+      <GroundCompany Name="Named_Wrapper_Plain"><Variant_Of_Existing_Type>Named_Wrapper</Variant_Of_Existing_Type><Company_Units>Trooper, Named</Company_Units></GroundCompany>
+      <GroundCompany Name="Generic_Squad"><Company_Units>Generic</Company_Units></GroundCompany>
+      <GroundCompany Name="Weapon_Squad"><Company_Units>Weapon</Company_Units></GroundCompany>
+      <GroundCompany Name="Gap_Squad"><Company_Units>Missing, Named</Company_Units></GroundCompany>
+      <HeroCompany Name="Hero_Team"><Company_Units>Named</Company_Units></HeroCompany>
+      <Squadron Name="Hero_Wing"><Squadron_Units>Named, Trooper</Squadron_Units></Squadron>
+      <Squadron Name="Named_Wing"><Is_Named_Hero>Yes</Is_Named_Hero><Squadron_Units>Trooper</Squadron_Units></Squadron>
+    </Types>)xml");
+    const std::array mounts{eawr::vfs::MountSpec{"test", root, "data", {}}};
+    const auto filesystem = eawr::vfs::Vfs::mount(mounts);
+    expect(static_cast<bool>(filesystem), "built hero fixture mounts");
+    if (!filesystem) return;
+    const auto loaded = eawr::data::load_catalog(filesystem.value(), eawr::data::Profile::foc);
+    expect(static_cast<bool>(loaded), "built hero fixture loads");
+    if (!loaded) return;
+    const auto table = eawr::units::galactic_type_table(loaded.value().catalog);
+    for (const auto& [name, hero] : {std::pair{"Trooper", false}, std::pair{"Generic", false}, std::pair{"Named", true}, std::pair{"Weapon", true},
+             std::pair{"Plain_Squad", false}, std::pair{"Commander_Squad", true}, std::pair{"Commander_Copy", true},
+             std::pair{"Named_Wrapper", true}, std::pair{"Named_Wrapper_Plain", false}, std::pair{"Generic_Squad", false},
+             std::pair{"Weapon_Squad", true}, std::pair{"Gap_Squad", true}, std::pair{"Hero_Team", true},
+             std::pair{"Hero_Wing", true}, std::pair{"Named_Wing", false}}) {
+        expect(table.find(name) != nullptr, std::string("built hero fixture type ") + name);
+        expect(eawr::units::builds_hero(table, name) == hero, std::string("WTA-36 the built unit answers for ") + name);
+    }
+    expect(!eawr::units::builds_hero(table, "Nowhere"), "a type the table does not hold is no hero");
+}
+
 void member_timeline() {
     const auto root = std::filesystem::temp_directory_path() /
         ("eawr-member-timeline-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
@@ -468,7 +516,7 @@ std::string every_field(const eawr::units::GalacticTypeTable& table) {
         for (const auto* value : {&t.can_hyperspace_without_ability, &t.hyperspace_capable, &t.always_spawn_in_orbit,
                  &t.build_initially_locked, &t.build_requires_initial_placement, &t.build_time_reduced_by_multiple_factories,
                  &t.ground_company_member, &t.squadron_member, &t.named_hero, &t.superweapon_killer, &t.stealth_company,
-                 &t.can_participate_in_space, &t.stays_in_transport, &t.generic_hero}) maybe(*value);
+                 &t.can_participate_in_space, &t.stays_in_transport, &t.generic_hero, &t.special_weapon_in_space}) maybe(*value);
         for (const auto* value : {&t.next_level_base, &t.political_faction, &t.required_special_structures, &t.company_transport,
                  &t.additional_creation_type, &t.unique_space_unit, &t.unique_ground_unit, &t.land_bomber_type, &t.sellable}) text(*value);
         for (const auto* value : {&t.required_orbiting_units, &t.required_planets, &t.affiliation, &t.squadron_units, &t.company_units,
@@ -1174,7 +1222,7 @@ int main(const int argc, char** argv) {
         if (!root || root->empty()) return 77;
         installed();
     } else if (argc == 1) {
-        override_free_identity(); production_domain(); build_level_fixup(); retail_numeric_families(); synthetic(); member_timeline(); member_timeline_cross_layer();
+        override_free_identity(); production_domain(); build_level_fixup(); retail_numeric_families(); synthetic(); built_hero(); member_timeline(); member_timeline_cross_layer();
         repeated_prerequisites(); credit_halt_authoring(); stacking_category_numbers(); technology_price_authoring(); gambling_authoring();
     } else return 2;
     return failures == 0 ? 0 : 1;

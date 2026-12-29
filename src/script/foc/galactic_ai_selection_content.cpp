@@ -244,7 +244,7 @@ core::Result<std::vector<GalacticSelectionGarrison>> proposal_garrisons(
     const auto planet = content.planets.find(target);
     if (target && planet == content.planets.end()) return Result::failure(unavailable("proposal garrison target terrain is unavailable"));
     std::vector<GalacticSelectionGarrison> out;
-    const auto append = [&](std::string_view name, const bool null_reference_skipped) -> core::Result<void> {
+    const auto append = [&](std::string_view name) -> core::Result<void> {
         const auto canonical = upper_case(name);
         const ContentTypeRow* unit{};
         if (prepared) {
@@ -259,9 +259,8 @@ core::Result<std::vector<GalacticSelectionGarrison>> proposal_garrisons(
                 [&](const auto& row) { return row.second.name == canonical; });
             if (found != content.types.end()) unit = &*found;
         }
-        // RGC-24: a starting-spawn name that resolves to no type is a null entry; the proposal expansion adds nothing for it.
-        if (!unit && null_reference_skipped) return core::Result<void>::success();
-        if (!unit) return core::Result<void>::failure(unavailable("proposal garrison type is unbound: " + canonical));
+        // RGC-24: a starting-spawn or escort name that resolves to no type is a null entry; the expansion adds nothing for it.
+        if (!unit) return core::Result<void>::success();
         const Real* combat_power{};
         if (prepared) {
             ++selection_work.garrison_trait_lookups;
@@ -279,7 +278,8 @@ core::Result<std::vector<GalacticSelectionGarrison>> proposal_garrisons(
                 if (const auto movement = environment->second.find(unit->second.movement_class); movement != environment->second.end()) terrain = movement->second;
         }
         const auto fallback = unit->second.company || unit->second.ground_base ? gc::ProductionDomain::ground : gc::ProductionDomain::space;
-        out.push_back({unit->first, fallback, to_single(*combat_power), terrain, true, unit->second.value.population});
+        out.push_back({unit->first, fallback, to_single(*combat_power), terrain, true, unit->second.value.population,
+            unit->second.value.cost});
         return core::Result<void>::success();
     };
     for (const auto& spawn : spawned) {
@@ -288,10 +288,10 @@ core::Result<std::vector<GalacticSelectionGarrison>> proposal_garrisons(
         const auto first = std::find_if(spawned.begin(), spawned.end(),
             [&](const auto& row) { return upper_case(row.type) == upper_case(spawn.type); });
         for (std::int32_t count = 0; count < first->count; ++count)
-            if (const auto added = append(spawn.type, true); !added) return Result::failure(added.error());
+            if (const auto added = append(spawn.type); !added) return Result::failure(added.error());
     }
     for (const auto& escort : source->second.space_escorts)
-        if (const auto added = append(escort, false); !added) return Result::failure(added.error());
+        if (const auto added = append(escort); !added) return Result::failure(added.error());
     return Result::success(std::move(out));
 }
 }
@@ -527,11 +527,11 @@ GalacticSelectionProvider stock_selection_provider(std::shared_ptr<const Galacti
             // the special-structure instance and slot checks.
             facts.base = source.starbase || source.ground_base;
             facts.contrast_fallback_channel = source.company || source.ground_base ? gc::ProductionDomain::ground : gc::ProductionDomain::space;
-            if (target && !plan.ignore_target) {
-                const auto garrisons = proposal_garrisons(*content, id, out->player_tech, target, prepared.get());
-                if (!garrisons) return Result::failure(garrisons.error());
-                facts.garrisons = garrisons.value();
-            }
+            // WGA-443: every galactic plan expands them, since they also fill teams; only a contrast plan reads the target's terrain.
+            auto garrisons = proposal_garrisons(*content, id, std::min<std::uint32_t>(out->player_tech, 5U),
+                plan.ignore_target ? gc::PlanetId{} : target, prepared.get());
+            if (!garrisons) return Result::failure(garrisons.error());
+            facts.garrisons = std::move(garrisons).value();
             facts.terrain_allowed = true; facts.terrain_effectiveness = real(1);
             ++selection_work.proposal_trait_lookups;
             const auto found_type = prepared->traits.find(id);
@@ -575,6 +575,66 @@ GalacticSelectionProvider stock_selection_provider(std::shared_ptr<const Galacti
             pure->freestore.clear();
             cache->store(epoch_snapshot, epoch_world, cache_key, std::move(pure));
         }
+        return Result::success(std::move(out));
+    };
+}
+GalacticBuildSiteReader stock_build_site_reader(std::shared_ptr<const GalacticSelectionContent> content,
+    std::shared_ptr<const GalacticWorld> world, std::function<std::shared_ptr<const gc::GalacticSnapshot>()> snapshot) {
+    return [content = std::move(content), world = std::move(world), snapshot = std::move(snapshot)](tactical::PlayerId player,
+        gc::PlanetId target, gc::PlanetId staging, bool synchronized, gc::TypeId type,
+        std::span<const gc::PlanetId> planets) -> core::Result<GalacticBuildSites> {
+        using Result = core::Result<GalacticBuildSites>;
+        const auto state = snapshot ? snapshot() : nullptr;
+        const auto input = world ? world->copy_input() : nullptr;
+        if (!content || !state || !input || !state->production())
+            return Result::failure(unavailable("stock build sites require completed world, content and production owners"));
+        const auto object = content->types.find(type);
+        if (object == content->types.end()) return Result::failure(unavailable("stock build type missing"));
+        const auto& row = object->second;
+        GalacticBuildSites out;
+        out.forced = target && (row.value.structure || row.ground_base || row.starbase); // WGA-342: without a goal planet any planet may bid
+        out.channel = row.value.channel;
+        // WGA-523: a type that must reach a staging planet and cannot travel gets no planet.
+        if (!out.forced && staging && !row.hyperspace_capable && !row.company) return Result::success(std::move(out));
+        const auto faction = content->faction_speed.find(player);
+        if (faction == content->faction_speed.end() || !content->technology_weight)
+            return Result::failure(unavailable("stock build site faction speed or level weight missing"));
+        const auto at = [&](gc::PlanetId id) { return std::find_if(input->targets.begin(), input->targets.end(), [&](const auto& entry) { return entry.planet == id; }); };
+        const auto stage = at(staging);
+        if (staging && stage == input->targets.end()) return Result::failure(unavailable("stock build staging planet missing"));
+        // WGA-522: which reach a request needs follows from where the unit has to go, not from the goal type.
+        const auto destination = staging ? staging : target;
+        const std::string_view policy = row.original && row.original->stealth_company.value_or(false) ? "ANY"
+            : synchronized ? "ENEMY_UNDEFENDED" : staging ? "FRIENDLY_ONLY" : "ENEMY_DESTINATION";
+        for (const auto& planet : state->production()->planets) {
+            if (!std::binary_search(planets.begin(), planets.end(), planet.planet) || (out.forced && planet.planet != target)) continue;
+            const auto owned = at(planet.planet);
+            if (owned == input->targets.end() || owned->owner != player) continue;
+            const auto rows = input->producers.read(player, planet.planet, std::span(&type, 1));
+            if (!rows) return Result::failure(rows.error());
+            const auto producer = std::find_if(rows.value().begin(), rows.value().end(), [&](const auto& entry) {
+                return entry.domain == out.channel && entry.admission == gc::ProductionAdmission::allowed; });
+            if (producer == rows.value().end()) continue;
+            if (destination && !out.forced) {
+                const auto reach = world->goal_reachable(player, destination, planet.planet, policy);
+                if (!reach) return Result::failure(unavailable("stock build site reachability owner unavailable"));
+                if (!*reach) continue;
+            }
+            const auto offer = std::find_if(planet.offers.begin(), planet.offers.end(), [&](const auto& entry) { return entry.type == type; });
+            if (offer == planet.offers.end()) continue;
+            GalacticBuildSite site; site.planet = planet.planet;
+            site.build_seconds = numeric::from_fixed(producer->build_seconds); site.price = producer->cost;
+            if (staging && !out.forced && Real{} < row.hyperspace_speed) {
+                const Real speed = to_single(to_single(row.hyperspace_speed * faction->second) * real(producer->logical_fps));
+                site.travel_seconds = to_single(distance(*owned, *stage) / speed);
+            }
+            const auto levels = offer->required_ground_level == 0 ? planet.space_level - offer->required_space_level
+                : planet.ground_level - offer->required_ground_level;
+            site.level_factor = to_single(to_single(real(levels) * *content->technology_weight) + real(1));
+            site.landing_full = !destination && row.company && planet.maximum_ground_forces <= planet.landed_transports;
+            out.sites.push_back(site);
+        }
+        std::sort(out.sites.begin(), out.sites.end(), [](const auto& a, const auto& b) { return a.planet < b.planet; });
         return Result::success(std::move(out));
     };
 }

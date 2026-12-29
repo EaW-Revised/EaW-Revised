@@ -90,18 +90,29 @@ std::optional<Real> GalacticWorld::evaluate_read_only(const Engine& engine, std:
         + crc32(context.target ? context.target->name : "")); // PE-12
     return perception_read_only(engine, *equation, context, random);
 }
-std::optional<Real> evaluate_in_galactic_context(const GalacticParentContext& parent,
+bool GalacticWorld::has_profile(tactical::PlayerId owner) const {
+    const auto* seat = player(owner);
+    return seat && (seat->ai || seat->profile);
+}
+// WGA-65/80/81: reads the retained parent only; nothing is published there and no service runs. A human seat with an assigned
+// type is asked the same way as a computer player: its context comes from the parent's setup, not from an engine player.
+GalacticContextAnswer evaluate_in_galactic_context(const GalacticParentContext& parent,
     std::string_view name, tactical::PlayerId owner) {
-    if (!parent.campaign_child || !parent.manager || !parent.world || !parent.conflict_planet
-        || !parent.manager->target_list(owner)) return {};
+    using Refusal = GalacticContextAnswer::Refusal;
+    if (!parent.campaign_child || !parent.manager || !parent.world || !parent.conflict_planet) return Refusal::no_parent;
+    if (!parent.manager->data().equations.find(name)) return Refusal::unknown_equation;
+    if (!parent.manager->target_list(owner)) { // not a player the computer plays here
+        if (!parent.world->has_profile(owner)) return Refusal::no_profile;
+        if (parent.world->seated_ai(owner) || !parent.manager->galactic_players_ready()) return Refusal::no_manager;
+    }
     const auto* target = parent.manager->target_of_object(parent.conflict_planet);
-    if (!target) return {};
+    if (!target) return Refusal::failed;
     if (parent.timeline_value) return parent.world->evaluate_with_timeline(*parent.manager, name, owner, target, *parent.timeline_value);
     if (parent.timeline) {
-        if (parent.timeline->mode.mode != campaign::SessionMode::battle || !parent.timeline->mode.conflict) return {};
+        if (parent.timeline->mode.mode != campaign::SessionMode::battle || !parent.timeline->mode.conflict) return Refusal::failed;
         return parent.world->evaluate_with_timeline(*parent.manager, name, owner, target, parent.timeline->value);
     }
-    return parent.world->evaluate_read_only(*parent.manager, name, owner, target); // WGA-65/80/81 no parent publication or service
+    return parent.world->evaluate_read_only(*parent.manager, name, owner, target);
 }
 core::Result<Real> GalacticQueries::equation(std::string_view name, const galactic_ai::QueryContext& query) const {
     if (query.manager != galactic_ai::Mode::galactic || !world_.available())

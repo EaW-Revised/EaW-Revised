@@ -116,6 +116,9 @@ using GalacticStageSpeedReader = std::function<core::Result<Real>(tactical::Play
 // free-store copy is taken afresh on every call, and an input that needed a hero weight is never kept.
 class SelectionInputCache;
 [[nodiscard]] std::shared_ptr<SelectionInputCache> make_selection_input_cache();
+// WGA-521..523: reads the completed snapshot and world input only; one type at the asked planets.
+[[nodiscard]] GalacticBuildSiteReader stock_build_site_reader(std::shared_ptr<const GalacticSelectionContent>,
+    std::shared_ptr<const GalacticWorld>, std::function<std::shared_ptr<const sim::galactic::GalacticSnapshot>()>);
 [[nodiscard]] GalacticSelectionProvider stock_selection_provider(
     std::shared_ptr<const GalacticSelectionContent>, std::shared_ptr<const galactic_goals::MaterializedPlanCatalog>,
     std::shared_ptr<const GalacticWorld>, std::shared_ptr<const Engine>,

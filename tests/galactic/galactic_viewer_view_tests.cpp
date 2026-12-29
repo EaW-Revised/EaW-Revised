@@ -863,7 +863,8 @@ void ability_map_effects() {
     assert(hack && hack->kind == GalacticEffectKind::superweapon_hack && hack->particle_type == "Mod_Hack");
     assert(!ability_effect(notice(Ability::structure_sabotage, 2, 7), 1, types)); // addressed to another player's map
     assert(!ability_effect(notice(Ability::structure_sabotage, 1, 0), 1, types)); // no planet
-    assert(!ability_effect(notice(Ability::technology_theft, 1, 7), 1, types)); // an ability without a map effect
+    for (const auto other : {Ability::technology_theft, Ability::credit_siphon, Ability::corruption}) // abilities without a map effect
+        assert(!ability_effect(notice(other, 1, 7), 1, types));
     for (const auto other : {Notice::Kind::sabotage_success, Notice::Kind::hack_success, Notice::Kind::planet_destroyed})
         assert(!ability_effect({other, 1, 7}, 1, types)); // the cue notices show nothing
     assert(!ability_effect(notice(Ability::structure_sabotage, 1, 7), 1, {})); // a mod that authors none
@@ -2299,6 +2300,31 @@ void native_ai_is_on_by_default_and_off_disables_it() {
     assert(flag.invalid);
 }
 
+// WST-142: while a plot has switched fleet combining off, the owner's merge, launch into the same planet's orbit and
+// landing on an own planet are refused; a landing on another player's planet, a launch towards another planet and every
+// other player's drop are not.
+void fleet_combine_off_refuses_merges_and_own_landings() {
+    namespace gc = eawr::sim::galactic;
+    MapInput input;
+    const std::vector<InputPlanet> planets{{101, {}, 1, true}, {102, {}, 2, true}};
+    const DropIntent merge{DropKind::merge, 601, 602, 101, {}, 0, {}, {}};
+    const DropIntent own_land{DropKind::land, 601, 0, 101, {}, 0, {}, {}};
+    const DropIntent enemy_land{DropKind::land, 601, 0, 102, {}, 0, {}, {}};
+    const DropIntent lift{DropKind::launch, 8001, 601, 101, {}, 0, {}, {}};
+    const DropIntent away{DropKind::launch, 8001, 0, 101, {101, 102}, 2, {}, {}};
+    for (const auto* drop : {&merge, &own_land, &enemy_land, &lift, &away}) assert(input.command(*drop, planets));
+    input.combine_off_for = 1;
+    assert(!input.command(merge, planets));
+    assert(!input.command(own_land, planets));
+    assert(!input.command(lift, planets));
+    assert(input.command(enemy_land, planets) && std::holds_alternative<gc::LandFleet>(*input.command(enemy_land, planets)));
+    assert(input.command(away, planets) && std::holds_alternative<gc::LaunchFleet>(*input.command(away, planets)));
+    input.combine_off_for = 2;
+    assert(!input.command(merge, planets) && input.command(own_land, planets) && !input.command(enemy_land, planets));
+    input.combine_off_for.reset();
+    assert(input.command(merge, planets) && input.command(own_land, planets) && input.command(lift, planets));
+}
+
 } // namespace
 
 void pathfinder_slot_contracts() {
@@ -2417,6 +2443,7 @@ void fog_off_reveals_enemy_actual_income_fog_on_does_not() {
 }
 
 int main() {
+    fleet_combine_off_refuses_merges_and_own_landings();
     planet_light_uniforms_only_go_to_surfaces_that_carry_them();
     sunlight_glow_light_goes_to_mode_six_bones_only();
     invading_transports_leave_the_orbit_card_until_resolution();

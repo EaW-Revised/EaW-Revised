@@ -34,7 +34,8 @@ constexpr std::uint32_t mov = 1U, add = 2U, mad = 4U, mul = 5U, dp3 = 8U, dp4 = 
     frc = 19U, dcl = 31U, sincos = 37U, def = 81U;
 
 // Registers: 0-3 the whole transform to the screen, 4-7 the world, 8 the eye and 9 the sun in the object's space, 10 a colour
-// of the material, 11 the clock, 12 numbers of the program, 14-17 the world packed by rows, 18 the eye in the world.
+// of the material, 11 the clock, 12 numbers of the program, 14-17 the world packed by rows, 18 the eye in the world, 20-23 the
+// transform from the world to the screen, 24-95 the table of 24 bones.
 struct Inputs final {
     eval::Plan plan;
     void add(std::uint32_t first, std::uint32_t count, std::optional<Input> input, std::uint32_t rows, std::uint32_t columns,
@@ -58,6 +59,9 @@ struct Inputs final {
         add(11U, 1U, Input::time, 1U, 1U, Class::scalar);
         add(14U, 4U, Input::world, 4U, 4U, Class::row_matrix);
         add(18U, 1U, Input::eye_position, 1U, 4U);
+        add(20U, 4U, Input::view_projection, 4U, 4U, Class::column_matrix);
+        add(24U, 72U, Input::skin_palette, 4U, 3U, Class::column_matrix);
+        plan.uniforms.back().binding.shape.elements = 24U;
     }
 };
 bool engine_in(const eval::Plan& plan, const Words& body, const std::uint32_t model = 0xfffe0101U) {
@@ -130,6 +134,42 @@ void engine_places() {
     check(engine(to(2U), 0xfffe0300U), "the declared position of model 3");
     check(!engine(to(0U), 0xfffe0300U), "the same numbers in a texture coordinate");
 }
+// SAC-39 in two steps: into the world with the bone or the object's transform, then to the screen.
+Words world_by(const std::uint32_t first, const std::uint32_t parts = 3U) {
+    Words body;
+    for (std::uint32_t row = 0U; row < parts; ++row) body.insert(body.end(), {dp4, r(0U, 1U << row), v(0U), c(first + row)});
+    if (parts == 3U) body.insert(body.end(), {mov, r(0U, w), c(12U, only_x)});
+    return body;
+}
+void two_steps() {
+    const Words screen{dp4, clip(x), r(0U, same), c(20U), dp4, clip(y), r(0U, same), c(21U), dp4, clip(z), r(0U, same), c(22U),
+        dp4, clip(w), r(0U, same), c(23U)};
+    check(engine(join(world_by(24U), screen)), "a posed vertex goes through the first bone and to the screen");
+    check(engine(join(world_by(27U), screen)), "every place of the table holds the same transform");
+    check(engine(join(world_by(4U), screen)), "the object's transform instead of a bone");
+    check(engine(join(world_by(4U, 4U), screen)), "and its fourth row for the fourth part");
+    Words folded;
+    for (std::uint32_t row = 0U; row < 3U; ++row)
+        folded.insert(folded.end(), {mov, r(1U, xyzw), c(24U + row), dp4, r(0U, 1U << row), v(0U), r(1U, same)});
+    check(engine(join(join(folded, {mov, r(0U, w), c(12U, only_x)}), screen)), "four blended bones, folded to one row each");
+    check(engine(join(world_by(24U), {dp4, r(2U, x), r(0U, same), c(20U), dp4, r(2U, y), r(0U, same), c(21U), dp4, r(2U, z), r(0U, same), c(22U),
+        dp4, r(2U, w), r(0U, same), c(23U), mov, uv(1U, x), r(2U, 0xffU), mov, clip(xyzw), r(2U, same)})), "a detour through a register, for the fog");
+    const auto bad = [&](const Words& body, std::string_view why) { check(!engine(body), why); };
+    bad(join({mov, r(0U, xyzw), v(0U)}, screen), "a position that never went into the world");
+    bad(world_by(24U), "a position that stays in the world");
+    bad(join(world_by(24U), {dp4, clip(x), r(0U, same), c(0U), dp4, clip(y), r(0U, same), c(1U), dp4, clip(z), r(0U, same), c(2U),
+        dp4, clip(w), r(0U, same), c(3U)}), "the object's transform twice");
+    bad(join({dp4, r(0U, x), v(0U), c(25U), dp4, r(0U, y), v(0U), c(24U), dp4, r(0U, z), v(0U), c(26U), mov, r(0U, w), c(12U, only_x)}, screen),
+        "two rows of the bone exchanged");
+    bad(join({dp4, r(0U, x), v(0U), c(24U), dp4, r(0U, y), v(0U), c(25U), dp4, r(0U, z), v(0U), c(26U), mov, r(0U, w), c(12U, 0x55U)}, screen),
+        "without the shift of the camera");
+    bad(join(join(world_by(24U), {add, r(0U, y), r(0U, same), c(11U, only_x)}), screen), "a vertex that moves in the world");
+    bad(join(join(world_by(24U), {mad, r(0U, xyz), v(1U), c(10U, only_x), r(0U, same)}), screen), "a shell pushed out in the world");
+    bad(join(world_by(14U), screen), "a transform packed the other way");
+    Inputs mixed;
+    mixed.plan.uniforms.back().operand.parameters.push_back({9U, Input::world_view});
+    check(!engine_in(mixed.plan, join(world_by(24U), screen)), "a table of bones with a second source");
+}
 void other_registers() {
     // A program that runs before the draw may write any register, also one of the transform.
     Inputs inputs;
@@ -151,6 +191,7 @@ void other_registers() {
 } // namespace
 int main() {
     engine_places();
+    two_steps();
     other_registers();
     return checks.finish();
 }

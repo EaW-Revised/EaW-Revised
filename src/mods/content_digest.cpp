@@ -178,7 +178,9 @@ struct ContentDigests::Job {
     std::atomic<int> media{0};   // 0 unknown, 1 ssd, 2 hdd
     // Guarded by ContentDigests::mutex_.
     bool finished = false;
+    std::chrono::steady_clock::time_point queued_at{}, finished_at{};
     ContentDigest result;
+    void finish() { finished_at = std::chrono::steady_clock::now(); finished = true; }
 };
 
 std::shared_ptr<void> ContentDigests::screen_wait_lease() {
@@ -305,6 +307,7 @@ ContentDigest ContentDigests::lookup(const ModRecord& record, bool request) {
     job->root = record.root;
     job->tree = print.tree;
     job->tree_files = print.tree_files;
+    job->queued_at = std::chrono::steady_clock::now();
     jobs_[record.key] = job;
     queue_.push_back(job);
     wake_.notify_all();
@@ -340,6 +343,8 @@ ContentJobStats ContentDigests::stats(const std::string& key) const {
     const Job& job = *found->second;
     out.known = true;
     out.finished = job.finished;
+    out.queued_at = job.queued_at;
+    out.finished_at = job.finished_at;
     out.files_total = job.files_total;
     out.bytes_total = job.bytes_total;
     out.files_hashed = job.files_hashed;
@@ -426,7 +431,7 @@ void ContentDigests::worker() {
             if (!job->finished) {
                 job->result = {};
                 job->result.note = problem.empty() ? "internal error" : problem;
-                job->finished = true;
+                job->finish();
             }
         }
         done_.notify_all();
@@ -441,7 +446,7 @@ void ContentDigests::run(Job& job) {
         result.bytes = job.bytes_done;
         std::lock_guard lock(mutex_);
         job.result = std::move(result);
-        job.finished = true;
+        job.finish();
     };
     if (job.cancel) return fail("cancelled");
 
@@ -772,7 +777,7 @@ void ContentDigests::run(Job& job) {
         job.adopted = true;
         job.paused = false;
         job.result = std::move(result);
-        job.finished = true;
+        job.finish();
         return;
     }
     // Preserve completed entries on cancellation or failure as well as success.
@@ -824,7 +829,7 @@ void ContentDigests::run(Job& job) {
     entry->bytes = result.bytes;
     cache_[job.key] = std::move(entry);
     job.result = std::move(result);
-    job.finished = true;
+    job.finish();
 }
 
 } // namespace eawr::mods

@@ -1,3 +1,4 @@
 <Story_Mode_Plots>
 	<Lua_Script>Fixture_GC_Story</Lua_Script>
+	<Active_Plot>Story_Fixture.xml</Active_Plot>
 </Story_Mode_Plots>

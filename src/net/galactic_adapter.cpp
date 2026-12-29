@@ -422,6 +422,13 @@ core::Result<void> GalacticSessionAdapter::install(const std::span<const SeatInp
             const auto view = game_->battle_view(command.key.seat);
             auto inner = tactical::decode_command_body(nested->body, setup,
                 view ? view.value().perspective : 0U);
+            if (inner && tactical::movement_command(inner.value().payload)
+                && (options_.host_seat.value == 0 || command.key.seat != options_.host_seat)) {
+                refused_.push_back(fail_with<void>(session_errors::admission,
+                    tactical::console_refusal_prefix(command.key.seat.value) + "Only the host can change space movement rules.").error());
+                tick_commands_.push_back(std::move(command));
+                continue;
+            }
             const bool reserve = inner && std::holds_alternative<tactical::ReinforcePayload>(inner.value().payload);
             if (!inner || tactical::command_body_opcode(inner.value()) != nested->opcode
                 || inner.value().origin == tactical::CommandOrigin::engine

@@ -81,7 +81,8 @@ public:
     [[nodiscard]] std::vector<std::uint64_t> take_finished_story_lines() { return std::exchange(finished_story_lines_, {}); }
     // An authored GUI SFX event by name (command-bar Click_SFX / Mouse_Over_SFX).
     void ui_sound(std::string_view name) { play_event(name); }
-    void ability_sound(std::string_view name, audio::Vec3 position);
+    // `bearer_seen`: whether the listener sees the unit that plays it; only a 3D event asks (WGCH-207).
+    void ability_sound(std::string_view name, audio::Vec3 position, bool bearer_seen = true);
     void negative_feedback();
     void advisor_urgent();
     void advisor_message();
@@ -99,7 +100,7 @@ public:
     void hero_respawned(std::string_view scheduled_type);
     void outcome(bool exact_local_winner, bool participants_present,
         std::string_view winner_faction, std::string_view loser_faction);
-    // `speech_paused`: a mission page's own pause holds the galaxy but not the speech (WST-137).
+    // `speech_paused`: a mission page's or a story's own pause holds the galaxy but neither the speech nor the command-bar movie (WST-109/137).
     void service(double delta, const FixedCamera& camera, bool paused, bool speech_paused);
     void write_report(std::ostream& output) const;
     void memory_inventory(diagnostics::GcMemory& memory) const;

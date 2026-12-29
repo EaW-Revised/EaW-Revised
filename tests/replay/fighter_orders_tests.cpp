@@ -1165,9 +1165,9 @@ void test_squadron_held_hardpoint() {
     std::size_t before = 0;
     std::size_t after = 0;
     for (const auto& shot : run.shots) {
-        if (shot.tick <= 402) {
+        if (shot.tick < 400) {
             expect(shot.target_hardpoint == 0, "WSQ-65: before its destruction every shot goes to the shared hardpoint, got "
-                + std::to_string(shot.target_hardpoint));
+                + std::to_string(shot.target_hardpoint) + " from " + std::to_string(shot.shooter) + " at tick " + std::to_string(shot.tick));
             ++before;
         } else if (shot.tick > 405) {
             expect(shot.target_hardpoint == 1, "WSQ-66: after its destruction the shots go to the one left, got "

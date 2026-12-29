@@ -18,8 +18,8 @@ struct AbilityAdvisorInput {
     sim::galactic::GalacticFeedbackNotice::Advisor advisor{};
     sim::galactic::AbilityKind ability{};
     std::string planet_name;
-    std::string target_name;  // the technology (slice success) or the neutralized hero's display name
-    std::string actor_name;   // the acting hero's display name (neutralization)
+    std::string target_name;  // the technology (slice success), the neutralized hero's or the sabotaged structure's display name
+    std::string actor_name;   // the acting hero's display name (neutralization, sabotage)
     bool actor_named{}, target_named{}; // the types' Is_Named_Hero
 };
 
@@ -105,6 +105,13 @@ template <class Text>
     case Advisor::planetary_revolt: return with_planet("TEXT_PLANETARY_REVOLT");
     case Advisor::neutralize_attacker: return neutralization_line(input, true);
     case Advisor::neutralize_victim: return neutralization_line(input, false);
+    case Advisor::sabotage_victim: {
+        const auto format = ability_advisor_detail::authored(text, "TEXT_SABOTAGE_ACCOMPLISHED_ENEMY");
+        if (format.empty()) return std::nullopt;
+        // This text numbers its arguments from one ("##1" is the hero), so slot zero stays empty.
+        const std::vector<std::string> arguments{{}, input.actor_name, input.target_name, input.planet_name};
+        return expand_notice_text(format, arguments);
+    }
     case Advisor::none: break;
     }
     return std::nullopt;

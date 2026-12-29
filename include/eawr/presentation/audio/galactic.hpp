@@ -13,6 +13,7 @@ enum class GalacticSound {
     construction_options, starbase_upgraded, enemy_starbase_upgraded,
     ally_starbase_upgraded, blockade, space_battle_pending, land_battle_pending,
     slice_success, slice_failure, hack_success, sabotage_success, // WGP-204
+    invasion_commencing, // WGP-206: the local player's land invasion begins
     corruption_commencing, // WGP-206: the accepted mission's commencing cue when its slot authors no commencing speech
 };
 [[nodiscard]] std::string_view galactic_sound_tag(GalacticSound cue) noexcept;
@@ -25,6 +26,26 @@ enum class GalacticSound {
 // for another seat's placement (MP peers publish every human's notice), any other notice, or no local player.
 [[nodiscard]] std::optional<sim::galactic::TypeId> galactic_hero_respawn_type(
     const sim::galactic::GalacticFeedbackNotice&, std::uint32_t local_player) noexcept;
+// WGCH-128/134/207: a sound that an object type authors itself, which a feedback notice asks the local player's machine to play:
+// the activation sound of the type's own ability `ability`, or the type's death sound. Each notice is addressed to one player;
+// the caller resolves the type's authored event, and a type without one is silent.
+struct GalacticTypeSound {
+    enum class Source { ability_activation, death };
+    Source source{};
+    sim::galactic::TypeId type{};
+    sim::galactic::AbilityKind ability{}; // ability_activation only
+    // Not 0: an activation every human player may hear, begun by a unit of this player. A 3D event then plays only for a
+    // listener who sees that unit at the planet (galactic_sound_heard); the owner is no exception. 0: a private sound.
+    sim::galactic::PlayerId bearer_owner{};
+    friend constexpr bool operator==(const GalacticTypeSound&, const GalacticTypeSound&) noexcept = default;
+};
+// A carried-out neutralization: its acting owner hears the neutralizer's activation sound, the neutralized hero's owner that
+// hero's death sound. A begun siphon or direct corruption: every human player is asked for the bearer's activation sound
+// (WGCH-128/207); a siphon's private text line asks for none. A begun corruption removal is not here: its own event plays that sound (WGCH-191).
+[[nodiscard]] std::optional<GalacticTypeSound> galactic_type_sound(
+    const sim::galactic::GalacticFeedbackNotice&, std::uint32_t local_player) noexcept;
+// A 2D event has no place, so everyone asked hears it; a 3D event needs its bearer in the listener's sight.
+[[nodiscard]] constexpr bool galactic_sound_heard(const bool is_3d, const bool bearer_seen) noexcept { return !is_3d || bearer_seen; }
 // WGP-206: the faction HUD tag of a battle's win/lose cue. A corruption mission takes its own pair instead of the plain
 // space or land cue. TSW-W6: an enemy's tactical super weapon in the battle comes before both; a space win against one
 // needs a live super weapon killer of the local player, otherwise it is the forced retreat cue.
@@ -67,7 +88,8 @@ struct GalacticPendingAlert {
     std::optional<std::uint32_t> previous_owner,
     std::optional<GalacticPendingAlert> pending, bool new_owner_playable,
     std::optional<std::uint32_t> construction_options_player = {},
-    std::optional<sim::galactic::GalacticFeedbackNotice> feedback = {}) noexcept;
+    std::optional<sim::galactic::GalacticFeedbackNotice> feedback = {},
+    std::optional<std::uint32_t> land_invader = {}) noexcept;
 
 // WGEP-96/97, WGP-63: strategic production feedback of one object type. An
 // authored speech event wins; otherwise the type's strategic SFX names the cue.
@@ -140,6 +162,8 @@ public:
     // With no authored strategic playlist the prompt's own stream is stopped instead of looping on. Any other mode (ambient,
     // tactical, summary, win/lose, scripted) is not the prompt's music and is left alone.
     [[nodiscard]] Release prompt_closed(const MusicEvent* ambient_event, bool strategic_submode);
+    // The playing track ended: the event's next file when it loops. Without a loop an event ends after one file, and its next
+    // start plays the next file (SND-53); only a construction event then resumes what it interrupted (WGEP-172).
     [[nodiscard]] std::optional<Cue> track_ended();
     void external_mode(Mode mode) noexcept { mode_ = mode; current_ = nullptr; interrupted_ = {}; }
     [[nodiscard]] Mode mode() const noexcept { return mode_; }

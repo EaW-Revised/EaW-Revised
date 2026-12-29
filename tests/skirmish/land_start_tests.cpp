@@ -274,6 +274,60 @@ void authored_open_ground_rear(const skirmish::LandStart& built) {
     expect(false, "installed authored companies supply a nonzero rear-extent regression witness");
 }
 
+// LC-83, WLPA-06: the stock generic container authors no size class, its members do. The company finds a route and walks it,
+// also after a restore.
+void stock_generic_team_moves(const skirmish::LandStart& authored, const units::UnitTables& tables, const skirmish::LandContentInputs& gates,
+    const std::string& name) {
+    const std::array<std::string, 1> selected{name};
+    auto bound = take(skirmish::build_land_bindings(tables, selected, gates));
+    LandTerrainInput field;
+    field.width = field.height = 128; field.spacing = whole(20);
+    field.heights.resize(128 * 128); field.surfaces.resize(128 * 128);
+    field.passability.assign(128 * 128, authored.content.land.clear_bit);
+    field.movement_masks = bound.movement_masks;
+    TacticalContent content;
+    content.domain = BattleDomain::land;
+    content.land_terrain = std::make_shared<const LandTerrain>(take(LandTerrain::build(std::move(field))));
+    content.land.clear_bit = authored.content.land.clear_bit; content.land.contacts = authored.content.land.contacts;
+    content.land.companies = bound.land.companies;
+    TacticalSetup setup;
+    setup.domain = BattleDomain::land; setup.content_identity[0] = 83;
+    setup.players = {{1, 1, 1, player_flag_commandable}, {2, 2, 2, player_flag_commandable}};
+    for (const std::uint32_t side : {1U, 2U}) {
+        UnitState root; root.entity_id = side; root.owner = side; root.type_id = content.land.companies.front().type;
+        root.position = {whole(1000), whole(side == 1 ? 600 : 1800), {}};
+        setup.units.push_back(root);
+    }
+    auto session = take(TacticalSession::create(setup, content));
+    const sim::InlineExecutor serial;
+    // Orders the first company to a point beside the last one; true when a member has walked most of the way.
+    const auto walks_to = [&](const std::int64_t x, const std::uint32_t sequence) {
+        const auto start = session.land_movement()->checkpoint();
+        testing::require(!start.squads.empty() && start.squads.front().generic_team, "a stock generic team");
+        const auto submitted = session.submit({{session.completed_tick(), 1, sequence}, {start.squads.front().object},
+            MovePayload{{whole(x), whole(600), {}}}});
+        if (!submitted) throw std::runtime_error(submitted.error().message);
+        for (int tick = 0; tick < 1500; ++tick) {
+            take(session.step(serial));
+            const auto now = session.land_movement()->members();
+            for (std::size_t i = 0; i < now.size() && i < start.members.size(); ++i) {
+                if (now[i].squad != 0) continue;
+                Fixed walked;
+                if (sim::math::try_length({Fixed::from_raw(now[i].position.x.raw() - start.members[i].position.x.raw()),
+                        Fixed::from_raw(now[i].position.y.raw() - start.members[i].position.y.raw())}, walked) && walked > whole(120)) return true;
+            }
+        }
+        return false;
+    };
+    expect(walks_to(1200, 1), "LC-83: a stock generic team ordered 200 units over open ground walks there");
+    const auto bytes = take(checkpoint::save_tactical_checkpoint(session, session.pending_commands(),
+        checkpoint::default_seats(setup), checkpoint::tactical_identities(setup.content_identity)));
+    auto loaded = take(checkpoint::load_tactical_checkpoint(bytes, checkpoint::tactical_identities(setup.content_identity),
+        [&](const TacticalReplay& replay) { return TacticalSession::from_replay(replay, content); }, serial));
+    session = std::move(loaded.session);
+    expect(walks_to(1000, 2), "LC-83: and walks back after a restore");
+}
+
 // #10946: the menu lists a mod's land maps from their headers. A decode (and the whole read it needs) happens for the one
 // map that is then chosen, never for the list. Counts work, not time.
 void lazy_land_list_contract() {
@@ -1047,6 +1101,8 @@ void domination_start(const skirmish::Fixture& fixture, skirmish::LandStartInput
             << "<MP_Default_Land_Tactical_Win_Condition>SKIRMISH_CONTROL_POINT_DOMINATION</MP_Default_Land_Tactical_Win_Condition>"
             << "<Control_Point_Domination_Victory_Time_In_Secs>9</Control_Point_Domination_Victory_Time_In_Secs>"
             << "<Control_Point_Domination_Victory_Time_In_Secs>" << seconds << "</Control_Point_Domination_Victory_Time_In_Secs>"
+            << "<Elevated_Vulnerability_Duration>0.25</Elevated_Vulnerability_Duration>"
+            << "<Elevated_Vulnerability_Factor>-1.5f</Elevated_Vulnerability_Factor>"
             << "<Control_Point_Domination_Victory_Time_In_Secs>TBD</Control_Point_Domination_Victory_Time_In_Secs></GameConstants>";
         const std::array layers{vfs::MountSpec{"discovery", directory, "data", {}}};
         const auto fs = take(vfs::Vfs::mount(layers));
@@ -1059,6 +1115,9 @@ void domination_start(const skirmish::Fixture& fixture, skirmish::LandStartInput
             && discovered.size() == 1 && core::iequals(discovered.front().id, "Team_00_Space_Station")
             && discovered.front().domination_relevant && !discovered.front().reinforcement_point,
             "LC-71 the authored mode discovers only the relevant non-reinforcement control marker");
+        expect(read.reinforcement_constants.vulnerability == Fixed::from_ratio(-3, 2).value()
+            && read.reinforcement_constants.vulnerability_frames == 8,
+            "LR5-22: the land factor and its duration, rounded to whole frames, are read");
         inputs.common.land_victory_condition = read.common.land_victory_condition;
         inputs.domination_seconds = read.domination_seconds;
     };
@@ -1323,6 +1382,8 @@ void pad_prevention(const skirmish::Fixture& fixture, skirmish::LandStartInputs 
     inputs.pad_prevention_radii.emplace(tower, whole(100));
     inputs.reinforcement_constants.use_points = false;
     inputs.reinforcement_constants.delay_frames = 10;
+    inputs.reinforcement_constants.vulnerability = whole(-2);
+    inputs.reinforcement_constants.vulnerability_frames = 90;
     inputs.reinforcement_constants.allow_fraction = Fixed::from_raw(Fixed::scale / 4);
     units::LandStaticObject other;
     other.id = "Mod_Other"; other.reinforcement_prevention_radius = whole(1);
@@ -1347,6 +1408,8 @@ void pad_prevention(const skirmish::Fixture& fixture, skirmish::LandStartInputs 
     expect(rules.allow_fraction == Fixed::from_raw(Fixed::scale / 4)
         && built.content.economy.population_allow_fraction == rules.allow_fraction,
         "LC-48/WR-04: the shown land population rounds with the call-in check's allowance");
+    expect(built.content.economy.vulnerability == whole(-2) && built.content.economy.vulnerability_frames == 90,
+        "LR5-22: a land battle uses the land vulnerability pair");
     inputs.pad_prevention_radii.at(tower) = whole(101);
     const auto changed = build();
     const auto mismatch = sim::describe_mismatch(built.start.identity, changed.start.identity);
@@ -1493,9 +1556,12 @@ void capture_bindings(const skirmish::Fixture& fixture, skirmish::LandStartInput
         const auto built = take(skirmish::build_land_start(fixture, mixed, bindings));
         const auto& rules = built.content.economy;
         const auto* menu = rules.menu(skirmish::type_id(seller.id), skirmish::faction_id("Mod_Dawn"));
-        expect(menu && menu->options.size() == 1 && menu->options.front().type == skirmish::type_id(card.id)
-            && menu->options.front().available && !rules.upgrade(skirmish::type_id(plate.id)),
-            "a placed capture menu retains its useful claim and cannot introduce a vehicle switch");
+        const auto* capture = menu ? menu->find(skirmish::type_id(card.id)) : nullptr;
+        const auto* block = menu ? menu->find(skirmish::type_id(plate.id)) : nullptr;
+        expect(menu && menu->options.size() == 2 && capture && capture->available,
+            "a placed capture menu keeps its useful claim beside a block card");
+        expect(block && !block->available && !block->disabled_reason.empty(),
+            "LC-108: a placed menu shows a block card with no eligible target, but does not sell it");
     }
     {
         auto plain = inputs;
@@ -1533,7 +1599,92 @@ void capture_bindings(const skirmish::Fixture& fixture, skirmish::LandStartInput
     check(false);
 }
 
+// WLEN-42: an unscripted placed obstacle with health of its own, that projectiles can hit and that is a valid target, gets the
+// land body rows that make it damageable. Without any one of those inputs it stays indestructible scenery (WLEN-41).
+void destructible_obstacle_contract() {
+    const auto root = std::filesystem::temp_directory_path()
+        / ("eawr-land-destructible-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    struct Cleanup { std::filesystem::path path; ~Cleanup() { testing::remove_temp_directory(path); } } cleanup{root};
+    const auto load = [&](std::string_view label, std::string_view tags, std::string_view objects = {}) {
+        const auto directory = root / label;
+        setup_map_golden::write_team_corpus(directory, 4, 0.0F, 0.0F, true);
+        {
+            std::fstream ted(directory / "art/maps/team_contract.ted", std::ios::binary | std::ios::in | std::ios::out);
+            ted.seekp(8 + 6 + 2); // root chunk header, version mini, kind mini header
+            ted.put(static_cast<char>(assets::MapKind::land));
+        }
+        std::ofstream(directory / "xml/markers.xml") << "<Objects>"
+            "<Props_Generic Name=\"SYNTH_OIVRHNPFF4K4\"><Behavior>SELECTABLE, IDLE, LAND_OBSTACLE</Behavior>"
+            "<Affiliation>Hostile</Affiliation><CategoryMask>Structure</CategoryMask>" << tags << "</Props_Generic>" << objects
+            << "</Objects>";
+        const std::array layers{vfs::MountSpec{"destructible", directory, "data", {}}};
+        const auto fs = take(vfs::Vfs::mount(layers));
+        const auto catalog = take(data::load_catalog(fs, data::Profile::foc));
+        skirmish::Fixture map;
+        map.map = "data/art/maps/team_contract.ted";
+        units::UnitTables empty;
+        auto read = take(skirmish::read_land_start_inputs(map, fs, catalog.catalog, empty));
+        const auto& rows = read.static_tables.land_static_objects;
+        testing::require(rows.size() == 1 && rows.front().land_obstacle, "WLEN-42 the placed prop is a static obstacle");
+        return read;
+    };
+    const auto body = [](const skirmish::LandStartInputs& read) {
+        const auto* row = read.pad_tables.find("SYNTH_OIVRHNPFF4K4");
+        return row != nullptr && row->hull && row->hull->raw() > 0;
+    };
+    const auto admitted = [&](std::string_view label, std::string_view tags) { return body(load(label, tags)); };
+    const std::string shootable = "<Collidable_By_Projectile_Living>Yes</Collidable_By_Projectile_Living>";
+    expect(admitted("plain", "<Tactical_Health>50</Tactical_Health>" + shootable),
+        "WLEN-42 an unscripted obstacle with health that projectiles hit gets a damageable land body");
+    expect(!admitted("no-health", shootable), "WLEN-41 an obstacle without health stays indestructible");
+    expect(!admitted("zero-health", "<Tactical_Health>0</Tactical_Health>" + shootable),
+        "WLEN-41 an obstacle with zero health stays indestructible");
+    expect(!admitted("unshootable", "<Tactical_Health>50</Tactical_Health>"),
+        "WLEN-41 an obstacle projectiles do not hit stays indestructible");
+    expect(!admitted("immune", "<Tactical_Health>50</Tactical_Health><Immune_To_Damage>Yes</Immune_To_Damage>" + shootable),
+        "WLEN-41 an obstacle immune to damage stays indestructible");
+    expect(!admitted("not-target", "<Tactical_Health>50</Tactical_Health><Is_Valid_Target>No</Is_Valid_Target>" + shootable),
+        "WLEN-41 an obstacle that is not a valid target stays indestructible");
+
+    // WLEN-42, LC-108: a destructible capture point keeps its body and still sells its supported capture card, once.
+    const auto point = load("capture-point", "<LandBehavior>CAPTURE_POINT</LandBehavior><Tactical_Health>500</Tactical_Health>"
+        "<Capture_Point_Radius>100</Capture_Point_Radius><Capture_Point_Transition_Time_Seconds>5</Capture_Point_Transition_Time_Seconds>"
+        "<Tactical_Buildable_Objects_Multiplayer>Rebel, Fixture_Secure, Fixture_Sealed</Tactical_Buildable_Objects_Multiplayer>" + shootable,
+        "<UpgradeObject Name=\"Fixture_Secure\"><Affiliation>Rebel</Affiliation>"
+        "<Tactical_Build_Cost_Multiplayer>400</Tactical_Build_Cost_Multiplayer><Tactical_Build_Time_Seconds>6</Tactical_Build_Time_Seconds>"
+        "<Tactical_Production_Queue>Tactical_Upgrades</Tactical_Production_Queue>"
+        "<Build_Limit_Current_For_All_Allies>1</Build_Limit_Current_For_All_Allies>"
+        "<Abilities SubObjectList=\"Yes\"><Battlefield_Modifier_Ability Name=\"Quick\">"
+        "<Activation_Style>Ground_Automatic</Activation_Style><Apply_To_All_Allies>Yes</Apply_To_All_Allies>"
+        "<Stacking_Category>17</Stacking_Category><Capture_Point_Time_Multiplier>0.5</Capture_Point_Time_Multiplier>"
+        "</Battlefield_Modifier_Ability></Abilities></UpgradeObject>"
+        "<UpgradeObject Name=\"Fixture_Sealed\"><Affiliation>Rebel</Affiliation>"
+        "<Tactical_Build_Cost_Multiplayer>300</Tactical_Build_Cost_Multiplayer>"
+        "<Tactical_Production_Queue>Tactical_Upgrades</Tactical_Production_Queue></UpgradeObject>");
+    const auto* pad = point.pad_tables.find("SYNTH_OIVRHNPFF4K4");
+    const auto* menu = point.static_tables.find("SYNTH_OIVRHNPFF4K4");
+    expect(body(point) && pad->production.buildable.empty(),
+        "WLEN-42 a destructible capture point keeps its damageable body and no second, unfiltered menu");
+    expect(menu && menu->production.buildable.size() == 1 && menu->production.buildable.front().faction == "Rebel"
+            && menu->production.buildable.front().types == std::vector<std::string>{"Fixture_Secure"}
+            && point.pad_tables.find("Fixture_Secure"),
+        "LC-108 a destructible capture point sells only its supported capture card");
+    skirmish::SkirmishStart start;
+    start.setup.domain = BattleDomain::land;
+    skirmish::StartInputs source;
+    source.tables = &point.pad_tables;
+    const auto rules = skirmish::economy_rules(start, source, point.pad_tables, false, nullptr, point.static_tables.units);
+    const auto station = skirmish::type_id("SYNTH_OIVRHNPFF4K4");
+    const auto* offers = rules ? rules.value().menu(station, skirmish::faction_id("Rebel")) : nullptr;
+    expect(offers && offers->station_producer && offers->options.size() == 1
+            && offers->options.front().type == skirmish::type_id("Fixture_Secure") && offers->options.front().available
+            && std::count_if(rules.value().menus.begin(), rules.value().menus.end(),
+                [&](const auto& row) { return row.station == station; }) == 1,
+        "WLEN-42 the destructible capture point has exactly one menu, with its Secure Area card");
+}
+
 void contracts() {
+    destructible_obstacle_contract();
     {
         eawr::presentation::godot_backend::live_session::FixtureFleetOrigins origins;
         auto slots = skirmish::m2_fixture().slots;
@@ -2099,6 +2250,18 @@ void contracts() {
     const auto empty_authored = take(skirmish::build_land_start(fixture, absent_forces, bindings));
     expect(std::none_of(empty_authored.notes.begin(), empty_authored.notes.end(), [](const auto& note) { return note.find("Mod_Dawn") != std::string::npos; }),
         "authored empty forces differs from absent forces");
+    {   // #13249: every selected faction authors an empty list. The start takes the ordinary authored path and the battle runs on.
+        auto bare_tables = tables; bare_tables.land_companies.clear();
+        auto bare = inputs; bare.common.tables = &bare_tables;
+        for (auto& faction : bare.factions) { faction.forces.clear(); faction.forces_authored = true; }
+        const auto none = take(skirmish::build_land_start(fixture, bare, adapter_inputs(bare_tables)));
+        expect(std::none_of(none.start.units.begin(), none.start.units.end(),
+                [](const auto& unit) { return unit.role == skirmish::UnitRole::free_unit; }) && none.start.setup.free_garrisons.empty(),
+            "a start whose factions author no companies has no free unit and no garrison refill");
+        auto battle = take(TacticalSession::create(none.start.setup, none.content));
+        for (int tick = 0; tick < 60; ++tick) take(battle.step(sim::InlineExecutor{}));
+        expect(!battle.outcome(), "a battle that starts without companies does not end by itself");
+    }
     auto too_few = inputs;
     std::erase_if(too_few.common.placements, [](const auto& p) { return p.type == "Team_01_Spawn_Point_Marker"; });
     expect(!skirmish::build_land_start(fixture, too_few, bindings), "missing team spawn markers is refused");
@@ -2713,6 +2876,31 @@ void domain_lists(const vfs::Vfs& filesystem, const data::Catalog& catalog, cons
 // LC-85..87 on a stock map: the start's fog grid fills the terrain, the stock land types supply sensor rows, and a
 // session built from it marks the spawned companies' circles in their owners' grids without fogging everything out.
 std::size_t stock_sampling_structures{}; // multisampling structure types met over all stock maps (LC-89, #6183)
+// LC-64..68: the stock factions' bombardment rows, from Faction and GameConstants data through the battle's damage types.
+void stock_bombardment(const skirmish::LandStart& built, const skirmish::Fixture& fixture) {
+    const auto& rules = built.content.land.bombardment;
+    expect(rules.recharge_frames == 260U * 30U && rules.offset.z == Fixed::from_integer(600).value()
+            && rules.distribution.size() == 24 && rules.players.size() == fixture.slots.size(),
+        "LC-68: every stock slot has a bombardment with the 260 s recharge, 600 above, from the 24 authored sectors");
+    for (const auto& slot : fixture.slots) {
+        const auto* row = rules.row(slot.slot);
+        const bool rebel = slot.faction == "Rebel";
+        expect(row && row->salvos == (rebel ? 2U : 3U) && row->shots_per_salvo == (rebel ? 8U : 4U)
+                && row->shot_frames == (rebel ? 6U : 9U) && row->salvo_frames == (rebel ? 39U : 36U)
+                && row->initial_frames == (rebel ? 30U : 90U),
+            "LC-66: the stock Rebel and Empire salvo counts and delays");
+        expect(row && !row->shots.empty() && std::all_of(row->shots.begin(), row->shots.end(), [](const auto& shot) {
+                return shot.profile.speed > Fixed{} && shot.profile.damage > Fixed{}
+                    && shot.profile.damage_type != sim::tactical::no_type_index; }),
+            "LC-66: the stock Rebel and Empire salvos bind with damaging projectiles whose damage type meets the armor table");
+        if (row && !row->shots.empty()) std::cout << "stock bombardment " << slot.faction << " salvos=" << row->salvos
+            << " shots=" << row->shots_per_salvo << " frames=" << row->initial_frames << '/' << row->shot_frames << '/'
+            << row->salvo_frames << " projectiles=" << row->shots.size()
+            << " damage=" << row->shots.front().profile.damage.raw() / Fixed::scale
+            << " damage_type=" << row->shots.front().profile.damage_type << " blob=" << row->blob_size.raw() / Fixed::scale << '\n';
+    }
+}
+
 void stock_fog(const skirmish::LandStart& built, const skirmish::LandStartInputs& inputs, const std::uint32_t players) {
     expect(inputs.common.land_fog_cell_size == whole(15) && inputs.common.land_fog_regrow_seconds == whole(6),
         "the stock land constants are DesiredLandFOWCellSize 15 and LandFOWRegrowTime 6");
@@ -3567,24 +3755,12 @@ int remake_land_maps(const std::filesystem::path& game, const std::filesystem::p
             if (!discovered) { refused("the map read", discovered.error()); continue; }
             fixture.map_sha256 = discovered.value().common.map_sha256;
             skirmish::set_land_vehicles_only(discovered.value(), vehicles);
-            std::set<std::string> requested;
-            for (const auto& side : discovered.value().factions) {
-                if (side.faction != "Empire" && side.faction != "Rebel") continue;
-                requested.insert(side.forces.begin(), side.forces.end());
-                requested.insert(side.vehicle_forces.begin(), side.vehicle_forces.end());
-            }
-            std::cout << "remake land companies vehicles=" << vehicles << " count=" << requested.size() << std::endl;
             units::LoadInput load;
             load.domain = BattleDomain::land; load.catalog = &loaded.catalog; load.filesystem = &filesystem;
             load.model = cache.access().model;
-            load.types.assign(requested.begin(), requested.end());
-            auto tables = units::load_unit_tables(load);
-            if (!tables) { refused("the first unit load", tables.error()); continue; }
-            for (const auto& company : tables.value().land_companies)
-                for (const auto& member : company.members) requested.insert(member.type);
-            load.types.assign(requested.begin(), requested.end());
-            tables = units::load_unit_tables(load);
-            if (!tables) { refused("the second unit load", tables.error()); continue; }
+            const auto tables = skirmish::load_land_start_tables(discovered.value(), load);
+            if (!tables) { refused("the unit load", tables.error()); continue; }
+            std::cout << "remake land companies vehicles=" << vehicles << " count=" << tables.value().land_companies.size() << std::endl;
             auto inputs = skirmish::read_land_start_inputs(fixture, filesystem, loaded.catalog, tables.value());
             if (!inputs) { refused("the start read", inputs.error()); continue; }
             skirmish::set_land_vehicles_only(inputs.value(), vehicles);
@@ -3596,14 +3772,14 @@ int remake_land_maps(const std::filesystem::path& game, const std::filesystem::p
             if (!session) { refused("the session", session.error()); continue; }
             std::cout << "remake land start " << map.path << " vehicles=" << vehicles << " starts, units="
                 << built.value().start.units.size() << std::endl;
-            ++started;
-            break;
+            if (!vehicles) ++started; // the vehicles-only start is reported above, not required
         }
     }
     expect(maps.size() >= 5, "the Remake's five two-or-more-player land maps are listed");
     expect(std::all_of(maps.begin(), maps.end(), [](const auto& map) {
         return map.unavailable.empty() && map.metadata.capacity.value_or(0) >= 2; }), "each listed Remake land map is usable");
-    expect(started == maps.size(), "each listed Remake land map starts");
+    // #13249: Rebel and Empire author empty starting lists here, so the plain start has no company at all.
+    expect(started == maps.size(), "each listed Remake land map starts with the companies the mod authors, also with none");
     return checks.finish();
 }
 
@@ -3776,6 +3952,13 @@ int installed(const std::filesystem::path& fixtures, std::string_view scenario =
             all_load.types.push_back(definition.id);
     }
     const auto all_tables = take(units::load_unit_tables(all_load));
+    const auto* walker = all_tables.find("Destroyer_Droid");
+    const auto automatic = walker ? units::load_land_fire_deployment(all_load, *walker) : std::nullopt;
+    expect(automatic && automatic->automatic && automatic->clocks
+        && automatic->shield_only_deployed && !automatic->shield_mesh.empty()
+        && automatic->walk_distance > Fixed{} && automatic->walk_speed > Fixed{}
+        && !automatic->body.mobile && automatic->body.deployed,
+        "LDA-01: an automatic holder without a DEPLOY button binds both clips, shield and short gait");
     const auto all_gates = adapter_inputs(all_tables);
     std::size_t admitted{}, refused{};
     for (const auto& name : all_load.types) {
@@ -3873,6 +4056,7 @@ int installed(const std::filesystem::path& fixtures, std::string_view scenario =
             std::cout << "stock removed record=" << removed.record << " type=" << removed.type << " faction=" << removed.faction
                 << " reason=" << to_string(removed.reason) << '\n';
         stock_fog(authored, inputs, players);
+        stock_bombardment(authored, fixture);
         stock_pads(authored, inputs, fixture, gates, players == 2 ? &capture_pad : nullptr);
         {
             // The live land path carries the option in the match, not in Fixture::pre_built_base: with it off, the completed
@@ -3896,13 +4080,18 @@ int installed(const std::filesystem::path& fixtures, std::string_view scenario =
             expect(authored.content.land.initial_pad_children.empty() || children_with_rows > 0,
                 "prebuilt on loads the completed children's static rows that prebuilt off omits");
         }
-        if (players == 2) authored_open_ground_rear(authored);
+        if (players == 2) {
+            authored_open_ground_rear(authored);
+            for (const auto* name : {"Bothan_Civ_Company_Mission", "Geonosian_Resistors"})
+                stock_generic_team_moves(authored, all_tables, all_gates, name);
+        }
         else compare_turning(authored, false);
         std::vector<std::string> selected_types;
         for (const auto& company : tables.land_companies) selected_types.push_back(company.id);
         // The authored overload also binds the map's pad types: bind the same merged tables on the explicit path.
         auto bound_tables = tables;
         skirmish::merge_land_pad_types(bound_tables, inputs.pad_tables);
+        skirmish::merge_land_strike_types(bound_tables, inputs.strike_projectiles);
         // #6992: the land viewer merges the same pad types into its tables and draws every admitted station unit, so each is
         // pickable when it has a row with a mouse-sensitive flag (a pad's TACTICAL_BUILD_OBJECTS or a structure's SELECTABLE); the model count is
         // reported. A selectable pre-built structure is the other half (the factory a click should select).
@@ -3942,7 +4131,8 @@ int installed(const std::filesystem::path& fixtures, std::string_view scenario =
         const auto offered_types = skirmish::land_offered_companies(inputs, selected_types);
         auto explicit_gates = gates;
         skirmish::add_offered_collision_classes(explicit_gates, inputs, offered_types);
-        const auto bindings = take(skirmish::build_land_bindings(bound_tables, selected_types, explicit_gates, offered_types));
+        auto bindings = take(skirmish::build_land_bindings(bound_tables, selected_types, explicit_gates, offered_types));
+        skirmish::bind_land_bombardment(fixture, inputs, bound_tables, bindings);
         expect(authored.start.setup.content_identity == take(skirmish::build_land_start(fixture, inputs, bindings)).start.setup.content_identity,
             "stock L3 authored overload equals the explicit binding path");
         if (players == 2) {

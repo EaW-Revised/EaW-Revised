@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstdint>
+#include <deque>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -147,6 +148,45 @@ void movies_and_speech() {
     expect(play.advance(*spoken, 92'000, script) && play.lines().size() == 3 && !play.speaking(), "without audio no page waits for a speech");
 }
 
+// #12455: WST-137, a DIALOG line whose name no speech event has. The window stops every speech, queues nothing and answers as
+// for any DIALOG with audio, so no end of a speech arrives by itself.
+void unknown_speech() {
+    using Names = std::vector<std::string>;
+    const auto chapter = [](const std::string& text) { return *ui::story_dialog_chapter("[CHAPTER 1]\n" + text, 1); };
+    const auto page = chapter("MOVIE Holo_X\nDIALOG Undefined_Event\nTEXT A\nWAIT_SPEECH\nTEXT B\n");
+    {
+        Script script;
+        ui::StoryPlayback play;
+        expect(play.advance(page, 0, script) && play.lines() == Lines{{"A", white}}, "WST-137 an unknown speech is not finished: WAIT_SPEECH holds what follows");
+        expect(script.media == Names{"loop Holo_X", "say Undefined_Event"} && play.speaking(), "its name is passed on like any other and the hologram runs on");
+        expect(!play.advance(page, 3'600'000, script) && play.lines().size() == 1 && script.media.size() == 2, "however long it takes");
+        play.speech_ended();
+        expect(play.advance(page, 3'600'001, script) && play.lines() == Lines{{"A", white}, {"B", white}} && !play.speaking(),
+            "a later speech that completes lets the rest of the page run");
+    }
+    {
+        Script script;
+        ui::StoryPlayback play;
+        expect(play.advance(chapter("MOVIE Holo_X\nDIALOG Undefined_Event\nTEXT A\nTEXT B\n"), 0, script) && play.lines().size() == 2
+            && script.media == Names{"loop Holo_X", "say Undefined_Event"}, "without a WAIT_SPEECH the text goes on and the hologram still runs");
+    }
+    {
+        Script script;
+        ui::StoryPlayback play;
+        expect(play.advance(page, 0, script) && play.speaking(), "the page holds");
+        play.closed();
+        expect(!play.speaking() && play.advance(chapter("TEXT C\nWAIT_SPEECH\nTEXT D\n"), 1, script) && play.lines().size() == 2,
+            "closing the window ends the wait");
+    }
+    {
+        Script script;
+        script.audio = false;
+        ui::StoryPlayback play;
+        expect(play.advance(page, 0, script) && play.lines().size() == 2 && !play.speaking() && script.last() == "say Undefined_Event",
+            "without audio the page shows all its text and the hologram plays on");
+    }
+}
+
 void extra_lines() {
     struct Names final : ui::StoryTextNames {
         std::string text(const std::string_view key) const override {
@@ -213,15 +253,35 @@ void summary() {
         "WST-70 the same quiet request flashes only while the summary is closed");
     model.button_pressed();
     expect(!model.button_flashing(), "WST-144 the press ends a quiet mission's flash");
+    model.request(Request::flash_button, "Tag", 3);
+    model.stop_button_flash();
+    expect(!model.button_flashing() && !model.visible(), "WST-144 a script stops the flash without opening the summary");
 }
 void quiet_notice() {
     using Notice = ui::StoryQuietNotice;
-    expect(ui::story_quiet_notice("Holocron updated", "Mission_Added", true) == Notice{true, "Mission_Added", {}},
-        "WST-144 a faction with a transmission text gets its line, which carries the mission sound");
-    expect(ui::story_quiet_notice("Holocron updated", "Mission_Added", false) == Notice{true, {}, {}},
-        "WST-70 an event with its sound off still gets the line");
-    expect(ui::story_quiet_notice("", "Mission_Added", true) == Notice{false, {}, "Mission_Added"},
-        "WST-144 a faction without a transmission text still gets the mission sound, and no empty line");
+    struct Line {
+        std::string text;
+        bool urgent{};
+        std::string sound{};
+    };
+    for (const bool sound_on : {true, false}) {
+        std::deque<Line> queue{{"waiting"}};
+        double delay = 2.0;
+        const auto notice = ui::story_quiet_notice("Holocron updated", "Mission_Added", sound_on);
+        expect(notice.sound == (sound_on ? "Mission_Added" : ""),
+            "WST-144 the mission sound plays immediately when enabled");
+        notice.enqueue(queue, delay, Line{"Holocron updated"});
+        expect(queue.size() == 2 && queue.front().text == "Holocron updated" && queue.back().text == "waiting",
+            "WST-144 the transmission precedes waiting lines");
+        expect(queue.front().urgent && queue.front().sound.empty() && delay == 0.0,
+            "WST-144 the transmission interrupts the delay and uses the faction's urgent cue");
+    }
+    std::deque<Line> queue{{"waiting"}};
+    double delay = 2.0;
+    const auto sound_only = ui::story_quiet_notice("", "Mission_Added", true);
+    sound_only.enqueue(queue, delay, Line{""});
+    expect(sound_only.sound == "Mission_Added" && queue.size() == 1 && queue.front().text == "waiting" && delay == 2.0,
+        "WST-144 without transmission text the mission sound plays without disturbing the queue");
     expect(ui::story_quiet_notice("", "Mission_Added", false) == Notice{}, "WST-70 no text and the sound off: nothing to say");
     expect(ui::story_quiet_notice("", "", true) == Notice{}, "WST-70 a faction without a mission sound plays none");
 }
@@ -305,7 +365,7 @@ void goals() {
 } // namespace
 
 void story_summary_contracts() {
-    chapters(); playback(); sounds(); movies_and_speech(); extra_lines(); goal_colours();
+    chapters(); playback(); sounds(); movies_and_speech(); unknown_speech(); extra_lines(); goal_colours();
     summary();
     quiet_notice();
     goals();

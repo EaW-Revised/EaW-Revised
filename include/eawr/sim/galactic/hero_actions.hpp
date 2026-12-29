@@ -19,7 +19,7 @@ using Curve = std::function<Fixed(unsigned)>;
 struct Range { Fixed low, high; };
 struct Object {
     Id id{}, owner{}, current_type{}, original_type{}, parent{};
-    bool present{true}, hero{}, named{}, transport{}, fleet{}, planetary{}, destroyed{};
+    bool present{true}, hero{}, named{}, generic{}, transport{}, fleet{}, planetary{}, destroyed{};
     bool visible{true}, hidden_details{}, deletion_pending{}, stealth{}, contested{};
     bool major_allowed{true}, minor_allowed{true}, final_blow{};
     Fixed neutralization_cost;
@@ -43,7 +43,7 @@ struct Siphon {
     corruption_fixture::Siphon fiscal;
     Id source_type{}, company_type{};
     Fixed accumulated;
-    bool discovered{}, named{}, major_allowed{true}, minor_allowed{true};
+    bool discovered{}, named{}, generic{}, major_allowed{true}, minor_allowed{true};
     Fixed neutralization_cost;
 };
 struct Planet {

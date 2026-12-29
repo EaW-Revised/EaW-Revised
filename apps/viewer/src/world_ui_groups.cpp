@@ -13,12 +13,7 @@
 #include "eawr/sim/tactical/land_terrain.hpp"
 
 #include <godot_cpp/classes/image.hpp>
-#include <godot_cpp/classes/mesh.hpp>
 #include <godot_cpp/classes/standard_material3d.hpp>
-#include <godot_cpp/variant/array.hpp>
-#include <godot_cpp/variant/packed_int32_array.hpp>
-#include <godot_cpp/variant/packed_vector2_array.hpp>
-#include <godot_cpp/variant/packed_vector3_array.hpp>
 #include <godot_cpp/classes/theme_db.hpp>
 #include <godot_cpp/classes/world3d.hpp>
 #include <godot_cpp/variant/basis.hpp>
@@ -33,7 +28,6 @@
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
-#include <limits>
 #include <set>
 #include <utility>
 
@@ -43,10 +37,6 @@ namespace eawr::presentation::godot_backend {
 using namespace godot;
 namespace tactical = sim::tactical;
 using namespace world_ui_detail;
-
-// #7191: world units the draped land circle floats above the ground. The ground sampler is bilinear
-// and the drawn terrain is two triangles per cell, so the lift also covers their small difference.
-constexpr float draped_circle_lift = 0.4F;
 
 namespace world_ui_detail {
 
@@ -200,8 +190,8 @@ void WorldUiView::place_circles(const Frame& frame) {
             rendering->instance_geometry_set_cast_shadows_setting(instance, RenderingServer::SHADOW_CASTING_SETTING_OFF);
             circles_.push_back(instance);
         }
-        draped_circles_.resize(circles_.size());
-        // #7191: on land the ring is draped on the ground (a flat plane is cut by rising ground).
+        ground_circles_.resize(circles_.size());
+        // WU-02a: on land the ring lies on the ground (a flat plane is cut by rising ground).
         const auto terrain = frame.live->land_terrain();
         for (std::size_t index = 0; index < circles_.size(); ++index) {
             if (index >= circles.size()) {
@@ -209,71 +199,20 @@ void WorldUiView::place_circles(const Frame& frame) {
                 continue;
             }
             const auto& [at, side, garrison] = circles[index];
-            DrapedCircleSlot& slot = draped_circles_[index];
+            GroundRing& ground = ground_circles_[index];
             if (terrain) {
-                if (!slot.mesh.is_valid()) slot.mesh = rendering->mesh_create();
-                const float spacing = to_float(terrain->spacing());
-                if (!slot.draped) slot.samples.reset();
-                const bool rebuild = slot.samples.update(at[0], at[1], side, spacing);
-                const auto anchor = slot.samples.anchor;
-                if (rebuild) {
-                    const auto ground = [&terrain](const float x, const float y) -> std::optional<float> {
-                        const auto height = terrain->height_at(
-                            sim::math::Fixed::from_raw(static_cast<std::int64_t>(x * sim::math::Fixed::scale)),
-                            sim::math::Fixed::from_raw(static_cast<std::int64_t>(y * sim::math::Fixed::scale)));
-                        if (!height) return std::nullopt;
-                        return to_float(*height);
-                    };
-                    const auto draped = ui::draped_selection_circle({anchor[0], anchor[1], at[2]}, side,
-                        ui::draped_circle_segments(side, spacing), ground, draped_circle_lift);
-                    PackedVector3Array positions;
-                    PackedVector2Array uvs;
-                    PackedInt32Array indices;
-                    positions.resize(static_cast<int64_t>(draped.positions.size()));
-                    uvs.resize(static_cast<int64_t>(draped.uvs.size()));
-                    indices.resize(static_cast<int64_t>(draped.indices.size()));
-                    float lowest = std::numeric_limits<float>::max();
-                    float highest = std::numeric_limits<float>::lowest();
-                    for (std::size_t n = 0; n < draped.positions.size(); ++n) {
-                        lowest = std::min(lowest, draped.positions[n][1]);
-                        highest = std::max(highest, draped.positions[n][1]);
-                        positions.set(static_cast<int64_t>(n), Vector3(draped.positions[n][0], draped.positions[n][1], draped.positions[n][2]));
-                        uvs.set(static_cast<int64_t>(n), Vector2(draped.uvs[n][0], draped.uvs[n][1]));
-                    }
-                    for (std::size_t n = 0; n < draped.indices.size(); ++n) indices.set(static_cast<int64_t>(n), static_cast<int32_t>(draped.indices[n]));
-                    Array arrays;
-                    arrays.resize(Mesh::ARRAY_MAX);
-                    arrays[Mesh::ARRAY_VERTEX] = positions;
-                    arrays[Mesh::ARRAY_TEX_UV] = uvs;
-                    arrays[Mesh::ARRAY_INDEX] = indices;
-                    rendering->mesh_clear(slot.mesh);
-                    rendering->mesh_add_surface_from_arrays(slot.mesh, RenderingServer::PRIMITIVE_TRIANGLES, arrays);
-                    slot.material = RID();
-                    slot.height_span = draped.positions.empty() ? 0.0F : highest - lowest;
-                }
-                const Ref<ShaderMaterial>& art = garrison && land_garrison_material_.is_valid()
-                    ? land_garrison_material_ : land_ring_material_;
-                const RID material = art.is_valid() ? art->get_rid() : ring_material_->get_rid();
-                if (slot.material != material && rendering->mesh_get_surface_count(slot.mesh) > 0) {
-                    rendering->mesh_surface_set_material(slot.mesh, 0, material);
-                    slot.material = material;
-                }
-                if (!slot.draped) {
-                    rendering->instance_set_base(circles_[index], slot.mesh);
-                    slot.draped = true;
-                }
-                // The mesh carries sampled world positions; translate smoothly inside the sample cell.
-                rendering->instance_set_transform(circles_[index], Transform3D(Basis(),
-                    Vector3(at[0] - anchor[0], 0.0F, -(at[1] - anchor[1]))));
-            } else {
-                if (slot.draped) {
-                    rendering->instance_set_base(circles_[index], ring_mesh_->get_rid());
-                    slot.draped = false;
-                }
-                // WU-02: flat at the unit's position (render basis: source x, z, -y), side x side.
-                const Transform3D transform(Basis().scaled(Vector3(side, 1.0F, side)), Vector3(at[0], at[2], -at[1]));
-                rendering->instance_set_transform(circles_[index], transform);
+                const auto& art = garrison && land_garrison_material_.is_valid() ? land_garrison_material_ : land_ring_material_;
+                const bool on_ground = ground.place(*rendering, circles_[index], art->get_rid(), *terrain, {at[0], at[1]}, side);
+                rendering->instance_set_visible(circles_[index], on_ground);
+                continue;
             }
+            if (ground.on_instance) {
+                rendering->instance_set_base(circles_[index], ring_mesh_->get_rid());
+                ground.on_instance = false;
+            }
+            // WU-02: flat at the unit's position (render basis: source x, z, -y), side x side.
+            const Transform3D transform(Basis().scaled(Vector3(side, 1.0F, side)), Vector3(at[0], at[2], -at[1]));
+            rendering->instance_set_transform(circles_[index], transform);
             rendering->instance_set_visible(circles_[index], true);
         }
         circles.resize(std::min(circles.size(), circles_.size()));
@@ -287,27 +226,39 @@ void WorldUiView::place_healing_blobs(const Frame& frame) {
     if (!rendering || !scenario_.is_valid()) return;
     std::size_t count = 0;
     healing_blobs_last_.clear();
+    const auto terrain = frame.live->land_terrain();
     std::set<sim::EntityId> seen;
     for (const auto& unit : *frame.units) {
         if (!unit.own || !frame.selection->contains(unit.entity) || !seen.insert(unit.entity).second) continue;
         const auto type = types_.find(unit.type);
         if (type == types_.end()) continue;
-        for (const auto& blob : type->second.healing_blobs) {
+        for (auto& blob : type->second.healing_blobs) {
             if (blob.mesh.is_null()) continue;
             if (count == healing_blob_instances_.size()) {
                 const RID instance = rendering->instance_create2(blob.mesh->get_rid(), scenario_);
                 if (!instance.is_valid()) continue;
                 rendering->instance_geometry_set_cast_shadows_setting(instance, RenderingServer::SHADOW_CASTING_SETTING_OFF);
                 healing_blob_instances_.push_back(instance);
+                healing_blob_grounds_.emplace_back();
             }
+            GroundRing& ground = healing_blob_grounds_[count];
             const RID instance = healing_blob_instances_[count++];
-            rendering->instance_set_base(instance, blob.mesh->get_rid());
             auto at = unit.position;
             if (frame.live->squadron_members().contains(unit.entity)) {
                 if (const auto source = frame.live->unit_frame(unit.entity))
                     at = {static_cast<float>(source->position[0]), static_cast<float>(source->position[1]),
                           static_cast<float>(source->position[2])};
             }
+            if (terrain) { // WU-02a
+                if (blob.ground_material.is_null())
+                    blob.ground_material = ground_ring_material(Ref<StandardMaterial3D>(blob.mesh->get_material()));
+                rendering->instance_set_visible(instance, ground.place(*rendering, instance, blob.ground_material->get_rid(), *terrain,
+                    {at[0], at[1]}, blob.diameter));
+                healing_blobs_last_.push_back(blob);
+                continue;
+            }
+            rendering->instance_set_base(instance, blob.mesh->get_rid());
+            ground.on_instance = false;
             rendering->instance_set_transform(instance, Transform3D(
                 Basis().scaled(Vector3(blob.diameter, 1.0F, blob.diameter)), Vector3(at[0], at[2], -at[1])));
             rendering->instance_set_visible(instance, true);

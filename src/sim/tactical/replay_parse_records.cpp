@@ -108,6 +108,16 @@ core::Result<void> parse_commands(
                 return fail<Parsed>(diagnostic_codes::invalid_command, "invalid land-unload payload" + at, logical_path);
             unload.all = all != 0;
             command.payload = unload;
+        } else if (opcode == detail::opcode_land_strike) {
+            LandStrikePayload strike;
+            std::uint32_t kind{}, strike_reserved{};
+            if (!reader.read_u32(kind) || !reader.read_u32(strike_reserved) || !read_vec3(reader, strike.target))
+                return fail<Parsed>(diagnostic_codes::malformed, "truncated land strike payload" + at, logical_path);
+            if (strike_reserved != 0 || (kind != static_cast<std::uint32_t>(LandStrikeKind::bombing_run)
+                    && kind != static_cast<std::uint32_t>(LandStrikeKind::bombardment)))
+                return fail<Parsed>(diagnostic_codes::invalid_command, "invalid land strike payload" + at, logical_path);
+            strike.kind = static_cast<LandStrikeKind>(kind);
+            command.payload = strike;
         } else if (opcode == detail::opcode_battle_control) {
             BattleControlPayload control;
             std::uint32_t version{}, count{};
@@ -234,7 +244,7 @@ core::Result<void> parse_commands(
             ScriptHyperspaceInPayload hyperspace;
             std::uint32_t hyperspace_reserved{};
             if (!reader.read_u32(hyperspace.frames) || !reader.read_u32(hyperspace_reserved) || hyperspace_reserved != 0
-                || hyperspace.frames > arrival_frames)
+                || hyperspace.frames > script_arrival_delay_max)
                 return fail<Parsed>(diagnostic_codes::invalid_command, "invalid script-hyperspace-in payload" + at, logical_path);
             command.payload = hyperspace;
         } else if (opcode == detail::opcode_script_selectable) {

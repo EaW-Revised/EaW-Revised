@@ -246,6 +246,11 @@ void decay_attackers(const DurabilityProfile& profile, math::Fixed share, Durabi
 // Every unit starts at full hull, hardpoint health, shield and energy (HD-01, DG-13, EN-01).
 [[nodiscard]] DurabilityState full_durability(const DurabilityProfile& profile);
 
+// #13537, the console's `heal`, a deliberate difference from every other healing: the hull, every hardpoint and the shield at their
+// maximum. A destroyed hardpoint stands again, and one that waits for its paid repair (WPR-52) is repaired at no cost. A slot with a
+// zero maximum stays destroyed (HD-06). Returns the hardpoints that work again, ascending; the caller opens their gates (WSW-48, WHD-05).
+[[nodiscard]] std::vector<std::uint32_t> restore_full_health(const DurabilityProfile& profile, DurabilityState& state);
+
 // WPR-52 step 2: carry repairing/disabled hardpoints by index into a full new station.
 // HD-06: a zero-maximum replacement slot remains destroyed with zero current health.
 void carry_station_hardpoints(const DurabilityProfile& previous_profile, const DurabilityState& previous,

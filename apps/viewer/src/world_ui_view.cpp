@@ -67,9 +67,9 @@ WorldUiView::~WorldUiView() {
     for (const RID& circle : circles_) {
         if (circle.is_valid()) rendering->free_rid(circle);
     }
-    for (const DrapedCircleSlot& slot : draped_circles_) {
-        if (slot.mesh.is_valid()) rendering->free_rid(slot.mesh);
-    }
+    for (GroundRing& ring : ground_circles_) ring.release(*rendering);
+    for (GroundRing& ring : healing_blob_grounds_) ring.release(*rendering);
+    area_ground_.release(*rendering);
 }
 
 void WorldUiView::draw(const Frame& frame, const RID canvas_item) {
@@ -113,14 +113,25 @@ void WorldUiView::draw(const Frame& frame, const RID canvas_item) {
         }
         if (area_preview_instance_.is_valid()) {
             const auto side = frame.area_preview ? ui::area_preview_side(frame.area_preview->radius, area_preview_scale_) : std::nullopt;
+            bool shown = side.has_value();
             if (side) {
                 const auto& preview = *frame.area_preview;
-                rendering->instance_set_transform(area_preview_instance_, Transform3D(
-                    Basis().scaled(Vector3(*side, 1.0F, *side)),
-                    Vector3(preview.position[0], preview.position[2], -preview.position[1])));
-                area_preview_side_drawn_ = *side;
+                if (const auto terrain = frame.live->land_terrain()) { // WU-02a
+                    if (area_ground_material_.is_null()) area_ground_material_ = ground_ring_material(area_preview_material_);
+                    shown = area_ground_.place(*rendering, area_preview_instance_, area_ground_material_->get_rid(), *terrain,
+                        {preview.position[0], preview.position[1]}, *side);
+                } else {
+                    if (area_ground_.on_instance) {
+                        rendering->instance_set_base(area_preview_instance_, area_preview_mesh_->get_rid());
+                        area_ground_.on_instance = false;
+                    }
+                    rendering->instance_set_transform(area_preview_instance_, Transform3D(
+                        Basis().scaled(Vector3(*side, 1.0F, *side)),
+                        Vector3(preview.position[0], preview.position[2], -preview.position[1])));
+                }
+                if (shown) area_preview_side_drawn_ = *side;
             }
-            rendering->instance_set_visible(area_preview_instance_, side.has_value());
+            rendering->instance_set_visible(area_preview_instance_, shown);
         }
     }
     place_circles(frame);

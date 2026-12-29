@@ -108,7 +108,9 @@ core::Result<void> bind_stock_hero_returns(GameSession& game, std::shared_ptr<co
         const auto builder = [stock = stock_native_force_builder(inputs, request)](const gc::GalacticSnapshot& snapshot, sim::EntityId first)
             -> core::Result<gc::GalacticSession::NativeForcePlacement> {
             auto staged = stock(snapshot, first);
-            if (staged && !staged.value().primary)
+            // CGS-10: neither does a structure that its own additional base clears again.
+            if (staged && (!staged.value().primary || std::any_of(staged.value().cleared_structures.begin(), staged.value().cleared_structures.end(),
+                [&](const auto& row) { return row.id == staged.value().primary; })))
                 return fail<gc::GalacticSession::NativeForcePlacement>("a placement of the type makes no galactic object of its own");
             return staged;
         };

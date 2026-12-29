@@ -22,7 +22,9 @@ class GalacticAiProofTools(unittest.TestCase):
             self.assertIn("Side_H, Renamed_Controller", [x.text for x in campaign.findall("AI_Player_Control")])
             self.assertIsNone(campaign.find("Planet_Auto_Reveal"))
             self.assertEqual(source.data, xml)
-            self.assertTrue(ET.parse(overlay / "Data" / "MegaFiles.xml").getroot().findtext("File"))
+            # A MegaFiles.xml in the overlay would replace the game's archive list and unmount the expansion (ML-09).
+            self.assertEqual([path.relative_to(overlay).as_posix() for path in overlay.rglob("*") if path.is_file()],
+                             [source.logical_path])
             spec = make_spec("Renamed", overlay, 5400, 37)
             self.assertEqual(len(spec["runs"]), 2)
             self.assertEqual(spec["runs"][0]["args"], spec["runs"][1]["args"])

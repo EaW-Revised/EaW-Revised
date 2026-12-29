@@ -33,3 +33,7 @@ balance
 money 5 p9
 money 0 p2
 money 1000000001
+recharge
+instantbuild on
+heal sel
+heal 20

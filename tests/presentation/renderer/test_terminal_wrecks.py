@@ -103,6 +103,8 @@ struct Player {
     std::uint32_t playable_frames() const { return 3; }
     core::Result<int> sample_position(std::uint64_t position, std::uint32_t subdivisions, Pose& output) const;
     core::Result<int> sample_blend(std::uint64_t, const Player&, std::uint64_t, std::uint32_t, float, Pose&) const { return {}; }
+    static Matrix identity_matrix() noexcept { return {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1}; }
+    core::Result<int> apply_bone_transform(Pose&, std::size_t, const Matrix&) const { return {0}; }
 };
 core::Result<Pose> sample_death_frame(const Player& player, const DeathFrame& frame) {
     ++player.samples;
@@ -187,7 +189,8 @@ struct SpacePopulation {
         std::optional<std::size_t> land_type{}, outgoing_land_type{}; animation::ClipPosition outgoing_position{}; float land_blend{};
         std::optional<std::size_t> land_layer{}; animation::ClipPosition layer_position{}; bool effects{};
         std::optional<std::size_t> power_type{};
-        std::span<const animation::BonePose> last_stance{}; };
+        std::span<const animation::BonePose> last_stance{};
+        std::optional<std::size_t> holster_bone{}; std::array<float, 3> holster_offset{}; };
     struct GatedInstance {
         sim::RenderInstance instance; std::optional<std::size_t> live;
         std::optional<std::array<std::uint8_t,3>> colour;
@@ -289,6 +292,7 @@ struct LiveSessionView {
     std::string json(const char* text) { return text; }
     void retire_clones(BattleScene&, GodotRenderer&) {}
     void record_death_sounds(ActiveClone&, const std::string&, const animation::ClipPosition&) {}
+    void record_wreck_end(const BattleScene&, const ActiveClone&) {}
     std::optional<animation::DeathFrame> clone_death_frame(const DeathClone&, const animation::Player*, std::uint64_t tick) {
         return animation::DeathFrame{{tick,1}, tick == 0 ? 1.0F : 0.0F};
     }

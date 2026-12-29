@@ -59,6 +59,7 @@ void mode_neutral_eight_peer_observer();
 void allied_last_human_is_named_winner();
 void ai_slot_does_not_hold_one_human_match();
 void partially_delivered_quit();
+void departures_need_an_own_sign();
 void departure_wire_refusals();
 void monitored_maximum_lead();
 void monitor_send_close_race();

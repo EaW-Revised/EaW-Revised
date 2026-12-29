@@ -105,8 +105,9 @@ struct Match {
             net::DesyncOptions monitor_options; monitor_options.initial_tick = config.initial_tick; monitor_options.exchange_every = 5;
             monitors[peer] = std::make_unique<net::DesyncMonitor>(*transports[peer], monitor_options);
         }
+        net::SessionMonitor* monitor = peer < monitor_override.size() && monitor_override[peer] ? monitor_override[peer] : monitors[peer].get();
         sessions[peer] = std::make_unique<net::LockstepSession>(require(net::LockstepSession::create(
-            *adapters[peer], *transports[peer], seats, config, monitors[peer].get())));
+            *adapters[peer], *transports[peer], seats, config, monitor)));
         sessions[peer]->enable_departures([this](sim::SeatCommandKey key) {
             const auto found = std::find_if(bindings.begin(), bindings.end(), [&](const auto& binding) { return binding.seat == key.seat; });
             return net::encode_tactical_input(key, *found, {{}, tactical::QuitPayload{}});
@@ -165,6 +166,7 @@ struct Match {
     std::vector<std::unique_ptr<eawr::testing::FakeTransport>> transports;
     std::vector<std::unique_ptr<net::TacticalSessionAdapter>> adapters;
     std::vector<std::unique_ptr<net::DesyncMonitor>> monitors;
+    std::vector<net::SessionMonitor*> monitor_override; // a caller's own gate in place of the desync monitor
     std::vector<std::unique_ptr<net::LockstepSession>> sessions;
     std::vector<std::vector<std::pair<std::uint64_t, Bytes>>> controls;
 };
@@ -772,6 +774,41 @@ void delayed_held_batch() {
     expect(!match.sessions[0]->failure(), "late WAN traffic does not fail the survivor");
 }
 
+// The caller refuses a tick (a service call between due ticks) while the lost seat's batches already reach past the
+// survivor's tick: the hold begins, but its catch-up runs only when the caller allows a tick again.
+void held_catch_up_waits_for_advance() {
+    struct Gate final : net::SessionMonitor {
+        bool allow{true};
+        bool needs_encoding(std::uint64_t, bool) const override { return false; }
+        eawr::core::Result<void> record(std::uint64_t, std::string_view, std::span<const std::uint8_t>,
+            std::span<const std::uint8_t>, bool) override { return eawr::core::Result<void>::success(); }
+        eawr::core::Result<void> receive(const net::Received&) override { return eawr::core::Result<void>::success(); }
+        eawr::core::Result<void> on_reconnect(std::uint64_t, std::string_view, std::span<const net::PeerIndex>) override {
+            return eawr::core::Result<void>::success();
+        }
+        bool may_step() const override { return allow; }
+        bool may_advance() const override { return allow; }
+    } gate;
+    Match match(1);
+    match.monitor_override = {&gate};
+    match.replace(0, false);
+    for (net::PeerIndex peer = 0; peer < 2; ++peer) match.submit(peer);
+    match.until(8);
+    match.pump(0);
+    const auto before = match.adapters[0]->completed_tick();
+    gate.allow = false;
+    match.network.open[1] = false;
+    for (unsigned round = 0; round < 20; ++round) match.pump(1);
+    const auto status = match.sessions[0]->reconnect_status();
+    expect(status.phase == net::ReconnectPhase::held, "the survivor holds the lost seat while its caller refuses a tick");
+    expect(status.barrier_tick > before, "the lost seat's batches reach past the survivor's tick");
+    expect(match.adapters[0]->completed_tick() == before, "a held catch-up never runs a tick its caller refused");
+    gate.allow = true;
+    for (unsigned round = 0; round < 20 && match.adapters[0]->completed_tick() < status.barrier_tick; ++round) match.pump(1);
+    expect(match.adapters[0]->completed_tick() == status.barrier_tick, "once allowed, the held survivor runs up to the barrier");
+    expect(!match.sessions[0]->failure(), "the refused catch-up does not fail the survivor");
+}
+
 void pending_quit_then_new_incident() {
     Match match(1, 3, false, 200, 50, {}, true);
     match.until(8); match.quit(2); match.pump(); match.pump();
@@ -996,6 +1033,27 @@ std::string overlapping_drop(unsigned workers, bool remote_proposal) {
             "refused held-seat overlap admits no new commands");
     }
     return hash;
+}
+
+// #12403: in a match with rejoin a lone vote about a connected seat must not hold that seat either.
+void lone_departure_vote(net::PeerIndex sender, net::PeerIndex target) {
+    const auto label = "seat " + std::to_string(sender) + " votes out seat " + std::to_string(target) + ": ";
+    Match match(1, 3, false, 200, 200);
+    match.until(8);
+    const net::PeerIndex receiver = 3U - sender - target;
+    const std::array<std::uint8_t, 14> proposal{net::departure_proposal_kind, static_cast<std::uint8_t>(target), 0, 0, 0, 1};
+    const std::array<std::uint8_t, 5> ready{net::departure_ready_kind, static_cast<std::uint8_t>(target)};
+    match.network.deliver(sender, receiver, proposal); match.network.deliver(sender, receiver, ready);
+    bool playing = true;
+    for (unsigned round = 0; round < 150; ++round) { // past the completeness time
+        match.pump();
+        for (const auto& session : match.sessions) playing = playing && session->reconnect_status().phase == net::ReconnectPhase::playing;
+    }
+    match.until(200);
+    expect(playing, label + "nobody is held and nobody votes");
+    for (net::PeerIndex peer = 0; peer < 3; ++peer)
+        expect(!match.sessions[peer]->failure() && match.adapters[peer]->state_hash() == match.adapters[0]->state_hash()
+            && match.adapters[peer]->simulation().departure_controls().empty(), label + "all three play to the end");
 }
 
 void returning_survivor_loss(bool remote_proposal) {
@@ -1256,6 +1314,10 @@ int main() {
             expect(hash == reference, "checkpoint rooted reconnect agrees on 1/2/4/8 workers");
         });
     }
+    run_case("lone departure vote", [] {
+        for (net::PeerIndex sender = 0; sender < 3; ++sender)
+            for (net::PeerIndex target = 0; target < 3; ++target) if (sender != target) lone_departure_vote(sender, target);
+    });
     run_case("history only recovery", recovery_without_rejoin);
     run_case("erased reconnect keys", erased_keys_ignore_rejoin);
     run_case("connecting replacement", [] { connecting_rejoin(false); });
@@ -1284,6 +1346,7 @@ int main() {
     run_case("expiry proof race", late_expired_proof);
     run_case("early HELLO and retry", early_hello_and_retry);
     run_case("delayed held batch", delayed_held_batch);
+    run_case("held catch-up waits for advance", held_catch_up_waits_for_advance);
     run_case("parked HELLO after quit", pending_quit_then_new_incident);
     run_case("replayed handshake", replayed_handshake);
     run_case("budget exhaustion", budget_exhaustion);

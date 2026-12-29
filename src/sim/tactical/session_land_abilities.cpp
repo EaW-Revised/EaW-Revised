@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <array>
+#include <iterator>
 #include <limits>
 #include <set>
 #include <string>
@@ -148,50 +149,128 @@ math::Fixed TacticalSession::Impl::land_speed_bonus(const LiveUnit& unit) const 
 }
 
 math::Fixed TacticalSession::Impl::land_speed_bonus(const LiveUnit& unit, const LiveUnit* burner,
-    const std::span<const session_detail::LandOngoingEffect> effects) const {
-    const auto bonus = land_speed_bonus(unit);
-    const auto* fire = burner ? land->burning(burner->state.entity_id, burner->state.type_id, effects) : nullptr;
-    if (!fire) return bonus;
+    const std::span<const session_detail::LandOngoingEffect> effects,
+    const std::vector<session_detail::LandShieldCrossing>* crossings) const {
+    auto bonus = land_speed_bonus(unit);
     const auto one = math::Fixed::from_raw(math::Fixed::scale);
-    math::Fixed factor, product, delta;
-    if (!math::try_add(one, bonus, factor) || !math::try_multiply(factor, fire->speed, product)
-        || !math::try_subtract(product, one, delta)) return bonus;
-    return delta;
+    const auto scaled = [&](const math::Fixed by) {
+        math::Fixed factor, product, delta;
+        if (!math::try_add(one, bonus, factor) || !math::try_multiply(factor, by, product)
+            || !math::try_subtract(product, one, delta)) return bonus;
+        return delta;
+    };
+    const auto& crossing = crossings ? *crossings : land->shield_crossings;
+    const auto crossed = std::lower_bound(crossing.begin(), crossing.end(), unit.state.entity_id,
+        [](const session_detail::LandShieldCrossing& row, const EntityId key) { return row.unit < key; });
+    if (land->content.base_shield_speed.raw() != one.raw() && crossed != crossing.end() && crossed->unit == unit.state.entity_id)
+        bonus = scaled(land->content.base_shield_speed);
+    const auto* fire = burner ? land->burning(burner->state.entity_id, burner->state.type_id, effects) : nullptr;
+    return fire ? scaled(fire->speed) : bonus;
 }
 
-// LR11-41: an idle burning unit runs 60 to 150 units toward a random map point, then again.
-// A walking member of a larger squad stays with it: leaving the squad is not modelled yet.
-void TacticalSession::Impl::land_burning_run(std::vector<LiveUnit>& live, const EntityId unit, const bool can_stop) {
+// WLEN-46/47, LR11-41: an idle unit with the indigenous behaviour walks toward a random point: in its spawner's disc when it has
+// one, else in the map box. A point nearer than 50 or farther than 400 units (60 and 150 while burning) is moved along the same
+// direction to a random distance in that range. A team walks through its first member; a burning member of a larger squad stays
+// with it: leaving the squad is not modelled yet.
+void TacticalSession::Impl::land_indigenous_walk(std::vector<LiveUnit>& live, const EntityId unit, const bool can_stop,
+    const bool burning) {
     using math::Fixed;
     const auto members = land->movement.members();
     const auto body = std::lower_bound(members.begin(), members.end(), unit,
         [](const auto& member, EntityId id) { return member.object < id; });
-    if (body == members.end() || body->object != unit || land->movement.member_count(body->squad) != 1) return;
+    if (body == members.end() || body->object != unit) return;
     const auto index = body->squad;
+    if (burning ? land->movement.member_count(index) != 1
+                : std::any_of(members.begin(), body, [&](const auto& member) { return member.squad == index; })) return;
     const auto& squad = land->movement.squads()[index];
     if (squad.order == LandMoveOrder::following || squad.order == LandMoveOrder::yielded
         || squad.order == LandMoveOrder::recovering || land->searches.contains(squad.object)) return;
-    CombatRandom random(setup.seed, completed_tick, unit, land_burning_slot);
+    const auto* self = session_detail::land_live_unit(live, unit);
+    if (!self || (!burning && self->combat && self->combat->attack_target != invalid_entity_id)) return;
+    CombatRandom random(setup.seed, completed_tick, unit, burning ? land_burning_slot : session_detail::land_indigenous_slot);
     const auto draw = [&](Fixed low, Fixed high) {
         Fixed width, offset, value;
         return math::try_subtract(high, low, width)
             && math::try_multiply(width, Fixed::from_raw(random.uniform(0, Fixed::scale)), offset)
             && math::try_add(low, offset, value) ? value : low;
     };
-    if (can_stop && random.uniform(0, Fixed::scale) > Fixed::scale / 10) return;
-    const auto nearest = Fixed::from_raw(60LL * Fixed::scale), farthest = Fixed::from_raw(150LL * Fixed::scale); // code values
-    const auto bounds = session_detail::land_walk_bounds(land->occupancy.terrain());
-    math::Vec2 end{draw(bounds.min_x, bounds.max_x), draw(bounds.min_y, bounds.max_y)};
-    Fixed dx, dy, distance;
+    // WLEN-46: every visit of the battle's first second walks.
+    if (can_stop && completed_tick > session_detail::land_indigenous_interval
+        && random.uniform(0, Fixed::scale) > Fixed::scale / 10) return;
+    const auto nearest = Fixed::from_raw((burning ? 60LL : 50LL) * Fixed::scale); // code values
+    const auto farthest = Fixed::from_raw((burning ? 150LL : 400LL) * Fixed::scale);
+    const session_detail::LandIndigenousHome* home = nullptr;
+    for (const auto& effect : land->ongoing_effects)
+        if (const auto* row = std::get_if<session_detail::LandIndigenousHome>(&effect); row && row->unit == unit) home = row;
+    math::Vec3 end{};
+    if (home && home->leash > Fixed{}) {
+        // WLEN-47: a uniform X offset, then a uniform Y offset within the circle's chord at that X.
+        Fixed radius_squared, dx_squared, chord_squared, chord;
+        const auto dx = draw(Fixed::from_raw(-home->leash.raw()), home->leash);
+        if (!math::try_multiply(home->leash, home->leash, radius_squared) || !math::try_multiply(dx, dx, dx_squared)
+            || !math::try_subtract(radius_squared, dx_squared, chord_squared)
+            || !math::try_sqrt(std::max(chord_squared, Fixed{}), chord)) return;
+        const auto dy = draw(Fixed::from_raw(-chord.raw()), chord);
+        if (!math::try_add(home->home.x, dx, end.x) || !math::try_add(home->home.y, dy, end.y)) return;
+        end.z = home->home.z;
+    } else {
+        const auto bounds = session_detail::land_walk_bounds(land->occupancy.terrain());
+        end = {draw(bounds.min_x, bounds.max_x), draw(bounds.min_y, bounds.max_y), Fixed{}};
+    }
+    Fixed dx, dy, dz;
     if (!math::try_subtract(end.x, squad.position.x, dx) || !math::try_subtract(end.y, squad.position.y, dy)
-        || !math::try_length(math::Vec2{dx, dy}, distance) || distance <= Fixed{}) return;
-    if (distance < nearest || distance > farthest) {
+        || !math::try_subtract(end.z, self->state.position.z, dz)) return;
+    const auto distance = math::length(math::Vec3{dx, dy, dz});
+    if (!distance || distance.value() <= Fixed{}) return;
+    if (distance.value() < nearest || distance.value() > farthest) {
         Fixed factor, x, y;
-        if (!math::try_divide(draw(nearest, farthest), distance, factor) || !math::try_multiply(dx, factor, x)
+        if (!math::try_divide(draw(nearest, farthest), distance.value(), factor) || !math::try_multiply(dx, factor, x)
             || !math::try_multiply(dy, factor, y) || !math::try_add(squad.position.x, x, end.x)
             || !math::try_add(squad.position.y, y, end.y)) return;
     }
-    static_cast<void>(session_detail::send_land_squad(*land, live, index, end, completed_tick));
+    static_cast<void>(session_detail::send_land_squad(*land, live, index, {end.x, end.y}, completed_tick));
+}
+
+// WLEN-48: a body's start death explosion is one entry of its Death_Explosions list. One with the EXPLOSION behaviour sends every
+// unit with the indigenous behaviour within 500 units of it to the point 550 units from it on the line through the unit (code
+// values). A team moves through its first member.
+void TacticalSession::Impl::land_explosion_flight(std::vector<LiveUnit>& live, const std::span<const UnitState> killed) {
+    using math::Fixed;
+    if (land->content.death_blasts.empty()) return;
+    const auto reach = Fixed::from_raw(500LL * Fixed::scale), flight = Fixed::from_raw(550LL * Fixed::scale);
+    for (const auto& dead : killed) {
+        const auto blast = land->content.death_blasts.find(dead.type_id);
+        if (blast == land->content.death_blasts.end() || blast->second.count == 0) continue;
+        const auto& fleeing = blast->second.fleeing;
+        if (fleeing.size() != blast->second.count) {
+            CombatRandom random(setup.seed, completed_tick, dead.entity_id, session_detail::land_indigenous_slot);
+            if (!std::binary_search(fleeing.begin(), fleeing.end(), random.uniform(0, blast->second.count - 1))) continue;
+        }
+        const auto members = land->movement.members();
+        std::vector<bool> seen(land->movement.squads().size());
+        std::vector<std::pair<std::size_t, math::Vec2>> orders;
+        for (const auto& member : members) {
+            if (seen[member.squad]) continue;
+            seen[member.squad] = true;
+            const auto* body = session_detail::land_live_unit(live, member.object);
+            if (!body || (!land->content.wanderers.contains(body->state.type_id)
+                    && !land->burning(member.object, body->state.type_id, land->ongoing_effects))) continue;
+            Fixed dx, dy, dz;
+            if (!math::try_subtract(body->state.position.x, dead.position.x, dx)
+                || !math::try_subtract(body->state.position.y, dead.position.y, dy)
+                || !math::try_subtract(body->state.position.z, dead.position.z, dz)
+                || math::compare_squared_lengths(math::Vec3{dx, dy, dz}, math::Vec3{reach, {}, {}}) > 0) continue;
+            const auto distance = math::length(math::Vec3{dx, dy, dz});
+            Fixed factor, x, y;
+            math::Vec2 end{};
+            if (!distance || distance.value() <= Fixed{} || !math::try_divide(flight, distance.value(), factor)
+                || !math::try_multiply(dx, factor, x) || !math::try_multiply(dy, factor, y)
+                || !math::try_add(dead.position.x, x, end.x) || !math::try_add(dead.position.y, y, end.y)) continue;
+            orders.emplace_back(member.squad, end);
+        }
+        for (const auto& [index, end] : orders)
+            static_cast<void>(session_detail::send_land_squad(*land, live, index, end, completed_tick));
+    }
 }
 
 void TacticalSession::Impl::refresh_land_mode(LiveUnit& unit, const std::vector<LiveUnit>& live) {
@@ -370,14 +449,17 @@ namespace {
 // WST-03, WLAB-20, WAB-04/05: release the shared order target as well as each gun's
 // opportunity. Switching on preserves an existing path, including a pending search.
 void release_squad_target(session_detail::LandSession& land, std::vector<LiveUnit>& live,
-    const std::size_t index, const bool on, const std::uint64_t tick) {
+    const std::size_t index, const bool on, const std::uint64_t tick, const bool brake = false) {
     const auto id = land.movement.squads()[index].object;
     auto* root = session_detail::land_live_unit(live, id);
     if (!root) return;
     if (!on) {
         session_detail::release_land_formation_member(land, id);
         land.searches.erase(id);
-        static_cast<void>(land.movement.drop_order(index));
+        // A squad that brakes slows down to a stop on its path (LC-29).
+        const auto end = brake ? land.movement.brake(index) : std::nullopt;
+        if (!end) static_cast<void>(land.movement.drop_order(index));
+        else if (const auto request = land.requests.find(id); request != land.requests.end()) request->second.end = *end;
         static_cast<void>(land.movement.set_formation(index, 0, {}));
     }
     if (!on || root->state.order.kind == OrderKind::attack) {
@@ -669,6 +751,7 @@ bool TacticalSession::Impl::land_ability_command(std::vector<LiveUnit>& live, co
             auto& channel = holder->abilities->special.slots[index];
             channel.context = SpecialActivationContext{actor.state.entity_id,
                 target ? target->state.entity_id : invalid_entity_id, SpecialAbilityMode::ground};
+            if (target) session_detail::face_target(*session.land, actor, *target);
             channel.enabled = false;
             channel.next_service_frame = use.tick + use.handler->land_channel->windup_frames;
             // WLAB-57: the recharge starts as the reveal begins, after the opening clip.
@@ -750,9 +833,30 @@ bool TacticalSession::Impl::land_ability_command(std::vector<LiveUnit>& live, co
         case AbilityAction::deactivate: {
             // WLAB-02: a switch-off never needs the gate. An instant kind never stays on, so it is never on to switch off.
             if (kind == AbilityKind::barrage && !slot.active && slot.position) {
+                const auto& squad = land->movement.squads()[squad_index];
+                land->searches.erase(squad.object);
+                // LC-31/WLAB-35: cancelling a point releases its gun. A pivot already
+                // admitted finishes, but an approach or a pivot still waiting ends.
+                // The facing order permits another turn until an explicit Stop.
+                const bool single = independent && land->movement.single_body(squad_index);
+                auto* root = single ? session_detail::land_live_unit(live, squad.object) : nullptr;
+                bool keep_turn = false;
+                if (root && root->state.order.kind == OrderKind::stop) {
+                    root->state.order = Order{OrderKind::face, tick, *slot.position};
+                    unit.state.order = root->state.order;
+                    // A moving foot starts the order clock at the mark. For a
+                    // walker the clip alone confirms the pivot has opened.
+                    const auto members = land->movement.members();
+                    const auto body = std::ranges::lower_bound(members, unit.state.entity_id, {}, &LandMovingMember::object);
+                    if (body != members.end() && body->object == unit.state.entity_id
+                        && squad.order == LandMoveOrder::idle && squad.turning && tick > squad.following_start) {
+                        const auto& walker = body->walker;
+                        keep_turn = walker.pivot.clip
+                            || (!walker.pivot_ticks[0] && !walker.variant && body->speed == math::Fixed{});
+                    }
+                }
+                if (!keep_turn) static_cast<void>(land->movement.drop_order(squad_index));
                 slot.position.reset();
-                land->searches.erase(land->movement.squads()[squad_index].object);
-                static_cast<void>(land->movement.drop_order(squad_index));
                 return {};
             }
             if (!slot.active) return {Why::not_on, AbilityRefusal::none};
@@ -761,7 +865,11 @@ bool TacticalSession::Impl::land_ability_command(std::vector<LiveUnit>& live, co
             if (!changed.changed) return {Why::not_on, AbilityRefusal::none};
             if (kind == AbilityKind::barrage) slot.position.reset();
             if (kind == AbilityKind::maximum_firepower) slot.target = invalid_entity_id;
-            if (cloak) clear_stealth(unit);
+            // WLAB-31: a switch-off before the time limit ends the cloak with the 0.3 s fade.
+            if (cloak) {
+                clear_stealth(unit);
+                land->quick_reveals.insert(unit.state.entity_id);
+            }
             if (kind == AbilityKind::power_to_weapons || kind == AbilityKind::spread_out) refresh_land_mode(unit, live);
             if (const auto* effect = effects ? effects->find(kind) : nullptr)
                 effect->switched(AbilityUse{unit.state.entity_id, kind, tick, payload->target, payload->position, nullptr, &ability, &world}, false);
@@ -820,7 +928,7 @@ bool TacticalSession::Impl::land_ability_command(std::vector<LiveUnit>& live, co
         }
         // WLAB-07: the animation can still hold movement after the modal slot cleared.
         if ((kind == AbilityKind::hunt || kind == AbilityKind::lure) && land->movement.builder_locked(squad_index)) input.movement_locked = true;
-        if (team_check != nullptr && flags.team) {
+        if (team_check != nullptr) {
             for (const auto member_id : *team_check) {
                 const auto* member = session_detail::land_live_unit(live, member_id);
                 if (member == nullptr) continue;
@@ -919,9 +1027,17 @@ bool TacticalSession::Impl::land_ability_command(std::vector<LiveUnit>& live, co
                                               : weapon_range_limit(fighting);
             auto range = attack ? attack->range : effect->range();
             if (ability.land_payload) range = {ability.land_payload->min_range, ability.land_payload->max_range};
+            const bool mines = kind == AbilityKind::proximity_mines && ability.land_payload;
+            if (mines) target_radius = land_mark_reach(*ability.land_payload, dx, distance);
             switch (land_ability_range(range, true, distance, weapon_max, target_radius)) {
             case AbilityRange::in_range: break;
             case AbilityRange::too_far:
+                // WLAB-70: the squad walks into range first.
+                if (mines && ability.land_payload->max_range > math::Fixed{}
+                    && land->movement.squads()[squad_index].speed_limit() > math::Fixed{}) {
+                    approach = true;
+                    break;
+                }
                 // WLAB-35. A mobile gun can approach its stationary mark. An
                 // explicit ability limit still constrains where it can be placed.
                 if (!point_gun || !independent || !land->movement.single_body(squad_index)
@@ -943,6 +1059,11 @@ bool TacticalSession::Impl::land_ability_command(std::vector<LiveUnit>& live, co
                 return {Why::bad_target, AbilityRefusal::none};
         }
         if (effect->controls_units() && !land_control_admit(live, unit, *payload, command.key.sequence)) return {Why::admit_refused};
+        if (kind == AbilityKind::tactical_bribe && !land_bribe_payable(live, unit, payload->target)) {
+            // The autofire pass asks again on every tick, which the original does not (WLAB-80), so its refusals are silent.
+            if (only_unit == invalid_entity_id) land->cue(LandAbilityCue::Moment::refused, kind, tick, unit, unit, payload->target);
+            return {Why::admit_refused};
+        }
         if (attack && kind == AbilityKind::force_telekinesis) {
             const auto* victim = session_detail::land_live_unit(live, payload->target);
             const auto& eligible = land->content.telekinesis_targets;
@@ -987,6 +1108,14 @@ bool TacticalSession::Impl::land_ability_command(std::vector<LiveUnit>& live, co
         }
         // The shared timers (WAB-03, WAB-05): the countdown starts, and WLAB-05: an instant kind never stays on.
         const auto gate = cloak ? ability_gate(unit, tick) : AbilityGate{};
+        if (approach && kind == AbilityKind::proximity_mines) {
+            // WLAB-70: the point waits in the slot and the ability stays ready. The chase plan walks the squad and lays in reach.
+            if (!ability_ready(ability, slot, gate, tick)) return {Why::not_ready, AbilityRefusal::none};
+            if (slot.position == payload->position) return {}; // already on its way there
+            slot.position = payload->position;
+            release_squad_target(*land, live, squad_index, false, tick);
+            return {};
+        }
         if (point_gun) {
             if (!ability_ready(ability, slot, gate, tick)) return {Why::not_ready, AbilityRefusal::none};
             // A pending point survives the pivot and weapon delay. Only a
@@ -1040,9 +1169,33 @@ bool TacticalSession::Impl::land_ability_command(std::vector<LiveUnit>& live, co
                 return company.type == ability.land_payload->object && company.members.size() == 9;
             })) {
             pending.emplace_back(LandTroopDrop{caster, {}, ability.land_payload->object, tick});
+        } else if (kind == AbilityKind::untargeted_sticky_bomb && ability.spawned) {
+            // WLAB-25/26: the bomb is an object that stays where it was dropped; its countdown outlives the unit.
+            construct_ability_projectiles(unit, kind, *ability.spawned, unit.state.position, invalid_entity_id, tick,
+                next_projectile, spawned);
+        } else if (kind == AbilityKind::proximity_mines && ability.land_payload) {
+            // WLAB-70: each mine draws an angle and a signed distance from the marker. The bodies appear at the end of the tick.
+            const auto& data = *ability.land_payload;
+            const auto marker = payload->position.value_or(unit.state.position);
+            slot.position.reset(); // the order is carried out, also one that waited for its range
+            const auto reach = std::min<std::int64_t>(std::abs(data.scatter.raw()), std::numeric_limits<std::uint32_t>::max() / 2);
+            CombatRandom random(setup.seed, tick, caster, land_mine_scatter_slot);
+            for (std::uint32_t n = 0; n < data.count; ++n) {
+                const auto turn = math::sin_cos_turn(math::Fixed::from_raw(
+                    random.uniform(0, static_cast<std::uint32_t>(math::Fixed::scale - 1))));
+                const auto offset = math::Fixed::from_raw(
+                    static_cast<std::int64_t>(random.uniform(0, static_cast<std::uint32_t>(2 * reach))) - reach);
+                auto point = marker;
+                math::Fixed dx, dy;
+                if (!math::try_multiply(turn.cosine, offset, dx) || !math::try_multiply(turn.sine, offset, dy)
+                    || !math::try_add(marker.x, dx, point.x) || !math::try_add(marker.y, dy, point.y)) point = marker;
+                pending.emplace_back(LandCharge{owner, unit.state.type_id, invalid_entity_id, point, ChargeTrigger::proximity,
+                    tick, tick + 1 + data.delay, 0, data.trigger_radius, kind, caster});
+            }
+            release_squad_target(*land, live, squad_index, false, tick, true);
         } else if (ability.land_payload && kind != AbilityKind::self_destruct) {
             const auto& data = *ability.land_payload;
-            // UNVERIFIED: throw frames delay arming. A mine field shares its aim point.
+            // UNVERIFIED: throw frames delay arming.
             const auto armed = tick + data.delay;
             LandCharge charge{owner, unit.state.type_id, payload->target, payload->position.value_or(unit.state.position),
                 ChargeTrigger::timer, tick, armed, armed + data.fuse, {}, kind, caster};
@@ -1057,12 +1210,8 @@ bool TacticalSession::Impl::land_ability_command(std::vector<LiveUnit>& live, co
             } else if (kind == AbilityKind::place_remote_bomb) {
                 charge.trigger = ChargeTrigger::remote;
                 charge.deadline = 0;
-            } else if (kind == AbilityKind::proximity_mines) {
-                charge.trigger = ChargeTrigger::proximity;
-                charge.radius = data.trigger_radius;
-                charge.deadline = 0;
             }
-            pending.insert(pending.end(), kind == AbilityKind::proximity_mines ? data.count : 1U, charge);
+            pending.emplace_back(charge);
         }
         if (attack && (kind == AbilityKind::flame_thrower || kind == AbilityKind::berserker))
             land->ongoing_effects.emplace_back(session_detail::LandAreaAttack{
@@ -1087,8 +1236,14 @@ bool TacticalSession::Impl::land_ability_command(std::vector<LiveUnit>& live, co
             land->ongoing_effects.emplace_back(session_detail::LandThrow{{unit.state.entity_id, tick, {}},
                 payload->target, kind, unit.state.position, aim, false});
         }
-        if (attack && kind == AbilityKind::force_lightning)
+        if (attack && kind == AbilityKind::force_lightning) {
             land->lightning.emplace_back(unit.state.entity_id, payload->target);
+            if (const auto* target = session_detail::land_live_unit(live, payload->target))
+                session_detail::face_target(*land, unit, *target);
+            // WLAB-42: a model without the clip has nothing to hold its caster, and no bolt.
+            if (attack->cast_frames) land->ongoing_effects.emplace_back(session_detail::LandLightning{
+                unit.state.entity_id, tick, tick + attack->cast_frames, {}});
+        }
         if (effect->controls_units()) land_control_apply(live, unit, *payload);
         if (attack && kind == AbilityKind::force_telekinesis)
             land->ongoing_effects.emplace_back(session_detail::LandTelekinesis{
@@ -1104,7 +1259,25 @@ bool TacticalSession::Impl::land_ability_command(std::vector<LiveUnit>& live, co
         if (cloak) {
             stealth_switched_on(unit, tick, kind == AbilityKind::stealth
                 ? stealth_duration_factor(unit.state.owner, ledgers) : math::Fixed::from_raw(math::Fixed::scale));
-            if (kind == AbilityKind::force_cloak) unit.abilities->stealth_end = 0;
+            if (kind == AbilityKind::force_cloak) {
+                // WLAB-58: the Force cloak counts trunc(Expiration_Seconds x 30) frames with no duration modifier.
+                const auto frames = ability.expiration_seconds.raw() > 0
+                    ? stealth_frames(ability.expiration_seconds, math::Fixed::from_raw(math::Fixed::scale))
+                    : std::uint64_t{ability.expiration_frames};
+                unit.abilities->stealth_end = frames != ability.expiration_frames ? tick + frames : 0;
+            }
+        }
+        // WLAB-85: what sounds with the accepted order. The flame thrower waits for its spray.
+        switch (kind) {
+        case AbilityKind::force_whirlwind: case AbilityKind::force_confuse: case AbilityKind::force_telekinesis:
+        case AbilityKind::stun: case AbilityKind::shield_flare: case AbilityKind::sticky_bomb:
+        case AbilityKind::radioactive_contaminate: case AbilityKind::capture_vehicle:
+            land->cue(LandAbilityCue::Moment::activated, kind, tick, unit, unit, payload->target);
+            break;
+        case AbilityKind::tactical_bribe:
+            land->cue(LandAbilityCue::Moment::succeeded, kind, tick, unit, unit, payload->target);
+            break;
+        default: break;
         }
         effect->switched(use, true);
         // WLAB-29: starting the shield stops even a carrier that can move again immediately.
@@ -1130,7 +1303,25 @@ bool TacticalSession::Impl::land_ability_command(std::vector<LiveUnit>& live, co
         // WLAB-12: SPREAD_OUT acts only on a company container; on any other object it succeeds and does nothing.
         const bool container = std::any_of(land->content.companies.begin(), land->content.companies.end(),
             [&](const auto& row) { return row.type == unit->state.type_id; });
-        if (kind == AbilityKind::spread_out && !container) {
+        // WLAB-70: a team lays one set of mines. Its container applies the handler and every member recharges.
+        const auto* const root_profile = kind == AbilityKind::proximity_mines && only_unit == invalid_entity_id
+            && (squad->has_formation || squad->generic_team) && unit->abilities ? abilities.find(unit->state.type_id) : nullptr;
+        const auto root_slot = root_profile ? ability_slot(*root_profile, kind) : std::nullopt;
+        if (root_slot && root_profile->abilities[*root_slot].land_payload) {
+            result = switch_unit(*unit, squad_index, &members);
+            // The recharge starts when the mines are laid, not while the squad still walks to the point.
+            const bool laid = result.ok() && payload->action == AbilityAction::activate
+                && !unit->abilities->slots[*root_slot].position;
+            if (laid) for (const auto member_id : members) {
+                auto* member = session_detail::land_live_unit(live, member_id);
+                const auto* held = member && member->abilities ? abilities.find(member->state.type_id) : nullptr;
+                const auto index = held ? ability_slot(*held, kind) : std::nullopt;
+                if (!index) continue;
+                auto& slot = member->abilities->slots[*index];
+                slot.started_tick = tick;
+                slot.ready_tick = tick + land_recharge(live, *member, held->abilities[*index]);
+            }
+        } else if (kind == AbilityKind::spread_out && !container) {
             continue;
         } else if (flags.team) {
             // WLAB-03: a team ability acts on the container itself, whose gate needs every member to pass.
@@ -1371,6 +1562,23 @@ void TacticalSession::Impl::land_charge_service(const std::vector<LiveUnit>& liv
         const bool spawned = charge->kind == AbilityKind::none;
         if (spawned && !charge->host) return false;
         if (charge->host && !locate(charge->host)) return true;
+        if (charge->kind == AbilityKind::proximity_mines) {
+            // WHZ-61, WLAB-70: on every fifth frame an armed mine looks for a moving enemy whose centre lies within the radius
+            // in 3D. It then dies, and its death makes the blast, as when it is shot.
+            constexpr std::uint64_t look_frames = 5;
+            const auto mine = locate(charge->host);
+            if (!mine || tick < charge->armed || tick % look_frames != 0) return false;
+            if (std::none_of(live.begin(), live.end(), [&](const auto& body) {
+                    math::Vec3 offset{};
+                    return eligible(charge->owner, body) && !land->static_roots.contains(body.state.entity_id)
+                        && math::try_subtract(body.state.position.x, mine->x, offset.x)
+                        && math::try_subtract(body.state.position.y, mine->y, offset.y)
+                        && math::try_subtract(body.state.position.z, mine->z, offset.z)
+                        && math::compare_squared_lengths(offset, {charge->radius, {}, {}}) <= 0;
+                })) return false;
+            destroy(*charge);
+            return true;
+        }
         if (charge->winding()) {
             const auto* source = session_detail::land_live_unit(live, charge->caster);
             if (!source) return true;
@@ -1399,6 +1607,10 @@ void TacticalSession::Impl::land_charge_service(const std::vector<LiveUnit>& liv
             destroy(*charge);
             return true;
         }
+        // The first pulse is the moment the contamination appears; every pulse moves `armed` on.
+        if (spray && charge->armed == charge->placed + data.delay)
+            land->cues.push_back({tick, LandAbilityCue::Moment::contaminated, charge->kind, charge->type, charge->caster, {}, {},
+                data.object, charge->owner, *center, 0});
         // UNVERIFIED: full strength within the planar radius, hostile bodies only.
         auto area = *charge;
         area.trigger = session_detail::ChargeTrigger::proximity;
@@ -1595,11 +1807,105 @@ core::Result<void> TacticalSession::Impl::land_drain_start(const std::vector<Liv
 std::vector<LandBeamView> TacticalSession::Impl::land_beam_views() const {
     std::vector<LandBeamView> result;
     if (!land) return result;
-    for (const auto& effect : land->ongoing_effects)
-        if (const auto* drain = std::get_if<session_detail::LandDrain>(&effect))
+    const auto type_of = [&](const EntityId id) {
+        const auto found = handles.find(id);
+        return found == handles.end() ? TypeId{} : registry.get<Identity>(found->second).type_id;
+    };
+    for (const auto& effect : land->ongoing_effects) {
+        if (const auto* drain = std::get_if<session_detail::LandDrain>(&effect)) {
             for (const auto victim : drain->victims.damaged)
-                result.push_back({drain->victims.caster, victim, drain->victims.started, drain->charged});
+                result.push_back({drain->victims.caster, victim, drain->victims.started, drain->charged,
+                    AbilityKind::drain_life, type_of(drain->victims.caster), drain->victims.started, 0});
+        } else if (const auto* bolt = std::get_if<session_detail::LandLightning>(&effect)) {
+            const auto type = type_of(bolt->caster);
+            const auto* data = land->content.attack(type, AbilityKind::force_lightning);
+            for (const auto victim : bolt->victims)
+                result.push_back({bolt->caster, victim, bolt->started + (data ? data->bolt_frames : 0U), false,
+                    AbilityKind::force_lightning, type, bolt->started, bolt->finish});
+        } else if (const auto* hack = std::get_if<session_detail::LandHack>(&effect)) {
+            const auto type = type_of(hack->root);
+            const auto rule = land->content.hacks.find(type);
+            if (rule == land->content.hacks.end() || hack->finish < rule->second.frames) continue;
+            const auto began = hack->finish - rule->second.frames;
+            result.push_back({hack->member, hack->target, began, false, AbilityKind::targeted_hack, type, began, hack->finish});
+        }
+    }
+    if (!land_repairs()) return result;
+    for (const auto& [id, handle] : handles) {
+        static_cast<void>(id);
+        const auto* able = registry.try_get<Abilities>(handle);
+        if (!able) continue;
+        if (const auto repair = land_repair_view(registry.get<Identity>(handle).type_id, able->value)) result.push_back(*repair);
+    }
     return result;
+}
+
+bool TacticalSession::Impl::land_repairs() const {
+    return std::any_of(abilities.profiles.begin(), abilities.profiles.end(), [](const auto& profile) {
+        return std::any_of(profile.special.begin(), profile.special.end(),
+            [](const auto& special) { return special.kind == SpecialAbilityKind::repair; });
+    });
+}
+
+void TacticalSession::Impl::publish_land_cues(const SensorField& field, const std::span<const TacticalInstance> instances) {
+    if (!land || land->cues.empty()) return;
+    std::vector<LandAbilityCue> list;
+    if (land_cues) std::ranges::copy_if(*land_cues, std::back_inserter(list),
+        [&](const auto& cue) { return cue.tick + land_cue_services >= completed_tick; });
+    for (auto& cue : land->cues) {
+        const auto shown = std::ranges::lower_bound(instances, cue.object, {}, &TacticalInstance::entity_id);
+        cue.visible_to = cue.object != invalid_entity_id && shown != instances.end() && shown->entity_id == cue.object
+            ? shown->visible_to
+            : visible_to(field, fog ? &*fog : nullptr, cue.owner, cue.position, cue.type, math::identity_quat());
+        list.push_back(cue);
+    }
+    land->cues.clear();
+    land_cues = std::make_shared<const std::vector<LandAbilityCue>>(std::move(list));
+}
+
+std::vector<LandAbilityRun> TacticalSession::Impl::land_ability_runs() const {
+    std::vector<LandAbilityRun> result;
+    if (!land) return result;
+    for (const auto& effect : land->ongoing_effects) {
+        const auto* charge = std::get_if<session_detail::LandCharge>(&effect);
+        if (!charge || charge->kind != AbilityKind::radioactive_contaminate) continue;
+        const auto* profile = abilities.find(charge->type);
+        const auto slot = profile ? ability_slot(*profile, charge->kind) : std::nullopt;
+        if (!slot || !profile->abilities[*slot].land_payload) continue;
+        const auto started = charge->placed + profile->abilities[*slot].land_payload->delay;
+        if (completed_tick > started) result.push_back({charge->caster, charge->kind, charge->type, started});
+    }
+    const auto sights = [](const auto& special) { return special.kind == SpecialAbilityKind::force_sight && special.land_channel; };
+    if (std::none_of(abilities.profiles.begin(), abilities.profiles.end(), [&](const auto& profile) {
+            return std::any_of(profile.special.begin(), profile.special.end(), sights);
+        })) return result;
+    for (const auto& [id, handle] : handles) {
+        static_cast<void>(id);
+        const auto* able = registry.try_get<Abilities>(handle);
+        const auto type = registry.get<Identity>(handle).type_id;
+        const auto* profile = able ? abilities.find(type) : nullptr;
+        if (profile) for (std::size_t i = 0; i < profile->special.size() && i < able->value.special.slots.size(); ++i) {
+            const auto& slot = able->value.special.slots[i];
+            if (sights(profile->special[i]) && slot.context && slot.enabled)
+                result.push_back({slot.context->owner, AbilityKind::force_sight, type,
+                    slot.next_service_frame - profile->special[i].land_channel->active_frames});
+        }
+    }
+    return result;
+}
+
+std::optional<LandBeamView> TacticalSession::Impl::land_repair_view(const TypeId type, const AbilityState& state) const {
+    const auto* profile = abilities.find(type);
+    if (profile) for (std::size_t i = 0; i < profile->special.size() && i < state.special.slots.size(); ++i) {
+        const auto& handler = profile->special[i];
+        const auto& slot = state.special.slots[i];
+        if (handler.kind != SpecialAbilityKind::repair || !handler.land_channel || !slot.context
+            || slot.next_service_frame < handler.land_channel->windup_frames) continue;
+        const auto began = slot.next_service_frame - handler.land_channel->windup_frames;
+        return LandBeamView{slot.context->owner, slot.context->target, began, false, AbilityKind::targeted_repair,
+            type, began, slot.next_service_frame};
+    }
+    return std::nullopt;
 }
 
 // Service in activation order. The hit list is consumed by land combat before the tick
@@ -1648,6 +1954,10 @@ core::Result<void> TacticalSession::Impl::land_attack_service(std::vector<LiveUn
             if (!root || land->movement.builder_locked(squad) || session_detail::land_squad_jumping(*land, squad)
                 || (root->state.order.kind == OrderKind::attack && root->state.order.target == source.state.entity_id)) continue;
             land->cancel_boarding(id);
+            session_detail::land_forget_mines(abilities, *root);
+            for (const auto& member : land->movement.members())
+                if (auto* child = member.squad == squad ? session_detail::land_live_unit(live, member.object) : nullptr)
+                    session_detail::land_forget_mines(abilities, *child);
             release_squad_target(*land, live, squad, false, tick);
             // WLU-05/07: the pulse follows this tick's attack walk. Issue for its
             // next pass so ordinary range, fog, flight and replanning rules apply.
@@ -1673,6 +1983,10 @@ core::Result<void> TacticalSession::Impl::land_attack_service(std::vector<LiveUn
         if (!source || !target || !target->durability) continue;
         const auto* data = land->content.attack(source->state.type_id, AbilityKind::force_lightning);
         if (!data) continue;
+        std::vector<EntityId>* struck = nullptr; // the running cast keeps its victims for the bolts
+        for (auto& effect : land->ongoing_effects)
+            if (auto* cast = std::get_if<session_detail::LandLightning>(&effect); cast && cast->caster == caster) struck = &cast->victims;
+        if (struck) *struck = {primary};
         hits.push_back({primary, source->state.owner, target->durability->hull, {}, false, DamageKind::force_lightning});
         if (data->max_victims <= 1 || data->radius <= Fixed{}) continue;
         std::array<std::vector<std::size_t>, tick_partition_count> candidates;
@@ -1700,6 +2014,7 @@ core::Result<void> TacticalSession::Impl::land_attack_service(std::vector<LiveUn
             if (victim.state.owner != player.player_id) continue;
             hits.push_back({victim.state.entity_id, source->state.owner, victim.durability->hull, {}, false,
                 DamageKind::force_lightning});
+            if (struck) struck->push_back(victim.state.entity_id);
             ++count;
         }
     }
@@ -1831,6 +2146,18 @@ core::Result<void> TacticalSession::Impl::land_attack_service(std::vector<LiveUn
             for (const auto& part : selected) for (const auto id : part) exposed.try_emplace(id, infected->source);
             return false;
         }
+        if (auto* walk = std::get_if<session_detail::LandWander>(&effect)) {
+            const auto* unit = session_detail::land_live_unit(live, walk->unit);
+            if (!unit) return true;
+            const auto rule = land->content.wanderers.find(unit->state.type_id);
+            if (rule == land->content.wanderers.end()) return true;
+            if (tick < walk->next_visit) return false;
+            walk->next_visit = tick + session_detail::land_indigenous_interval;
+            // LR11-40: while the unit burns, its fire's service walks it every frame.
+            if (land->garrison_hiding(walk->unit) || land->burning(walk->unit, unit->state.type_id, land->ongoing_effects)) return false;
+            land_indigenous_walk(live, walk->unit, rule->second.can_stop, false);
+            return false;
+        }
         if (auto* fire = std::get_if<session_detail::LandBurning>(&effect)) {
             if (land->garrison_hiding(fire->unit)) return false;
             const auto* unit = session_detail::land_live_unit(live, fire->unit);
@@ -1847,7 +2174,7 @@ core::Result<void> TacticalSession::Impl::land_attack_service(std::vector<LiveUn
                 DamageKind::fire});
             fire->next_run = tick + (fire->every_frame ? 1U : land_burn_interval);
             fire->every_frame = true;
-            if (rule->second.walks) land_burning_run(live, fire->unit, rule->second.can_stop);
+            if (rule->second.walks) land_indigenous_walk(live, fire->unit, rule->second.can_stop, true);
             return false;
         }
         if (auto* area = std::get_if<session_detail::LandAreaAttack>(&effect)) {
@@ -1879,6 +2206,7 @@ core::Result<void> TacticalSession::Impl::land_attack_service(std::vector<LiveUn
                         return false;
                     }
                 }
+                if (elapsed == 0) land->cue(LandAbilityCue::Moment::activated, area->kind, tick, *source, *source, area->target);
                 // LR11-25 decrements the remaining time before checking the primary.
                 spray = land_flame_spray(*data, {dx, dy}, elapsed + 1);
                 if (!spray) return elapsed + 1 == data->duration;
@@ -1942,14 +2270,16 @@ core::Result<void> TacticalSession::Impl::land_attack_service(std::vector<LiveUn
             const auto step = elapsed - data.damage_frame;
             const auto duration = std::max(1U, data.travel);
             if (step >= duration) return true;
+            // WLAB-48: the last slice ends where its step lands, past the far edge when the width does not divide.
+            // The loader keeps step x slices below twice the width.
+            const auto pace = data.arc_step.raw() > 0 ? data.arc_step.raw() : data.arc_width.raw() / duration;
             const auto boundary = [&](std::uint64_t frame) {
-                Fixed width;
-                if (!math::try_multiply(data.arc_width, Fixed::from_ratio(static_cast<std::int64_t>(frame), duration).value(),
-                        width)) return std::int64_t{};
-                return width.raw() - data.arc_width.raw() / 2;
+                return pace * static_cast<std::int64_t>(frame) - data.arc_width.raw() / 2;
             };
-            const auto low = boundary(step), high = boundary(step + 1);
-            // WLAB-48 gathers out to one and a half times the authored radius.
+            const auto low = boundary(step);
+            const auto high = step + 1 == duration ? std::max(boundary(duration), data.arc_width.raw() - data.arc_width.raw() / 2)
+                : boundary(step + 1);
+            // WLAB-48 gathers out to one and a half times the authored radius; the ring is measured to the soft footprint.
             Fixed reach;
             if (!math::try_add(data.arc_max, Fixed::from_raw(data.arc_max.raw() / 2), reach))
                 reach = Fixed::from_raw(std::numeric_limits<std::int64_t>::max());
@@ -1964,7 +2294,10 @@ core::Result<void> TacticalSession::Impl::land_attack_service(std::vector<LiveUn
                     Fixed dx, dy, distance, delta;
                     if (!math::try_subtract(unit.state.position.x, source->state.position.x, dx)
                         || !math::try_subtract(unit.state.position.y, source->state.position.y, dy)
-                        || !math::try_length(math::Vec2{dx, dy}, distance) || distance < data.arc_min || distance > reach) continue;
+                        || !math::try_length(math::Vec2{dx, dy}, distance) || distance > reach) continue;
+                    Fixed gap;
+                    if (!math::try_subtract(distance, detail::type_soft_radius(combat, &motion, unit.state.type_id), gap)
+                        || gap < data.arc_min || gap > data.arc_max) continue;
                     const auto bearing = math::atan2_turn(dy, dx);
                     if (!bearing || !math::try_subtract(bearing.value(), strike->facing, delta)) continue;
                     // Positive bearings are left of the caster. The first slice starts negative.
@@ -1991,9 +2324,12 @@ core::Result<void> TacticalSession::Impl::land_attack_service(std::vector<LiveUn
                 || !math::try_multiply(total, attack->percentage, share)
                 || !math::try_add(share, attack->amount, amount) || amount <= Fixed{}) return true;
             hits.push_back({hold->target, source->state.owner, amount});
+            land->cue(LandAbilityCue::Moment::damaged, quake ? AbilityKind::none : AbilityKind::force_telekinesis, tick, *source, *target);
             hold->next_damage = tick + attack->interval;
             return false;
         }
+        if (const auto* bolt = std::get_if<session_detail::LandLightning>(&effect))
+            return tick >= bolt->finish || !session_detail::land_live_unit(live, bolt->caster);
         if (const auto* stunned = std::get_if<session_detail::LandStunned>(&effect))
             return tick >= stunned->until || !session_detail::land_live_unit(live, stunned->unit);
         auto* ordinary = std::get_if<session_detail::LandStunWave>(&effect);
@@ -2117,6 +2453,20 @@ core::Result<void> TacticalSession::Impl::land_attack_service(std::vector<LiveUn
         ++retained;
     }
     ongoing.erase(retained, ongoing.end());
+    // WLEN-46: a unit with the indigenous behaviour gets its wandering service when it first stands in the battle; the first
+    // visit is a synchronized 0 to 29 frames later.
+    if (!land->content.wanderers.empty()) {
+        std::set<EntityId> walking;
+        for (const auto& effect : ongoing)
+            if (const auto* walk = std::get_if<session_detail::LandWander>(&effect)) walking.insert(walk->unit);
+        for (const auto& unit : live) {
+            const auto id = unit.state.entity_id;
+            if (!land->content.wanderers.contains(unit.state.type_id) || walking.contains(id)) continue;
+            CombatRandom random(setup.seed, tick, id, session_detail::land_indigenous_slot);
+            ongoing.emplace_back(session_detail::LandWander{
+                id, tick + random.uniform(0, static_cast<std::uint32_t>(session_detail::land_indigenous_interval - 1))});
+        }
+    }
     for (const auto& [id, type] : exposed) {
         if (direct.contains(id)) continue;
         const auto* data = land->content.attack(type, AbilityKind::infection);
@@ -2140,6 +2490,15 @@ core::Result<void> TacticalSession::Impl::land_attack_service(std::vector<LiveUn
         land->ongoing_effects.emplace_back(session_detail::LandInfected{
             id, type, land->content.attack(type, AbilityKind::infection)->duration, 0, tick});
     if (!stuns.empty()) {
+        // WST-06: a stun ends a cloak only while it hides the unit, with the 0.3 s fade.
+        for (const auto& entry : stuns) {
+            auto* victim = session_detail::land_live_unit(live, entry.first);
+            if (victim && victim->abilities && victim->abilities->stealth_on
+                && stealth_invisible(*victim->abilities, tick, abilities.find(victim->state.type_id))) {
+                clear_stealth(*victim);
+                land->quick_reveals.insert(entry.first);
+            }
+        }
         for (auto& effect : land->ongoing_effects) if (auto* active = std::get_if<session_detail::LandStunned>(&effect)) {
             const auto found = stuns.find(active->unit);
             if (found == stuns.end()) continue;
@@ -2171,11 +2530,9 @@ void TacticalSession::Impl::land_ability_service(std::vector<LiveUnit>& live, st
             any = any || state.slots[index].active;
         }
         if (state.stealth_on) {
+            // WLAB-31, WLAB-58: Force disabling ends the Force cloak with its own fade; the countdown runs on.
             const auto force = ability_slot(*profile, AbilityKind::force_cloak);
             if (force && state.slots[*force].active && land_force_disabled(unit.state.entity_id, tick)) {
-                const auto& ability = profile->abilities[*force];
-                static_cast<void>(deactivate_ability(ability, state.slots[*force], tick,
-                    AbilityEndCause::unavailable, land_recharge(live, unit, ability)));
                 clear_stealth(unit);
             } else if (state.stealth_end && tick >= state.stealth_end) clear_stealth(unit);
             else detect_stealth(unit, live, tick);
@@ -2241,6 +2598,19 @@ void TacticalSession::Impl::land_ability_service(std::vector<LiveUnit>& live, st
         expire(unit);
     }
     while (next != due.end()) expire(**next++);
+}
+
+core::Result<void> TacticalSession::Impl::land_instant_recharge(std::vector<LiveUnit>& live, const std::span<const PlayerId> players,
+    const PartitionExecutor& executor) {
+    const auto tick = completed_tick;
+    const auto done = executor.execute_phase("land-instant-recharge", tick_partition_count, [&](const std::size_t partition) {
+        const auto range = partition_range(partition, live.size());
+        for (auto index = range.begin; index < range.end; ++index) instant_recharge(live[index], players, tick);
+    });
+    if (!done) return core::Result<void>::failure(done.error());
+    // The few units inside a host keep their own countdowns (WLAB-09).
+    for (auto& [id, entry] : land->garrison_entries) for (auto& unit : entry.hidden) instant_recharge(unit, players, tick);
+    return core::Result<void>::success();
 }
 
 } // namespace eawr::sim::tactical

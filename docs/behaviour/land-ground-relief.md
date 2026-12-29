@@ -29,7 +29,8 @@ debug build's draw of a layer, described in our own words, and compared with ori
 - `--eawr-ground-relief on` draws GRL-01 to GRL-08 and GRL-10; the environment variable `EAWR_GROUND_RELIEF=on` does the
   same for a battle that the front end starts. The default is off: the colour texture under the vertex light, as before. It
   stays off until the cost is measured. A scene without lights draws no relief.
-- The normals of GRL-10 are in a table with one texel per grid sample. The program leans L and H at the three corners of the
+- The normals of GRL-10 are in a table with one texel per grid sample. The layers' values (tile, angles, tint, highlight) stand in
+  the rows below, so the relief ground needs four textures and leaves the fifth and last to the live fog of war. The program leans L and H at the three corners of the
   pixel's triangle and blends them (GRL-06).
 - Deviation: the eye direction in H is the pixel's own, not the corner's. The relief-less ground (the default) keeps its vertex
   normal: the slope between the two straight neighbours.

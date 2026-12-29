@@ -13,8 +13,8 @@ Renderer translation remains disabled until P9.
   effects of one layer run together; within a layer effects and variants run in
   canonical order, independent of worker step size. The result is ordered by effect.
 - **SAC-02:** An activation worker calls `step()` with a finite work budget.
-  One work unit is an effect preparation (including policy refusal), or one
-  variant admission/prewarm. Counters expose the discovered total separately
+  One work unit is an effect preparation (including policy refusal), one
+  variant admission/prewarm or one confirmation of it (SAC-42). Counters expose the discovered total separately
   from completed work. Preparation must return the complete supported finite
   technique/state variant set; instance values do not create code variants.
   Injected limits bound inputs, identifiers, variants and retained diagnostics.
@@ -115,8 +115,10 @@ the bare `--eawr-shader-translation` means `all`. An unknown value is reported a
   and no generation is installed. Which they are is read from the mounted effect files alone (`scene::survey_effects`), at every
   start; no model is opened for it. A gap is an effect without a route whose file is there for models: only a mod has it, or the
   file says how the vertices of a model are prepared (`_ALAMO_VERTEX_PROC`). The effects the engine keeps for itself, such as the
-  terrain and the screen passes, say nothing of the kind. The stock game has no gap: none of its models uses such an effect. An
-  effect that no model uses may be translated too; that costs a little time once and changes no picture. Until 2026-12 the names came
+  terrain and the screen passes, say nothing of the kind. The stock game has no gap: none of its models uses such an effect. Three
+  effects look like ones for models and are never prepared: the two for the outline of hidden units (our own code draws it) and the
+  one the game measures the graphics card with. Any other effect that no model uses may be translated too, because no model has been
+  read yet; that costs a little time once and changes no picture. Until 2026-12 the names came
   from the headers of all models, which took seconds at the first start with a big mod. Translating on the first bind during a load
   was rejected: a type that first arrives in the middle of a battle would then stay undrawn or compile during play.
 - **SAC-14:** In `gaps` the renderer asks the same rule before it tries a translated material, so an effect that is admitted
@@ -129,6 +131,8 @@ the bare `--eawr-shader-translation` means `all`. An unknown value is reported a
   With `all` it names the refused effects too. An effect that cannot be drawn on any surface is refused at the load. One that is
   refused later, because of what a single surface needs, gets one line at its first refusal, is counted as `late_refusals`, and
   that surface is treated like one of an effect refused at the load.
+  When the translator itself cannot be used, the log says so once for each reason, with what may help:
+  `EAWR shader translation: not available`. A rig viewer run that asked for translation fails on that line.
 
 - **SAC-41:** When the translator cannot run, everything is as with `off`, also the texture filters of MT-10, and the log has one line
   that says why. The player gets no message, and a reason that was given already is not repeated. Each new mod setup looks again, so a
@@ -164,17 +168,22 @@ the bare `--eawr-shader-translation` means `all`. An unknown value is reported a
 
 - **SAC-39:** A vertex program that puts the vertex exactly where the engine would leaves it to the engine. It has to show that the
   four parts of its position are the untouched position of the vertex, each taken through the row of the whole transform that
-  belongs to it. The solid material of such an effect writes neither a position nor a vertex. The engine can then draw its depth
+  belongs to it. Two steps count as well: first through the object's own transform into the world, then to the screen. Every
+  effect of the original for meshes with bones does it that way, and their bones all hold the object's own transform (SAC-27).
+  In map coordinates the two steps round to about a thousandth of a unit, enough for the outline of a hidden unit
+  ([OS-R2](occlusion-silhouettes.md)) to show on the unit itself near the camera (legacy EAWR-13134). The solid material of such an effect writes neither a position nor a vertex. The engine can then draw its depth
   and its shadow with one plain material and many pieces at a time, as it does for our own effects, and depth, shadow and colour
   come from the same place. A see-through material of such an effect takes the engine's formula too, so that a glowing
   layer lies exactly on its hull. Any other program, above all one that moves its vertices, keeps its own position in every
-  pass. A sky lies at the far end and needs a position of its own. When its effect is solid and placed by the engine, that surface
+  pass. A sky lies at the far end and a background planet in a band of depth behind the world (BP-75), so both need a position of
+  their own. When their effect is solid and placed by the engine, that surface
   gets a second text, made while the map loads, and the log says so.
 
 ### What is kept between two starts
 
 - **SAC-16:** One result is kept in the player's user data, outside the game, the launcher and the mod: the translated shaders in
-  `shader-cache/` (`shader-translation-cache.md`). Its key holds neither the game build nor the mod list or the mod order. No update
+  `translated-shaders/` (`shader-translation-cache.md`). The engine keeps a `shader_cache/` of its own beside it, which is never
+  touched. Its key holds neither the game build nor the mod list or the mod order. No update
   and no cleanup of the launcher or the game removes it; the uninstaller does when the player asks it to remove the settings and
   saves too.
 - **SAC-17:** What makes them again:
@@ -206,12 +215,15 @@ Project policy. These effects stay as they are drawn with `off`:
   or file changes that: no part of the game or of the helper program (SHP-01) calls what reads an effect's source. Of the 14 mod chains whose models were counted, two have
   such an effect on a visible mesh, and one of the two effects has a hand adapter; the other stands on one test model that no
   object uses.
-- **SAC-23:** An effect that an earlier start did not finish is refused and named in the log. While the translator or the renderer's
-  admission works on an effect, a marker file exists in `shader-attempts/`, beside `shader-cache/`; it goes when the work returns,
-  also with an error. A start that finds a marker without its process keeps a lasting record in its place. A start that the player
-  ends during the work counts as not finished.
-- **SAC-26:** An effect that stops the helper program, runs over its limits or gets an answer that is not valid is left undrawn, named
-  in the log and recorded at once in the same place (SHP-06). The game goes on with the next effect.
+- **SAC-23:** An effect that ended an earlier start is refused and named in the log. A translated effect can end the game only in its
+  trial at the graphics driver (SAC-42), so a marker file exists exactly during that trial, in
+  `translated-shaders-attempts/` beside `translated-shaders/`; it goes when the trial returns, also with an error. A start that finds a marker without its process keeps a lasting
+  record in its place. The game cannot tell who ended a start: one that the player ends in the middle of a trial counts too. The
+  translator works in a process of its own. While it starts, waits or translates there is no marker, so a start that ends then, and a
+  helper that never started, was skipped or ran over its time, say nothing about an effect.
+- **SAC-26:** An effect that stops the helper program, also by its limit of memory, or gets an answer that is not valid is left undrawn,
+  named in the log and recorded at once in the same place (SHP-06). One that runs over the time limit is left undrawn in this start only,
+  because a computer that stands still looks the same. The game goes on with the next effect.
 - **SAC-24:** The key is the hash of the effect file's content and of the translator package, with the version of our own translation
   rules. A changed effect, another package or a changed rule is therefore tried again. A refusal that is stored for a single program has
   a key of its own, with the version of our checks on a program ([shader-stage-translation.md](shader-stage-translation.md)). The mod,
@@ -219,7 +231,29 @@ Project policy. These effects stay as they are drawn with `off`:
   count as a change. The files are empty: no name and no text of a mod is written.
 - **SAC-25:** The process that works on an effect holds its marker locked, and the operating system releases the lock when the process
   ends. A locked marker is a game window at work and never a failure; each window has markers of its own. A folder or file that is
-  a link is not used. When the folder cannot be written the translator works without this memory, and the log says so.
+  a link is not used. When the player's folder that holds them is itself a link, what is in it is used, but nothing is moved over
+  (SAC-44) or emptied on request (SAC-43). When the folder cannot be written the translator works without this memory, and the log says so.
+- **SAC-42:** Project design, not a rule of the original. Admission has two parts. The first makes the program and gives a private rigid
+  and a private skinned surface to the engine, outside the picture. The engine then prepares the graphics driver's work on its own
+  threads, and the load goes on with the next program. The second part draws the two surfaces of one program alone and waits for that
+  picture. Only a program that drew counts as admitted, and a refusal still names its effect. Up to half as many programs as the
+  processor has threads, at least 2 and at most 8, are between the two parts; the oldest is drawn first. A program that finds no room in
+  the memory limit waits for them and is refused only when none of them is left. During that time one common marker stands in place of
+  the markers of the effects (SAC-23), because a start that ends there cannot tell which program it was. A start that finds the common marker without its process tries the programs one at a time from then on, each under its
+  effect's own marker, until the package or our rules change (SAC-24). The second part waits for the graphics driver without a time
+  limit of ours; *Skip* works between two programs. The log line `EAWR shader first run` gives the time for translating, making and
+  drawing.
+
+- **SAC-43:** Project design. The start argument `--eawr-shaders-again` makes a start prepare everything anew: once, before its first work,
+  it empties `translated-shaders/` and `translated-shaders-attempts/`. It deletes only files with the names our own files have, never through a link, and
+  leaves the marker of a window at work. The launcher passes it on and the player's settings still apply; an extra window ignores it,
+  because the folders are the first window's. The log says that it was done. There is no switch for it in the options.
+- **SAC-44:** Project design. Versions up to 0.3.16-kit.7 named the two folders `shader-cache/` and `shader-attempts/`. Once, before the
+  first work of a start, the stored shaders move to the new folder (STC-10), for at most a second; what is left moves at the next
+  start. The old attempts are deleted and never counted, because those versions also marked an effect while the translator worked.
+  Only real folders at that place are looked at, only files with the names of our own files are moved or deleted, and an old folder
+  goes when nothing else is in it. While another window or an older version writes a shader or reads the attempts, that folder waits
+  for the next start, and a marker that an older version holds stays. An older version started later makes its own folders again and translates once more; neither harms the other.
 
 ### Meshes with moving bones
 
@@ -299,9 +333,9 @@ Project policy. These effects stay as they are drawn with `off`:
 - **SAC-31:** The background of a space map (sky, stars, nebulae, planets) is a scene of its own ([BP-75](battle-presentation.md)).
   A translated effect gets there what our own background shaders get: the sun and the ambient colour without the two fill lights
   (SKD-02 of [skydome-effect.md](skydome-effect.md); measured for the sky and for one planet, CEM-12H), no distance fog, a sky at the far
-  end of the scene so that it covers nothing, and a second draw that clears the depth of a solid planet. A planet whose drawn pass is blended and
-  writes depth is not translated, because that draw cannot see it (SAC-32 keeps the pass from changing later). Place and fog are a uniform of the one program that was
-  prepared, so no program is made after publication (SAC-06); the report counts those that are (`late_compiles`). Our star spheres take no light
+  end of the scene so that it covers nothing, and a planet of the background with a depth behind the whole world. A planet whose drawn pass is
+  blended and writes depth is not translated (SAC-32 keeps the pass from changing later). Place, depth band and fog are uniforms of the one program
+  that was prepared, so no program is made after publication (SAC-06), except for the solid surfaces of SAC-39; the report counts those that are (`late_compiles`). Our star spheres take no light
   at all; a translated one takes the sun and the ambient colour (legacy EAWR-12574). The sky of a land map is not translated: its
   vertices are made for our own dome program. A limit follows from that: when a mod changes what `Skydome.fx` calculates, its land
   sky keeps our look. The installed copies all calculate the same. The galaxy map draws without the translator.
@@ -356,8 +390,8 @@ Project design (owner, 2026-12-24): a slow first start is fine when the player s
 
 - **SAC-19:** A start with `gaps` does this work in ordinary frames between the startup picture and the setup screen's load. The window
   keeps drawing and answering: the effect files are read on a worker thread, and an effect is prepared on a thread of its own while the
-  helper program translates; only the renderer's admission runs on the main thread, one step a frame. With any other setting there is
-  no such frame.
+  helper program translates; only the renderer's admission runs on the main thread, in steps that share 8 ms of a frame; a single step can
+  take longer. With any other setting there is no such frame.
 - **SAC-20:** A panel on the startup picture shows a count and a bar, once the work has lasted half a second and the translator runs
   or has run. A start with everything stored shows nothing. When the folder cannot be written the panel says that this happens at
   every start.

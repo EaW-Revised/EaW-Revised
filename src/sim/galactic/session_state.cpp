@@ -274,6 +274,7 @@ void GalacticSession::Impl::encode_section_into(const StateSection section, std:
         // room that kept the default off) hashes as before.
         if (setup.pending_retreat_allowed) detail::put_u16(bytes, 7);
         if (setup.untagged_story_events) detail::put_u16(bytes, 8); // WST-D1, likewise only when on
+        if (setup.space_fleet_grouping) detail::put_u16(bytes, 9);
         break;
     case StateSection::players:
         detail::encode_players(bytes, setup.players);
@@ -365,7 +366,7 @@ void GalacticSession::Impl::encode_section_into(const StateSection section, std:
             detail::put_u32(bytes, row.invader); detail::put_u32(bytes, row.defender);
             detail::put_u64(bytes, row.fleet); detail::put_u64(bytes, row.planet);
             detail::put_u64(bytes, row.conflict); detail::put_u8(bytes, row.success);
-            detail::put_u8(bytes, row.reader_released);
+            detail::put_u8(bytes, invasion_origin_byte(row));
             detail::put_u64(bytes, row.transports.size());
             for (const auto& transport : row.transports) { detail::put_u64(bytes, transport.id); detail::put_u64(bytes, transport.type); }
         }
@@ -575,36 +576,46 @@ std::shared_ptr<const GalacticSnapshot> GalacticSession::Impl::make_snapshot(std
                     const auto prepared = prepared_ability(menu, i);
                     TypeId type{};
                     if (row) for (const auto& object : row->objects) if (object.id == prepared.target) type = object.type;
-                    value.sabotage->push_back({i, type, prepared.price, local_credits >= prepared.price, prepared});
+                    value.sabotage->push_back({i, type, prepared.price, affords(local_credits, prepared.price), prepared});
                 }
             } else if (menu.kind == AbilityKind::hero_neutralization) {
                 value.neutralization.emplace();
                 for (std::uint32_t i = 0; i < menu.target_choices.size(); ++i) {
                     const auto prepared = prepared_ability(menu, i);
-                    const auto victim = actor_records.find(prepared.target);
-                    if (victim == actor_records.end()) continue;
+                    // WGCH-20/105: an option without a victim identity is the planet's siphon, named by its copied source type.
+                    const bool siphon = !prepared.target;
+                    TypeId current_type{}, original_type{};
+                    if (siphon) {
+                        if (economy_corruption) for (const auto& planet : economy_corruption->planets)
+                            if (planet.planet == menu.planet && planet.siphon.active) current_type = original_type = planet.siphon.source_type;
+                        if (!current_type) continue;
+                    } else {
+                        const auto victim = actor_records.find(prepared.target);
+                        if (victim == actor_records.end()) continue;
+                        current_type = victim->second.current_type; original_type = victim->second.original_type;
+                    }
                     // The 32-bit display payload; an identity that does not fit is never published (named seam).
                     constexpr std::uint64_t limit = std::numeric_limits<hero_actions::Id>::max();
                     if (menu.actor > limit || menu.planet > limit || prepared.target > limit || prepared.company > limit
-                        || victim->second.current_type > limit || victim->second.original_type > limit) continue;
+                        || current_type > limit || original_type > limit) continue;
                     ObservedNeutralizationChoice row;
                     row.prepared_index = i;
                     row.prepared = {static_cast<hero_actions::Id>(menu.actor), static_cast<hero_actions::Id>(menu.planet),
                         static_cast<hero_actions::Id>(prepared.target), static_cast<hero_actions::Id>(prepared.company),
-                        false, prepared.valid, prepared.price, prepared.absence, prepared.target_absence};
-                    row.current_type = static_cast<hero_actions::Id>(victim->second.current_type);
-                    row.original_type = static_cast<hero_actions::Id>(victim->second.original_type);
+                        siphon, prepared.valid, prepared.price, prepared.absence, prepared.target_absence};
+                    row.current_type = static_cast<hero_actions::Id>(current_type);
+                    row.original_type = static_cast<hero_actions::Id>(original_type);
                     row.source_type = row.current_type;
                     row.named = false;
                     if (setup.ability_host) for (const auto& profile : setup.ability_host->profiles)
-                        if (profile.type == victim->second.original_type) row.named = profile.named;
-                    row.affordable = local_credits >= prepared.price;
+                        if (profile.type == original_type) row.named = profile.named;
+                    row.affordable = affords(local_credits, prepared.price);
                     row.live_prepared = prepared;
                     value.neutralization->push_back(std::move(row));
                 }
             } else for (std::uint32_t i = 0; i < menu.theft_choices.size(); ++i) {
                 auto prepared = prepared_ability(menu, i);
-                value.theft->push_back({i, {}, local_credits >= prepared.price, prepared});
+                value.theft->push_back({i, {}, affords(local_credits, prepared.price), prepared});
             }
             published_hero_action_menus = std::make_shared<const HeroActionMenus>(std::move(value));
             break; // ordinary modal arbitration follows retained actor identity order
@@ -1150,7 +1161,7 @@ core::Result<GalacticSession> GalacticSession::create(const GalacticSetup& setup
         const auto& planets = world.snapshot()->control()->planets;
         const auto location = std::find_if(planets.begin(), planets.end(), [planet](const auto& p) { return p.planet == planet; });
         if (location == planets.end() || std::none_of(location->built_structures.begin(), location->built_structures.end(),
-            [&](const auto& r) { return r.type == record.type && r.position == record.position; }))
+            [&](const auto& r) { return r.type == record.type && r.stands_at(record.position); }))
             return fail<void>(diagnostic_codes::invalid_setup, "tactical removal reconstruction differs");
         return world.remove_tactical_built_structure(planet, record.type, record.position);
     });

@@ -38,8 +38,8 @@ ALLOWED_IMPORTS = {"kernel32.dll", "user32.dll", "shell32.dll", "ole32.dll", "ad
 FORBIDDEN_PREFIXES = ("vcruntime", "msvcp", "msvcr", "ucrtbase", "api-ms-win-crt", "concrt", "vcomp")
 
 
-def read_imports(path: pathlib.Path) -> tuple[set[str], int, int]:
-    """(imported and delay-imported DLL names, subsystem, machine) of a PE file."""
+def read_imports(path: pathlib.Path, late: bool = True) -> tuple[set[str], int, int]:
+    """(imported and, with `late`, delay-imported DLL names, subsystem, machine) of a PE file."""
     data = path.read_bytes()
     pe = struct.unpack_from("<I", data, 0x3C)[0]
     assert data[pe:pe + 4] == b"PE\0\0", "not a PE file"
@@ -76,7 +76,7 @@ def read_imports(path: pathlib.Path) -> tuple[set[str], int, int]:
             names.add(name_at(descriptor[3]))
             position += 20
     delay_rva = struct.unpack_from("<I", data, directories + 13 * 8)[0]
-    if delay_rva:
+    if delay_rva and late:
         position = offset(delay_rva)
         while True:
             descriptor = struct.unpack_from("<8I", data, position)
@@ -427,6 +427,29 @@ class ExecutableProperties(unittest.TestCase):
         self.assertFalse([name for name in imports if name.startswith(FORBIDDEN_PREFIXES)],
                          f"imports a C++ runtime DLL: {sorted(imports)}")
         self.assertFalse(imports - ALLOWED_IMPORTS, f"unexpected DLL dependencies: {sorted(imports - ALLOWED_IMPORTS)}")
+
+    def test_the_start_needs_kernel32_only(self):
+        # The helper role runs before anything of the launcher and must not bring its window libraries along.
+        self.assertEqual(read_imports(pathlib.Path(LAUNCHER), late=False)[0], {"kernel32.dll"})
+
+    def test_a_start_with_a_sign_of_the_helper_role_never_becomes_the_launcher(self):
+        right = ["--eawr-helper", "2", "shader", "0", "0", "0", "C:\\none"]
+        with tempfile.TemporaryDirectory(prefix="eawr helper role ") as temp:
+            folder = pathlib.Path(temp)
+            cases = [(right, False, 2), ([], True, 2), (["--mods"], True, 2), (["--mods", *right], True, 2), (right[:-1], True, 2),
+                     ([*right, "--mods"], True, 2), (["--help", "--eawr-helper"], False, 2),
+                     (right, True, 3),  # the exact form: the role itself ends, because these are no handles
+                     ([*right[:2], "film", *right[3:]], True, 3), (["--eawr-helper", "1", *right[2:]], True, 2)]
+            for arguments, marked, code in cases:
+                with self.subTest(arguments=arguments, marked=marked):
+                    environment = {**os.environ, "APPDATA": str(folder / "appdata"), "LOCALAPPDATA": str(folder / "local")}
+                    environment.pop("EAWR_HELPER_ROLE", None)
+                    if marked:
+                        environment["EAWR_HELPER_ROLE"] = "1"
+                    # A launcher that opened would wait in a dialog and run into the time limit.
+                    done = subprocess.run([str(LAUNCHER), *arguments], cwd=folder, env=environment, capture_output=True, timeout=60)
+                    self.assertEqual((done.returncode, done.stdout, done.stderr), (code, b"", b""))
+            self.assertEqual(list(folder.iterdir()), [], "nothing is written")
 
     def test_manifest_never_elevates_and_enables_common_controls(self):
         data = pathlib.Path(LAUNCHER).read_bytes()

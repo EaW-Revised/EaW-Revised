@@ -195,6 +195,13 @@ void WorldUiView::refresh_owner_roster(const LiveSessionView& live) {
     }
 }
 
+// WU-02b: a land selection ring's visible pass: `ring` in the faction's tint, not drawn over a marked disc.
+static Ref<ShaderMaterial> land_ring_draw(const Ref<ImageTexture>& ring, const Color& tint) {
+    return ground_ring_material(GroundRingLook{.art = ring, .tint = tint, .blend = "blend_mix",
+        .stencil = "stencil_mode read, compare_not_equal, 32;", .sampling = "source_color, repeat_disable, filter_linear_mipmap",
+        .body = "ALBEDO = texel.rgb * tint.rgb; ALPHA = texel.a * tint.a;", .priority = 0});
+}
+
 // WU-02b (ShadowBlobMaterials.xml, BlobStencilMasked.fx): a land ring is two passes. The first marks the stencil over the
 // material's cut-out disc (inside the ring art), the second draws the ring where no selected unit's disc is, so the rings
 // of neighbouring squads merge into one outline. The mark sorts after the occlusion silhouettes (-3, -2), so it cannot
@@ -211,33 +218,14 @@ Ref<ShaderMaterial> WorldUiView::land_ring_material(const vfs::Vfs& filesystem, 
         }
         return art;
     };
-    const auto pass = [&](const char* code, const int priority) {
-        Ref<Shader> shader;
-        shader.instantiate();
-        shader->set_code(code);
-        land_ring_shaders_.push_back(shader);
-        Ref<ShaderMaterial> result;
-        result.instantiate();
-        result->set_shader(shader);
-        result->set_render_priority(priority);
-        return result;
-    };
     const auto ring = load("Texture_Name_2", texture_name);
     if (ring.is_null()) return {};
-    auto draw = pass("shader_type spatial; render_mode unshaded, depth_draw_never, cull_disabled, fog_disabled, blend_mix; "
-                     "stencil_mode read, compare_not_equal, 32; "
-                     "uniform sampler2D ring : source_color, repeat_disable, filter_linear_mipmap; "
-                     "uniform vec4 tint : source_color; "
-                     "void fragment() { vec4 art = texture(ring, UV); ALBEDO = art.rgb * tint.rgb; ALPHA = art.a * tint.a; }", 0);
-    draw->set_shader_parameter("ring", ring);
-    draw->set_shader_parameter("tint", colour(ring_tint_));
+    auto draw = land_ring_draw(ring, colour(ring_tint_));
     const auto cutout = load("Texture_Name", nullptr);
     if (cutout.is_null()) return draw;
-    auto mask = pass("shader_type spatial; render_mode unshaded, depth_draw_never, cull_disabled, fog_disabled, blend_mix; "
-                     "stencil_mode write, compare_always, 32; "
-                     "uniform sampler2D cutout : repeat_disable, filter_linear; "
-                     "void fragment() { if (texture(cutout, UV).a < 0.5) { discard; } ALBEDO = vec3(0.0); ALPHA = 0.0; }", -1);
-    mask->set_shader_parameter("cutout", cutout);
+    auto mask = ground_ring_material(GroundRingLook{.art = cutout, .tint = Color(1.0F, 1.0F, 1.0F, 1.0F), .blend = "blend_mix",
+        .stencil = "stencil_mode write, compare_always, 32;", .sampling = "repeat_disable, filter_linear",
+        .body = "if (texel.a < 0.5) { discard; } ALBEDO = vec3(0.0); ALPHA = 0.0;", .priority = -1});
     mask->set_next_pass(draw);
     return mask;
 }
@@ -443,14 +431,15 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
         ring_mesh_->set_size(Vector2(1.0F, 1.0F));
         ring_mesh_->set_material(ring_material_);
     }
-    // #7191: the land ring's own art (the material's ring texture), drawn draped on the ground. A
+    // WU-02a: the land ring's own art (the material's ring texture), drawn on the ground under it. A
     // faction that names no land material, or art that does not resolve, uses the space ring.
     land_ring_art_.clear();
-    land_ring_shaders_.clear();
     land_ring_source_ = land_material;
     land_ring_texture_.clear();
     land_ring_material_ = land_ring_material(filesystem, land_material, &land_ring_texture_);
-    if (land_ring_material_.is_null()) {
+    land_ring_fallback_ = land_ring_material_.is_null();
+    if (land_ring_fallback_) {
+        if (ring_.is_valid()) land_ring_material_ = land_ring_draw(ring_, colour(ring_tint_));
         unresolved_.push_back("land selection material " + (land_material.empty() ? std::string("missing") : land_material)
             + " or its texture did not resolve; space ring used");
     }
@@ -465,6 +454,7 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
         }
     }
 
+    area_ground_material_.unref();
     // The target-area overlay uses the local faction's named material and its own scale and tint.
     if (auto object = catalog.resolve(faction, data::Category::faction)) {
         const auto name = tag(object.value(), "Land_Area_Effect_Range_Overlay_Material_Name");
@@ -606,7 +596,7 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
             mesh.instantiate();
             mesh->set_size(Vector2(1.0F, 1.0F));
             mesh->set_material(art);
-            ui_type.healing_blobs.push_back({mesh, 2.0F * to_float(blob.range), blob.material, blob.colour});
+            ui_type.healing_blobs.push_back({mesh, {}, 2.0F * to_float(blob.range), blob.material, blob.colour});
         }
         for (std::size_t slot = 0; slot < std::min(type.abilities.size(), ui_type.abilities.size()); ++slot) {
             ui_type.abilities[slot] = ui::ability_index(type.abilities[slot].type);
@@ -664,9 +654,6 @@ void WorldUiView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catal
                     if (point.hardpoint != index) continue;
                     hardpoint.local = {to_float(point.position.x), to_float(point.position.y), to_float(point.position.z)};
                 }
-            }
-            if (health != nullptr && index < health->hardpoints.size()) {
-                hardpoint.max_health = to_float(health->hardpoints[index].max_health);
             }
             for (const auto* name : {&hardpoint.art.enemy, &hardpoint.art.enemy_tracked,
                     &hardpoint.art.friendly, &hardpoint.art.friendly_tracked, &hardpoint.art.repairing,

@@ -203,8 +203,9 @@ bool TacticalSession::Impl::heal_in_range(const LiveUnit& source, const LiveUnit
     const auto& rows = basis.value().rows;
     if (!math::try_dot(delta, {rows[0][0], rows[1][0]}, x)
         || !math::try_dot(delta, {rows[0][1], rows[1][1]}, y)) return false;
-    const math::Vec3 closest{math::Fixed::from_raw(std::max<std::int64_t>(std::abs(x.raw()) - footprint->x_extent.raw(), 0)),
-        math::Fixed::from_raw(std::max<std::int64_t>(std::abs(y.raw()) - footprint->y_extent.raw(), 0)), {}};
+    const auto sizes = motion.range_extents(*footprint);
+    const math::Vec3 closest{math::Fixed::from_raw(std::max<std::int64_t>(std::abs(x.raw()) - sizes.x.raw(), 0)),
+        math::Fixed::from_raw(std::max<std::int64_t>(std::abs(y.raw()) - sizes.y.raw(), 0)), {}};
     return within_range({}, closest, reach, RangeMetric::planar);
 }
 
@@ -270,12 +271,13 @@ core::Result<void> TacticalSession::Impl::service_healing(std::vector<LiveUnit>&
                 // WSH-06: a due empty scan advances too; arrivals never restart the interval.
                 state.next_service_frame = tick + handler.heal_interval_frames;
                 if (handler.heal_amount.raw() <= 0 && handler.heal_percent.raw() <= 0) continue;
-                const auto served = healing_player(source.state.owner);
-                if (!served) continue;
+                // WSH-01, WLAB-72: the self heal precedes the neutral owner's defender substitution.
                 if (handler.heal_range.raw() == 0) {
                     if (scratch.fractions[i].raw() < math::Fixed::scale) output.push_back({i, i, slot});
                     continue;
                 }
+                const auto served = healing_player(source.state.owner);
+                if (!served) continue;
                 std::size_t picked = units.size();
                 auto lowest = math::Fixed::from_raw(math::Fixed::scale);
                 for (std::size_t target = 0; target < units.size(); ++target) {
@@ -341,6 +343,10 @@ core::Result<void> TacticalSession::Impl::select_passive_damage(const UnitStage&
     })) return core::Result<void>::success();
     std::vector<const LiveUnit*> units;
     for (const auto& entry : staged) units.push_back(&entry.second);
+    // WLAB-73: a land team container is never a victim; its members are.
+    std::vector<EntityId> containers;
+    if (land) for (const auto& squad : land->movement.squads()) containers.push_back(squad.object);
+    std::sort(containers.begin(), containers.end());
     std::array<std::vector<PassiveDamagePulse>, tick_partition_count> outputs;
     // WSH-09: sources are read-only here; due deadlines and damage commit serially in source order.
     const auto phase = executor.execute_phase("passive-damage-select", tick_partition_count, [&](const std::size_t partition) {
@@ -367,7 +373,8 @@ core::Result<void> TacticalSession::Impl::select_passive_damage(const UnitStage&
                 for (const auto* candidate : units) {
                     if (candidate == &source || !candidate->durability || candidate->durability->hull.raw() <= 0
                         || arriving.contains(candidate->state.entity_id)
-                        || (land && land->garrison_hiding(candidate->state.entity_id))) continue;
+                        || (land && (land->garrison_hiding(candidate->state.entity_id)
+                            || std::binary_search(containers.begin(), containers.end(), candidate->state.entity_id)))) continue;
                     const auto* fighting = combat.find(candidate->state.type_id);
                     const auto* health = health_profile(*candidate);
                     if (!fighting || !health || !players_hostile(snapshot_players, *served, candidate->state.owner)
@@ -459,7 +466,8 @@ SpecialTargetState TacticalSession::Impl::special_target_state(const LiveUnit& t
     state.shields_up = target.durability && target.durability->shields.raw() > 0
         && shields_online(*health_profile(target), *target.durability);
     state.projectile_collision = profile.living_projectile_collision;
-    state.ship_locomotor = motion.find(target.state.type_id) != nullptr;
+    // TL-22: the tractor beam, the only reader of this, takes no departing unit either.
+    state.ship_locomotor = motion.find(target.state.type_id) != nullptr && !departing(target.state.entity_id);
     return state;
 }
 
@@ -478,8 +486,12 @@ bool TacticalSession::Impl::beam_in_range(const LiveUnit& source, const LiveUnit
     if (!math::try_length(delta, distance)) return false;
     // WHE-58 / AT-10: the target type's single-axis hard extents, as the ordinary range test reads them.
     std::optional<std::pair<math::Fixed, math::Fixed>> extents;
-    if (const auto* geometry = combat.footprint(target.state.type_id)) extents = detail::targeting_extents(*geometry);
-    else if (const auto* footprint = motion.footprint(target.state.type_id)) extents = {{footprint->x_extent, footprint->y_extent}};
+    if (const auto* geometry = combat.footprint(target.state.type_id))
+        extents = detail::targeting_extents(*geometry, deployed_extents(target.state.entity_id, geometry));
+    else if (const auto* footprint = motion.footprint(target.state.type_id)) {
+        const auto sizes = motion.range_extents(*footprint);
+        extents = {{sizes.x, sizes.y}};
+    }
     math::Fixed extent{};
     if (extents) {
         const auto facing = math::to_matrix(target.state.rotation, {});
@@ -1260,8 +1272,10 @@ AbilitySlot* TacticalSession::Impl::ion_slot(LiveUnit& unit) const {
     }
 
 bool TacticalSession::Impl::ion_target_valid(const PlayerId owner, const LiveUnit* target) const {
+        // TL-22: a departing unit is no ion shot target.
         return target != nullptr && players_hostile(snapshot_players, owner, target->state.owner)
-            && combat.find(target->state.type_id) != nullptr && !(target->nebula && target->nebula->present);
+            && combat.find(target->state.type_id) != nullptr && !(target->nebula && target->nebula->present)
+            && !departing(target->state.entity_id);
     }
 
 bool TacticalSession::Impl::ion_handler_admits(const LiveUnit& source, const LiveUnit* target, const bool from_attack) const {
@@ -1332,6 +1346,11 @@ void TacticalSession::Impl::refresh_damage_modes(LiveUnit& unit) const {
     unit.ability_armor = unit.abilities ? ability_armor_type(*abilities.find(unit.state.type_id), *unit.abilities) : std::nullopt;
     if (retreat_escape(unit.state.entity_id)) { unit.take_damage_mode = math::Fixed{}; return; }
     unit.take_damage_mode = ability_factor(unit, AbilityModifier::take_damage);
+    // LBS-08: a unit on the edge of a raised hostile base shield dome takes Base_Shield_Vulnerability_Modifier times the damage.
+    if (land && land->content.base_shield_vulnerability.raw() != math::Fixed::scale && land->crossing_shield(unit.state.entity_id)) {
+        if (const auto scaled = math::multiply(unit.take_damage_mode, land->content.base_shield_vulnerability))
+            unit.take_damage_mode = scaled.value();
+    }
     // WR-92: a roster ship takes its faction's retreat damage factor during the countdown (immune once it escapes).
     if (const auto retreating = retreat_damaged_factor(unit); retreating.raw() != math::Fixed::scale) {
         if (const auto scaled = math::multiply(unit.take_damage_mode, retreating)) unit.take_damage_mode = scaled.value();
@@ -1362,6 +1381,7 @@ void TacticalSession::Impl::track_damage(LiveUnit& unit, const math::Fixed hull_
     }
 
 void TacticalSession::Impl::ion_stun_unit(LiveUnit& unit, const IonStunShot& shot, const std::uint64_t tick) const {
+        if (departing(unit.state.entity_id)) return; // TL-22: a departing unit takes no stun
         unit.ion_stun = ion_stun(unit.ion_stun, shot, tick);
         if (!unit.abilities) return;
         clear_stealth(unit); // WST-06
@@ -1728,6 +1748,10 @@ bool TacticalSession::Impl::service_mc30(LiveUnit& unit, const std::span<const U
         }
     }
     return fired;
+}
+
+void TacticalSession::Impl::instant_recharge(LiveUnit& unit, const std::span<const PlayerId> players, const std::uint64_t tick) {
+    if (unit.abilities && std::binary_search(players.begin(), players.end(), unit.state.owner)) end_recharges(*unit.abilities, tick);
 }
 
 bool TacticalSession::Impl::service_abilities(LiveUnit& unit, const std::uint64_t tick, std::vector<Event>& signals) const {

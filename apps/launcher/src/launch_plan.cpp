@@ -69,7 +69,7 @@ bool player_start_requested(const std::vector<std::wstring>& extra) {
     // any other --eawr-* switch keeps the start an evidence run (retail look, no saved settings).
     constexpr std::wstring_view player_switches[] = {
         L"--eawr-render-profile", L"--eawr-depth-prepass", L"--eawr-allow-unknown-build", L"--eawr-engine-unverified",
-        L"--eawr-audio", L"--eawr-mod-profile", L"--eawr-save-dir", L"--eawr-digest-cache", L"--eawr-shader-store", L"--eawr-game-root",
+        L"--eawr-audio", L"--eawr-mod-profile", L"--eawr-save-dir", L"--eawr-digest-cache", L"--eawr-shader-store", L"--eawr-shaders-again", L"--eawr-game-root",
         L"--eawr-base-root", L"--eawr-steam-patches", L"--eawr-shared-files", L"--eawr-front-end", L"--eawr-aa",
         L"--eawr-mod-names-file", L"--eawr-skip-patch", L"--eawr-debug-console=on", L"--eawr-debug-console=off",
         // Frame diagnostics only record (no per-frame render-thread sync), so the player's settings still apply.
@@ -110,6 +110,7 @@ std::vector<std::wstring> godot_arguments(const LaunchInputs& inputs) {
     if (inputs.save_dir) args.insert(args.end(), {L"--eawr-save-dir", path_argument(*inputs.save_dir)});
     if (inputs.digest_cache) args.insert(args.end(), {L"--eawr-digest-cache", path_argument(*inputs.digest_cache)});
     if (inputs.shader_store) args.insert(args.end(), {L"--eawr-shader-store", path_argument(*inputs.shader_store)});
+    if (inputs.helper_program) args.insert(args.end(), {L"--eawr-helper-program", path_argument(*inputs.helper_program)});
     if (inputs.font_cache) args.insert(args.end(), {L"--eawr-font-cache", path_argument(*inputs.font_cache)});
     if (inputs.lan_game_port) args.insert(args.end(), {L"--eawr-lan-game-port", std::to_wstring(*inputs.lan_game_port)});
     if (inputs.debug_console) args.push_back(*inputs.debug_console ? L"--eawr-debug-console=on" : L"--eawr-debug-console=off");

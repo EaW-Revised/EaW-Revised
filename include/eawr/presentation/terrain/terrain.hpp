@@ -225,6 +225,18 @@ struct BlendMap final {
 // the edge. Empty without terrain.
 [[nodiscard]] std::vector<assets::Vec3f> corner_normals(const assets::Map& map);
 
+// The ground's height at every grid sample, row-major, source basis. Empty without terrain.
+struct GroundHeights final {
+    std::uint32_t width{};
+    std::uint32_t height{};
+    float cell_spacing{};
+    std::vector<float> samples;
+};
+[[nodiscard]] GroundHeights ground_heights(const assets::Map& map);
+// Where the shadow of the point `from` falls: the first ground below it along the light, source basis. Empty when the light does not
+// come from above, the point lies under the ground, or the shadow leaves the map.
+[[nodiscard]] std::optional<assets::Vec3f> shadow_landing(const GroundHeights& ground, const assets::Vec3f& from, const assets::Vec3f& toward_light);
+
 // The ground is drawn in patches of this many cells a side; a cell's layers only
 // depend on the cells of its own patch (GND-01).
 inline constexpr std::uint32_t patch_cells = 31;

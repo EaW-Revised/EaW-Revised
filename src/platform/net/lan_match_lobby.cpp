@@ -659,12 +659,16 @@ net::LobbyHooks TcpLanMatch::lobby_hooks() {
                 if (seat.peer == snapshot.host) continue;
                 const auto found = mod_review_edges_.find(seat.peer);
                 if (found == mod_review_edges_.end() || found->second != room_edge(seat.peer)) {
-                    // The transfer waits for every guest's mod review: say so once per guest, not every frame.
-                    if (transfer_blocked_peer_ != static_cast<std::int64_t>(seat.peer)) {
-                        transfer_blocked_peer_ = seat.peer;
+                    // The transfer waits for every guest's mod review: say so once per guest and reason, not every frame. The host
+                    // knows of an open prompt; without one the guest still hashes, compares or loads, and its message is what is missing.
+                    const auto prompt = mod_prompt_edges_.find(seat.peer);
+                    const bool prompt_open = prompt != mod_prompt_edges_.end() && prompt->second == room_edge(seat.peer);
+                    if (transfer_blocked_peer_ != static_cast<std::int64_t>(seat.peer) || transfer_blocked_prompt_ != prompt_open) {
+                        transfer_blocked_peer_ = seat.peer; transfer_blocked_prompt_ = prompt_open;
                         diagnostics_->emit("checkpoint-transfer", "blocked-mod-review", transport.self(),
                             "now=" + std::to_string(now) + " peer=" + std::to_string(seat.peer)
-                            + (found == mod_review_edges_.end() ? " ack=missing" : " ack=stale-edge"));
+                            + (found == mod_review_edges_.end() ? " ack=missing" : " ack=stale-edge")
+                            + (prompt_open ? " waiting_for=prompt-answer" : " waiting_for=guest-message"));
                     }
                     return false;
                 }
@@ -885,7 +889,7 @@ void TcpLanMatch::reset_lobby() {
         if (const auto& kept = battle_preparation()) kept->drop();
         lobby_.reset(); lobby_result_.reset(); lobby_stream_ = nullptr; prepared_setup_.reset(); prepare_failed_game_.reset(); prepare_failure_.clear();
         prepare_abandoned_ = preparing_.valid(); lobby_setup_accepted_ = false; lobby_room_committed_ = false;
-        removed_peers_.clear(); known_edges_.clear(); mod_review_edges_.clear(); mod_prompt_edges_.clear(); mod_prompt_reported_ = false; mod_review_state_sent_.clear(); closing_peers_.clear(); lobby_notice_.reset(); logged_refusal_.clear(); logged_notice_.clear(); last_lobby_state_.reset(); identity_retry_at_ms_ = 0;
+        removed_peers_.clear(); known_edges_.clear(); mod_review_edges_.clear(); mod_prompt_edges_.clear(); mod_prompt_reported_ = false; transfer_blocked_peer_ = -1; mod_review_state_sent_.clear(); closing_peers_.clear(); lobby_notice_.reset(); logged_refusal_.clear(); logged_notice_.clear(); last_lobby_state_.reset(); identity_retry_at_ms_ = 0;
         galactic_host_game_.reset(); galactic_pick_.clear(); galactic_start_.reset(); galactic_flush_started_.reset(); galactic_pending_start_.reset();
         if (galactic_) galactic_->release_prepare();
     }

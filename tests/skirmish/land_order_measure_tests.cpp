@@ -1034,6 +1034,123 @@ void run_group_trace(Prepared& prepared, const GroupCase& group, const land_path
         + std::to_string(settled_tick) + ':' + unfinished);
 }
 
+// #12317: two stormtrooper squads dropped among three idle SPMA-Ts get no order. The one between two walkers used to be pushed
+// off the one into the other, and its soldiers walked about until the push ran out of searches. Three placements of the squads
+// beside the walkers are reported; the first is the one that showed it.
+void check_idle_infantry_between_walkers(Prepared& prepared, const land_path_battery::MapCases& field, const double east,
+    const double north, const bool bounded) {
+    for (const auto& unit : prepared.land.start.units) {
+        if (unit.state.owner != 1) continue;
+        const bool infantry = core::iequals(unit.type, "Imperial_Stormtrooper_Squad");
+        if (!infantry && !core::iequals(unit.type, "Imperial_Artillery_Corp")) continue;
+        for (auto& row : prepared.land.start.setup.units) if (row.entity_id == unit.state.entity_id) {
+            row.position.x = fixed_of(field.start.x + (infantry ? east : 0));
+            row.position.y = fixed_of(field.start.y + (infantry ? north : 0));
+        }
+    }
+    auto session = take(TacticalSession::create(prepared.land.start.setup, prepared.land.content));
+    const auto* movement = session.land_movement();
+    if (!movement) throw std::runtime_error("missing idle infantry movement");
+    const sim::InlineExecutor serial;
+    std::map<EntityId, Vec2> last;
+    std::map<EntityId, double> walked;
+    std::uint64_t last_motion = 0;
+    std::size_t soldiers = 0, walkers = 0;
+    double longest = 0, walker_travel = 0;
+    for (std::uint64_t tick = 0; tick < 700; ++tick) {
+        for (const auto& member : movement->members()) {
+            const auto step = planar(last.try_emplace(member.object, member.position).first->second, member.position);
+            last[member.object] = member.position;
+            walked[member.object] += step;
+            if (step > 0.0 && core::iequals(member.source.type, "Squad_Stormtrooper")) last_motion = tick;
+        }
+        static_cast<void>(take(session.step(serial)));
+    }
+    for (const auto& member : movement->members()) {
+        if (core::iequals(member.source.type, "Squad_Stormtrooper")) { ++soldiers; longest = std::max(longest, walked[member.object]); }
+        if (core::iequals(member.source.type, "SPMAT_Walker")) { ++walkers; walker_travel = std::max(walker_travel, walked[member.object]); }
+    }
+    std::ostringstream result;
+    result << "idle infantry between idle SPMA-Ts (" << east << ' ' << north << "): longest soldier walk " << longest
+           << ", last motion at tick " << last_motion << ", walker travel " << walker_travel;
+    std::cout << result.str() << '\n';
+    expect(soldiers == 18 && walkers == 3, "the idle scene has two stormtrooper squads and three SPMA-Ts");
+    if (bounded) expect(longest < 200.0 && last_motion < 300 && walker_travel == 0.0, result.str());
+}
+
+// Three independently selectable heavy tanks on Alderaan. The clip gives radar positions, not
+// command data. Use the cursor stops and the initial triangle as estimates, with one uninterrupted
+// order and a wider start as controls. Measure the physical tanks separately from their route cursors.
+void measure_heavy_tanks(Prepared& prepared, std::string_view name, const std::vector<GroupCompany>& starts, bool redirect) {
+    auto& setup = prepared.land.start.setup;
+    std::size_t placed = 0;
+    for (auto& unit : setup.units) {
+        if (unit.owner != 1 || unit.type_id != skirmish::type_id("Rebel_Heavy_Tank_Brigade")) continue;
+        const auto& start = starts.at(placed++);
+        unit.position.x = fixed_of(start.dx);
+        unit.position.y = fixed_of(start.dy);
+    }
+    if (placed != 3) throw std::runtime_error("expected three heavy tank starts");
+    auto session = take(TacticalSession::create(setup, prepared.land.content));
+    const auto* movement = session.land_movement();
+    if (!movement) throw std::runtime_error("no land movement");
+    std::vector<EntityId> ids;
+    std::map<EntityId, Vec2> origin, previous;
+    std::map<EntityId, double> travel;
+    for (const auto& member : movement->members()) {
+        if (!core::iequals(member.source.type, "T4B_Tank")) continue;
+        const auto id = movement->squads()[member.squad].object;
+        ids.push_back(id);
+        origin[id] = previous[id] = member.position;
+    }
+    std::sort(ids.begin(), ids.end());
+    if (ids.size() != 3 || origin.size() != 3) throw std::runtime_error("expected three separate T4-B squads");
+    const sim::InlineExecutor serial;
+    std::uint64_t sequence = 1;
+    Vec2 goal{fixed_of(2550), fixed_of(2320)};
+    for (std::uint64_t tick = 0; tick <= 2400; ++tick) {
+        if (tick == 5 || (redirect && (tick == 335 || tick == 405))) {
+            if (tick == 335) goal = {fixed_of(1130), fixed_of(1600)};
+            if (tick == 405) goal = {fixed_of(2700), fixed_of(2790)};
+            must(session.submit(PlayerCommand{{tick, 1, sequence++}, ids, MovePayload{{goal.x, goal.y, {}}}}));
+        }
+        static_cast<void>(take(session.step(serial)));
+        for (const auto& m : movement->members()) {
+            const auto& s = movement->squads()[m.squad];
+            const auto id = s.object;
+            if (!origin.contains(id)) continue;
+            travel[id] += planar(previous[id], m.position);
+            previous[id] = m.position;
+            if (tick == 330 && name != "wide") {
+                // At 10.9 seconds the slowest original tank had moved 299 units.
+                // Before the repair even the fastest had moved only 205 at tick 330.
+                expect(planar(origin.at(id), m.position) > 250.0,
+                    std::string(name) + " tank " + std::to_string(id) + " keeps pace on the first stretch");
+                // In both observations the western tank took the left track, the northern
+                // tank followed behind, and the southern tank took the right track.
+                const auto start = origin.at(id);
+                const auto slot = s.formation_slot;
+                if (start.x == fixed_of(starts[0].dx)) expect(slot.y < Fixed{}, "western tank takes the left slot");
+                else if (start.y == fixed_of(starts[1].dy)) expect(slot.x < Fixed{}, "northern tank takes the rear slot");
+                else expect(slot.y > Fixed{}, "southern tank takes the right slot");
+            }
+            if (tick != 0 && tick != 30 && tick != 120 && tick != 330 && tick != 390 && tick != 450
+                && tick != 600 && tick != 1200 && tick != 2400) continue;
+            std::cout << "TANK," << name << ',' << tick << ',' << id << ',' << real(m.position.x) << ',' << real(m.position.y)
+                << ',' << real(m.facing) << ',' << travel[id] << ',' << planar(origin[id], m.position) << ',' << planar(m.position, goal)
+                << ',' << order_name(s.order) << ',' << s.next_node << '/' << s.path.nodes.size() << ',' << s.temporary_next
+                << '/' << s.temporary_path.nodes.size() << ',' << s.yielding_to << ',' << m.terrain_blocked << ',' << m.collision_lock
+                << ',' << real(s.formation_slot.x) << ',' << real(s.formation_slot.y);
+            for (const auto& c : movement->contacts()) {
+                if (c.first != id && c.second != id && c.first != m.object && c.second != m.object) continue;
+                std::cout << ',' << c.first << '-' << c.second << '/' << contact_kind_name(c.kind) << '/' << contact_state_name(c.state)
+                    << '/' << c.route_actor << '/' << static_cast<int>(c.search_passes);
+            }
+            std::cout << '\n';
+        }
+    }
+}
+
 int installed(const std::string_view only, const std::string_view battery_map = {},
     const std::string_view battery_selection = {}) {
     for (std::size_t at = 0; at < only.size();) {
@@ -1114,6 +1231,27 @@ int installed(const std::string_view only, const std::string_view battery_map = 
     const std::string first = lobby_name("empire"), second = lobby_name("rebel");
     expect(!first.empty() && !second.empty(), "the lobby lists the Empire and the Rebels");
     if (first.empty() || second.empty()) return checks.finish();
+    if (battery_selection == "heavy_tanks") {
+        constexpr std::string_view type = "Rebel_Heavy_Tank_Brigade";
+        const std::vector<GroupCompany> close{{type, 840, 2554}, {type, 890, 2578}, {type, 882, 2530}};
+        const std::vector<GroupCompany> wide{{type, 790, 2554}, {type, 940, 2630}, {type, 920, 2470}};
+        auto prepared = prepare("data/art/maps/_mp_land_alderaan.ted", second, first, true, {}, &close);
+        if (!prepared) throw std::runtime_error("could not load the Alderaan tank roster");
+        // Each squad in the stock brigade contains one tank. Give each its own root to stage
+        // the three measured positions instead of starting in the automatic side-by-side row.
+        for (auto& binding : prepared->land.content.land.companies) {
+            if (!core::iequals(binding.company.id, type)) continue;
+            if (binding.members.size() != 3) throw std::runtime_error("expected a three-tank brigade");
+            binding.members.resize(1);
+            binding.company.members.resize(1);
+            binding.company.locomotion.resize(1);
+            if (!binding.company.member_garrisons.empty()) binding.company.member_garrisons.resize(1);
+        }
+        measure_heavy_tanks(*prepared, "recording", close, true);
+        measure_heavy_tanks(*prepared, "single_order", close, false);
+        measure_heavy_tanks(*prepared, "wide", wide, false);
+        return checks.finish();
+    }
     if (battery_selection == "tank_contacts") {
         const auto naboo = prepare(naboo_path, first, second, true, "Imperial_Armor_Group");
         if (!naboo) throw std::runtime_error("could not load the stock Naboo tank company");
@@ -1173,6 +1311,12 @@ int installed(const std::string_view only, const std::string_view battery_map = 
             check_start("AT_AT_Walker", 30, true);
             check_start("AT_ST_Walker", 180, false);
             check_start("SPMAT_Walker", 45, true);
+            const std::vector<GroupCompany> idle{{"Imperial_Artillery_Corp", 0, 0}, {"Imperial_Stormtrooper_Squad", 0, 0}};
+            const auto among = prepare(file, first, second, true, {}, &idle);
+            if (!among) throw std::runtime_error("missing stock SPMA-T and stormtrooper companies");
+            check_idle_infantry_between_walkers(*among, *field, 35, 15, true);
+            check_idle_infantry_between_walkers(*among, *field, -35, 15, false);
+            check_idle_infantry_between_walkers(*among, *field, 35, -40, false);
         }
         const auto& companies = land_path_battery::companies;
         if (!smoke && std::find(companies.begin(), companies.end(), battery_selection) == companies.end())

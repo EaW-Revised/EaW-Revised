@@ -755,8 +755,9 @@ publishes each squadron's cell in the snapshot; the world UI draws the icons fro
   while it stands (squadrons WSQ-65, WSQ-66).
 - **FT-06** (recording S-28) A launched squadron takes no target for its first second. In all three
   recordings every launch (ticks 27, 177 and 597) slows from its launch speed to its idle speed at
-  the carrier and turns on the corvette 30 to 35 frames later. The remake scans first one second
-  (30 frames) after the launch; the extra 0 to 5 frames are not explained (G-F5).
+  the carrier and turns on the corvette 30 to 35 frames later. Each craft is a new object at the launch, and every
+  object's first scan comes 30 + a synchronized 0..15 frames after its creation (FC-06, debug build), which covers the
+  recordings' 30 to 35.
 - **FT-07** (research E75-28, E75-29, E75-30; WSQ-42/43) Without a squadron target a craft holds
   fire while its weapon countdowns keep running; its member targeting can still scan and share
   a find. In retail a
@@ -1104,7 +1105,7 @@ fixture's exact starting slots.
   own free-space search (FC-02, space-movement PL-01). Whether formation offsets turn with the
   leader is resolved too (squadron attack-run eye check, debug build): with its whole facing, every frame (FM-14).
 - **G-F5** Member scans, their cadence, formation diversion and normalized squadron sharing
-  follow WSQ-41 to WSQ-47. The initial launch delay still comes from FT-06's recordings;
+  follow WSQ-41 to WSQ-47. The initial launch delay is FC-06's first scan (FT-06);
   player command hand-off retains its immediate assignment; detailed formation destination stacks,
   collision-target fallback, formation-adoption target extents and diversion tether/attacker-extension handling
   remain outside this port.

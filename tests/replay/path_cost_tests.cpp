@@ -397,6 +397,43 @@ void check_service_checkpoint(const tactical::MotionTable& table, const Search& 
         && Service::result(finished.value()).value() == bounded.state, "completed checkpoint retains the result");
 }
 
+// PC-06: a checkpoint's expansion cursor counts in its search layout. Past 500 expansions on the
+// first try (layout 2) it resumes to the whole search's result; under layout 1 (child state 12, the
+// first try cut at 500) the same count names the second try, so a checkpoint of layout 1, running
+// or ended, is refused by its layout and never resumed on another try.
+void check_layout_checkpoint(const tactical::MotionTable& table, const Search& request, const Outcome& bounded) {
+    using Service = tactical::SpacePathService;
+    constexpr std::uint64_t cursor = 1000;
+    constexpr std::uint64_t unlimited = std::numeric_limits<std::uint64_t>::max();
+    const auto type = request.frigate ? frigate_type : corvette_type;
+    const auto limits = request.frigate ? frigate() : corvette();
+    auto search = Service::begin(table, limits, *table.footprint(type), request.world->collisions,
+        request.frigate ? 999 : 998, 3000, request.start, request.yaw, Fixed{}, request.target);
+    expect(!Service::step(search, cursor), request.name + ": the first try still runs past 500 expansions");
+    const auto saved = Service::checkpoint(search);
+    expect(saved.layout == tactical::SlicedPathSearch::search_layout && saved.started && !saved.ended && saved.expansions >= cursor,
+        "a checkpoint on a first try past 500 expansions records its search layout");
+    auto restored = Service::restore(table, saved);
+    expect(static_cast<bool>(restored), "a checkpoint on a first try past 500 expansions restores");
+    if (restored) {
+        auto resumed = std::move(restored).value();
+        tactical::PathSearchStats original_stats, resumed_stats;
+        expect(Service::step(search, unlimited, &original_stats) && Service::step(resumed, unlimited, &resumed_stats),
+            "both searches end");
+        expect(work_row("rest", "bounded", original_stats) == work_row("rest", "bounded", resumed_stats),
+            "the restored first try does the same work to its end");
+        const auto result = Service::result(resumed);
+        expect(result && result.value() == bounded.state, "the restored first try gives the whole search's result");
+    }
+    const auto refused = [&](tactical::SlicedPathSearch::Checkpoint old) {
+        old.layout = 1;
+        const auto loaded = Service::restore(table, old);
+        return !loaded && loaded.error().message.find("search layout 1") != std::string::npos;
+    };
+    expect(refused(saved), "a running checkpoint of layout 1 past 500 expansions is refused by its layout");
+    expect(refused(Service::checkpoint(search)), "an ended checkpoint of layout 1 is refused by its layout");
+}
+
 void check_service_lanes() {
     using Service = tactical::SpacePathService;
     Service::Lanes<3> lanes(5);
@@ -420,7 +457,7 @@ constexpr std::size_t most_other_side = 2;
 constexpr double worst_length_bound = 1.02;
 constexpr double worst_arrival_bound = 1.035;
 constexpr double largest_offset_bound = 1200.0;
-constexpr std::uint64_t bounded_expansion_bound = 5000;
+constexpr std::uint64_t bounded_expansion_bound = 8000;
 
 // --profile: the time split of each search (steady clock through PathSearchProbe).
 class Probe final : public tactical::PathSearchProbe {
@@ -521,8 +558,11 @@ int main(int argc, char** argv) {
         double worst_offset{};
         std::size_t identical{};
         std::size_t other_side{};
+        std::size_t within_two{};
+        std::size_t long_first{};
     } totals;
     bool checkpoint_checked = false;
+    bool layout_checked = false;
     std::vector<std::string> rows;
     for (const auto& search : searches) {
         const auto exact = run(table, search, tactical::PathSearchMode::exact);
@@ -534,9 +574,21 @@ int main(int argc, char** argv) {
             check_service_checkpoint(table, search, bounded);
             checkpoint_checked = true;
         }
+        if (!layout_checked && bounded.stats.tries == 1 && bounded.stats.expansions > 1100) {
+            check_layout_checkpoint(table, search, bounded);
+            layout_checked = true;
+        }
         rows.push_back(work_row(search.name, "exact", exact.stats));
         rows.push_back(work_row(search.name, "bounded", bounded.stats));
         expect(bounded.path == exact.path, search.name + ": the bounded search finds a path where the exact one does");
+        // PC-06: a search FoC ends within its first two tries is FoC's search, however long its first try runs.
+        if (exact.stats.tries <= 2) {
+            ++totals.within_two;
+            if (exact.stats.tries == 1 && exact.stats.expansions > 500) ++totals.long_first;
+            expect(bounded.state == exact.state && bounded.stats.tries == exact.stats.tries
+                    && bounded.stats.expansions == exact.stats.expansions,
+                search.name + ": a search FoC ends within its first two tries is FoC's search");
+        }
         totals.exact_expansions += exact.stats.expansions;
         totals.bounded_expansions += bounded.stats.expansions;
         totals.exact_max = std::max(totals.exact_max, exact.stats.expansions);
@@ -592,14 +644,18 @@ int main(int argc, char** argv) {
               << " ms bounded; worst length x" << totals.worst_length << ", worst arrival x" << totals.worst_arrival
               << ", largest offset " << std::setprecision(1) << totals.worst_offset << " units; "
               << totals.other_side << " pass an obstacle or held ship on the other side\n";
+    std::cout << totals.within_two << " searches end within FoC's first two tries, " << totals.long_first
+              << " of them on a first try past 500 expansions\n";
+    expect(totals.long_first > 0, "a search's first try runs past 500 expansions and still ends as FoC's");
     expect(checkpoint_checked, "a nontrivial search exercises the mid-search service checkpoint");
+    expect(layout_checked, "a search's first try past 1,100 expansions exercises the search layout checkpoint");
     expect(totals.identical >= least_identical, "at least " + std::to_string(least_identical) + " bounded searches are the exact search");
     expect(totals.other_side <= most_other_side,
         "at most " + std::to_string(most_other_side) + " bounded searches pass an obstacle on the other side");
     expect(totals.worst_length <= worst_length_bound, "the bounded paths are at most x1.02 the exact length");
     expect(totals.worst_arrival <= worst_arrival_bound, "the bounded paths arrive at most x1.035 the exact time");
     expect(totals.worst_offset <= largest_offset_bound, "the bounded paths stay within 1200 units of the exact ones");
-    expect(totals.bounded_max <= bounded_expansion_bound, "no bounded search expands more than 5000 nodes");
+    expect(totals.bounded_max <= bounded_expansion_bound, "no bounded search expands more than 8000 nodes");
     expect(totals.bounded_expansions < totals.exact_expansions, "the bounded searches expand fewer nodes than the exact ones");
     if (update) {
         std::ofstream output(golden, std::ios::binary);

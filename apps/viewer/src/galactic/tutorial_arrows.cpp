@@ -15,14 +15,12 @@
 #include <godot_cpp/variant/packed_int32_array.hpp>
 #include <godot_cpp/variant/packed_vector2_array.hpp>
 
-#include <charconv>
-
 using namespace godot;
 
 namespace eawr::presentation::godot_backend {
 namespace {
 
-using Arrows = TutorialArrowsState;
+using Arrows = viewer::galactic::TutorialArrowList;
 
 godot::TextureButton* named_button(const std::map<std::string, godot::TextureButton*>& controls, std::string_view name) {
     for (const auto& [key, button] : controls)
@@ -32,34 +30,14 @@ godot::TextureButton* named_button(const std::map<std::string, godot::TextureBut
 
 } // namespace
 
-// WST-124: a story's cursor request for this seat, from the story presentation feed. True when the request is wholly handled
-// here; FLASH_GUI also goes on to the button flash.
-bool GalacticMode::State::apply_tutorial_cursor(const sim::galactic::story::ConsumerRequest& request) {
-    auto& arrows = tutorial_arrows;
-    const auto parameter = [&](std::size_t slot) { return slot < request.parameters.size() ? request.parameters[slot] : std::string{}; };
-    if (request.reward_name == "FLASH_GUI") {
-        // A flashed button gets an arrow too; a flashed picture or text does not.
-        if (named_button(command_buttons, parameter(0))) arrows.add({Arrows::Target::button, parameter(0), {}, {}, parameter(1), false});
-        return false;
-    }
-    if (request.reward_name == "FLASH_PLANET_GUI") {
-        const auto region = parameter(1);
-        Arrows::Arrow arrow{Arrows::Target::planet, parameter(0), Arrows::Region::planet, 0, parameter(3), !parameter(4).empty()};
-        if (core::iequals(region, "FLASH_TROOPS")) {
-            arrow.region = Arrows::Region::troops;
-        } else if (core::iequals(region, "FLASH_FLEET")) {
-            // One of the three orbit slots; without a valid slot the original shows nothing.
-            const auto slot = parameter(2);
-            int value = -1;
-            const auto [end, error] = std::from_chars(slot.data(), slot.data() + slot.size(), value);
-            if (error != std::errc{} || end != slot.data() + slot.size() || value < 0 || value > 2) return true;
-            arrow.region = Arrows::Region::fleet;
-            arrow.fleet = static_cast<std::uint8_t>(value);
-        } else if (region.size() < 6 || !core::iequals(std::string_view(region).substr(0, 6), "FLASH_")) {
-            return true; // not a region keyword: nothing to point at
-        }
-        // The original brings a flashed planet that is off the screen into view first (the camera keeps its zoom).
-        if (galaxy && !tactical && seat_flight().state() == galactic_view::CameraState::overview)
+// WST-124: a story's cursor request for this seat, from the feed pass. True when the request is wholly handled here; FLASH_GUI also
+// goes on to the button flash. TutorialArrowList decides which arrows are up.
+bool GalacticMode::State::apply_tutorial_cursor(const galactic_view::StoryFeedPass::Request& request) {
+    return tutorial_arrows.arrows.apply(request,
+        [&](const std::string& name) { return named_button(command_buttons, name) != nullptr; },
+        [&](const Arrows::Arrow& arrow) {
+            // The original brings a flashed planet that is off the screen into view first (the camera keeps its zoom).
+            if (!galaxy || tactical || seat_flight().state() != galactic_view::CameraState::overview) return;
             for (const auto& planet : galaxy->planets) {
                 if (!core::iequals(planet.name, arrow.name)) continue;
                 const auto point = tutorial_planet_points.find(planet.id);
@@ -69,28 +47,12 @@ bool GalacticMode::State::apply_tutorial_cursor(const sim::galactic::story::Cons
                 if (!shown) { seat_flight().position(planet.position); apply_camera(); }
                 break;
             }
-        arrows.add(std::move(arrow));
-        return true;
-    }
-    if (request.reward_name == "FLASH_PRODUCTION_CHOICE") {
-        arrows.add({Arrows::Target::build, parameter(0), {}, {}, parameter(1), false});
-        // The build button flashes as well, as a FLASH_GUI flash does.
-        for (const auto& [name, choice] : displayed_choices)
-            if (core::iequals(choice.type, parameter(0)))
-                story_hud.apply(sim::galactic::story::ConsumerRequest{sim::galactic::story::Consumer::gui, "FLASH_GUI", {name}});
-        return true;
-    }
-    if (request.reward_name == "HIDE_TUTORIAL_CURSOR") {
-        arrows.remove(parameter(0));
-        return true;
-    }
-    return false;
+        });
 }
 
 void GalacticMode::State::service_tutorial_arrows() {
     auto& arrows = tutorial_arrows;
     if (!hud) return;
-    if (tactical) arrows.leave_galaxy();
     if (!arrows.layer) {
         arrows.layer = memnew(Control); hud->add_child(arrows.layer);
         arrows.layer->set_name("tutorial_arrows");
@@ -104,7 +66,7 @@ void GalacticMode::State::service_tutorial_arrows() {
     RenderingServer* rendering = RenderingServer::get_singleton();
     const RID item = arrows.layer->get_canvas_item();
     rendering->canvas_item_clear(item);
-    if (arrows.arrows.empty() || tactical || !galaxy || !filesystem || !command_bar || !hud->is_visible_in_tree()) return;
+    if (arrows.arrows.arrows().empty() || tactical || !galaxy || !filesystem || !command_bar || !hud->is_visible_in_tree()) return;
     if (!arrows.loaded && !arrows.load_failed) {
         // The arrow model and its idle clip, which sits beside the resolved model.
         const std::string path = assets::resolve_model(*filesystem, "i_tutorial_arrow.alo", "tutorial arrow");
@@ -155,7 +117,7 @@ void GalacticMode::State::service_tutorial_arrows() {
         if (!control || !control->is_visible_in_tree()) return std::nullopt;
         return control->get_global_rect().get_center();
     };
-    for (const auto& arrow : arrows.arrows) {
+    for (const auto& arrow : arrows.arrows.arrows()) {
         switch (arrow.target) {
         case Arrows::Target::button:
             if (const auto at = shown_centre(named_button(command_buttons, arrow.name))) draw(*at);

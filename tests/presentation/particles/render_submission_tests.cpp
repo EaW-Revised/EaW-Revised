@@ -440,6 +440,46 @@ void test_heat_pixel_change_bound() {
 }
 
 
+// PS-48: the scene's ground reaches the effects that already run, the later ones and a reused instance.
+void test_registry_ground() {
+    RecordingBackend backend;
+    particles::EffectRegistry registry(backend);
+    auto definition = std::make_shared<particles::SystemDefinition>();
+    auto debris = drawable_emitter();
+    debris.position.point = {0, 0, 0.5F};
+    debris.velocity.point = {0, 0, -10};
+    debris.ground = particles::GroundMode::bounce;
+    debris.terrain_elasticity = 0.2F;
+    definition->emitters.push_back(debris);
+    const auto height_after = [&](const particles::EffectHandle handle) {
+        const auto advanced = registry.advance(handle, 0.1F, test_camera());
+        expect(bool(advanced) && advanced.value().has_bounds, "a bouncing effect advances and has bounds");
+        return (advanced.value().bounds_min.z + advanced.value().bounds_max.z) * 0.5F;
+    };
+    const auto born = [&] {
+        const auto effect = registry.spawn_authored(definition, 42);
+        expect(bool(effect) && bool(registry.advance(effect.handle, 0.001F, test_camera())),
+            "an effect with a bouncing emitter is admitted");
+        return effect;
+    };
+    const auto falling = born(), running = born();
+    expect(height_after(falling.handle) < 0, "without a ground it falls on");
+    class Floor final : public particles::GroundTrace {
+    public:
+        std::optional<particles::GroundContact> contact(const particles::Vec3&, const particles::Vec3& to) const override {
+            if (to.z >= 0) return std::nullopt;
+            return particles::GroundContact{{to.x, to.y, 0}, {0, 0, 1}};
+        }
+    };
+    registry.set_ground(std::make_shared<const Floor>());
+    expect(height_after(running.handle) > 0, "a running effect meets the new ground");
+    const auto later = born();
+    expect(height_after(later.handle) > 0, "a later effect meets it");
+    expect(bool(registry.release(later.handle)), "the effect is released");
+    const auto reused = born();
+    expect(reused.reused && height_after(reused.handle) > 0, "a reused instance meets it");
+}
+
 // #4722: authored admission owns CPU payload independently of backend reuse.
 void test_authored_effect_admission() {
     using Registry = particles::EffectRegistry;

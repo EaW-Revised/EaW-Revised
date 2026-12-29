@@ -222,6 +222,15 @@ void provider_and_captions() {
     expect(!score::campaign_score_shown(quit), "ordinary multiplayer results show no score screen");
     quit.explicit_quit = true;
     expect(score::campaign_score_shown(quit), "an explicit quit may enter the score screen (WGS-118)");
+    // DC-7 #8374: the score's cheats line. A game whose host allowed cheats has one even when none was used.
+    expect(score::campaign_score_cheats(nullptr).key.empty() && score::campaign_score_cheats(&quit).key.empty(),
+        "a clean game's score has no cheats line");
+    quit.cheats_allowed = true;
+    expect(score::campaign_score_cheats(&quit).key == "TEXT_EAWR_CHEATS_VICTORY_ALLOWED", "allowed cheats are named on the score");
+    quit.cheated = true;
+    expect(score::campaign_score_cheats(&quit).key == "TEXT_EAWR_CHEATS_VICTORY", "used cheats are named as used");
+    platform::CampaignEndView solo; solo.cheated = true;
+    expect(score::campaign_score_cheats(&solo).key == "TEXT_EAWR_CHEATS_VICTORY", "single player names a used cheat as before");
 }
 
 // WGP-105..110: the score screen's movie driver over the end chain. Only a Has_Credits declaration plays (the credits

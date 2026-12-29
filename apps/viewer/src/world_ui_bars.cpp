@@ -517,7 +517,7 @@ void WorldUiView::draw_reticles(const Frame& frame, const RID canvas_item) {
             const HardpointUi& hardpoint = type->second.hardpoints[entry.index];
             const bool is_tracked = (tracked && *tracked == entry.index) || entry.flashing;
             const auto& status = statuses[entry.index];
-            const float maximum = land ? to_float(status.max_health) : hardpoint.max_health;
+            const float maximum = to_float(status.max_health); // WU-51: the object's own maximum, difficulty and bonuses included
             const float health = maximum > 0.0F ? to_float(status.health) / maximum : 1.0F;
             const bool repairing = std::find(status.repairing_players.begin(), status.repairing_players.end(),
                 frame.live->local_player()) != status.repairing_players.end();

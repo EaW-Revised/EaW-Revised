@@ -1,4 +1,5 @@
 #include "render_test_support.hpp"
+#include "eawr/presentation/particles/step_clock.hpp"
 #include "eawr/presentation/particles/prewarmed_capacity.hpp"
 #include "eawr/presentation/particles/catchup_screen_space.hpp"
 #include "eawr/presentation/particles/lane_guard.hpp"
@@ -1018,7 +1019,7 @@ HiddenRun play_hidden(const bool spread, const particles::StepExecutor* executor
     for (int sample = 0; sample < samples; ++sample) {
         backend.view = box_view(sample >= enter && sample < leave ? 0.0F : 100.0F);
         const auto before = registry.work().steps;
-        expect(bool(registry.advance_all(handles, 1.0F / 30.0F, camera, stats))
+        expect(bool(registry.advance_all(handles, particles::step_clock::seconds_per_frame, camera, stats))
             && bool(registry.present_all(handles, camera)), "hidden batch runs");
         run.steps.push_back(registry.work().steps - before);
         run.stats.push_back(stats);
@@ -1031,15 +1032,15 @@ HiddenRun play_hidden(const bool spread, const particles::StepExecutor* executor
 // Effects out of view that started or left the view together share their steps out over the samples (PS-38, our rule).
 void test_hidden_steps_spread() {
     constexpr std::size_t count = 602;
-    constexpr int samples = 31;
+    constexpr int samples = 33;
     const auto together = play_hidden(false, nullptr, count, samples, samples, samples);
     const auto spread = play_hidden(true, nullptr, count, samples, samples, samples);
     // The first sample starts every effect either way.
     expect(together.steps[0] == count && spread.steps[0] == count, "every effect starts in the first sample");
     std::uint64_t together_total = 0, spread_total = 0;
     for (std::size_t sample = 1; sample < static_cast<std::size_t>(samples); ++sample) {
-        expect(together.steps[sample] == (sample % 3 == 0 ? count : 0U), "unspread, all hidden effects step in one sample of three");
-        expect(spread.steps[sample] == count / 3 || spread.steps[sample] == count / 3 + 1, "spread, a sample steps its third");
+        expect(together.steps[sample] == (sample % 4 == 0 ? count : 0U), "unspread, all hidden effects step in one sample of four");
+        expect(spread.steps[sample] == count / 4 || spread.steps[sample] == count / 4 + 1, "spread, a sample steps its quarter");
         together_total += together.steps[sample];
         spread_total += spread.steps[sample];
         for (const auto& stats : spread.stats[sample])
@@ -1051,7 +1052,7 @@ void test_hidden_steps_spread() {
     for (std::size_t sample = 11; sample <= 15; ++sample)
         expect(left.steps[sample] == count, "an effect in view steps in every sample");
     for (std::size_t sample = 16; sample < static_cast<std::size_t>(samples); ++sample)
-        expect(left.steps[sample] == count / 3 || left.steps[sample] == count / 3 + 1, "effects that left the view together are spread again");
+        expect(left.steps[sample] == count / 4 || left.steps[sample] == count / 4 + 1, "effects that left the view together are spread again");
 
     const auto serial = play_hidden(true, nullptr, 40, samples, 10, 15);
     const ThreadExecutor one(1), two(2), four(4), eight(8);
@@ -1073,15 +1074,15 @@ void test_spread_effect_enters_view_like_before() {
         const auto before = play_hidden(false, nullptr, count, enter + 2, enter, enter + 2);
         const auto spread = play_hidden(true, nullptr, count, enter + 2, enter, enter + 2);
         const auto entered = static_cast<std::size_t>(enter) + 1;
-        const float elapsed = static_cast<float>(enter + 2) / 30.0F;
+        const float elapsed = static_cast<float>(enter + 2) * particles::step_clock::seconds_per_frame;
         for (std::size_t index = 0; index < count; ++index) {
             const auto& old = before.stats[entered][index];
             const auto& now = spread.stats[entered][index];
             expect(old.deferred_seconds == 0 && now.deferred_seconds == 0 && close(old.elapsed_seconds, elapsed)
                 && close(now.elapsed_seconds, elapsed), "the first update in view takes all the saved time");
             expect(now.particles == old.particles && now.particles > 0, "an effect comes into view with the particles it had before");
-            // The registry numbers effects from 1, so every third one waits the full limit and keeps its old steps.
-            if (index % 3 == 1) expect(same_stats(old, now) && old.hash == now.hash, "an effect on the original's timing is unchanged bit for bit");
+            // The registry numbers effects from 1, so every fourth one waits the full limit and keeps its old steps.
+            if (index % 4 == 2) expect(same_stats(old, now) && old.hash == now.hash, "an effect on the original's timing is unchanged bit for bit");
         }
     }
     const auto before = play_hidden(false, nullptr, count, 12, 0, 12), spread = play_hidden(true, nullptr, count, 12, 0, 12);
@@ -3248,6 +3249,45 @@ void test_catchup_screen_space_decision() {
     expect(std::fabs(catchup_turn_radians(yaw(0.0, 1.0), yaw(0.3, 1.0)) - 0.3F) < 1.0e-3F, "a 0.3 rad yaw is read as 0.3 rad");
     expect(std::fabs(catchup_turn_radians(yaw(0.0, 5.0), yaw(0.3, 5.0)) - 0.3F) < 1.0e-3F, "a uniform scale does not matter");
     expect(std::fabs(catchup_turn_radians(yaw(0.3, 1.0), yaw(0.0, 1.0)) - 0.3F) < 1.0e-3F, "the angle is unsigned");
+}
+
+// PS-26, WLEN-44: the scene's disturbances reach a collecting system through the registry. The system reads those whose
+// sphere meets its particles, so a list longer than the CPU bound still delivers a near one behind many far ones; a system
+// that does not collect disturbances never moves.
+void test_scene_wind_disturbances() {
+    const auto centre_x = [](const bool collects, const std::vector<particles::WindDisturbance>& scene) {
+        RecordingBackend backend;
+        particles::EffectRegistry registry(backend);
+        auto emitter = drawable_emitter();
+        emitter.position.point = {2.0F, 0.0F, 0.0F};
+        emitter.wind_response = 0.5F;
+        emitter.wind_disturbances = collects;
+        particles::SystemDefinition system;
+        system.emitters.push_back(emitter);
+        const auto handle = registry.spawn(system, 7, 16);
+        expect(bool(handle), "wind fixture spawns");
+        if (!handle) return 0.0F;
+        const particles::Basis3 identity{{1.0F, 0.0F, 0.0F}, {0.0F, 1.0F, 0.0F}, {0.0F, 0.0F, 1.0F}};
+        expect(bool(registry.set_frame(handle.value(), {{0.0F, 0.0F, 0.0F}, identity})), "wind fixture frame");
+        const auto camera = test_camera();
+        expect(bool(registry.advance(handle.value(), std::numeric_limits<float>::min(), camera)), "wind fixture birth");
+        expect(bool(registry.set_wind_disturbances(scene)), "finite scene disturbances are accepted");
+        const auto stats = registry.advance(handle.value(), 0.25F, camera);
+        expect(bool(stats) && stats.value().has_bounds, "wind fixture advances with bounds");
+        return stats ? (stats.value().bounds_min.x + stats.value().bounds_max.x) * 0.5F : 0.0F;
+    };
+    const particles::WindDisturbance near{{0.0F, 0.0F, 0.0F}, {4.0F, 0.0F, 0.0F}, 4.0F, 2.0F, 1.0F};
+    std::vector<particles::WindDisturbance> crowded(100, {{1000.0F, 0.0F, 0.0F}, {4.0F, 0.0F, 0.0F}, 4.0F, 2.0F, 1.0F});
+    crowded.push_back(near);
+    expect(close(centre_x(true, {}), 2.0F), "WLEN-44 without disturbances the particle stays at its birth point");
+    expect(close(centre_x(true, {near}), 4.0F), "WLEN-44 a scene disturbance pushes a collecting system's particle");
+    expect(close(centre_x(true, crowded), 4.0F),
+        "WLEN-44 a near disturbance behind more far ones than the CPU bound still reaches the system");
+    expect(close(centre_x(false, {near}), 2.0F), "WLEN-44 a system that does not collect disturbances is not pushed");
+    RecordingBackend backend;
+    particles::EffectRegistry registry(backend);
+    const particles::WindDisturbance flat{{}, {1.0F, 0.0F, 0.0F}, 0.0F, 1.0F, 1.0F};
+    expect(!registry.set_wind_disturbances(std::span(&flat, 1)), "a disturbance without a positive radius is refused");
 }
 
 } // namespace particle_render_contracts

@@ -120,7 +120,7 @@ class TranslatedClockAndLightScale(unittest.TestCase):
         self.assertLess(ambient.index("ambient_ = rgb;"), ambient.index("apply_translation_lighting();"))
 
     def test_the_background_of_a_space_map_has_its_own_light_and_place(self):
-        # SAC-31: sun and ambient only, no fog blend, a sky at the far end, and the planet's depth cleared like ours.
+        # SAC-31: sun and ambient only, no fog blend, a sky at the far end and a planet in its depth band.
         source = text("src/presentation/godot/renderer_translation.cpp")
         block = source[source.index("void add_lighting("):source.index("void GodotRenderer::Impl::apply_translation_fog")]
         background = block[block.index("if (background) {"):block.index("return;")]
@@ -131,21 +131,21 @@ class TranslatedClockAndLightScale(unittest.TestCase):
         self.assertIn("!translation_ || description.own_program_only ||", source)
         surfaces = text("apps/viewer/src/space_environment_surfaces.cpp")
         self.assertIn("sky ? GodotRenderer::ShaderScene::sky : planet ? GodotRenderer::ShaderScene::planet", surfaces)
-        # The depth of a planet is cleared for either planet effect, and by what a translated pass really writes.
+        # Either planet effect gets the light and the place of the background.
         self.assertIn('surface.route == space::SceneRoute::planet || assets::same_effect(surface.shader, "Planet_Deathstar.fx")', surfaces)
-        self.assertIn("native->writes_depth && native->pass != RenderPass::transparent", surfaces)
-        self.assertIn("if (planet && !sky && solid) upload_background_depth_reset(", surfaces)
+        self.assertNotIn("upload_background_depth_reset", surfaces) # it never wrote a depth (BP-75)
         # Refused by the evaluated pass, not by the one a blend switch starts with.
         self.assertIn("scene != ShaderScene::planet || !shader_material::blends_with_depth(*bound.program, bound.instance)", source)
         # One program for every place: nothing is compiled after the activation (SAC-04, SAC-06).
         self.assertIn("shader_material::background_uniform", source)
         self.assertNotIn("material.program.insert", source)
         self.assertIn("work.late_compiles += compiled() - before", source)
-        # SAC-39: a solid program without a position of its own gets one for a sky, and only for a sky.
-        self.assertIn("if (scene == ShaderScene::sky) {", source)
-        self.assertEqual(source.count("shader_material::sky_program("), 1)
-        # A dome with vertices made for our own program, and the second draw of a planet, never go to the translator.
-        self.assertEqual(surfaces.count("own_program_only = true"), 2)
+        # SAC-39: a solid program without a position of its own gets one for a sky and for a planet in its depth band, and only there.
+        self.assertIn("if (scene == ShaderScene::sky || banded) {", source)
+        self.assertIn("banded = depth_scale != 1.0F && holds_floating_depth(", source)
+        self.assertEqual(source.count("shader_material::background_program("), 1)
+        # What the translator refused above, and a dome with vertices made for our own program, never go to it.
+        self.assertEqual(surfaces.count("own_program_only = true"), 1)
         dome = text("apps/viewer/src/land_look.cpp")
         self.assertEqual(dome[dome.index("compose_sky("):dome.index("parse_water_look(")].count("own_program_only = true"), 1)
 
@@ -186,7 +186,7 @@ class TranslatedClockAndLightScale(unittest.TestCase):
         # FW-31: so does a surface whose effect reads no strength.
         self.assertIn("const bool solid = translated || (resource != resources_.end() && legacy::keeps_strength(resource->second.description));", opacity)
         self.assertIn("instance_geometry_set_transparency(instance.rid, solid ? 0.0F : 1.0F - clamped)", opacity)
-        self.assertIn("instance.faded_out = clamped <= 0.0F;", opacity)
+        self.assertIn("instance.faded_out = clamped <= 0.0F || (clamped < 1.0F && instance.shadow_only);", opacity)
         # A fading object is drawn as one thing, and only then is there work before a picture.
         self.assertIn("resource.second->material, render_pass_priority(RenderPass::opaque));", source)
         self.assertIn("following_fades_ == !fading_objects_.idle()", instances)
@@ -194,7 +194,7 @@ class TranslatedClockAndLightScale(unittest.TestCase):
         backend = "".join(path.read_text(encoding="utf-8") for path in sorted((ROOT / "src/presentation/godot").glob("*.cpp")))
         calls = re.findall(r"\bapply_visibility\((.*)\);", backend)
         self.assertGreater(len(calls), 5)
-        self.assertEqual([call for call in calls if not call.endswith(("instance.visible", "instance->second.visible"))], [])
+        self.assertEqual([call for call in calls if not call.endswith(("instance.visible", "instance->visible", "instance->second.visible"))], [])
         # A mesh that arrives later gets its pipelines when it arrives, and a moving skin with its skeleton.
         admit = text("src/presentation/godot/renderer_upload.cpp")
         admit = admit[admit.index("bool GodotRenderer::Impl::admit_resource("):admit.index("void GodotRenderer::Impl::evict_resource(")]

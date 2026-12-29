@@ -208,9 +208,11 @@ guard differ from a move only for craft.
   only as a star base, within the ship's attack reach and outside its minimum distance; the ship
   must also see it (fog and cloak), and until it does it keeps its own choice. A ship
   marked against opportunity fire (POF-02) locks it too, as that mark only stops its own scan.
-  A plain attack locks its target when the order is given. When the ship loses that lock while the
-  order stands (T-01: the target left its sight), the same rule locks the target again, with the
-  hardpoint the order names.
+  A ship's plain attack in space takes the same route: the order itself only unlocks the ship's
+  current target and hands its target to the weapon hardpoints that hold fire while targeting
+  (space-weapon-fire A-01, A-02). This rule locks it, with the hardpoint the order names, as soon as
+  the ship can fire at it, and again when the ship loses the lock while the order stands (T-01: the
+  target left its sight).
   Until then the ship fires at what its own choice picks. At rest it turns toward that
   destination's centre using WMV-20, even before it locks it. Moving ships retain their path
   heading. Squadrons keep FO-05 (not changed here). Evidence: in the debug build the Lua attack-move
@@ -422,3 +424,7 @@ Evidence tags HO-nn are opaque IDs from the FoC debug build; their map stays pri
   branches on the authored space layer instead, including none/land; the remake's motion-presence
   fallback lacks that layer distinction. This pre-existing gap is outside the static station
   attachment correction.
+
+### OR-28 with DEV-66
+
+When Keep fleets together is enabled, both arc passes use the ship's parking room and test resting same-layer circles as in AV-19. The signed arc order, hazard filter and time windows remain unchanged. The fallback route clips its endpoint with the same rule.

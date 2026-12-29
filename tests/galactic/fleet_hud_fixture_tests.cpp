@@ -11,6 +11,8 @@
 
 #include <cmath>
 #include <cstdlib>
+#include <map>
+#include <set>
 #include <string>
 #include <string_view>
 
@@ -50,6 +52,34 @@ void incremental_fleet_projection_matches_full(const std::string_view fixture) {
     };
     view::IncrementalFleetProjection cache;
     std::size_t partial_planets{}, reused{}, checks{};
+    // #8484: the icon cache is updated after every second projection update, as the HUD may skip one: it equals icons built
+    // from nothing, and recomputes no more than the planets those projection updates changed.
+    view::FleetIconCache icon_cache;
+    std::set<gc::PlanetId> icon_dirty;
+    bool icon_full = true;
+    std::size_t icon_textures = 4, icon_partial{};
+    const auto check_icons = [&](const std::string& what, const gc::FleetIntelligence& projection) {
+        std::map<gc::PlanetId, std::vector<const gc::ObservedFleet*>> by_planet;
+        std::map<gc::PlanetId, gc::PlayerId> aware;
+        for (const auto& card : projection.cards) by_planet[card.planet].push_back(&card);
+        for (const auto& row : projection.presence) if (row.owner != 1) aware.try_emplace(row.planet, row.owner);
+        std::vector<gc::PlanetId> computed;
+        const auto icons_for = [&](const gc::PlanetId planet, const std::vector<const gc::ObservedFleet*>& cards) {
+            computed.push_back(planet);
+            const auto other = aware.find(planet);
+            return view::fleet_stack_icons(cards, [](const gc::TypeId type) { return std::optional{static_cast<float>(type % 7)}; },
+                icon_textures, other == aware.end() ? std::nullopt : std::optional{other->second});
+        };
+        const auto cached = icon_cache.update(icon_textures, by_planet, icons_for);
+        std::vector<gc::PlanetId> expected;
+        for (const auto& [planet, cards] : by_planet) if (icon_full || icon_dirty.contains(planet)) expected.push_back(planet);
+        galactic_test::expect(computed == expected, label + what + ": only the icons of changed planets are recomputed");
+        if (!icon_full && !icon_dirty.empty()) ++icon_partial;
+        view::FleetIconCache::Icons rebuilt;
+        for (const auto& [planet, cards] : by_planet) rebuilt.emplace(planet, icons_for(planet, cards));
+        galactic_test::expect(cached == rebuilt && icon_cache.icons() == rebuilt, label + what + ": cached icons equal rebuilt icons");
+        icon_full = false; icon_dirty.clear();
+    };
     const auto check = [&](const std::string& what) {
         const auto snapshot = session.snapshot();
         const auto before = cache.receipts();
@@ -58,7 +88,10 @@ void incremental_fleet_projection_matches_full(const std::string_view fixture) {
         galactic_test::expect(view::same_fleet_projection(incremental, full), label + what + ": incremental equals full");
         if (cache.receipts().partial > before.partial) partial_planets += cache.last_changed().size();
         if (cache.receipts().reused > before.reused) ++reused;
-        ++checks;
+        icon_cache.note(cache);
+        icon_full = icon_full || cache.last_full();
+        icon_dirty.insert(cache.last_changed().begin(), cache.last_changed().end());
+        if (++checks % 2 == 0) check_icons(what, incremental);
         const view::FleetMapVisibility map{visibility, {}, false, false};
         const auto shared = view::build_live_view(*snapshot, metadata, 1, view::synthetic_neutral_owner, {}, map, &incremental);
         const auto own = view::build_live_view(*snapshot, metadata, 1, view::synthetic_neutral_owner, {}, map);
@@ -140,6 +173,21 @@ void incremental_fleet_projection_matches_full(const std::string_view fixture) {
     galactic_test::expect(cache.last_full(), label + "a presentation index change projects every planet");
     if (!step("after index")) return;
     galactic_test::expect(checks > 4 && partial_planets > 0, label + "partial updates happened");
+    galactic_test::expect(icon_partial > 0, label + "partial icon updates happened");
+    // Another number of stack textures changes every icon without any projection change.
+    check_icons("before the texture change", cache.result());
+    icon_textures = 2; icon_full = true;
+    check_icons("texture change", cache.result());
+    // #8484: a game loaded in place resets both caches: nothing of the old timeline is left, and the next update starts anew.
+    galactic_test::expect(!cache.result().cards.empty() && !icon_cache.icons().empty(), label + "the caches hold the old timeline");
+    cache.reset(); icon_cache.reset();
+    galactic_test::expect(view::same_fleet_projection(cache.result(), {}) && icon_cache.icons().empty(), label + "a reset empties both caches");
+    const auto full_before = cache.receipts().full;
+    cache.update(session.snapshot(), inputs());
+    galactic_test::expect(cache.last_full() && cache.receipts().full == full_before + 1, label + "the first update after a reset projects every planet");
+    // Without a note: the reset alone makes the icon cache rebuild every planet.
+    icon_full = true;
+    check_icons("after a reset", cache.result());
     static_cast<void>(reused);
 }
 
@@ -241,6 +289,32 @@ int main() {
             galactic_test::expect(std::any_of(projected.cards.begin(), projected.cards.end(),
                 [](const auto& card) { return card.fleet == 601; }), "own published fleet identity survives startup");
         }
+    }
+    // #12432: the detail view of a planet opens only with a known owner (or intelligence) and a reachable surface. The plain
+    // synthetic galaxy publishes neither, so the wheel tests that open the view need the surface fixtures.
+    for (const bool surface : {false, true}) {
+        auto setup = view::synthetic_live_setup();
+        view::configure_synthetic_hud_clock(setup);
+        std::vector<gc::FleetDisplayType> traits;
+        std::vector<gc::FleetDisplayVisibility> visibility;
+        std::map<gc::TypeId, std::string> names;
+        if (surface) view::configure_battle_choice_surface(setup, 1, traits, visibility, names);
+        auto created = gc::GalacticSession::create(setup);
+        if (!created) { std::cerr << "FAIL: battle choice galaxy: " << created.error().message << '\n'; return 1; }
+        auto session = std::move(created).value();
+        const eawr::platform::ThreadWorkerAdapter executor(1);
+        const auto stepped = session.step(executor);
+        if (!stepped) { std::cerr << "FAIL: battle choice galaxy: " << stepped.error().message << '\n'; return 1; }
+        const auto snapshot = session.snapshot();
+        const auto& observations = snapshot->observations();
+        const bool owner = std::any_of(observations.begin(), observations.end(), [](const auto& row) {
+            return row.player == 1 && row.planet == 101 && row.discovered && row.knowledge.ownership
+                && row.known_owner == std::optional<gc::PlayerId>(1); });
+        const auto roster = view::ground_roster(*snapshot, 1, 101);
+        galactic_test::expect(view::planet_detail_access(owner, roster.contents_known, false, false, roster.accessible)
+            == (surface ? view::PlanetDetailAccess::edit : view::PlanetDetailAccess::closed),
+            surface ? "the battle choice over an owned planet with a surface opens the detail view"
+                : "a galaxy without a published owner and surface keeps the detail view closed");
     }
     // GHUD-S68: the focused planet's structure row. Capacity is authored data; the built land
     // structures need structure knowledge and arrive in creation order.

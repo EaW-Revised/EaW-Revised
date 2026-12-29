@@ -6,6 +6,7 @@
 #include "eawr/net/lockstep_session.hpp"
 #include "eawr/net/session_monitor.hpp"
 #include "eawr/net/tactical_input.hpp"
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -146,6 +147,158 @@ void partially_delivered_quit() {
     expect(match.sessions[1].simulation().record() == match.sessions[2].simulation().record()
         && match.sessions[1].simulation().state_sha256() == match.sessions[2].simulation().state_sha256(),
         "already-departed survivor relays original quit and agrees with recovered survivor");
+}
+
+// #12403: one seat's word that another one is gone. `frontier` zero claims nothing beyond what every seat holds.
+std::vector<std::vector<std::uint8_t>> lone_departure_vote(net::PeerIndex target, net::DepartureReason reason) {
+    const auto seat = static_cast<std::uint8_t>(target);
+    return {{net::departure_proposal_kind, seat, 0, 0, 0, static_cast<std::uint8_t>(reason), 0, 0, 0, 0, 0, 0, 0, 0},
+        {net::departure_ready_kind, seat, 0, 0, 0}};
+}
+
+void lone_departure_vote_removes_nobody() {
+    for (const unsigned peers : {3U, 4U}) for (const bool monitored : {false, true})
+        for (const auto reason : {net::DepartureReason::disconnect, net::DepartureReason::timeout})
+            for (net::PeerIndex sender = 0; sender < peers; ++sender) for (net::PeerIndex target = 0; target < peers; ++target) {
+                if (sender == target) continue;
+                const auto label = "seat " + std::to_string(sender) + " of " + std::to_string(peers) + " votes out seat "
+                    + std::to_string(target) + (monitored ? ", monitored: " : ": ");
+                DepartureMatch match(peers, false, false, 1, monitored);
+                unsigned votes{};
+                std::uint64_t round{};
+                const auto cycle = [&] {
+                    match.network.round = round;
+                    for (auto& session : match.sessions) require(session.pump(round));
+                    ++round;
+                };
+                for (unsigned i = 0; i < 12; ++i) cycle();
+                match.network.before_send = [&](auto, auto, auto bytes) {
+                    if (bytes.front() >= net::departure_proposal_kind && bytes.front() <= net::departure_ack_kind) ++votes;
+                };
+                for (net::PeerIndex to = 0; to < peers; ++to) if (to != sender && to != target)
+                    for (const auto& frame : lone_departure_vote(target, reason)) match.network.deliver(sender, to, frame);
+                for (unsigned i = 0; i < 200; ++i) cycle(); // twice the completeness time
+                expect(votes == 0, label + "no other seat joins the vote");
+                for (unsigned peer = 0; peer < peers; ++peer) {
+                    expect(match.sessions[peer].simulation().completed_tick() == 40 && match.sessions[peer].departure_outcomes().empty()
+                        && !match.sessions[peer].failure(), label + "seat " + std::to_string(peer) + " plays to the end with everybody");
+                    expect(match.sessions[peer].simulation().state_sha256() == match.sessions[0].simulation().state_sha256(), label + "equal hashes");
+                    for (unsigned other = 0; other < peers; ++other) if (other != peer)
+                        expect(match.transports[peer]->link(other) == net::LinkState::open, label + "every link stays open");
+                }
+            }
+}
+
+// Seat 0 is really gone and seat 1 sees it at once. Seat 2 sees its own link close later, or never.
+enum class LateSign { link_closes, never };
+void departure_waits_for_the_own_sign(LateSign sign) {
+    const std::string label = sign == LateSign::link_closes ? "the link closes later: " : "the link never closes: ";
+    constexpr std::uint64_t lost_at = 12, timeout = 100; // DepartureMatch's completeness time
+    const auto closes_at = sign == LateSign::link_closes ? lost_at + 30 : ~0ULL;
+    DepartureMatch match(3);
+    match.network.pair_closed = [&](auto self, auto peer) {
+        return peer == 0 && (self == 1 ? match.network.round >= lost_at : self == 2 && match.network.round >= closes_at);
+    };
+    std::optional<std::uint64_t> first_vote, second_vote;
+    match.network.before_send = [&](auto from, auto, auto bytes) {
+        if (bytes.front() != net::departure_proposal_kind) return;
+        auto& vote = from == 1 ? first_vote : second_vote;
+        if (!vote) vote = match.network.round;
+    };
+    for (std::uint64_t round = 0; round < 250; ++round) {
+        match.network.round = round;
+        for (unsigned peer = round < lost_at ? 0U : 1U; peer < 3; ++peer) require(match.sessions[peer].pump(round));
+    }
+    expect(first_vote == lost_at, label + "the seat that sees the loss votes at once");
+    if (sign == LateSign::link_closes) expect(second_vote == closes_at, label + "the other one votes as soon as it sees the loss too");
+    else expect(second_vote && *second_vote >= lost_at + timeout / 2 && *second_vote < lost_at + timeout,
+        label + "the silence of the lost seat is a sign in time for the vote that waits");
+    for (const unsigned peer : {1U, 2U}) {
+        const auto& outcomes = match.sessions[peer].departure_outcomes();
+        expect(outcomes.size() == 1 && outcomes.front().event.key.seat == sim::SeatId{1}
+            && outcomes.front().event.reason == net::DepartureReason::disconnect, label + "only the lost seat departs");
+        expect(match.sessions[peer].simulation().completed_tick() == 40, label + "the survivors play to the end");
+    }
+    expect(match.sessions[1].departure_outcomes() == match.sessions[2].departure_outcomes()
+        && match.sessions[1].simulation().record() == match.sessions[2].simulation().record()
+        && match.sessions[1].simulation().state_sha256() == match.sessions[2].simulation().state_sha256(), label + "both agree the same departure");
+    match.replay(1);
+}
+
+// The voter is behind the lost seat: what the third seat misses is the voter's own input, which stops with its vote. Only link
+// measurements that stand still tell a dead seat from one that waits as well. Without them nobody is removed, and the match ends at
+// the vote's own deadline.
+void lagging_voter_needs_link_evidence(bool measured) {
+    const std::string label = measured ? "measured link: " : "no measurements: ";
+    constexpr std::uint64_t lost_at = 14, timeout = 100;
+    DepartureMatch match(3);
+    match.network.rate_control = measured; // the fake's sample count never moves on
+    match.network.pair_closed = [&](auto self, auto peer) { return self == 1 && peer == 0 && match.network.round >= lost_at; };
+    std::array<std::optional<std::uint64_t>, 3> failed;
+    for (std::uint64_t round = 0; round < 300; ++round) {
+        match.network.round = round;
+        for (unsigned peer = 0; peer < 3; ++peer) {
+            if ((peer == 0 && round >= lost_at) || (peer == 1 && round >= lost_at - 2 && round < lost_at) || failed[peer]) continue;
+            if (!match.sessions[peer].pump(round)) failed[peer] = round;
+        }
+        if (round == lost_at) expect(match.sessions[1].simulation().completed_tick() < match.sessions[2].simulation().completed_tick(),
+            label + "the voter is behind");
+    }
+    if (measured) {
+        for (const unsigned peer : {1U, 2U})
+            expect(!failed[peer] && match.sessions[peer].simulation().completed_tick() == 40
+                && match.sessions[peer].departure_outcomes().size() == 1, label + "the lost seat departs and the others finish");
+        expect(match.sessions[1].simulation().state_sha256() == match.sessions[2].simulation().state_sha256(), label + "equal hashes");
+        return;
+    }
+    expect(failed[1] && *failed[1] == lost_at + timeout && match.sessions[1].failure()->code == net::departure_errors::timeout,
+        label + "the vote ends at its deadline");
+    expect(failed[2] && *failed[2] <= lost_at + timeout + 5 && match.sessions[2].departure_outcomes().empty()
+        && match.sessions[1].departure_outcomes().empty(), label + "the other seat ends with it and nobody was removed");
+}
+
+// Seat 0 quits and is gone before its last input reached seat 2, which sees the loss later than seat 1 or never.
+void quit_that_reached_one_seat(LateSign sign) {
+    const std::string label = sign == LateSign::link_closes ? "quit, link closes later: " : "quit, link never closes: ";
+    constexpr std::uint64_t lost_at = 2;
+    const auto closes_at = sign == LateSign::link_closes ? lost_at + 30 : ~0ULL;
+    DepartureMatch match(3);
+    const auto quit = require(match.sessions[0].submit({{}, tactical::QuitPayload{}}));
+    match.network.fault = [&](auto from, auto to, auto frame) {
+        FakeDelivery delivery;
+        delivery.drop = from == 0 && to == 2 && frame.front() == net::sealed_batch_kind && batch_tick(frame) >= quit.tick;
+        return delivery;
+    };
+    match.network.pair_closed = [&](auto self, auto peer) {
+        return peer == 0 && (self == 1 ? match.network.round >= lost_at : self == 2 && match.network.round >= closes_at);
+    };
+    bool early{}, joined{};
+    match.network.before_send = [&](auto from, auto, auto bytes) {
+        if (from != 2 || bytes.front() != net::departure_proposal_kind) return;
+        joined = true;
+        early = early || match.network.round < std::min<std::uint64_t>(closes_at, 50);
+    };
+    for (std::uint64_t round = 0; round < 200; ++round) {
+        match.network.round = round;
+        for (unsigned peer = round < lost_at ? 0U : 1U; peer < 3; ++peer) require(match.sessions[peer].pump(round));
+    }
+    expect(joined && !early, label + "the seat without the quit votes after its own sign");
+    for (const unsigned peer : {1U, 2U}) {
+        const auto& outcomes = match.sessions[peer].departure_outcomes();
+        expect(outcomes.size() == 1 && outcomes.front().event.key == quit && outcomes.front().event.reason == net::DepartureReason::quit
+            && match.sessions[peer].simulation().completed_tick() == 40, label + "the quit keeps its stamp on every survivor");
+    }
+    expect(match.sessions[1].simulation().record() == match.sessions[2].simulation().record()
+        && match.sessions[1].simulation().state_sha256() == match.sessions[2].simulation().state_sha256(), label + "survivors agree");
+}
+
+void departures_need_an_own_sign() {
+    lone_departure_vote_removes_nobody();
+    for (const auto sign : {LateSign::link_closes, LateSign::never}) {
+        departure_waits_for_the_own_sign(sign);
+        quit_that_reached_one_seat(sign);
+    }
+    for (const bool measured : {false, true}) lagging_voter_needs_link_evidence(measured);
 }
 
 void departure_wire_refusals() {

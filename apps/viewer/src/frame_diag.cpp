@@ -3,6 +3,7 @@
 
 #include "diag_hub_host.hpp"
 #include "viewer_path.hpp"
+#include "viewer_log_path.hpp"
 
 #include <algorithm>
 #include <filesystem>
@@ -356,7 +357,7 @@ void FrameDiag::write_files() {
         return text;
     };
     UtilityFunctions::print(String("EAWR frame diag csv: ") + count(history_.size(), " frames", history_.dropped()) + ", "
-        + count(raw_.size(), " render samples", raw_.dropped()) + " -> " + String::utf8(csv_path_.c_str())
+        + count(raw_.size(), " render samples", raw_.dropped()) + " -> " + viewer_log_path(csv_path_)
         + (frames ? "" : " (the file could not be opened)"));
 }
 

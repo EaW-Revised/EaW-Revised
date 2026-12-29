@@ -5,6 +5,7 @@
 #include "eawr/core/degradation_ledger.hpp"
 #include "eawr/platform/degradation_summary.hpp"
 #include "viewer_path.hpp"
+#include "viewer_log_path.hpp"
 
 #include <godot_cpp/classes/project_settings.hpp>
 #include <godot_cpp/variant/string.hpp>
@@ -48,7 +49,7 @@ inline void publish_viewer_degradation_summary(const std::optional<core::degrada
     }
     const auto saved = platform::write_degradation_summary(target, snapshot);
     if (saved.failure) {
-        godot::UtilityFunctions::printerr(godot::String::utf8(("degradation summary: " + saved.failure->message).c_str()));
+        godot::UtilityFunctions::printerr(viewer_log_text("degradation summary: " + saved.failure->message));
         return;
     }
     if (print_line) godot::UtilityFunctions::print(godot::String::utf8(core::degradation::summary_line(snapshot).c_str()));

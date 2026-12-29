@@ -587,6 +587,7 @@ struct LaneMember {
     math::Fixed max_speed{};
     math::Fixed min_speed{};
     math::Fixed deceleration{}; // WMV-42/44: zero is the formation default, without flight fallback
+    bool paced{}; // SMS-02: max_speed is the team's own speed override, which a lone squadron flies too
 };
 
 // FO-10, FO-11 (#599): how each squadron of one formation flies this frame: its leader's sideways

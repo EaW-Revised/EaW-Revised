@@ -102,6 +102,7 @@ struct Hit {
     // it was before the hit (at least 1).
     bool target_cannot_be_killed{};
     DamageKind damage_kind{DamageKind::unspecified}; // UA-07: names the death clone when this hit kills; no other effect
+    bool shield_stowed{}; // LDA-04. Bypass absorption without spending or depleting the pool.
 };
 
 struct HitOutcome {
@@ -165,6 +166,11 @@ class CombatRandom;
 
 // WLS-02: direct shield-only damage, without armor, damage modes, energy drain or hull overflow.
 void drain_shields(const DurabilityProfile& profile, const DamageRules& rules, DurabilityState& state,
+    math::Fixed amount, std::uint64_t frame) noexcept;
+
+// WHE-34: takes `amount` from a shield above zero with the shield setter (DG-08). It is not damage: an ion storm does not
+// stop it and it adds nothing to a running depletion effect. An empty shield is left alone, so its effect never restarts.
+void lower_shields(const DurabilityProfile& profile, const DamageRules& rules, DurabilityState& state,
     math::Fixed amount, std::uint64_t frame) noexcept;
 
 // WLAB-11: a unit spends its whole shield. It starts the depletion effect as a shield emptied by damage does (DG-08);

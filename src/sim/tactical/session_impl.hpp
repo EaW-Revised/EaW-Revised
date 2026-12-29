@@ -25,6 +25,7 @@
 
 #include <algorithm>
 #include <set>
+#include <span>
 #include <tuple>
 
 namespace eawr::sim::tactical {
@@ -159,11 +160,14 @@ public:
     [[nodiscard]] std::uint32_t thrown_remote_bombs(PlayerId owner) const noexcept;
     void land_ability_service(std::vector<LiveUnit>& live, std::vector<EntityId>& flares);
     [[nodiscard]] math::Fixed land_speed_bonus(const LiveUnit& unit) const;
-    // LR11-41: `burner` is the member whose fire speeds it up, or a lone member's squad cap with it.
+    // LR11-41: `burner` is the member whose fire speeds it up, or a lone member's squad cap with it. LBS-08: a unit in
+    // `crossings` (the session's own when null) moves at Base_Shield_Speed_Modifier times its speed.
     [[nodiscard]] math::Fixed land_speed_bonus(const LiveUnit& unit, const LiveUnit* burner,
-        std::span<const session_detail::LandOngoingEffect> effects) const;
+        std::span<const session_detail::LandOngoingEffect> effects,
+        const std::vector<session_detail::LandShieldCrossing>* crossings = nullptr) const;
     [[nodiscard]] core::Result<void> refresh_land_bonus_speed(const std::vector<LiveUnit>& live, const PartitionExecutor& executor);
-    void land_burning_run(std::vector<LiveUnit>& live, EntityId unit, bool can_stop);
+    void land_indigenous_walk(std::vector<LiveUnit>& live, EntityId unit, bool can_stop, bool burning);
+    void land_explosion_flight(std::vector<LiveUnit>& live, std::span<const UnitState> killed);
     void refresh_land_mode(LiveUnit& unit, const std::vector<LiveUnit>& live);
     [[nodiscard]] std::vector<PlayerId> land_channel_service(std::vector<LiveUnit>& live);
     [[nodiscard]] core::Result<void> land_attack_service(std::vector<LiveUnit>& live, const PartitionExecutor& executor,
@@ -172,22 +176,46 @@ public:
         const LiveUnit& victim) const;
     [[nodiscard]] core::Result<void> land_drain_start(const std::vector<LiveUnit>& live, const PartitionExecutor& executor);
     [[nodiscard]] std::vector<LandBeamView> land_beam_views() const;
+    // WLAB-68: whether any type can repair, so a battle without one looks at no unit.
+    [[nodiscard]] bool land_repairs() const;
+    // WLAB-85: moves the tick's cues into the published list, with who could see each, and drops the old ones.
+    void publish_land_cues(const SensorField& field, std::span<const TacticalInstance> instances);
+    [[nodiscard]] std::vector<LandAbilityRun> land_ability_runs() const;
+    // WLAB-68: the running repair of one company, from its held special slot; nothing for any other holder.
+    [[nodiscard]] std::optional<LandBeamView> land_repair_view(TypeId type, const AbilityState& state) const;
     [[nodiscard]] std::uint32_t land_recharge(const std::vector<LiveUnit>& live, const LiveUnit& unit,
         const AbilityProfile& ability) const;
     [[nodiscard]] bool land_member_ready(const LiveUnit& unit, const UnitAbilityProfile& profile,
         std::size_t index, std::uint64_t tick) const;
     [[nodiscard]] bool land_force_disabled(EntityId unit, std::uint64_t tick) const;
+    // WLAB-84: a deployment running when its unit changes owner.
+    [[nodiscard]] session_detail::LandDeploymentHold land_hold_deployment(const std::vector<LiveUnit>& live, std::size_t squad) const;
+    void land_keep_deployment(std::vector<LiveUnit>& live, const session_detail::LandDeploymentHold& hold);
     bool land_control_admit(std::vector<LiveUnit>& live, const LiveUnit& source, const AbilityPayload& use,
         std::uint64_t sequence) const;
+    // LR11-30: whether the caster's player can pay for the target. No price cannot be paid.
+    [[nodiscard]] bool land_bribe_payable(std::vector<LiveUnit>& live, const LiveUnit& source, EntityId target) const;
     void land_control_apply(std::vector<LiveUnit>& live, LiveUnit& source, const AbilityPayload& use);
-    void land_transfer(std::vector<LiveUnit>& live, const LiveUnit& source, EntityId target, bool change_type);
+    void land_transfer(std::vector<LiveUnit>& live, const LiveUnit& source, EntityId target, bool change_type, bool blast = false);
     void land_owner_changed(UnitState before, const UnitState& after);
     void land_control_service(std::vector<LiveUnit>& live, std::vector<session_detail::LandObjectCommand>& damage);
     void land_complete_hacks(std::vector<LiveUnit>& live);
     void land_control_after_combat(std::vector<LiveUnit>& live);
     void land_force_disable_service(const std::vector<LiveUnit>& live);
     void land_weapon_swap_service(const std::vector<LiveUnit>& live); // WLAB-71 (#3239)
+    void land_base_shield_service(const std::vector<LiveUnit>& live); // LBS-02..04
+    void land_shield_crossing_service(std::vector<LiveUnit>& live); // LBS-07
+    [[nodiscard]] bool land_base_shield_covers(const std::vector<LiveUnit>& live, const math::Vec3& point) const; // LBS-06
     void land_jump_service(std::vector<LiveUnit>& live);              // WLAB-16 (#7084, land_jump.cpp)
+    // LC-64..68 (session_land_strike.cpp): the orbital bombardment records, a strike call and the per-tick service.
+    void initialize_land_strikes();
+    [[nodiscard]] std::optional<std::size_t> land_bombardment_index(PlayerId player) const noexcept;
+    [[nodiscard]] Event land_strike_command(const std::vector<LiveUnit>& live, const PlayerCommand& command,
+        const LandStrikePayload& strike, std::uint64_t tick);
+    [[nodiscard]] core::Result<void> land_strike_service(const std::vector<LiveUnit>& live, std::vector<Projectile>& spawned,
+        std::vector<PlayerId>& spent);
+    // The economy commits its staged ledgers, so the cards of a finished bombardment are removed after it.
+    void land_strike_spend(const std::vector<PlayerId>& spent);
     [[nodiscard]] std::vector<std::uint8_t> land_bytes(bool partitioned) const;
     void encode_land_partition(std::size_t partition) const;
     [[nodiscard]] core::Result<void> restore_land(std::span<const std::uint8_t> bytes);
@@ -198,6 +226,8 @@ public:
     [[nodiscard]] std::vector<RetreatActor> retreat_actors(const UnitStage* staged = nullptr) const;
     [[nodiscard]] bool retreat_holds(EntityId id) const;
     [[nodiscard]] bool retreat_escape(EntityId id) const;
+    // TL-22: a unit flying a script departure (Hyperspace_Away) since the last completed tick.
+    [[nodiscard]] bool departing(EntityId id) const { return departures.contains(id); }
     // WR-91/WR-92: the faction retreat factors that apply to this unit from the committed retreat state.
     [[nodiscard]] math::Fixed retreat_pursue_factor(const session_detail::LiveUnit& unit) const;
     [[nodiscard]] math::Fixed retreat_damaged_factor(const session_detail::LiveUnit& unit) const;
@@ -229,6 +259,8 @@ public:
         std::vector<LiveUnit>& units, const NamedAbilityLocks&, const RadarRoster&, const PartitionExecutor&) const;
 
     [[nodiscard]] const DurabilityProfile* health_profile(const LiveUnit& unit) const noexcept;
+    // A-07: a land unit whose type authors deployed extents and that deploys or stands deployed (not one packing up).
+    [[nodiscard]] bool deployed_extents(EntityId id, const TargetFootprint* footprint) const noexcept;
     // WTA-46: a type's profile as `owner`'s objects have it, before any upgrade bonus: the table's
     // profile, or the owner's difficulty-scaled copy. Resolved at the current owner, so a transfer
     // between players of different levels changes it (apply_bonuses restores the percentages).
@@ -312,6 +344,9 @@ public:
 
     [[nodiscard]] core::Result<void> build_bonus_profiles(const std::vector<PlayerEconomy>& accounts,
         const std::map<EntityId, TypeId>& containers, const PartitionExecutor& executor);
+
+    // WPR-87: the destruction of a held upgrade that authors it costs its owner one tech level. Allies keep theirs.
+    void lose_tech(PlayerEconomy& account, const CompletedBuild& held) const;
 
     // WPR-57: a held upgrade whose holder is lost moves to another live allied holder that lists it, else it is destroyed. A pending level-up never moves (project choice).
     // Stock skirmish has one station per team, so only maps with several stations per side reach the move there.
@@ -660,7 +695,16 @@ public:
     // box and the yaw of its rotation; a type with no box never blocks (PL-02).
     [[nodiscard]] core::Result<void> block_placement(const UnitState& unit, std::vector<PlacementBox>& blockers) const;
 
-    void complete_builds(PlayerId player, std::uint64_t tick, UnitStage& staged, std::vector<PlayerEconomy>& accounts);
+    // `unit_of` finds the live unit of an id in the caller's own unit store, or nothing.
+    void complete_builds(PlayerId player, std::uint64_t tick, const std::function<LiveUnit*(EntityId)>& unit_of,
+        std::vector<PlayerEconomy>& accounts);
+    // #13443, #13444: the players of a standing console switch that a human plays now. The AI gains nothing from it, also when
+    // it takes over the side of a player who left.
+    [[nodiscard]] std::vector<PlayerId> console_switch_players(std::vector<PlayerId> on, std::uint64_t tick) const;
+    // #13443: `players` is ascending. The unit's running recharges end on the next tick (RCC-101).
+    static void instant_recharge(LiveUnit& unit, std::span<const PlayerId> players, std::uint64_t tick);
+    [[nodiscard]] core::Result<void> land_instant_recharge(std::vector<LiveUnit>& live, std::span<const PlayerId> players,
+        const PartitionExecutor& executor);
 
     // #530: one buy, cancel or reinforce of the frame's commands phase (PU-10 to PU-17, PU-30 to
     // PU-34), serial in command order. Appends its event.

@@ -6,7 +6,9 @@
 #include "eawr/data/galactic/galactic_data.hpp"
 #include "eawr/data/ui/text_database.hpp"
 #include "eawr/sim/galactic/events.hpp"
+#include "eawr/sim/galactic/types.hpp"
 #include "eawr/presentation/animation/idle_playback.hpp"
+#include "eawr/presentation/audio/galactic.hpp"
 #include "eawr/presentation/lighting/lighting.hpp"
 #include "eawr/presentation/particles/particles.hpp"
 #include "eawr/presentation/ui/build_tray_model.hpp"
@@ -30,6 +32,10 @@ struct DestructionEffectArt final {
 };
 [[nodiscard]] DestructionEffectArt load_destruction_effect_art(
     const data::Catalog&, std::string_view source_type, std::string_view ability_name);
+// The sound event `type_name` authors for `sound` (WGCH-104/128/134): SFXEvent_Activate of the ability that `profile` (the type's own)
+// activates, or the type's Death_SFXEvent_Start_Die. Empty when the type authors none.
+[[nodiscard]] std::string load_type_sound(const data::Catalog&, const presentation::audio::GalacticTypeSound& sound,
+    std::string_view type_name, const sim::galactic::GalacticAbilityProfile* profile);
 // A particle object type's layer, lifetime and scale; target_particle is the type itself.
 [[nodiscard]] DestructionEffectArt load_particle_object_art(const data::Catalog&, std::string_view type);
 

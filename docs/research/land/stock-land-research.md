@@ -60,23 +60,22 @@ Holder loss, transfer and the exact support consumption frame require separate
 land evidence (U-R4-06).
 
 All six tech cards also set `Tactical_Destruction_Decrements_Tech_Level` to
-`Yes`. The remake does not implement this tag (legacy EAWR-654). In standalone
-land play, if the holder disappears or becomes hostile, the simulation looks
-for an eligible allied producer offering the same card to the research
-owner's faction. It moves the completed object there if possible. Otherwise
-the object expires and no longer satisfies prerequisites. Neither path lowers
-any player's numeric tech level. In the debug build the owner, but not the
-allies, loses one level when the object is destroyed
-([WPR-87](../../behaviour/walks/production.md)).
+`Yes`. In standalone land play, if the holder disappears or becomes hostile,
+the simulation looks for an eligible allied producer offering the same card to
+the research owner's faction. It moves the completed object there if possible,
+and no tech is lost. Otherwise the object expires and no longer satisfies
+prerequisites. If its holder was destroyed, the owner, but not the allies,
+loses one tech level ([WPR-87](../../behaviour/walks/production.md)).
 
 If play continues and a suitable producer becomes available later, the
 current allied limit can allow another paid purchase of the expired tier.
-Completion can raise tech again up to each same-faction ally's cap. This
-requires a new order. Loss alone charges nothing. The stock command centres,
+Completion then sets every same-faction ally to the buyer's new level, up to
+each one's cap. This requires a new order. Loss alone charges nothing. The stock command centres,
 palace and their pads are not capture points. The default victory condition
 counts all relevant enemy base components. Under the HQ condition, losing
-the last HQ can end the match. A stock repurchase sequence and tech behaviour
-on an ownership transfer remain unverified.
+the last HQ can end the match. In the debug build the ownership change of a
+producer does not itself destroy its cards or lower tech; its listeners are
+unread. A stock repurchase sequence has not been observed in play.
 
 ## Effect families
 
@@ -93,19 +92,19 @@ on an ownership transfer remain unverified.
 ## Standalone implementation
 
 [LC-93 and LC-108](../../behaviour/walks/land-combat.md) describe the checks
-between a menu entry and a paid purchase. The upper bound is **54 cards**
+between a menu entry and a paid purchase. The upper bound is **63 cards**
 across all factions and maps. A producer must offer the card, and the buyer
 must meet the price, queue, limit and prerequisite checks.
 
 | Family | Candidates | Disabled | Scope |
 | --- | ---: | ---: | --- |
-| Technology | 6 | 0 | Same-faction allied increments up to each player's cap. Held objects still gate purchases. |
+| Technology | 6 | 0 | Same-faction allies take the buyer's level plus one, up to each player's cap. A destroyed card lowers its owner's level (WPR-87). Held objects still gate purchases. |
 | Combat | 35 | 0 | Includes 11 movement bonuses and two conditional recharge tiers. |
 | Mine income | 6 | 0 | One effective automatic multiplier per card. |
-| Battlefield | 3 | 11 | Secure Area requires an owned producer and a separate timed point. Deployment, shields and support permissions stay disabled. |
-| Named switches | 4 | 3 | Both Empire vehicle armour chains. The structure switches stay disabled. |
-| Weather and bounty | 0 | 3 | Weather immunity and Salvage stay disabled. |
-| **Total** | **54** | **17** | Three outfitter candidates still need a live stock purchase observation. |
+| Battlefield | 6 | 8 | Secure Area requires an owned producer and a separate timed point. Enhanced Deployment shortens the unload wait; its second switch has no effect yet. Shields and support permissions stay disabled. |
+| Named switches | 7 | 0 | Both Empire vehicle armour chains and the three Magnetically Sealed Structures cards of the outfitter. |
+| Weather and bounty | 3 | 0 | Weather immunity sells only in a battle with weather. Salvage pays on the final blow. |
+| **Total** | **63** | **8** | Six outfitter candidates still need a live stock purchase observation. |
 
 ### Secure Area
 
@@ -178,7 +177,7 @@ eligible bodies with the same shooter filter, arc and scatter angle.
 
 An ordinary factory can also be a capture point. Its vehicle cards
 still use the factory menu. A menu discovered only through the placed
-capture producer path can offer capture research alone. Different products
+capture producer path can offer capture research and a building block alone. Different products
 that enable the same allied handler on the same resolved vehicles share
 one effective purchase. A local reservation, allied queue or held object
 blocks a second debit. A replacement also retires equivalent lower cards.
@@ -198,6 +197,20 @@ still take direct damage. The blast follows the shared impact rules.
 The effect follows a transferred holding and ends when the last eligible
 holder is lost. The movement boundary, land audio and holder loss in
 the original game remain unverified.
+
+### Magnetically Sealed Structures
+
+The mercenary outfitter sells one card per faction for 1200 credits and 20
+seconds, with no required object and one copy per alliance. It switches on a
+30% block on the faction's listed base buildings: seven each for the Empire
+and the Rebels, four for the Underworld. The handler has a full circle, a
+±30° yaw spread and no aimed redirect. The card also names the structure
+category, which the original's switch does not read.
+
+The loads are separate, so the card is kept only when a building or vehicle
+of the battle authors the named handler. It sells when a listed building
+stands or can still be built on a pad for every buyer of that faction, and
+an opponent has a matching direct projectile.
 
 ### Combat and movement
 
@@ -315,9 +328,9 @@ source changes hands, a hostile source loses its attachment before payment.
 Loss of the last eligible holder ends the modifier. Parent matching and
 hostile transfer remain implementation choices pending land observations.
 
-Salvage stays disabled. Its faction list and multiplier do not establish the
-victim's reward or which allies should receive it on a land kill. There is
-no corresponding payout in the land combat service.
+Salvage pays the holder and its allies on the final blow against a listed
+faction ([WGCH-65 and WGCH-164](../../behaviour/walks/gc-corruption-heroes.md)).
+The amounts have not been compared with the original on land.
 
 ### Observed purchase
 

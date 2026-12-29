@@ -7,6 +7,7 @@
 #include "eawr/presentation/camera/story_cinematic.hpp"
 #include "eawr/presentation/camera/tsw_camera.hpp"
 #include "eawr/presentation/lighting/light_change.hpp"
+#include "eawr/presentation/terrain/terrain.hpp"
 #include "eawr/presentation/camera/retreat_flight.hpp"
 #include "eawr/presentation/ui/time_controls.hpp"
 #include "eawr/presentation/ui/unit_cards.hpp"
@@ -107,22 +108,30 @@ struct MapMode::State final {
     [[nodiscard]] std::optional<std::string> set_navmesh_draw(const presentation::console::NavmeshDraw& draw);
     void sync_debug_draw();
     [[nodiscard]] std::string debug_draw_json() const;
-    std::unique_ptr<LandDeployZoneView> land_deploy_zones; // #7190: the legal ground while a company is dragged
+    std::unique_ptr<LandDeployZoneView> land_deploy_zones; // #7190: the legal ground while the reinforcement pane is open
     std::vector<sim::RenderInstance> land_static_instances;
     std::vector<std::string> land_pose_trace;
     std::vector<std::string> land_landing_trace;
     std::optional<std::uint64_t> land_transport_last_submitted_tick;
     std::vector<std::string> land_pad_trace; // #7192: structure and capture-point owner/drawn rows
-    std::uint64_t land_deploy_zone_frames{}; // #7190: frames a company drag drew the legal ground, and the most rings drawn
+    std::uint64_t land_deploy_zone_frames{}; // #7190: frames that marked the legal ground, and the most points marked
     std::size_t land_deploy_zone_rings{};
-    std::vector<LandDeployZoneView::Ring> land_deploy_cache; // the rings of the drag in progress, rebuilt at its start and once a second
+    std::vector<LandDeployZoneView::Ring> land_deploy_cache; // the points marked now, rebuilt when the marking starts and once a second
     std::optional<sim::tactical::TypeId> land_preview_type;
     std::uint64_t land_deploy_cache_tick{};
+    bool land_deploy_marked{}; // LDZ-01: the last frame marked the legal ground
     std::optional<std::uint64_t> land_trace_tick;
     std::optional<std::uint64_t> land_pad_trace_tick;
     // Report counters (#5835 PR2): member-ticks that showed the ATTACK / ATTACKIDLE clip, counted once per presented tick.
     std::uint64_t land_attack_samples{}, land_attack_idle_samples{};
     std::optional<std::uint64_t> land_clip_tick;
+    // WLEN-44: the wind disturbance inputs of each land type (none for a type without WIND_DISTURBANCE), read once; the game
+    // frame the scene's disturbances were last made for, and that frame's list.
+    std::map<sim::tactical::TypeId, std::optional<particles::WindDisturbanceSource>> land_wind_sources;
+    bool land_wind_sources_read{};
+    std::optional<std::uint64_t> land_wind_tick;
+    std::vector<particles::WindDisturbance> land_wind;
+    [[nodiscard]] bool feed_land_wind();
     // #6144: the land session (loading screen, prepare, start) runs before the static composition so the composition can
     // see the start's removed records. ready_land_live then continues from the prepared session.
     [[nodiscard]] bool ready_land_session(Node3D&, const assets::Map&);
@@ -878,8 +887,15 @@ struct MapMode::State final {
         std::array<float, 3> minimum{};
         std::array<float, 3> maximum{};
         bool casts_shadow{true};
+        std::vector<sim::EntityId> shadow_pieces; // its shadow meshes, when these cast
+        bool left_out{}; // one of them was left out of the picture with shadows (DEV-64)
     };
     std::vector<Bounds> unit_bounds;
+    std::optional<GodotRenderer::CasterReachStats> far_casters; // as they stood in that picture
+    // The picture called `name` was just taken: when it is the one with shadows, which casters did it leave out?
+    void note_left_out_casters(const std::string& name);
+    std::optional<lighting::caster_reach::Ground> caster_ground; // of a land map: only what stands near the ground in view casts (DEV-64)
+    terrain::GroundHeights shadow_ground; // for measure_shadows, of a still picture with shadows only
     std::shared_ptr<const sim::RenderSnapshot> terrain_snapshot;
     std::vector<std::byte> populated_png;
     std::string terrain_only_capture_hash;
@@ -954,6 +970,7 @@ struct MapMode::State final {
     GodotRenderer::LightingState other_lighting;
     bool skydome_casts_shadows{true};
     std::vector<std::string> models_without_shadow_mesh;  // placed scenery models that cast no shadow
+    std::vector<std::string> models_casting_from_shadow_mesh; // the shadow mesh casts, not what is seen
     struct Phase final {
         std::string name;
         std::function<void(State&)> apply;

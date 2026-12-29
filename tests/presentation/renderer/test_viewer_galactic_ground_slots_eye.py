@@ -320,7 +320,8 @@ class GalacticGroundSlotsEye(unittest.TestCase):
                            if (path / "Data" / "XML" / campaign_file).is_file()), None)
             self.assertIsNotNone(source, "Grand campaign XML must be loose in the Remake chain")
             tree = ET.parse(source)
-            campaign = next(node for node in tree.getroot() if node.get("Name") == "GC_Full_Web_Way_Imperial")
+            campaign = next((node for node in tree.getroot() if node.get("Name") == "GC_Full_Web_Way_Imperial"), None)
+            self.assertIsNotNone(campaign, "%s has no campaign GC_Full_Web_Way_Imperial" % campaign_file)
             for row in list(campaign.findall("Starting_Forces")):
                 if len(row.text.split(",")) >= 2 and row.text.split(",")[1].strip().lower() == "aargau_ww":
                     campaign.remove(row)
@@ -336,7 +337,8 @@ class GalacticGroundSlotsEye(unittest.TestCase):
             self.assertIsNotNone(faction_source, faction_file)
             factions = ET.parse(faction_source)
             for faction_name, ally in [("Empire", "Republic"), ("Republic", "Empire")]:
-                faction = next(node for node in factions.getroot() if node.get("Name") == faction_name)
+                faction = next((node for node in factions.getroot() if node.get("Name") == faction_name), None)
+                self.assertIsNotNone(faction, "%s has no faction %s" % (faction_file, faction_name))
                 enemies = faction.find("Enemies")
                 if enemies is not None and enemies.text:
                     enemies.text = ", ".join(name.strip() for name in enemies.text.split(",")
@@ -383,12 +385,15 @@ class GalacticGroundSlotsEye(unittest.TestCase):
         source = Corpus(pathlib.Path(support.GAME_ROOT)).read_effective("foc", "data/xml/" + CAMPAIGN_FILE)
         self.assertIsNotNone(source)
         tree = ET.fromstring(source.data)
-        node = next(item for item in tree if item.get("Name") == campaign)
-        active = node.findtext("Starting_Active_Player").strip()
+        node = next((item for item in tree if item.get("Name") == campaign), None)
+        self.assertIsNotNone(node, "%s has no campaign %s" % (CAMPAIGN_FILE, campaign))
+        active = (node.findtext("Starting_Active_Player") or "").strip()
+        self.assertTrue(active, "%s names no Starting_Active_Player" % campaign)
         rows = [[value.strip() for value in row.text.split(",")] for row in node.iter("Starting_Forces")]
         print("EYE_ROWS=", [row for row in rows if row[0] == active])
         kind = os.environ.get("EAWR_EYE_KIND", "Star_Base")
-        structure = next(row[-1] for row in rows if row[0] == active and kind in row[-1])
+        structure = next((row[-1] for row in rows if row[0] == active and kind in row[-1]), None)
+        self.assertIsNotNone(structure, "%s has no Starting_Forces row of %s with %s" % (campaign, active, kind))
         ET.SubElement(node, "Starting_Forces").text = "%s, %s, %s" % (active, os.environ.get("EAWR_EYE_SECOND", "Yavin"), structure)
         xml = directory / "mod" / "Data" / "XML"
         xml.mkdir(parents=True)

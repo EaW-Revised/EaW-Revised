@@ -6,6 +6,7 @@
 #include "eawr/sim/tactical/content.hpp"
 #include "eawr/sim/tactical/free_space.hpp"
 #include "session_types.hpp"
+#include "session_land_sites.hpp"
 #include "land_charge_internal.hpp"
 
 #include "eawr/sim/tactical/land_placement.hpp"
@@ -39,6 +40,10 @@ public:
     // LC-43 already checked the hard boxes of peers in the admitted layout. Their
     // soft circles still block any fallback search away from an admitted slot.
     std::vector<math::Vec2> unload_slots;
+    std::optional<math::Vec2> squad_centre; // LR5-12: where a transport's soldiers walk to as one squad
+    // LR5-14, out: every squad a transport created and the spot it is to stand on.
+    struct Walk { EntityId squad{}; math::Vec2 spot; };
+    std::vector<Walk> walks;
     std::vector<Body> exact_peers;
     std::optional<math::Vec2> admitted;
     // RCC-031a: a console spawn puts each body on the first free spot of the creation search (PL-03) instead of refusing.
@@ -216,6 +221,7 @@ struct LandConversion {
     TypeId original{};
     PlayerId owner{};
     std::uint64_t started{};
+    bool blast{}; // WLAB-83: turned by a conversion blast: no shield recharge, and its hull decays
     [[nodiscard]] bool valid(std::uint64_t tick) const { return object && original && started <= tick; }
     friend bool operator==(const LandConversion&, const LandConversion&) = default;
 };
@@ -249,9 +255,62 @@ struct LandBurning {
         return unit && next_burn <= tick + land_burn_interval && next_run <= tick + land_burn_interval;
     }
 };
+// WGT-104..107 (legacy #3231): one live indigenous spawner. `share` is unset until its type's share was drawn, then off or on;
+// the service visits every 30 frames (code value) from a synchronized phase; `units` are the living individuals it created.
+inline constexpr std::uint32_t land_indigenous_slot = 0xfffe0020U; // coordinator-reserved
+inline constexpr std::uint64_t land_indigenous_interval = 30;
+enum class LandSpawnShare : std::uint8_t { unset = 0, off = 1, on = 2 };
+struct LandIndigenousSpawner {
+    EntityId spawner{};
+    LandSpawnShare share{};
+    std::uint64_t next_service{}, next_spawn{};
+    std::vector<EntityId> units; // strictly ascending
+    [[nodiscard]] bool valid(std::uint64_t tick) const {
+        return spawner && share <= LandSpawnShare::on && next_service <= tick + land_indigenous_interval
+            && std::is_sorted(units.begin(), units.end()) && std::adjacent_find(units.begin(), units.end()) == units.end()
+            && std::find(units.begin(), units.end(), invalid_entity_id) == units.end();
+    }
+    friend bool operator==(const LandIndigenousSpawner&, const LandIndigenousSpawner&) = default;
+};
+// WGT-104: a spawned individual keeps its spawner's position and allowed distance (the WLEN-47 leash) for its lifetime.
+struct LandIndigenousHome {
+    EntityId unit{};
+    math::Vec3 home{};
+    math::Fixed leash{};
+    [[nodiscard]] bool valid(std::uint64_t) const { return unit != invalid_entity_id; }
+    friend bool operator==(const LandIndigenousHome&, const LandIndigenousHome&) = default;
+};
+// WLEN-46: the wandering service of a live unit with the indigenous behaviour, next visited at `next_visit`.
+struct LandWander {
+    EntityId unit{};
+    std::uint64_t next_visit{};
+    [[nodiscard]] bool valid(std::uint64_t tick) const { return unit && next_visit <= tick + land_indigenous_interval; }
+    friend bool operator==(const LandWander&, const LandWander&) = default;
+};
+// WLAB-42: Force lightning holds its caster until its clip ends. The victims die in the first frame; the bolts name them still.
+struct LandLightning {
+    EntityId caster{};
+    std::uint64_t started{}, finish{};
+    std::vector<EntityId> victims; // the commanded one first
+    [[nodiscard]] bool valid(std::uint64_t tick) const {
+        return caster && started <= tick && finish > started && finish >= tick
+            && std::find(victims.begin(), victims.end(), invalid_entity_id) == victims.end();
+    }
+    friend bool operator==(const LandLightning&, const LandLightning&) = default;
+};
 using LandOngoingEffect = std::variant<LandTelekinesis, LandWhirlwind, LandStunWave, LandStunned, LandDrain, LandVehicleTheft,
     LandEarthquake, LandMelee, LandHack, LandConversion, LandConfusion, LandCable,
-    LandCharge, LandDeployment, LandSpawnClock, LandSummon, LandAreaAttack, LandThrow, LandInfected, LandStunBlast, LandBurning, LandTroopDrop>;
+    LandCharge, LandDeployment, LandSpawnClock, LandSummon, LandAreaAttack, LandThrow, LandInfected, LandStunBlast, LandBurning, LandTroopDrop,
+    LandLightning, LandIndigenousSpawner, LandIndigenousHome, LandWander>;
+
+// WLAB-83: the units a conversion blast turned, ascending.
+[[nodiscard]] inline std::vector<EntityId> land_blast_marks(const std::vector<LandOngoingEffect>& effects) {
+    std::vector<EntityId> marked;
+    for (const auto& effect : effects)
+        if (const auto* change = std::get_if<LandConversion>(&effect); change && change->blast) marked.push_back(change->object);
+    std::sort(marked.begin(), marked.end());
+    return marked;
+}
 
 // Tick-local only. A payload death shares the ordered object journal with blasts,
 // but cannot be submitted as a player command or serialized as scripted damage.
@@ -314,11 +373,31 @@ struct LandAbilityMotion {
     std::uint8_t jump_phase{};     // WLAB-16 (#7084): 0 none, 1 waiting for the lift-off, 2 flying to the landing point, 3 coming down
     math::Vec3 jump_point{};       // the point the jump was ordered to (kept only while phase 1)
     std::uint8_t projectile{};     // 0 the first projectile type, 1 the second (SWAP_WEAPONS, the permanent swap; WLAB-19, WLAB-71)
-    std::uint32_t jump_frames{};   // phase 1: the frames waited since the order
+    std::uint32_t jump_frames{};   // phase 1: the frames waited since the order; phase 2: 1 once the landing place was found clear
     math::Fixed jump_speed{};      // phase 2: the planar speed, units per second
     math::Vec3 jump_position{};    // phases 2 and 3: the flying body's position (the movement body already stands at the landing point)
     [[nodiscard]] bool idle() const noexcept { return locomotor == 0 && deploy == 0 && jump_phase == 0 && projectile == 0; }
     friend bool operator==(const LandAbilityMotion&, const LandAbilityMotion&) = default;
+};
+
+// LBS-02/03: a land base shield's committed state. It is rechecked every half second from the tick the shield was first
+// seen (LR-SHIELD-PHASE). `down_tick` is the last recheck that found the shield unable to stand.
+struct LandBaseShield {
+    EntityId object{};
+    std::uint64_t first_tick{};
+    std::uint8_t state{};          // 0 never set, 1 up, 2 down
+    bool upgraded{};               // the owner's base shield cards when the state was last set (LBS-01)
+    std::uint64_t down_tick{};
+    friend bool operator==(const LandBaseShield&, const LandBaseShield&) = default;
+};
+inline constexpr std::uint8_t land_shield_up = 1, land_shield_down = 2;
+
+// LBS-07: an AFFECTED_BY_SHIELD unit on the edge of a raised hostile dome, the shield, and where its segment toward the
+// shield centre met the dome (the place of its Base_Shield_Penetration_Particle).
+struct LandShieldCrossing {
+    EntityId unit{}, shield{};
+    math::Vec3 contact{};
+    friend bool operator==(const LandShieldCrossing&, const LandShieldCrossing&) = default;
 };
 
 // LR5-05..18 (#6219): where a landing transport is in its handler. Waiting is the hidden, damage-immune proxy before the delay and
@@ -483,9 +562,30 @@ struct LandDuel {
     bool hit{};
 };
 
+// WLAB-84: a deploying, deployed or undeploying independent member as it stood before an owner change. No member: none.
+struct LandDeploymentHold {
+    std::size_t squad{};
+    EntityId member{};
+    TypeId type{};
+    AbilitySlot slot{};
+    std::uint64_t issued{};
+};
+
 // Stable allocation: searches retain references to this occupancy and arena.
+// LC-64..68: a player's orbital bombardment. `available` is the previous service's verdict, which a call reads;
+// `available_frame` is the first frame the recharge allows one.
+struct LandBombardment {
+    PlayerId player{};
+    bool available{}, active{};
+    std::uint64_t available_frame{}, next_shot_frame{};
+    std::uint32_t shot{}, salvo{}, distribution_index{};
+    math::Vec3 target{};
+    friend bool operator==(const LandBombardment&, const LandBombardment&) = default;
+};
+
 struct LandSession final {
     LandSessionContent content;
+    bool automatic_deployment{};
     std::vector<LandDuel> duels;
     [[nodiscard]] const LandDuel* duel(EntityId id) const {
         for (const auto& pair : duels)
@@ -506,8 +606,8 @@ struct LandSession final {
             : land_weather_scenario(content.weather, content.environments[light]);
     }
     [[nodiscard]] std::optional<math::Vec3> builder_attachment(const UnitState& member) const;
-    [[nodiscard]] bool order_artillery(const LandMovingSquad& squad, TypeId type,
-        const CombatTable& combat, const AbilityTable& abilities) const;
+    [[nodiscard]] bool shield_stowed(const UnitState& unit) const;
+    [[nodiscard]] bool order_artillery(const LandMovingSquad& squad, TypeId type, const CombatTable& combat) const;
     [[nodiscard]] const LandSessionContent::BuilderSeller* seller(TypeId type) const {
         const auto found = content.builder_sellers.find(type);
         return found == content.builder_sellers.end() ? nullptr : &found->second;
@@ -519,10 +619,16 @@ struct LandSession final {
             if (offer.faction == faction && offer.product.constructed == result) return &offer;
         return nullptr;
     }
+    // LR5-14/16: a squad or body of a company that is still unloading. It cannot be selected and takes no order until
+    // the finalize step hands over the whole company.
+    [[nodiscard]] bool unloading(const EntityId id) const noexcept {
+        return std::any_of(landings.begin(), landings.end(), [id](const auto& flight) {
+            return std::binary_search(flight.deployed.begin(), flight.deployed.end(), id);
+        });
+    }
     [[nodiscard]] std::optional<math::Vec3> build_site(const UnitState& unit) const {
         // A body can be visible before a transport has handed over control.
-        for (const auto& flight : landings)
-            if (std::binary_search(flight.deployed.begin(), flight.deployed.end(), unit.entity_id)) return std::nullopt;
+        if (unloading(unit.entity_id)) return std::nullopt;
         if (!garrison_entries.empty()) {
             const auto members = movement.members();
             const auto member = std::lower_bound(members.begin(), members.end(), unit.entity_id,
@@ -547,6 +653,7 @@ struct LandSession final {
     std::vector<LandFormationScratch> formation_scratch;
     std::vector<std::optional<math::Fixed>> formation_speeds;
     std::vector<std::int64_t> contact_sides; // per squad: the owner's team, or -1 when neutral or unowned (WLPA-57, #6062)
+    std::vector<math::Fixed> contact_team_gaps; // per squad: 20 times a team container's formation spacing (WLPA-25)
     std::vector<EntityId> formation_finished;
     // Q1/Q2: retained shared target and next opportunity scan frame for each living squad.
     LandCombatState combat_state;
@@ -580,6 +687,13 @@ struct LandSession final {
     // ascending unit id. Saved state (section 18). An entry older than the window is dropped when the scan runs, so the map
     // holds only units that are Force disabled now or were on the previous tick.
     std::map<EntityId, std::uint64_t> force_disable_stamps;
+    std::vector<LandBaseShield> base_shields; // ascending object; saved state (section 18)
+    std::vector<LandShieldCrossing> shield_crossings; // ascending unit; saved state (section 18)
+    [[nodiscard]] bool crossing_shield(const EntityId unit) const noexcept {
+        const auto found = std::lower_bound(shield_crossings.begin(), shield_crossings.end(), unit,
+            [](const LandShieldCrossing& row, const EntityId key) { return row.unit < key; });
+        return found != shield_crossings.end() && found->unit == unit;
+    }
     std::vector<LandOngoingEffect> ongoing_effects; // activation order
     // Derived like a research cap, including on restore. The base locomotor never changes.
     [[nodiscard]] std::optional<math::Fixed> rush_speed(EntityId id, TypeId type,
@@ -673,6 +787,8 @@ struct LandSession final {
                 strike && (strike->caster == id || (strike->attached && strike->target == id))) return true;
             if (const auto* quake = std::get_if<LandEarthquake>(&effect); quake && quake->channel.caster == id) return true;
             if (const auto* stun = std::get_if<LandStunned>(&effect); stun && stun->unit == id) return true;
+            if (const auto* bolt = std::get_if<LandLightning>(&effect); bolt && bolt->caster == id) return true;
+            if (const auto* hack = std::get_if<LandHack>(&effect); hack && hack->member == id) return true;
             if (const auto* drain = std::get_if<LandDrain>(&effect); drain && !drain->charged && drain->victims.caster == id) return true;
             if (const auto* hold = std::get_if<LandTelekinesis>(&effect);
                 hold && (hold->target == id || hold->caster == id)) return true;
@@ -689,11 +805,52 @@ struct LandSession final {
     };
     std::vector<std::pair<EntityId, EntityId>> lightning; // command to same-tick impact
     std::set<EntityId> stun_reveals; // presentation only, this frame
+    std::set<EntityId> quick_reveals; // presentation only, this tick: other cloak ends with the 0.3 s fade (WST-05)
     std::vector<EntityId> throw_holds; // transient, ascending: throwers whose movement was held this tick
+    // LC-31: a standing body whose gun has no turret, with the target it turns to this tick (none: it has none in reach).
+    struct BodyAim {
+        EntityId body{}, target{};
+        math::Fixed heading{};
+        bool ready{}; // this tick's turn ends on the target
+    };
+    std::vector<BodyAim> body_aims; // transient, ascending body
     std::vector<AttackHit> attack_hits; // transient, drained by the same tick's impact journal
+    // WLAB-85: presentation only. The tick's cues until its snapshot takes them, in service order.
+    std::vector<LandAbilityCue> cues;
+    void cue(const LandAbilityCue::Moment moment, const AbilityKind kind, const std::uint64_t tick, const LiveUnit& caster,
+        const LiveUnit& object, const EntityId target = invalid_entity_id) {
+        const auto& at = object.state;
+        cues.push_back({tick, moment, kind, caster.state.type_id, caster.state.entity_id, at.entity_id, target,
+            at.type_id, at.owner, at.position, 0});
+    }
+    // The objects a hold keeps, each with its first caster: one row however many heroes shake the same structure.
+    struct Lift {
+        EntityId object{};
+        AbilityKind kind{};
+        EntityId caster{};
+        TypeId holder{};
+        [[nodiscard]] std::pair<EntityId, AbilityKind> key() const { return {object, kind}; }
+    };
+    [[nodiscard]] std::vector<Lift> lifts() const {
+        std::vector<Lift> result;
+        for (const auto& effect : ongoing_effects) {
+            const auto* quake = std::get_if<LandEarthquake>(&effect);
+            const auto* hold = quake ? &quake->channel : std::get_if<LandTelekinesis>(&effect);
+            if (!hold) continue;
+            const auto caster = bindings.find(hold->caster);
+            result.push_back({hold->target, quake ? AbilityKind::none : AbilityKind::force_telekinesis, hold->caster,
+                caster == bindings.end() ? TypeId{} : caster->second.first});
+        }
+        std::ranges::stable_sort(result, {}, &Lift::key);
+        const auto repeated = std::ranges::unique(result, {}, &Lift::key);
+        result.erase(repeated.begin(), repeated.end());
+        return result;
+    }
     // WLAB-16/17 (#3239): the non-default ability motion records, ascending unit id. Saved state (section 19). A record is
     // erased when it returns to the default (undeploy); a dead unit's record stays (nothing reads it).
     std::map<EntityId, LandAbilityMotion> ability_motion;
+    // LC-64..68: one record per player with a bombardment row, ascending player. Saved state.
+    std::vector<LandBombardment> bombardments;
     // Whether `object` is a squad or member kept off the live roster inside a host.
     void cancel_boarding(EntityId id) {
         const auto entry = garrison_entries.find(id);
@@ -721,6 +878,8 @@ struct LandSession final {
     std::map<EntityId, UnitState> static_roots; // setup poses, rederived on restore, plus the dynamic children
     // LE-OCCUPY: the pad bodies derived from the static roots and the content, refilled each tick; never archived.
     std::vector<LandPadBody> pad_scratch;
+    struct FlightRoof { LandBox footprint; math::Fixed top; };
+    std::vector<FlightRoof> flight_roofs; // LR6-16: rebuilt with the pad poses, never archived
     // LC-55: objects the economy created after setup (a pad's construction and its completed child). They are static
     // roots with a binding; the sorted ids are archived so a restore can tell them from a setup identity.
     std::vector<EntityId> dynamic_children;
@@ -749,11 +908,15 @@ struct LandSession final {
     struct OwnerChange { UnitState before, after; };
     std::vector<OwnerChange> owner_changes;
     bool loiters{};                         // #10877: a company has a flyer with a loiter speed
+    bool hovers{};                          // LR13-26: a company has a walker with a hover height
+    std::vector<std::uint8_t> hover_holds;  // scratch, one per movement member: it rose or came down this tick
     std::vector<math::Fixed> loiter_steps;  // scratch, one per movement member
     std::vector<std::optional<LandAttackRun>> attack_runs; // scratch, LR6-18, parallel to loiter_steps
     std::size_t canonical_size_hint{};
     explicit LandSession(LandSessionContent source, LandOccupancy field)
         : content(std::move(source)), occupancy(std::move(field)) {
+        automatic_deployment = std::any_of(content.fire_deployments.begin(), content.fire_deployments.end(),
+            [](const auto& entry) { return entry.second.automatic && entry.second.clocks; });
         for (const auto& binding : content.companies) {
             const auto& rows = binding.company.locomotion;
             const auto& members = binding.company.members;
@@ -770,6 +933,7 @@ struct LandSession final {
                         rows[i].strafe_distance.value_or(math::Fixed{}), rows[i].prepare_strafe_height.value_or(math::Fixed{}),
                         rows[i].flight_lift.value_or(math::Fixed::from_ratio(4, 5).value())});
                 loiters = loiters || flying;
+                hovers = hovers || (!flying && height > math::Fixed{});
             }
         }
     }
@@ -789,6 +953,8 @@ struct LandSession final {
 // WLAB-16 (#7084, land_jump.cpp): whether a member of the movement squad `squad` is jumping (waiting for the lift-off with a
 // flight row, flying or coming down). Such a squad takes no order until it has landed.
 [[nodiscard]] bool land_squad_jumping(const LandSession& land, std::size_t squad);
+// WLAB-16: the squads whose members are all in level flight, in roster order.
+[[nodiscard]] std::vector<EntityId> land_airborne_squads(const LandSession& land);
 
 } // namespace eawr::sim::tactical::session_detail
 
@@ -801,7 +967,8 @@ namespace eawr::sim::tactical::session_detail {
 [[nodiscard]] inline bool land_object_route(const CommandPayload& payload) {
     return std::holds_alternative<DamagePayload>(payload) || std::holds_alternative<ScriptCaptureDisablePayload>(payload)
         || std::holds_alternative<ScriptGarrisonSpawnPayload>(payload) || std::holds_alternative<ScriptChangeOwnerPayload>(payload)
-        || std::holds_alternative<ScriptInvulnerablePayload>(payload) || std::holds_alternative<ScriptEnableBehaviorPayload>(payload);
+        || std::holds_alternative<ScriptInvulnerablePayload>(payload) || std::holds_alternative<ScriptEnableBehaviorPayload>(payload)
+        || battle_heal(payload);
 }
 
 // Orders processed together in the land economy phase, in command order.

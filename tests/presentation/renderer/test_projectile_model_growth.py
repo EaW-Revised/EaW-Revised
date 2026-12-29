@@ -1,5 +1,6 @@
 """Execute the production proxy admission transaction against failing backend stand-ins."""
 import os
+import re
 from pathlib import Path
 import subprocess
 import sys
@@ -726,6 +727,16 @@ __CALL__
 '''
         self.run_fixture(harness.replace('__FUNCTIONS__', function(source,
                          'GodotRenderer::ProxyResult SpacePopulation::append_model_proxies(')))
+
+    def test_projectile_streams_have_one_vertex_writer(self):
+        # #8484: the kept bounds (live::push_vertex, tested in projectiles_tests.cpp) are exact only while nothing else
+        # writes vertices or bounds.
+        source = (ROOT / 'apps/viewer/src/battle_effects_projectiles.cpp').read_text()
+        code = re.sub(r'//[^\n]*', '', source)
+        self.assertEqual(code.count('live::push_vertex('), 1)
+        self.assertGreater(len(re.findall(r'(?<![\w:])push\(', code)), 1)
+        self.assertEqual(re.findall(r'vertices\s*(?:\.|->)\s*(?:push_back|emplace_back|emplace|insert|resize|assign|append_range|swap)\b'
+                                    r'|\.vertices\s*=[^=]|bounds_(?:valid|min|max)', code), [])
 
     def test_skipped_birth_uses_firing_snapshot_and_rejoins_first_step(self):
         source = (ROOT / 'apps/viewer/src/battle_effects_projectiles.cpp').read_text()

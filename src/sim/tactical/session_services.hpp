@@ -18,6 +18,8 @@ void apply_squadron_order(SquadronState& state, const CommandPayload& payload, c
 }
 
 [[nodiscard]] const Footprint* tracked_footprint(const MotionTable& table, const TypeId type) noexcept;
+// The footprint other units' queries meet: none for a special submit type (AV-24).
+[[nodiscard]] const Footprint* held_footprint(const MotionTable& table, const TypeId type) noexcept;
 
 [[nodiscard]] core::Result<std::vector<Prediction>> sample_windows(const MotionState& motion, const std::uint64_t start,
     const std::uint32_t interval, const std::uint32_t windows, const math::Vec3 position, const math::Fixed yaw,
@@ -85,7 +87,7 @@ template <typename Units>
 [[nodiscard]] std::vector<std::pair<std::size_t, EntityId>> layer_members(const MotionTable& table, const Units& units) {
     std::vector<std::pair<std::size_t, EntityId>> members;
     for (const auto& unit : units) {
-        if (const auto* footprint = tracked_footprint(table, unit.state.type_id)) {
+        if (const auto* footprint = held_footprint(table, unit.state.type_id)) {
             if (const auto index = dynamic_layer_index(footprint->layer)) {
                 members.emplace_back(*index, unit.state.entity_id);
             }

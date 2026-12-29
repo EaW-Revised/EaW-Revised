@@ -13,6 +13,7 @@
 #include "eawr/presentation/ui/production.hpp"
 #include "eawr/scene/scene.hpp"
 #include "eawr/skirmish/roster_gate.hpp"
+#include "eawr/sim/tactical/land_abilities.hpp"
 #include "eawr/sim/tactical/replay.hpp"
 #include "eawr/units/unit_tables.hpp"
 
@@ -143,6 +144,8 @@ namespace {
         const std::string rest = text.substr(at + 1);
         const std::size_t comma = rest.find(',');
         order.ability = tactical::ability_kind(rest.substr(0, comma));
+        // WLAB-01: the kinds only a land unit has (its bombs, FORCE_CLOAK) are in the land vocabulary alone.
+        if (order.ability == tactical::AbilityKind::none) order.ability = tactical::land_ability_kind(rest.substr(0, comma));
         if (order.ability == tactical::AbilityKind::none) return std::nullopt;
         std::string action = comma == std::string::npos ? std::string("on") : rest.substr(comma + 1);
         if (const std::size_t aim = action.find(','); aim != std::string::npos) {

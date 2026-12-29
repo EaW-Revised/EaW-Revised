@@ -1,4 +1,5 @@
 #include "unit_tables_decode.hpp"
+#include "eawr/units/note_source.hpp"
 
 #include "eawr/sim/tactical/abilities.hpp"
 
@@ -58,17 +59,38 @@ void Loader::load_bonus_abilities(Object& object, UnitType& unit, const std::str
                 return boolean(trim(field.raw_text)).has_value();
             return iequals(field.name, "Capture_Point_Time_Multiplier") && number(field.raw_text).has_value();
         });
-    // LR5-10: the held deployment card. Land arrivals have no elevated vulnerability to
-    // disable, so the switch is admitted beside the unload multiplier and needs no state.
+    // LR5-10/23: the held deployment card: a shorter unload wait, no landing vulnerability for squads, or both.
     const bool land_deploy = !input_.campaign_scene && input_.domain == sim::tactical::BattleDomain::land
         && iequals(unit.xml_type, "UpgradeObject") && iequals(node.name, "Battlefield_Modifier_Ability")
         && iequals(battlefield_style, "Ground_Automatic")
         && std::any_of(node.children.begin(), node.children.end(),
-            [](const auto& field) { return iequals(field.name, "Reinforcement_Deploy_Time_Multiplier"); })
+            [](const auto& field) { return iequals(field.name, "Reinforcement_Deploy_Time_Multiplier")
+                || iequals(field.name, "Disable_Reinforcement_Vulnerability"); })
         && complete_handler([](const auto& field) {
             if (iequals(field.name, "Apply_To_All_Allies") || iequals(field.name, "Disable_Reinforcement_Vulnerability"))
                 return boolean(trim(field.raw_text)).has_value();
             return iequals(field.name, "Reinforcement_Deploy_Time_Multiplier") && number(field.raw_text).has_value();
+        });
+    // LBS-01: the held base shield card. Its whole effect is the owner's (and with Apply_To_All_Allies the allies')
+    // upgraded base shields.
+    const bool land_shield = !input_.campaign_scene && input_.domain == sim::tactical::BattleDomain::land
+        && iequals(unit.xml_type, "UpgradeObject") && iequals(node.name, "Battlefield_Modifier_Ability")
+        && iequals(battlefield_style, "Ground_Automatic")
+        && boolean(child_text("Base_Shield_Upgrade")).value_or(false)
+        && complete_handler([](const auto& field) {
+            return (iequals(field.name, "Apply_To_All_Allies") || iequals(field.name, "Base_Shield_Upgrade"))
+                && boolean(trim(field.raw_text)).has_value();
+        });
+    // LC-68: the held bombardment card. Its only effect is the allowed term the land strike service reads.
+    const bool land_bombard = !input_.campaign_scene && input_.domain == sim::tactical::BattleDomain::land
+        && iequals(unit.xml_type, "UpgradeObject") && iequals(node.name, "Battlefield_Modifier_Ability")
+        && iequals(battlefield_style, "Ground_Automatic")
+        && std::any_of(node.children.begin(), node.children.end(), [](const auto& field) {
+            return iequals(field.name, "Enable_Planetary_Bombardment") && boolean(trim(field.raw_text)).value_or(false);
+        })
+        && complete_handler([](const auto& field) {
+            return (iequals(field.name, "Apply_To_All_Allies") || iequals(field.name, "Enable_Planetary_Bombardment"))
+                && boolean(trim(field.raw_text)).has_value();
         });
     // WLEN-21: the held immunity card. LR12-05: allies get nothing from it, whatever Apply_To_All_Allies says.
     if (!input_.campaign_scene && input_.domain == sim::tactical::BattleDomain::land
@@ -94,7 +116,8 @@ void Loader::load_bonus_abilities(Object& object, UnitType& unit, const std::str
     const bool admitted = input_.campaign_scene
         ? (iequals(node.name, "Enhance_Defense_Ability") || iequals(node.name, "Battlefield_Modifier_Ability"))
             && iequals(battlefield_style, automatic_activation_name(input_.domain))
-        : (space_reveal || space_held_reveal || land_capture || land_deploy || land_commander) && !battlefield_style.empty()
+        : (space_reveal || space_held_reveal || land_capture || land_deploy || land_shield || land_bombard || land_commander)
+            && !battlefield_style.empty()
             && sim::tactical::automatic_ability_style(battlefield_style, input_.domain, true);
     if (admitted) {
         BattlefieldBonus bonus; bonus.name = name;
@@ -124,11 +147,17 @@ void Loader::load_bonus_abilities(Object& object, UnitType& unit, const std::str
                 bonus.stealth_delta = delta_of("Stealth_Duration_Multiplier");
                 bonus.capture_delta = delta_of("Capture_Point_Time_Multiplier");
                 bonus.special_weapons = boolean(child_text("Enable_Special_Weapons")).value_or(false);
-                if (land_deploy) bonus.deploy_delta = delta_of("Reinforcement_Deploy_Time_Multiplier");
+                if (land_deploy) {
+                    bonus.deploy_delta = delta_of("Reinforcement_Deploy_Time_Multiplier");
+                    bonus.spares_landed_squads = boolean(child_text("Disable_Reinforcement_Vulnerability")).value_or(false);
+                }
+                bonus.base_shield_upgrade = land_shield;
+                bonus.planetary_bombardment = land_bombard;
             }
         }
         if (bonus.defence != Fixed{} || bonus.reveal_delta != Fixed{} || bonus.stealth_delta != Fixed{}
-            || bonus.capture_delta != Fixed{} || bonus.deploy_delta != Fixed{} || bonus.special_weapons)
+            || bonus.capture_delta != Fixed{} || bonus.deploy_delta != Fixed{} || bonus.special_weapons
+            || bonus.spares_landed_squads || bonus.base_shield_upgrade || bonus.planetary_bombardment)
             unit.production.battlefield_bonuses.push_back(std::move(bonus));
     }
     if (iequals(node.name, "Battlefield_Modifier_Ability") && iequals(child_text("Activation_Style"), automatic_activation_name(input_.domain))) {
@@ -142,6 +171,7 @@ void Loader::load_bonus_abilities(Object& object, UnitType& unit, const std::str
             bonus.all_allies = boolean(child_text("Apply_To_All_Allies")).value_or(false);
             const auto category = read_integer(child_text("Stacking_Category"), report_, unit.id, "Stacking_Category");
             if (category && *category >= 0) bonus.stacking_category = static_cast<std::uint32_t>(*category);
+            child_text.record_source(unit, "Stealth_Duration_Multiplier", unit.production.stealth_duration_bonuses.size());
             unit.production.stealth_duration_bonuses.push_back(bonus);
         }
 
@@ -172,9 +202,7 @@ void Loader::load_bonus_abilities(Object& object, UnitType& unit, const std::str
         bonus.categories = mask(child_text("Applicable_Unit_Categories"));
         const auto category = read_integer(child_text("Stacking_Category"), report_, unit.id, "Stacking_Category");
         if (category && *category >= 0) bonus.stacking_category = static_cast<std::uint32_t>(*category);
-        constexpr std::string_view tags[]{"Health_Bonus_Percentage", "Damage_Bonus_Percentage",
-            "Energy_Pool_Bonus_Percentage", "Shield_Bonus_Percentage", "Defense_Bonus_Percentage",
-            "Movement_Speed_Bonus_Percentage", "Fire_Range_Bonus_Percentage"};
+        constexpr auto& tags = combat_bonus_tags;
         // WAB-11: a land upgrade changes the duration at the next recharge start.
         const bool research = input_.domain == sim::tactical::BattleDomain::land
             && (iequals(unit.xml_type, "UpgradeObject") || has_behavior(object, "DUMMY_UPGRADE"));
@@ -206,6 +234,7 @@ void Loader::load_bonus_abilities(Object& object, UnitType& unit, const std::str
             })) return;
         }
         for (std::size_t index = 0; index < bonus.percentages.size(); ++index) {
+            child_text.record_source(unit, tags[index], unit.production.combat_bonuses.size());
             bonus.percentages[index] = real(unit.id, tags[index], child_text(tags[index])).value_or(Fixed{});
         }
         unit.production.combat_bonuses.push_back(std::move(bonus));
@@ -244,6 +273,7 @@ void Loader::load_bonus_abilities(Object& object, UnitType& unit, const std::str
         if (!stream.base_value || !stream.interval_seconds) {
             report_.missing(unit.id, "Income_Stream_Ability", name, "no Base_Income_Value or Base_Interval_In_Secs");
         }
+        child_text.record_source(unit, "Base_Income_Value", unit.production.income.size());
         unit.production.income.push_back(std::move(stream));
     } else if (iequals(node.name, "Income_Stream_Mod_Ability")) {
         IncomeBonus bonus;
@@ -258,6 +288,8 @@ void Loader::load_bonus_abilities(Object& object, UnitType& unit, const std::str
         bonus.reverse = boolean(child_text("Reverse_Application_Logic")).value_or(false);
         const auto category = read_integer(child_text("Stacking_Category"), report_, unit.id, "Stacking_Category");
         if (category && *category >= 0) bonus.stacking_category = static_cast<std::uint32_t>(*category);
+        for (const auto tag : {"Income_Additive_Value", "Income_Multiplier", "Interval_Multiplier", "Target_Stream_Source"})
+            child_text.record_source(unit, tag, unit.production.income_bonuses.size());
         unit.production.income_bonuses.push_back(std::move(bonus));
     }
 }
