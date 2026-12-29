@@ -6,6 +6,7 @@
 #include "eawr/presentation/hull_surface_diagnostic.hpp"
 #include "frame_timer.hpp"
 #include "render_profile_viewport.hpp"
+#include "surface_texture_plan.hpp"
 
 #include "family_textures.hpp"
 #include "missing_texture.hpp"
@@ -178,7 +179,7 @@ void report_texture_prefetch(const scene::TexturePrefetchStats& stats) {
 struct SpacePopulation::ComposeBatch final {
     // The budget covers both ordinary and translated textures, including live arrivals.
     ComposeTextureCache textures;
-    std::set<std::tuple<std::string, std::uint32_t, std::uint32_t>> planned_surfaces;
+    SurfaceTexturePlan planned_surfaces;
     // The initial load's texture read-ahead; declared after `textures` so it is joined first when the batch goes.
     std::unique_ptr<scene::TexturePrefetch> prefetch;
     sim::AssetId next_asset{};
@@ -823,20 +824,13 @@ void SpacePopulation::offer_texture_prefetch(ComposeBatch& batch, const std::siz
         const scene::Placement& placement = scene_->placements[decision.scene_ordinal];
         const auto ship = batch.ship_by_decision[decision_index];
         const bool cloak_ship = ship && options_.placed_ships[*ship].stealth_shell;
-        bool first_upload = true;
         const auto offer = [&](const std::string& path, const scene::TextureProcessing processing) {
-            if (first_upload) batch.textures.plan_use(path, processing, decision_index);
+            batch.textures.plan_use(path, processing, decision_index);
             batch.prefetch->offer(path, decision_index, processing);
         };
         for (const std::size_t index : decision.drawn_surfaces) {
             const scene::Surface& surface = placement.surfaces[index];
-            if (surface.effect_missing) continue;
-            if (cloak_ship && cloak_shell_surface(surface.mesh_name, surface.shader)) continue;
-            // upload_composed_surface shares one upload across placements and
-            // team colours. Later copies never ask for these pixels again.
-            first_upload = batch.planned_surfaces.emplace(
-                placement.model_path, surface.mesh_index, surface.submesh_index).second;
-            if (options_.attract_texture_plan && !first_upload) continue;
+            if (!batch.planned_surfaces.needs_textures(placement.model_path, surface, cloak_ship)) continue;
             std::string texture_path;
             for (const scene::TextureBinding& binding : surface.textures) {
                 if (ieq(binding.parameter, "BaseTexture")) texture_path = binding.resolved;

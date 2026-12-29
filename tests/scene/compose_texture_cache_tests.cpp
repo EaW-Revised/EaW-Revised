@@ -1,6 +1,7 @@
 #include "compose_texture_cache.hpp"
 #include "family_textures.hpp"
 #include "missing_texture.hpp"
+#include "surface_texture_plan.hpp"
 
 #include "bc3_fixture.hpp"
 #include "environment_texture.hpp"
@@ -301,6 +302,30 @@ struct LightTree final {
         file.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
     }
 };
+
+void repeated_placements_plan_only_the_first_surface_upload() {
+    using eawr::presentation::godot_backend::SurfaceTexturePlan;
+    SurfaceTexturePlan plan;
+    eawr::scene::Surface surface;
+    surface.effect_missing = true;
+    expect(!plan.needs_textures("shared", surface, false), "missing effects do not claim an upload");
+    surface.effect_missing = false;
+    surface.mesh_name = "STEALTH";
+    surface.shader = "MeshShield.fx";
+    expect(!plan.needs_textures("shared", surface, true), "a cloak shell leaves the ordinary upload unclaimed");
+    unsigned requests = 0;
+    for (unsigned placement = 0; placement < 4096; ++placement) {
+        if (plan.needs_textures("shared", surface, false)) ++requests;
+    }
+    expect(requests == 1, "all placements sharing the same upload offer its textures once");
+    expect(plan.needs_textures("other", surface, false), "the same indices on another model are a different upload");
+    ++surface.mesh_index;
+    expect(plan.needs_textures("shared", surface, false), "a new mesh still plans its textures");
+    ++surface.submesh_index;
+    expect(plan.needs_textures("shared", surface, false), "a new submesh still plans its textures");
+    plan.clear();
+    expect(plan.needs_textures("shared", surface, false), "a fresh batch has its own uploads");
+}
 
 void ship_materials_choose_their_chain() {
     using eawr::presentation::godot_backend::texture_processing_for;
@@ -771,6 +796,7 @@ int main() {
     evicted_texture_with_a_later_planned_use_goes_back_to_the_readers();
     menu_releases_completed_holds_before_the_budget_fills();
     failed_base_does_not_replace_a_flat_normal();
+    repeated_placements_plan_only_the_first_surface_upload();
     shared_binding_survives_eviction();
     unbounded_holds_everything();
     bounded_release_keeps_the_budget();

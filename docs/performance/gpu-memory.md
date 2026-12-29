@@ -85,6 +85,12 @@ render targets, shadow maps, particles and UI.
   instance (the colour the colorize shaders already take per instance, stored 0..1
   and linearised by the shader exactly where the material colour was), so capture
   tints and fog copies still override it per instance.
+  The texture read-ahead plan uses the same model path, mesh and submesh key.
+  Only the first placement eligible for an upload offers its bindings. Each new
+  surface still records its own planned uses, so eviction can trigger a later read.
+  A local skirmish trace saw 40,698 repeated surface placements across 8,215
+  decisions. The synthetic `compose_texture_cache_contracts` check covers repeated
+  placements, skipped shells, missing effects and distinct surface keys.
 - **GM-04: adaptive texture budget.**
   - **The device's memory.** On first use the renderer reads the device-local memory
     of the GPU it renders on: on Vulkan the `VK_EXT_memory_budget` budget of the
