@@ -639,6 +639,7 @@ void campaign_pad_difficulty() {
         const auto pad_type = pad->type_id;
         campaign::SpaceRuleInputs rules;
         rules.players = {{1, whole(500), 0, 5, 1, {}, false, {}}, {2, whole(500), 0, 5, 1, {}, ai, {}}};
+        rules.players[0].tutorial = ai; // WST-146
         rules.corrupted = true;
         inputs.factions[1].corruption_pad_price = {Fixed::from_decimal("0.755").value(), whole(2)};
         if (ai) rules.reserve_order = {79}; // cover both campaign payload shapes
@@ -694,6 +695,8 @@ void campaign_pad_difficulty() {
         expect(setup.campaign->players[1].ai_build_time_multiplier == multiplier
             && entry.content.economy.players[1].ai_build_time_multiplier == multiplier,
             "campaign AI gets the table build scale and humans retain one");
+        expect(setup.campaign->players[0].tutorial == ai && !setup.campaign->players[1].tutorial,
+            "WST-146: the galaxy's tutorial player is the battle's tutorial player");
         const auto deadline = ai ? 120U : 60U;
         std::vector<std::string> reference;
         for (const auto workers : {1U, 2U, 4U, 8U}) {
@@ -710,8 +713,8 @@ void campaign_pad_difficulty() {
             const auto encoded = tactical::write_replay(live.record()).value();
             if (workers == 1) rejected_campaign_headers(encoded);
             const auto replay = tactical::parse_replay(encoded).value();
-            expect(replay.setup == setup && replay.setup.campaign->players[1].ai_build_time_multiplier == multiplier,
-                "campaign replay retains the account build multiplier");
+            expect(replay.setup == setup && replay.setup.campaign->players[1].ai_build_time_multiplier == multiplier
+                && replay.setup.campaign->players[0].tutorial == ai, "campaign replay retains the account build multiplier and the tutorial flag");
             const checkpoint::TacticalSessionFactory factory = [&](const tactical::TacticalReplay& recorded) {
                 auto content = entry.content;
                 const auto rebound = campaign::bind_space_rules(recorded.setup, inputs, content);
@@ -754,7 +757,7 @@ void campaign_pad_difficulty() {
             tactical::PlayerEconomy queue;
             expect(tactical::queue_build(queue, entry.content.economy.players[1], entry.content.economy, option, 45, 0)
                     == tactical::RejectReason::none && queue.queues[0].front().frames == (ai ? 60U : 30U),
-                "campaign AI queues use the recorded scale and human queues retain authored frames");
+                "campaign AI queues use the recorded scale and human queues retain authored ticks");
         }
     }
 }
@@ -832,10 +835,11 @@ void presentation_gates() {
     campaign::SpaceIntroGate intro{true, true, true, false, true, true, false};
     expect(campaign::space_intro_allowed(intro), "eligible local space attacker gets cinematic attempt");
     intro.network = true; expect(!campaign::space_intro_allowed(intro), "network intro falls back to fade");
-    script::foc::AiSetup ai; campaign::ConflictRecord conflict; conflict.defender = 2; conflict.station_level = 4;
+    script::foc::AiSetup ai; campaign::ConflictRecord conflict; conflict.defender = 2; conflict.invader = 3; conflict.station_level = 4;
     campaign::configure_space_ai(ai, conflict);
     expect(ai.perception.campaign_game && ai.perception.campaign_defender == 2U && ai.perception.base_level == 4,
         "AI context carries campaign, per-player defender and current base level");
+    expect(ai.perception.campaign_attacker == 3U, "PE-06: the AI context carries the conflict's attacker");
 }
 std::optional<std::string> game_root() {
     return eawr::testing::game_root();

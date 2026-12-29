@@ -317,8 +317,10 @@ std::optional<WavPcm> parse_wav(const std::span<const std::byte> bytes, std::str
             const bool pcm = format == 1U && (bits == 8U || bits == 16U);
             const bool ima = format == 0x0011U && bits == 4U;
             if (!pcm && !ima) {
-                error = "format " + std::to_string(format) + " with " + std::to_string(bits)
-                    + " bits (8/16-bit PCM or 4-bit IMA ADPCM expected)";
+                error = format == 1U ? std::to_string(bits) + "-bit PCM"
+                    : format == 0x0011U ? std::to_string(bits) + "-bit IMA ADPCM"
+                    : "format " + std::to_string(format) + " with " + std::to_string(bits) + " bits";
+                error += " (8/16-bit PCM or 4-bit IMA ADPCM expected)";
                 return std::nullopt;
             }
             result.emplace(u32(body + 4), u16(body + 2));
@@ -1122,6 +1124,10 @@ std::optional<std::size_t> speaker(const std::span<const RankedUnit> units, cons
 
 MusicEvent parse_music_event(const std::string_view name, const std::span<const Field> fields) {
     MusicEvent event;
+    // Only absent tags use the event defaults. An unreadable fade keeps the last
+    // authored value for that tag, or zero if none has parsed yet.
+    double fade_in = 0.0;
+    double fade_out_previous = 0.0;
     event.name = std::string(name);
     for (const auto& [tag, raw] : fields) {
         const std::string_view value = trim(raw);
@@ -1130,9 +1136,11 @@ MusicEvent parse_music_event(const std::string_view name, const std::span<const 
         else if (key == "VOLUME_PERCENT") {
             if (const auto parsed = leading_integer(value)) event.volume = std::clamp(*parsed, 0, 100) / 100.0;
         } else if (key == "FADE_IN_SECONDS") {
-            if (const auto parsed = number(value)) event.fade_in_seconds = std::max(0.0, *parsed);
+            if (const auto parsed = number(value)) fade_in = std::max(0.0, *parsed);
+            event.fade_in_seconds = fade_in;
         } else if (key == "FADE_OUT_PREVIOUS_SECONDS") {
-            if (const auto parsed = number(value)) event.fade_out_previous_seconds = std::max(0.0, *parsed);
+            if (const auto parsed = number(value)) fade_out_previous = std::max(0.0, *parsed);
+            event.fade_out_previous_seconds = fade_out_previous;
         } else if (key == "LOOP") {
             event.loop = boolean(value).value_or(false);
         } else if (key == "MSS_INTERNAL_LOOP") {

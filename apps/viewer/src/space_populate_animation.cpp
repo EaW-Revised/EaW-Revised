@@ -803,6 +803,12 @@ bool SpacePopulation::land_attack_layered(const std::size_t ship) const noexcept
     return ship < land_attacks_.size() && land_attacks_[ship].layered;
 }
 
+std::optional<std::size_t> SpacePopulation::land_holster_bone(const std::size_t ship) const noexcept {
+    const auto found = land_holster_bones_.find(ship);
+    if (found == land_holster_bones_.end()) return std::nullopt;
+    return found->second;
+}
+
 std::span<const animation::BonePose> SpacePopulation::land_death_source(const sim::EntityId entity,
     const std::size_t ship, const std::size_t type, const std::size_t clone) const noexcept {
     // The last committed sample includes both sides of any interrupted clip blend.
@@ -884,6 +890,15 @@ void SpacePopulation::prepare_live_clip(const std::size_t index) {
                 request.layer_position.subdivisions, row.sample);
             if (!layered) { row.failure = core::format_diagnostic(layered.error()); return; }
         }
+    }
+    if (request.holster_bone) {
+        // WLAN-20: the holster translation on top of the bone's animated local transform; its children follow.
+        auto offset = animation::Player::identity_matrix();
+        offset[12] = request.holster_offset[0];
+        offset[13] = request.holster_offset[1];
+        offset[14] = request.holster_offset[2];
+        // A pose the offset cannot apply to keeps its animated bone.
+        static_cast<void>(row.player->apply_bone_transform(row.sample, *request.holster_bone, offset));
     }
     fighter_sample.finish();
     row.pose = true;
@@ -1052,6 +1067,8 @@ std::optional<SpacePopulation::LiveShipEmitterView> SpacePopulation::live_ship_e
         view.alternate_fell = live_alternate_fell_[ship] != 0;
         view.construction_child = options_.placed_ships[ship].construction;
     }
+    if (view.death_clone && domain() == sim::tactical::BattleDomain::land && ship < live_damage_stages_.size()
+        && live_damage_stages_[ship]) view.wreck_alternate = live_alternates_[ship];
     view.projectile = options_.placed_ships[ship].projectile_slot;
     view.entity = options_.placed_ships[ship].live_entity;
     // The asset view carries it too, so the emitters' prewarm loads a projectile's idle clip.
@@ -1232,6 +1249,20 @@ std::optional<SpacePopulation::LiveBoneFrame> SpacePopulation::live_bone_frame(
     const auto world = sim::math::compose(*root, *local);
     if (!world) return std::nullopt;
     return LiveBoneFrame{world.value(), posed.visible};
+}
+
+std::optional<SpacePopulation::CloneBoneFrame> SpacePopulation::clone_bone_frame(const sim::EntityId unit,
+    const std::string_view bone, const std::span<const std::size_t> retiring) const {
+    const auto found = contact_live_ships_.find(unit);
+    if (found == contact_live_ships_.end()) return std::nullopt;
+    const std::size_t ship = found->second;
+    if (!live_ship_drawn(ship) || live_retired_[ship] || !live_death_clone_[ship] || !live_transforms_[ship]
+        || options_.placed_ships[ship].live_entity != unit
+        || std::find(retiring.begin(), retiring.end(), ship) != retiring.end()) return std::nullopt;
+    const auto* player = live_clip(ship);
+    if (const auto index = player ? player->bone_index(bone) : std::nullopt)
+        if (const auto posed = live_bone_frame(unit, *index, retiring)) return CloneBoneFrame{*posed, true};
+    return CloneBoneFrame{{*live_transforms_[ship], true}, false};
 }
 
 bool SpacePopulation::prepare_live_transforms(const std::span<const LivePose> poses, const particles::StepExecutor& workers) {

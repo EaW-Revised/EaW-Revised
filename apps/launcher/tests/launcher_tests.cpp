@@ -3,6 +3,7 @@
 // fake UI and a fake process runner. No game, no Godot, no retail bytes: fixtures are empty folders
 // and a few made-up bytes.
 #include "mods_start.hpp"
+#include "helper_role.hpp"
 #include "install_discovery.hpp"
 #include "instance.hpp"
 #include "launch_plan.hpp"
@@ -690,6 +691,44 @@ std::vector<std::wstring> parse_back(const std::wstring& line) {
     return out;
 }
 
+void test_helper_call() {
+    using Kind = HelperCall::Kind;
+    const auto call = [](const std::vector<const wchar_t*>& arguments, const bool marked) {
+        return helper_call(static_cast<int>(arguments.size()), arguments.data(), marked, L"EAWR.exe");
+    };
+    const std::vector<const wchar_t*> right = {L"EAWR.exe", L"--eawr-helper", L"2", L"shader", L"10", L"20", L"30", L"C:\\a b\\shader-runtime"};
+    const auto good = call(right, true);
+    CHECK(good.kind == Kind::shader && good.values[0] == right[4] && good.values[3] == right[7]);
+    auto film = right;
+    film[3] = L"film";
+    const auto played = call(film, true);
+    CHECK(played.kind == Kind::film && played.values[0] == film[4] && played.values[3] == film[7]);
+    CHECK(call(film, false).kind == Kind::refused);
+    CHECK(call(right, false).kind == Kind::refused);   // the switch without the variable
+    // The variable without the switch, or with anything but the exact form.
+    CHECK(call({L"EAWR.exe"}, true).kind == Kind::refused);
+    CHECK(call({L"EAWR.exe", L"--mods"}, true).kind == Kind::refused);
+    for (std::size_t index = 1; index < right.size(); ++index) {
+        auto wrong = right;
+        wrong[index] = index == 7 ? L"" : L"x";
+        CHECK(call(wrong, true).kind == Kind::refused);
+        wrong.erase(wrong.begin() + static_cast<std::ptrdiff_t>(index));
+        CHECK(call(wrong, true).kind == Kind::refused);
+    }
+    auto longer = right;
+    longer.push_back(L"--mods");
+    CHECK(call(longer, true).kind == Kind::refused);
+    // In another place it is no launcher option either.
+    for (const bool marked : {false, true}) CHECK(call({L"EAWR.exe", L"--mods", L"--eawr-helper"}, marked).kind == Kind::refused);
+    // Arguments that could not be read.
+    CHECK(helper_call(0, nullptr, false, L"EAWR.exe --eawr-helper 1").kind == Kind::refused);
+    CHECK(helper_call(0, nullptr, true, L"EAWR.exe").kind == Kind::refused);
+    CHECK(helper_call(0, nullptr, false, L"EAWR.exe --mods").kind == Kind::launcher);
+    // The player's own starts, also with the game option of a similar name.
+    CHECK(call({L"EAWR.exe"}, false).kind == Kind::launcher);
+    CHECK(call({L"EAWR.exe", L"--mods", L"--", L"--eawr-helper-program", L"x"}, false).kind == Kind::launcher);
+}
+
 void test_launch_plan() {
     const auto normal = mods_arguments(L"kit", L"godot", L"project", L"game", L"next");
     const auto checked = mods_arguments(L"kit", L"godot", L"project", L"game", L"next", true);
@@ -709,6 +748,12 @@ void test_launch_plan() {
     const std::vector<std::wstring> expected = {L"--path", inputs.project.wstring(), L"--", L"--eawr-game-root", inputs.game_root.wstring(),
                                                 L"--eawr-front-end", L"--eawr-launcher-start", L"--eawr-report", inputs.report.wstring()};
     CHECK(args == expected);
+    inputs.helper_program = L"C:\\Spiele\\EAWR caf\u00e9\\EAWR.exe";   // exactly as the system names the running file
+    args = godot_arguments(inputs);
+    const auto helper = std::find(args.begin(), args.end(), L"--eawr-helper-program");
+    CHECK(helper != args.end() && helper + 1 != args.end() && *(helper + 1) == inputs.helper_program->wstring());
+    CHECK(std::find(args.begin(), args.end(), L"--eawr-launcher-start") != args.end());
+    inputs.helper_program.reset();
     for (const auto* evidence : {L"--eawr-capture", L"--eawr-report", L"--eawr-benchmark",
                                  L"--eawr-headless-probe", L"--eawr-renderer-runtime-test",
                                  L"--eawr-camera-input-selftest", L"--eawr-window-resize-test", L"--eawr-perf-trace"}) {
@@ -741,6 +786,8 @@ void test_launch_plan() {
     CHECK(player_start_requested(inputs.extra));
     args = godot_arguments(inputs);
     CHECK(std::find(args.begin(), args.end(), L"--eawr-launcher-start") != args.end());
+    inputs.extra = {L"--eawr-shaders-again"};
+    CHECK(player_start_requested(inputs.extra));   // preparing a mod's shaders anew (SAC-43) keeps the player's settings
     inputs.extra = {L"--eawr-skip-patch", L"tray"};
     CHECK(player_start_requested(inputs.extra));   // leaving a submod feature out is still a player's start
     inputs.extra = {L"--eawr-frame-diag-calibrate"};
@@ -1502,6 +1549,11 @@ void test_stale_launch_pending_at_start() {
     CHECK(cleared(R"({"profile":"old","pid":4294967295,"written_utc":"2026-12-02T10:00:00Z"})"));
     // A live EAWR.exe (here this test process, the same image) is not stale.
     CHECK(!cleared("{\"profile\":\"live\",\"pid\":" + std::to_string(GetCurrentProcessId()) + "}"));
+    // The same number and program, but another start: a later EAWR.exe, for example one in its helper role.
+    const std::string own = process_start_time(GetCurrentProcessId()).value_or(std::string());
+    CHECK(!own.empty());
+    CHECK(!cleared(launch_pending_json("live", GetCurrentProcessId(), "1-1-1", own)));
+    CHECK(cleared(launch_pending_json("reused", GetCurrentProcessId(), "1-1-1", own + "1")));
 
     {   // a live pid that runs another program (ping.exe stands in for whatever reused the pid): never skipped
         SpawnedProcess other;
@@ -2825,9 +2877,9 @@ void test_flow_instance_two() {
     CHECK(flag_value(L"--eawr-digest-cache") == (f.viewer_data / "mods" / "cache" / "content").wstring());
     CHECK(flag_value(L"--eawr-shader-store") == f.viewer_data.wstring());
     write_file(f.viewer_data / "shader-names" / "a.facts", "names");
-    write_file(f.viewer_data / "shader-cache" / "b.eawrshader", "stage");
+    write_file(f.viewer_data / "translated-shaders" / "b.eawrshader", "stage");
     CHECK(!fs::exists(instance_viewer_dir(f.user_data, 2) / "shader-names"));
-    CHECK(!fs::exists(instance_viewer_dir(f.user_data, 2) / "shader-cache"));
+    CHECK(!fs::exists(instance_viewer_dir(f.user_data, 2) / "translated-shaders"));
     CHECK(flag_value(L"--eawr-lan-game-port") == L"47626");
     CHECK(fs::path(flag_value(L"--eawr-mod-profile")) == f.user_data / "mods/profiles/sample.json");
     CHECK(fs::path(flag_value(L"--eawr-mod-names-file")) == names_file);
@@ -2853,7 +2905,7 @@ void test_flow_instance_two() {
     // Removing the extra instance's folder leaves the shared one whole.
     fs::remove_all(inst);
     CHECK(read_file(f.viewer_data / "shader-names" / "a.facts") == "names");
-    CHECK(read_file(f.viewer_data / "shader-cache" / "b.eawrshader") == "stage");
+    CHECK(read_file(f.viewer_data / "translated-shaders" / "b.eawrshader") == "stage");
 }
 
 void test_flow_instance_vanilla_and_crash() {
@@ -3266,6 +3318,7 @@ int main(int argc, char** argv) {
     test_probe_summary_counts_only_real_answers();
     test_wrapper_waits_are_event_driven();
     test_watchdog_status_is_rewritten_only_when_it_matters();
+    test_helper_call();
     test_launch_plan();
     test_flow_explicit_game_root();
     test_render_thread_is_never_passed();

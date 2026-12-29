@@ -27,6 +27,9 @@ struct FormationMember {
     math::Fixed soft_radius{};       // the footprint's soft radius (AV-19's query square)
     bool asteroid_damage{};          // WHZ-08a: behavior opt-in selects field avoidance
     bool through_hazards{};
+    bool parking{};
+    math::Vec2 hull{};
+    math::Vec2 offset{};
 };
 
 // One ship's part of a group move: where it goes, the maximum speed it plans with and the
@@ -38,6 +41,20 @@ struct FormationSlot {
     std::uint32_t delay{};
     friend constexpr bool operator==(const FormationSlot&, const FormationSlot&) noexcept = default;
 };
+
+// Scaled model half extents in fleet axes, independent of the selected planning box.
+[[nodiscard]] math::Vec2 fleet_hull(const MotionTable& table, const Footprint& footprint);
+
+// DEV-66. Input offsets are reusable when heading is present. The result is a common
+// heading and local offsets. An empty heading requests the ordinary parking mapper.
+[[nodiscard]] std::optional<math::Fixed> fleet_layout(std::span<FormationMember> members, math::Vec3 target,
+    std::optional<math::Fixed> heading, std::optional<math::Fixed> final_yaw, const SpaceMovementRules& rules);
+[[nodiscard]] math::Vec3 fleet_destination(math::Vec3 target, math::Vec2 offset, math::Fixed heading);
+// The last returned node carries the absolute arrival frame. An empty
+// result means the cap is infeasible on this curve.
+[[nodiscard]] std::vector<PathNode> fleet_route_at_speed(const MotionState& path,
+    const MotionProfile& limits, math::Fixed cap);
+void pace_fleet_path(MotionState& path, const MotionProfile& limits, math::Fixed finish);
 
 // FM-04 (research E344-07): the hard radius (the diagonal of the hard half extents) times
 // OccupationRadiusCoefficientSpace plus the turn radius at `max_speed` times

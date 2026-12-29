@@ -4,8 +4,8 @@
     python tools/release/upload_release.py <tag> <release folder> --repo <owner/name> [--dry-run] [--without-mac]
 
 The gate before `gh release upload` (docs/releasing.md, "Cutting a release"): it runs the checks of
-check_release_builds.py on the folder (every archive and update manifest names one build, nothing missing) and refuses
-to upload when any of them fails. Then it uploads every archive, update manifest, Windows installer (when the folder has
+check_release_builds.py on the folder (every archive and update manifest names one build, nothing missing, and every program of
+every platform reports the tag's version with its -preview.N) and refuses to upload when any of them fails. Then it uploads every archive, update manifest, Windows installer (when the folder has
 one) and SHA256SUMS.txt of the folder to the draft release `<tag>` without --clobber. It creates, publishes and deletes
 nothing else. `--dry-run` runs the check and prints the gh command.
 
@@ -16,7 +16,7 @@ leftover of an earlier tag) refuses the upload.
 Every release and preview carries the Mac app (owner 12-28): a folder without `eaw-revised-<tag>-macos-arm64.zip` refuses the
 upload, so a cut cannot forget it. `--without-mac` uploads without it, for a release the owner lets go out without a Mac app.
 
-Exit codes: 0 done (or dry run), 2 usage or an archive that cannot be read, 3 the release is not one build or holds a
+Exit codes: 0 done (or dry run), 2 usage or an archive that cannot be read, 3 the release is not one build of the tag or holds a
 setup file that is not this release's signed one, or lacks the Mac app, 4 gh failed.
 """
 from __future__ import annotations
@@ -85,7 +85,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--without-mac", action="store_true", help="upload although the folder has no Mac app (the owner's call)")
     arguments = parser.parse_args(argv)
     try:
-        lines, problems = check_release_builds.check(arguments.folder)
+        lines, problems = check_release_builds.check(arguments.folder, arguments.tag)
     except (OSError, ValueError, zipfile.BadZipFile, subprocess.CalledProcessError) as error:
         print(f"upload_release: {error}", file=sys.stderr)
         return 2
@@ -94,7 +94,7 @@ def main(argv: list[str] | None = None) -> int:
     if problems:
         for problem in problems:
             print(f"PROBLEM: {problem}", file=sys.stderr)
-        print("upload_release: refused, the release is not one build; nothing was uploaded", file=sys.stderr)
+        print("upload_release: refused, the release is not one build of this tag; nothing was uploaded", file=sys.stderr)
         return 3
     files = assets(arguments.folder)
     stray = mac_problems(arguments.tag, files, arguments.without_mac)

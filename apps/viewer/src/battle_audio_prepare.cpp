@@ -1,6 +1,7 @@
 #include "ability_loop_audio.hpp"
 #include "eawr/core/load_profile.hpp"
 #include "battle_audio.hpp"
+#include "eawr/presentation/animation/unit_clips.hpp"
 #include "eawr/presentation/ui/selection_config.hpp"
 #include "audio_output.hpp"
 #include "viewer_path.hpp"
@@ -50,6 +51,7 @@
 #include "eawr/presentation/audio/audio_degradation.hpp"
 #include "eawr/presentation/audio/galactic.hpp"
 #include "eawr/presentation/audio/hardpoint_loss.hpp"
+#include "eawr/presentation/audio/land_sfx.hpp"
 
 namespace eawr::presentation::godot_backend {
 using namespace godot;
@@ -198,6 +200,7 @@ void BattleAudio::expand_initial_audio_types(const units::UnitTables& tables, st
             for (const auto* abilities : {&type.abilities, &type.team_abilities})
                 for (const auto& ability : *abilities)
                     if (!ability.spawned_object.empty()) first_types.insert(battle::type_id(ability.spawned_object));
+                    else if (ability.type == "PROXIMITY_MINES" && ability.land_payload) first_types.insert(ability.land_payload->object);
             for (const auto* buzz : {&type.buzz_droids, &type.team_buzz_droids})
                 if (*buzz && !(*buzz)->object_type.empty()) first_types.insert(battle::type_id((*buzz)->object_type));
             if (type.cluster_bomb && !type.cluster_bomb->bomb_type.empty())
@@ -238,6 +241,8 @@ void BattleAudio::prepare_music_and_faction_cues(const std::string_view local_fa
         command_cues_[static_cast<std::size_t>(audio::CommandCue::stop)] = event(child(root, "SFXEvent_Command_Bar_Stop"), "Audio");
         command_cues_[static_cast<std::size_t>(audio::CommandCue::negative)] = event(child(root, "SFXEvent_GUI_Negative_Feedback"), "Audio");
         command_cues_[static_cast<std::size_t>(audio::CommandCue::waypoint)] = event(child(root, "SFXEvent_Command_Bar_Waypoint"), "Audio");
+        if (options_.land) land_hold_sounds_ = {event(child(root, "Telekinesis_SFXEvent_Loop"), "Audio"),
+            event(child(root, "Telekinesis_SFXEvent_Damage"), "Audio"), event(child(root, "Telekinesis_SFXEvent_Slam"), "Audio")};
         options_.admission.negative_feedback = command_cues_[static_cast<std::size_t>(audio::CommandCue::negative)];
         for (const auto& item : root.children) {
             const int side = same(item.name, "Music_Event_Battle_End_Summary_Screen_Win") ? 0
@@ -296,6 +301,13 @@ void BattleAudio::prepare_music_and_faction_cues(const std::string_view local_fa
         if (!health_low_threshold_ || !health_critical_threshold_)
             problems_.push_back("health warnings disabled: missing or invalid Health_Low_Percent_Threshold / Health_Critical_Percent_Threshold");
         if (const auto value = number(child(document.value().root, "SpaceIdleMovementSpeed"))) engine_idle_speed_ = *value;
+        if (options_.land) {
+            // WLAB-85: an absent time lets the target land at once.
+            const auto& constants = document.value().root;
+            land_transitions_ = {
+                audio::land_transition_services(number(child(constants, "Telekinesis_Transition_Time")).value_or(0.0)),
+                audio::land_transition_services(number(child(constants, "Earthquake_Transition_Time")).value_or(0.0))};
+        }
     } else {
         problems_.push_back("data/xml/gameconstants.xml: " + core::format_diagnostic(document.error()));
     }
@@ -339,6 +351,11 @@ void BattleAudio::prepare_music_and_faction_cues(const std::string_view local_fa
             data::tag_trace::used(field->value);
             advisor_urgent_ = event(trim(field->value.raw_text), std::string(local_faction));
         }
+        // BA-27: the local player ordered a hardpoint repair.
+        if (const auto* field = faction.value().value("SFXEvent_HUD_Repairing")) {
+            data::tag_trace::used(field->value);
+            command_cues_[static_cast<std::size_t>(audio::CommandCue::repair)] = event(trim(field->value.raw_text), std::string(local_faction));
+        }
         // WSL-29: the free garrison's countdown ran out.
         if (const auto* field = faction.value().value("Reinforcements_Ready_SFXEvent")) {
             data::tag_trace::used(field->value);
@@ -353,6 +370,13 @@ void BattleAudio::prepare_music_and_faction_cues(const std::string_view local_fa
             data::tag_trace::used(field->value);
             vacated_ = event(trim(field->value.raw_text), std::string(local_faction));
         }
+        // BA-L-04: the Domination countdown and the contested reinforcement point.
+        if (options_.land) land_notice_cues_ = audio::bind_land_notice_cues([&](const std::string_view key) -> const audio::SfxEvent* {
+            const auto* field = faction.value().value(key);
+            if (!field) return nullptr;
+            data::tag_trace::used(field->value);
+            return event(trim(field->value.raw_text), std::string(local_faction));
+        });
         // SND-40: a faction WAV request, independent of production speech streams.
         if (const auto* field = faction.value().value("SFXEvent_Space_Base_Under_Attack_Announcement"); !options_.land && field) {
             data::tag_trace::used(field->value);
@@ -468,6 +492,26 @@ void BattleAudio::prepare_speech_registry() {
 
 template <typename Event>
 void BattleAudio::prepare_unit_cues(const units::UnitTables& tables, const sim::tactical::CombatTable& combat, const std::set<sim::tactical::TypeId>& first_types, const std::map<sim::tactical::TypeId, const audio::SfxEvent*>& spotted, const audio::SfxEvent* generic_spotted, Event& event, bool& binding_unit, bool& first_type) {
+    // The cues of one clip's AnimationSFXMaps.txt rows. Models share them. event() also notes a cue for the type being bound
+    // (its look-ahead and its preload), so every type asks for its own once, also when another type has bound the key already.
+    using AskedRows = std::set<std::pair<bool, std::string_view>>;
+    const auto bind_clip_rows = [&](const std::vector<audio::AnimationSfxRow>& rows, AskedRows& asked, const std::string& where) {
+        for (const auto& row : rows) {
+            const auto& key = row.key;
+            if (!asked.emplace(row.surface, key).second) continue;
+            if (!row.surface) {
+                animation_cues_.emplace(key, event(row.name, where));
+                continue;
+            }
+            SurfaceCues cues;
+            if (const auto found = surface_sounds_.find(key); found != surface_sounds_.end()) {
+                for (std::size_t surface = 0; surface < cues.by_surface.size(); ++surface)
+                    if (const auto* sound = audio::surface_sound_name(found->second, static_cast<std::int32_t>(surface)))
+                        cues.by_surface[surface] = event(*sound, where);
+            }
+            surface_cues_.emplace(key, cues);
+        }
+    };
     std::map<std::string, std::map<tactical::TypeId, std::string>> lucky_projectiles;
     for (const auto& holder : tables.units) {
         const auto& abilities = holder.kind == units::UnitKind::squadron ? holder.team_abilities : holder.abilities;
@@ -490,6 +534,29 @@ void BattleAudio::prepare_unit_cues(const units::UnitTables& tables, const sim::
             }
         }
     }
+    // The build lines of a buildable object: a unit row, or on land the company object that is bought (BA-60, BA-61).
+    const auto bind_build_speech = [&](TypeSounds& sounds, const data::EffectiveObject& value) {
+        const auto production_speech = [&](const std::string_view key) {
+            const auto field = value.single(key);
+            if (!field) return static_cast<const SpeechEvent*>(nullptr);
+            const auto* speech = speech_event(trim(field->value.raw_text));
+            if (first_type && speech) preload_speech_events_.insert(lower(speech->name));
+            return speech;
+        };
+        sounds.build_underway_speech = production_speech("Build_Speech_Underway");
+        sounds.build_completed_speech = production_speech("Build_Speech_Completed");
+        sounds.build_stopped_speech = production_speech("Build_Speech_Stopped");
+    };
+    const auto bind_build_cues = [&](TypeSounds& sounds, const data::EffectiveObject& value, const std::string& where) {
+        // WBP-20: local tactical lines use the generic build line only as fallback.
+        sounds.build_started = event(tag(value, "SFXEvent_Tactical_Build_Started"), where);
+        if (sounds.build_started == nullptr) sounds.build_started = event(tag(value, "SFXEvent_Build_Started"), where);
+        sounds.build_complete = event(tag(value, "SFXEvent_Tactical_Build_Complete"), where);
+        if (sounds.build_complete == nullptr) sounds.build_complete = event(tag(value, "SFXEvent_Build_Complete"), where);
+        // WPR-31: explicit tactical cancellation uses the same tactical/generic fallback.
+        sounds.build_cancelled = event(tag(value, "SFXEvent_Tactical_Build_Cancelled"), where);
+        if (sounds.build_cancelled == nullptr) sounds.build_cancelled = event(tag(value, "SFXEvent_Build_Cancelled"), where);
+    };
     binding_unit = true;
     for (const units::UnitType& type : tables.units) {
         // BA-L-01: land setup seeds can be company IDs. Warm the effective
@@ -538,6 +605,9 @@ void BattleAudio::prepare_unit_cues(const units::UnitTables& tables, const sim::
             const std::string land_behavior = tag(value, "LandBehavior");
             if (core::to_lower(land_behavior).find("flying_locomotor") != std::string::npos) {
                 sounds.ambient_locomotor = true;
+                // SND-46, LR6-18. An authored zero retains the physical origin.
+                sounds.flyby_height = type.ranged_target_z_adjust
+                    ? static_cast<double>(type.ranged_target_z_adjust->raw()) / sim::math::Fixed::scale : 6.0;
                 sounds.ambient_service = sounds.ambient_service
                     || core::to_lower(land_behavior).find("ambient_sfx") != std::string::npos;
             }
@@ -555,19 +625,25 @@ void BattleAudio::prepare_unit_cues(const units::UnitTables& tables, const sim::
         }
         const auto spotted_type = spotted.find(battle::type_id(type.id));
         sounds.spotted = spotted_type == spotted.end() ? generic_spotted : spotted_type->second;
-        const auto production_speech = [this, &value, &first_type](const std::string_view key) {
-            const auto field = value.single(key);
-            if (!field) return static_cast<const SpeechEvent*>(nullptr);
-            const auto* speech = speech_event(trim(field->value.raw_text));
-            if (first_type && speech) preload_speech_events_.insert(lower(speech->name));
-            return speech;
-        };
-        sounds.build_underway_speech = production_speech("Build_Speech_Underway");
-        sounds.build_completed_speech = production_speech("Build_Speech_Completed");
-        sounds.build_stopped_speech = production_speech("Build_Speech_Stopped");
+        bind_build_speech(sounds, value);
         const audio::SfxEvent* unit_fire = event(tag(value, "SFXEvent_Fire"), where);
         sounds.special_ready = event(tag(value, "SFXEvent_Special_Weapon_Ready"), where);
         sounds.death = event(tag(value, "Death_SFXEvent_Start_Die"), where);
+        if (options_.land) {
+            // UA-17: the end sound belongs to what the unit leaves behind: a Death_Clone type, else its own.
+            const auto wreck_cue = [&](const std::string& wreck, const data::EffectiveObject& object) {
+                const std::string name = tag(object, "Death_SFXEvent_End_Die");
+                if (!name.empty()) wreck_end_cues_.insert_or_assign(audio::detail::animation_sfx_lower(wreck), event(name, wreck));
+            };
+            wreck_cue(type.id, value);
+            for (const data::EffectiveValue& entry : value.values) {
+                const auto comma = entry.value.raw_text.find(',');
+                if (!same(entry.value.name, "Death_Clone") || comma == std::string::npos) continue;
+                const std::string wreck = trim(std::string_view(entry.value.raw_text).substr(comma + 1));
+                if (const auto object = catalog_->resolve_shared(wreck, data::Category::game_object))
+                    wreck_cue(wreck, *object.value());
+            }
+        }
         sounds.unit_lost = event(tag(value, "SFXEvent_Unit_Lost"), where);
         sounds.spin_death = event(tag(value, "Spin_Away_On_Death_SFXEvent_Start_Die"), where);
         sounds.asteroid_damage = event(tag(value, "SFXEvent_Damaged_By_Asteroid"), where);
@@ -589,6 +665,8 @@ void BattleAudio::prepare_unit_cues(const units::UnitTables& tables, const sim::
             sounds.cinematic_focus = nullptr;
             sounds.cinematic_focus_invalid = true;
         }
+        sounds.draw_weapon = event(tag(value, "SFXEvent_Draw_Weapon"), where);
+        sounds.holster_weapon = event(tag(value, "SFXEvent_Holster_Weapon"), where);
         sounds.fleet_move = event(tag(value, "SFXEvent_Fleet_Move"), where);
         sounds.self_destruct_start = event(tag(value, "Selt_Destruct_SFXEvent_Start_Die"), where); // WSD-11
         // WR-44, RP-02/RP-03: the type cues that take precedence over the faction retreat cues.
@@ -602,6 +680,10 @@ void BattleAudio::prepare_unit_cues(const units::UnitTables& tables, const sim::
             }
         }
         if (options_.land) {
+            if (const std::string blast{audio::land_self_destruct_object(type)}; !blast.empty()) {
+                if (const auto blown = catalog_->resolve(blast, data::Category::game_object))
+                    sounds.self_destruct_blast = event(tag(blown.value(), "Projectile_SFXEvent_Detonate"), blast);
+            }
             const auto* loop = event(tag(value, "SFXEvent_Ambient_Loop"), where);
             sounds.land_loop = audio::land_ambient_loop(loop, sounds.engine_idle, sounds.engine_moving);
         }
@@ -615,27 +697,9 @@ void BattleAudio::prepare_unit_cues(const units::UnitTables& tables, const sim::
             };
             const auto override_name = tag(value, "Land_Model_Anim_Override_Name");
             const auto model_base = base_of(override_name.empty() ? tag(value, "Land_Model_Name") : override_name);
-            // Models share these cues. event() also notes a cue for the type being bound (its look-ahead and its preload),
-            // so every type asks for its own once, also when another type has bound the key already.
-            std::set<std::pair<bool, std::string_view>> asked;
-            for (const auto& [clip, rows] : animation_sfx_) {
-                if (!audio::animation_clip_of_model(clip, model_base)) continue;
-                for (const auto& row : rows) {
-                    const auto& key = row.key;
-                    if (!asked.emplace(row.surface, key).second) continue;
-                    if (!row.surface) {
-                        animation_cues_.emplace(key, event(row.name, where));
-                        continue;
-                    }
-                    SurfaceCues cues;
-                    if (const auto found = surface_sounds_.find(key); found != surface_sounds_.end()) {
-                        for (std::size_t surface = 0; surface < cues.by_surface.size(); ++surface)
-                            if (const auto* sound = audio::surface_sound_name(found->second, static_cast<std::int32_t>(surface)))
-                                cues.by_surface[surface] = event(*sound, where);
-                    }
-                    surface_cues_.emplace(key, cues);
-                }
-            }
+            AskedRows asked;
+            for (const auto& [clip, rows] : animation_sfx_)
+                if (audio::animation_clip_of_model(clip, model_base)) bind_clip_rows(rows, asked, where);
         }
         // SND-46: integer seconds, positive and ordered; defaults are five and ten seconds.
         if (sounds.ambient_moving) {
@@ -646,14 +710,7 @@ void BattleAudio::prepare_unit_cues(const units::UnitTables& tables, const sim::
                 sounds.ambient_max_delay = (*delays)[1];
             } else sounds.ambient_moving = nullptr;
         }
-        // WBP-20: local tactical lines use the generic build line only as fallback.
-        sounds.build_started = event(tag(value, "SFXEvent_Tactical_Build_Started"), where);
-        if (sounds.build_started == nullptr) sounds.build_started = event(tag(value, "SFXEvent_Build_Started"), where);
-        sounds.build_complete = event(tag(value, "SFXEvent_Tactical_Build_Complete"), where);
-        if (sounds.build_complete == nullptr) sounds.build_complete = event(tag(value, "SFXEvent_Build_Complete"), where);
-        // WPR-31: explicit tactical cancellation uses the same tactical/generic fallback.
-        sounds.build_cancelled = event(tag(value, "SFXEvent_Tactical_Build_Cancelled"), where);
-        if (sounds.build_cancelled == nullptr) sounds.build_cancelled = event(tag(value, "SFXEvent_Build_Cancelled"), where);
+        bind_build_cues(sounds, value, where);
         sounds.sold = event(tag(value, "SFXEvent_Sold_Tactical"), where);
         sounds.select = event(tag(value, "SFXEvent_Select"), where);
         sounds.move = event(tag(value, "SFXEvent_Move"), where);
@@ -718,6 +775,12 @@ void BattleAudio::prepare_unit_cues(const units::UnitTables& tables, const sim::
                 }
             }
         }
+        // WLAB-85: the nested handlers' own sounds.
+        if (options_.land) for (const auto& row : type.land_ability_sounds) {
+            const auto cue = [&](const std::string& name) { return name.empty() ? nullptr : event(name, where); };
+            sounds.land_abilities[row.kind] = {cue(row.look.activate_sfx), cue(row.look.target_sfx), cue(row.look.success_sfx),
+                cue(row.look.fail_sfx), cue(row.look.object_sfx), row.loop_frames};
+        }
         // WLK-01/06: the runtime team's Lucky cue belongs to its authored container.
         if (type.kind == units::UnitKind::squadron && !type.team_type.empty()) {
             const auto team = catalog_->resolve(type.team_type, data::Category::game_object);
@@ -748,11 +811,6 @@ void BattleAudio::prepare_unit_cues(const units::UnitTables& tables, const sim::
         for (const auto& nested : healing)
             sounds.heal_pulses.push_back(nested.kind == tactical::SpecialAbilityKind::force_healing
                 ? event(nested.heal_sfx, where) : nullptr);
-        for (const auto& attack : type.land_attacks) {
-            auto& cue = sounds.drain_start[attack.charge_frames != 0 ? 1U : 0U];
-            if (attack.kind == tactical::AbilityKind::drain_life && !cue && !attack.activate_sfx.empty())
-                cue = event(attack.activate_sfx, where);
-        }
         for (const auto& nested : type.special_abilities) {
             if (nested.kind == tactical::SpecialAbilityKind::blast && nested.charged_blast)
                 sounds.blast_activate = event(nested.charged_blast->activate_sfx, where);
@@ -858,9 +916,59 @@ void BattleAudio::prepare_unit_cues(const units::UnitTables& tables, const sim::
     // BA-24: the selected land team is a company key in the snapshot, separate
     // from tables.units. Only a selectable container can supply a missing line.
     if (!options_.land) return;
+    // WHZ-61, WLAB-70: a mine sounds once, on the frame it arms, for whoever sees it. The team's own row lays it.
+    const auto bind_mines = [&](const std::vector<units::Ability>& abilities, const std::string& owner) {
+        for (const auto& ability : abilities) {
+            if (ability.type != "PROXIMITY_MINES" || !ability.land_payload || ability.mine_activate_sfx.empty()) continue;
+            const auto mine = ability.land_payload->object;
+            first_type = first_types.contains(mine);
+            collect_ = &type_cues_[mine];
+            droid_arming_.try_emplace(mine, DroidArming{event(ability.mine_activate_sfx, owner),
+                std::uint64_t{1} + ability.land_payload->delay, true});
+        }
+    };
+    for (const auto& company : tables.land_companies) bind_mines(company.team_abilities, company.id);
+    for (const auto& type : tables.units) bind_mines(type.abilities, type.id);
+    // LR5-08/18: a landing transport is no unit type. Its landing and takeoff sounds are rows of the two clips it is drawn with,
+    // asked for with the company it brings.
+    transport_stems_.clear();
+    if (!animation_sfx_.empty()) for (const auto& company : tables.land_companies) {
+        const auto& transport = company.landing;
+        if (!transport.present || transport.type.empty() || transport.model.empty()) continue;
+        const auto [stems, added] = transport_stems_.try_emplace(transport.type);
+        if (added) {
+            const auto object = catalog_->resolve(transport.type, data::Category::game_object);
+            const auto override_name = object ? tag(object.value(), "Land_Model_Anim_Override_Name") : std::string{};
+            const auto stem = [&](const std::string_view kind) {
+                const auto paths = presentation::animation::model_clip_paths(transport.model,
+                    *presentation::animation::clip_type_index(kind),
+                    [&](const std::string& path) { return static_cast<bool>(filesystem_->stat(path)); }, override_name);
+                std::string name = paths.empty() ? std::string{} : lower(paths.front());
+                if (const auto slash = name.rfind('/'); slash != std::string::npos) name.erase(0, slash + 1);
+                if (const auto dot = name.rfind('.'); dot != std::string::npos) name.erase(dot);
+                return name;
+            };
+            stems->second = {stem("LAND"), stem("TAKEOFF")};
+        }
+        first_type = first_types.contains(battle::type_id(company.id));
+        collect_ = &type_cues_[battle::type_id(company.id)];
+        AskedRows asked;
+        for (const auto* stem : {&stems->second.landing, &stems->second.takeoff})
+            if (const auto rows = animation_sfx_.find(*stem); rows != animation_sfx_.end())
+                bind_clip_rows(rows->second, asked, transport.type);
+    }
     for (const auto& company : tables.land_companies) {
         const auto id = battle::type_id(company.id);
-        if (types_.contains(id) || company.direct_object) continue;
+        if (types_.contains(id)) continue;
+        if (const auto bought = catalog_->resolve(company.id, data::Category::game_object)) {
+            first_type = first_types.contains(id);
+            collect_ = &type_cues_[id];
+            TypeSounds production;
+            bind_build_speech(production, bought.value());
+            bind_build_cues(production, bought.value(), company.id);
+            company_production_.try_emplace(id, std::move(production));
+        }
+        if (company.direct_object) continue;
         const auto& name = company.team_type_authored ? company.team_type : company.id;
         const auto object = catalog_->resolve(name, data::Category::game_object);
         if (!object) continue;
@@ -1082,6 +1190,13 @@ std::set<BattleAudio::LoadKey> BattleAudio::scan(const units::UnitTables& tables
         } else problems_.push_back("land weather audio table unavailable");
     }
     prepare_speech_registry();
+    duel_win_speech_.clear();
+    for (const auto& duel : tables.land_duels) for (std::size_t side = 0; side < 2; ++side) {
+        const auto* speech = speech_event(duel.win_speech[side]);
+        if (!speech) continue;
+        duel_win_speech_.try_emplace({battle::type_id(duel.heroes[side]), battle::type_id(duel.heroes[1 - side])}, speech);
+        preload_speech_events_.insert(lower(speech->name));
+    }
     const auto selection_config = ui::load_selection_config(*filesystem_);
     std::vector<std::string> advisors;
     if (auto faction = catalog_->resolve(local_faction, data::Category::faction))
@@ -1168,6 +1283,10 @@ std::set<BattleAudio::LoadKey> BattleAudio::scan(const units::UnitTables& tables
         types_.try_emplace(id, std::move(sounds));
     }
     prepare_unit_cues(tables, combat, first_types, spotted, generic_spotted, event, binding_unit, first_type);
+    for (const auto& [key, look] : live::land_cast_looks(tables)) {
+        const auto cue = [&](const std::string& name) { return name.empty() ? nullptr : event(name, "land cast"); };
+        land_cast_cues_[key] = {cue(look->activate_sfx), cue(look->target_sfx)};
+    }
     // WHZ-14 / SND-33: field damage retains the field type as its source.
     for (const units::ObstacleType& type : tables.obstacles) {
         const auto id = battle::type_id(type.id);

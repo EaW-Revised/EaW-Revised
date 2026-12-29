@@ -1,5 +1,6 @@
 #include "render_internal.hpp"
 #include "eawr/presentation/particles/prewarmed_capacity.hpp"
+#include "eawr/presentation/particles/step_clock.hpp"
 
 #include <algorithm>
 #include <array>
@@ -723,6 +724,7 @@ EffectRegistry::Admission EffectRegistry::spawn_authored(
             }
         }
         static_cast<void>(instance->cpu.set_detail(detail_));
+        instance->cpu.set_ground(ground_);
         if (fail_stage == AdmissionStage::cpu) throw std::bad_alloc{};
         stage = AdmissionStage::backend;
         for (std::size_t index = 0; index < instance->plans.size(); ++index) {
@@ -855,6 +857,7 @@ core::Result<EffectHandle> EffectRegistry::spawn_impl(
     auto instance = std::make_unique<Instance>(next_handle_++, std::move(system), seed,
         max_particles, std::move(mesh_binding), storage_);
     static_cast<void>(instance->cpu.set_detail(detail_));
+    instance->cpu.set_ground(ground_);
     const auto backend_start=measure_?TimingClock::now():TimingClock::time_point{};
     if(measure_)timings_.spawn_cpu_ms+=std::chrono::duration<double,std::milli>(backend_start-spawn_start).count();
     Measure backend_time(measure_?&timings_.spawn_backend_ms:nullptr);
@@ -948,6 +951,11 @@ core::Result<void> EffectRegistry::set_detail(ParticleDetail detail) {
     }
     detail_ = detail;
     return core::Result<void>::success();
+}
+
+void EffectRegistry::set_ground(std::shared_ptr<const GroundTrace> ground) {
+    ground_ = std::move(ground);
+    for (const auto& entry : instances_) if (entry.owner) entry.owner->cpu.set_ground(ground_);
 }
 
 core::Result<void> EffectRegistry::set_brightness(const EffectHandle handle, const float brightness) {
@@ -1343,12 +1351,55 @@ void EffectRegistry::set_spread_hidden_steps(const bool on) noexcept { spread_hi
 const RegistryWorkCounts& EffectRegistry::work() const noexcept { return work_; }
 
 float EffectRegistry::hidden_step_seconds(const Instance& instance) const noexcept {
-    // PS-38's limit, and with it the three 30 Hz samples a hidden effect takes from one step to the next.
+    // PS-38's limit, and with it the four samples of 0.03 s a hidden effect takes from one step to the next.
     constexpr float limit = 0.1F;
     if (!spread_hidden_steps_ || instance.hidden_before) return limit;
     // Halfway between samples, so the sum of the deltas may round either way.
-    constexpr std::array<float, 3> first{0.5F / 30.0F, 1.5F / 30.0F, limit};
+    constexpr float sample = step_clock::seconds_per_frame;
+    constexpr std::array<float, step_clock::hidden_frames> first{0.5F * sample, 1.5F * sample, 2.5F * sample, limit};
     return first[static_cast<std::size_t>(instance.handle % first.size())];
+}
+
+namespace {
+// PS-26, WLEN-44: as the original's sphere query, a system that collects disturbances reads those whose sphere meets the
+// sphere around its particles' box (centre, half diagonal; the emitter origin without particles), in scene order, up to the
+// CPU input bound.
+void select_wind_disturbances(CpuSystem& cpu, const Vec3 origin, const std::span<const WindDisturbance> scene) {
+    if (!cpu.collects_wind_disturbances()) return;
+    std::array<WindDisturbance, CpuSystem::max_wind_disturbances> chosen{};
+    std::size_t count = 0;
+    if (!scene.empty()) {
+        Vec3 low = origin, high = origin;
+        const auto live = cpu.particles();
+        if (!live.empty()) low = high = live.front().position;
+        for (const auto& particle : live) {
+            low = {std::min(low.x, particle.position.x), std::min(low.y, particle.position.y), std::min(low.z, particle.position.z)};
+            high = {std::max(high.x, particle.position.x), std::max(high.y, particle.position.y), std::max(high.z, particle.position.z)};
+        }
+        const Vec3 centre{(low.x + high.x) * 0.5F, (low.y + high.y) * 0.5F, (low.z + high.z) * 0.5F};
+        const Vec3 extent{(high.x - low.x) * 0.5F, (high.y - low.y) * 0.5F, (high.z - low.z) * 0.5F};
+        const float reach = std::sqrt(extent.x * extent.x + extent.y * extent.y + extent.z * extent.z);
+        for (const auto& item : scene) {
+            if (count == chosen.size()) break;
+            const Vec3 offset{item.position.x - centre.x, item.position.y - centre.y, item.position.z - centre.z};
+            if (std::sqrt(offset.x * offset.x + offset.y * offset.y + offset.z * offset.z) < reach + item.radius)
+                chosen[count++] = item;
+        }
+    }
+    static_cast<void>(cpu.set_wind_disturbances(std::span<const WindDisturbance>(chosen.data(), count)));
+}
+} // namespace
+
+core::Result<void> EffectRegistry::set_wind_disturbances(const std::span<const WindDisturbance> disturbances) {
+    for (const auto& item : disturbances) {
+        const auto valid = [](const Vec3 value) { return std::isfinite(value.x) && std::isfinite(value.y) && std::isfinite(value.z); };
+        if (!valid(item.position) || !valid(item.velocity) || !std::isfinite(item.radius) || item.radius <= 0
+            || !std::isfinite(item.factor) || !std::isfinite(item.angular_limit))
+            return core::Result<void>::failure({std::string(diagnostic_codes::invalid_value), core::Severity::error,
+                "scene wind disturbances require finite values and positive radii", {}, {}, {}, {}});
+    }
+    wind_disturbances_.assign(disturbances.begin(), disturbances.end());
+    return core::Result<void>::success();
 }
 
 void EffectRegistry::step(Instance& instance, const float delta_seconds, EffectFrameStats& stats) const {
@@ -1357,6 +1408,7 @@ void EffectRegistry::step(Instance& instance, const float delta_seconds, EffectF
     instance.apply_frame();
     instance.stepped = false;
     instance.deferred = false;
+    select_wind_disturbances(instance.cpu, instance.frame_set.origin, wind_disturbances_);
     if (!culling_.enabled) {
         stats.advance = instance.cpu.advance(delta_seconds);
         instance.stepped = true;

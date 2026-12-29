@@ -7,6 +7,14 @@
 namespace eawr::net {
 using namespace lockstep_detail;
 
+namespace {
+constexpr std::size_t departure_reason_at = 5; // in a proposal, behind the kind and the target; the frontier follows
+// A frame that starts an ordinary departure. The length of a proposal was checked before it was queued.
+bool ordinary_proposal(const Bytes& frame) noexcept {
+    return frame.front() == departure_proposal_kind && frame[departure_reason_at] != static_cast<std::uint8_t>(DepartureReason::pair_loss);
+}
+}
+
 core::Result<void> LockstepSession::broadcast_departure(const Bytes& frame) {
     if (settles_alone()) return core::Result<void>::success(); // nobody else votes
     // Agreement retires a voter immediately, even while its command awaits cutoff.
@@ -107,7 +115,7 @@ bool LockstepSession::settles_alone() const {
     if (alone_) return true;
     const auto two = pair();
     if (!two.applies) return false;
-    if (!two.other || lost_guest_ == two.other) return true;
+    if (!two.other || lost_peer_ == two.other) return true;
     return stream_closed(*two.other) && !(mesh_ && mesh_->owns_closed_link(*two.other));
 }
 
@@ -126,30 +134,48 @@ core::Result<void> LockstepSession::lose_peer(PeerIndex peer, std::string_view c
     return begin_departure(peer, DepartureReason::timeout);
 }
 
-void LockstepSession::observe_guest_stream() {
-    if (!encode_departure_ || !host_of_two() || holds_pair()) return;
+bool LockstepSession::send_lost(PeerIndex peer) {
+    observe_pair_stream();
+    // #11421: the guest's own link can go from closed to opening within one long step, so no pump ever reads it closed.
+    if (encode_departure_ && awaits_host() && !holds_pair() && pair().other == peer && transport_->link(peer) != LinkState::open) lost_peer_ = peer;
+    return stream_closed(peer);
+}
+
+void LockstepSession::observe_pair_stream() {
+    if (!encode_departure_ || holds_pair()) return;
+    if (awaits_host()) {
+        const auto host = *pair().other;
+        if (watched_peer_ == host) return;
+        watched_peer_ = host;
+        // A hash refused by a link that is not open stays pending: the next sealed batch is refused too and settles the loss.
+        if (monitor_ && !mesh_) static_cast<void>(monitor_->on_link_repair(self_, [host, transport = transport_](PeerIndex peer) {
+            return peer == host && transport->link(peer) != LinkState::open;
+        }));
+        return;
+    }
+    if (!host_of_two()) return;
     const auto guest = *pair().other;
-    if (lost_guest_ == guest) return;
-    if (watched_guest_ != guest) {
-        watched_guest_ = guest; guest_edge_ = 0;
+    if (lost_peer_ == guest) return;
+    if (watched_peer_ != guest) {
+        watched_peer_ = guest; guest_edge_ = 0;
         // In a match that came down to two the stream was open before; a session that has not stepped yet may still be connecting.
         guest_seen_open_ = adapter_->completed_tick() != initial_tick_;
         // See create(): a hash this stream refuses stays pending.
         if (monitor_ && !mesh_) static_cast<void>(monitor_->on_link_repair(self_, [guest](PeerIndex peer) { return peer == guest; }));
     }
-    if (transport_->link(guest) != LinkState::open) { if (guest_seen_open_) lost_guest_ = guest; return; }
+    if (transport_->link(guest) != LinkState::open) { if (guest_seen_open_) lost_peer_ = guest; return; }
     const auto edge = transport_->edge_identity(guest); // zero: this transport names no connections
     if (guest_edge_ == 0) guest_edge_ = edge;
     guest_seen_open_ = true;
-    if (edge != 0 && edge != guest_edge_) lost_guest_ = guest;
+    if (edge != 0 && edge != guest_edge_) lost_peer_ = guest;
 }
 
 bool LockstepSession::depart_returning_guest(const PeerIndex peer) noexcept {
     if (!encode_departure_ || peer >= seats_.size() || departed_[peer] || !keeps_campaign()) return false;
     if (pair().other != peer) // its departure is agreed already, or on its way
         return agreed_departures_.contains(peer) || mesh_excluded(peer) || (agreement_ && agreement_->target == peer);
-    if (lost_guest_ != peer && holds_pair()) mesh_->abandon_pair();
-    lost_guest_ = peer;
+    if (lost_peer_ != peer && holds_pair()) mesh_->abandon_pair();
+    lost_peer_ = peer;
     return true;
 }
 
@@ -165,11 +191,87 @@ core::Result<void> LockstepSession::continue_alone() {
     // receive frontier is retained. The next pump departs the host there, whatever its link says by then.
     failure_.reset(); connection_lost_peer_.reset();
     agreement_.reset(); waiting_.reset(); monitor_wait_.reset(); abandon_timing();
-    alone_ = true; lost_guest_.reset();
+    alone_ = true; lost_peer_.reset();
     // The hold for the other player ends with the choice: from here on the lost pair is this session's own departure.
     mesh_.reset(); mesh_replay_.clear(); mesh_pending_.clear(); mesh_removed_ = 0;
     mesh_early_.clear(); mesh_early_since_ms_.clear(); mesh_early_usage_ = {};
     return abort_checkpoint("the connection to the host was lost", false);
+}
+
+bool LockstepSession::departure_sign(const PeerIndex target) const {
+    if (alone_ || quit_seen_[target] || stream_closed(target) || (held_ && held_->target == target)) return true;
+    // Its early recovery vote says that it stands still at a later tick; the departure and that recovery then exclude each other.
+    const auto vote = deferred_resync_votes_.find(target);
+    return vote != deferred_resync_votes_.end() && vote->second.ahead;
+}
+
+bool LockstepSession::gone_silent(DeferredDeparture& vote) {
+    const auto target = vote.target;
+    const auto now = last_now_.value_or(0), tick = adapter_->completed_tick();
+    const auto limit = options_.completeness_timeout_ms / 2 + options_.completeness_timeout_ms % 2;
+    const std::array<PeerIndex, 1> voter{target};
+    const auto overdue = [&](const std::optional<WaitingFor>& wait) {
+        return wait && wait->tick == tick && std::find(wait->peers.begin(), wait->peers.end(), target) != wait->peers.end()
+            && now - wait_start(wait->since_ms, voter) >= limit;
+    };
+    // The match waits here for this very seat: for its input, or for its hash. A seat that only waits for the voter, which stops
+    // playing with its proposal, has delivered both.
+    if (received_through_[target] <= tick && overdue(waiting_)) return true;
+    if (monitor_ && overdue(monitor_wait_)) {
+        const auto needed = monitor_->waiting_for_peers();
+        if (std::find(needed.begin(), needed.end(), target) != needed.end()) return true;
+    }
+    // When the voter's own input is what is missing, only the link can tell a lost seat from a waiting one: its measurements need
+    // answers from the other end. A transport that repeats an old measurement closes a dead link by itself.
+    const auto stats = transport_->link_stats(target);
+    const auto samples = stats && stats->sample_count != 0 ? std::optional{stats->sample_count} : std::nullopt;
+    if (!samples || samples != vote.link_samples) {
+        vote.link_samples = samples; vote.samples_since_ms = now;
+        return false;
+    }
+    return now - std::max({vote.samples_since_ms, heard_ms_[target], resumed_ms_}) >= limit;
+}
+
+bool LockstepSession::awaits_sign(DeferredDeparture& vote) {
+    // Only a proposal starts a departure, and a pair-loss vote has its own decision.
+    if (!ordinary_proposal(vote.message.frame) || !encode_departure_ || (mesh_ && mesh_->removal_confirmed(vote.target))
+        || (agreement_ && agreement_->target == vote.target)) return false;
+    return !departure_sign(vote.target) && !seconded(vote.target) && !gone_silent(vote);
+}
+
+bool LockstepSession::seconded(const PeerIndex target) const noexcept {
+    return std::count_if(deferred_departures_.begin(), deferred_departures_.end(), [&](const auto& row) {
+        const auto& vote = row.second.front();
+        return vote.target == target && !vote.pending && ordinary_proposal(vote.message.frame) && !rejected_[row.first] && timing_voter(row.first);
+    }) >= 2;
+}
+
+bool LockstepSession::vote_overtaken(const PeerIndex sender) const {
+    const auto waiting = deferred_departures_.find(sender);
+    if (waiting == deferred_departures_.end()) return false;
+    const auto& vote = waiting->second.front();
+    // An unproven claim has its own check and end (check_departure_prefix); the private answer about a settled seat is still owed.
+    if (vote.pending || !ordinary_proposal(vote.message.frame) || departed_[vote.target] || agreed_departures_.contains(vote.target)) return false;
+    // A repaired pair, or one that was behind, delivers the vote before input that was sealed earlier. The voter cannot have completed a
+    // tick without the target's input, so what it sealed before the vote ends one input delay after the frontier the vote names.
+    std::uint64_t frontier{};
+    auto bytes = std::span<const std::uint8_t>(vote.message.frame).subspan(departure_reason_at + 1);
+    const auto delay = (input_horizon() - 2) / 2;
+    return read(bytes, frontier, 8) && received_through_[sender] > frontier + delay + 1;
+}
+
+void LockstepSession::drop_overtaken_vote(const PeerIndex sender) {
+    if (!vote_overtaken(sender)) return;
+    deferred_departure_usage_[sender] = {};
+    deferred_departures_.erase(sender);
+}
+
+bool LockstepSession::vote_joins_now(const PeerIndex target) const noexcept {
+    if (agreement_ || (timing_ && !timing_->retained)) return false;
+    return std::any_of(deferred_departures_.begin(), deferred_departures_.end(), [target](const auto& row) {
+        const auto& vote = row.second.front();
+        return vote.target == target && !vote.pending && ordinary_proposal(vote.message.frame);
+    });
 }
 
 core::Result<void> LockstepSession::receive_departure(const Received& received, bool deferred) {
@@ -271,11 +373,14 @@ core::Result<void> LockstepSession::receive_departure(const Received& received, 
         std::optional<PendingFrontier> pending;
         if (proposal && !pair_loss && (!agreement_ || other_target) && frontier > received_through_[target])
             pending = PendingFrontier{frontier, received_through_[target], last_now_.value_or(0)};
-        if (queued_sender || pending_timing || other_target || pending) {
+        // Nobody leaves on one seat's word (#12403): without a sign of our own that the target is gone its vote waits.
+        const bool unconfirmed = proposal && !pair_loss && !agreement_ && encode_departure_ && !departure_sign(target)
+            && !(mesh_ && mesh_->removal_confirmed(target));
+        if (queued_sender || pending_timing || other_target || pending || unconfirmed) {
             const auto frame_limit = departure_frame_limit(input_horizon(), seats_.size() - 1);
             if (!deferred_departure_usage_[received.from].reserve(received.frame.size(), frame_limit, max_batch_bytes))
                 return reject_frame(received.from, session_errors::resource_limit, "deferred departure controls exceed budget");
-            deferred_departures_[received.from].push_back({received, target, pending});
+            deferred_departures_[received.from].push_back({received, target, pending, {}, last_now_.value_or(0)});
             return core::Result<void>::success();
         }
     }
@@ -345,7 +450,7 @@ core::Result<void> LockstepSession::advance_departure() {
         if (!two.other || *two.other == state.target)
             return refused<void>(departure_errors::timeout, "departure agreement timed out");
         if (*two.other < self_) return core::Result<void>::failure(connection_loss(*two.other, "Departure agreement timed out"));
-        lost_guest_ = two.other;
+        lost_peer_ = two.other;
         alone = true;
     }
     if (alone && !state.cutoff) state.frontiers[self_] = received_through_[state.target]; // with what the lost voter still delivered
@@ -462,7 +567,7 @@ core::Result<void> LockstepSession::check_departure_prefix(PeerIndex sender) {
 }
 
 core::Result<void> LockstepSession::service_departures(bool receive_drained) {
-    observe_guest_stream();
+    observe_pair_stream();
     if (agreement_) {
         if (auto advanced = advance_departure(); !advanced) return advanced;
     }
@@ -485,12 +590,14 @@ core::Result<void> LockstepSession::service_departures(bool receive_drained) {
             if (!settled && next.pending && !rejected_[sender] && !departed_[sender]) {
                 if (auto checked = check_departure_prefix(sender); !checked) return checked;
             }
-            if (rejected_[sender] || departed_[sender] || (!settled && next.pending && transport_->link(sender) == LinkState::closed)) {
+            // A claim that is proven only now may have been overtaken while it was open.
+            if (rejected_[sender] || departed_[sender] || (!settled && next.pending && transport_->link(sender) == LinkState::closed)
+                || (!agreement_ && vote_overtaken(sender))) {
                 deferred_departure_usage_[sender] = {};
                 entry = deferred_departures_.erase(entry);
                 continue;
             }
-            if (!settled && next.pending) { ++entry; continue; }
+            if (!settled && (next.pending || awaits_sign(next))) { ++entry; continue; }
             auto frame = std::move(next.message);
             auto& usage = deferred_departure_usage_[frame.from];
             usage.bytes -= frame.frame.size();

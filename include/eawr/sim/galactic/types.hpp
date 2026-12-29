@@ -367,6 +367,7 @@ struct ControlPlayer {
     PlayerId player{};
     bool neutral{}, playable{};
     FactionId faction{}; // leaning compares factions, not owning player identities
+    bool tutorial{}; // WST-146: set by a story's TUTORIAL_PLAYER, never cleared
     friend bool operator==(const ControlPlayer&, const ControlPlayer&) = default;
 };
 struct ControlRelation {
@@ -392,6 +393,11 @@ struct TacticalBuiltStructure {
     math::Vec3 position{};
     std::uint32_t enable_level{}; // WGT-84 validates 0..5
     PlayerId owner{};
+    // WGT-84: a record is found by its horizontal place. The height is not compared: a restored child stands lower than the
+    // finished construction that made the record (WBP-18).
+    [[nodiscard]] bool stands_at(const math::Vec3& place) const noexcept {
+        return position.x == place.x && position.y == place.y;
+    }
     friend bool operator==(const TacticalBuiltStructure&, const TacticalBuiltStructure&) = default;
 };
 struct GroundLayoutEntry {
@@ -1206,7 +1212,8 @@ struct SabotageStructureCost {
     math::Fixed cost;
     friend bool operator==(const SabotageStructureCost&, const SabotageStructureCost&) = default;
 };
-// WGCH-20/22/52: authored per-hero-type neutralization cost and permissions (type order).
+// WGCH-20/22/52: authored per-hero-type neutralization cost and permissions (type order). A cost of 0 is a siphon bearer's type
+// that authors none: only its siphon is a target then, never the hero on the map.
 struct NeutralizationTarget {
     TypeId type{};
     math::Fixed cost;
@@ -1303,6 +1310,8 @@ struct GalacticAbilitySetup {
     std::vector<std::string> activated_sabotage_abilities{}, activated_neutralize_abilities{}; // WGCH-97 authored routing order
     std::vector<SabotageStructureCost> sabotage_costs{}; // ascending type
     std::vector<NeutralizationTarget> neutralization_targets{}; // ascending type
+    // WGCH-22/52: every type with the authored generic-hero mark, ascending, with or without a profile. The named mark is the profile's.
+    std::vector<TypeId> generic_hero_types{};
     bool multiplayer{}, fast_corruption{};
     std::vector<std::string> activated_removal_abilities{};
     std::vector<std::string> activated_siphon_abilities{}; // WGCH-39 preview routing; execution uses ground membership
@@ -1318,7 +1327,8 @@ struct PreparedAbility {
     bool owned{};
     PreparedTheft theft;
     PreparedCorruption corruption{};
-    // WGCH-96/92: sabotage structure identity, or neutralization victim, company type and prepared target absence.
+    // WGCH-96/92: sabotage structure identity, or neutralization victim, company type and prepared target absence. A
+    // neutralization without a victim identity means the active credit siphon of `planet` (WGCH-20).
     EntityId target{};
     TypeId company{};
     math::Fixed target_absence;
@@ -1420,6 +1430,7 @@ struct GalacticSetup {
     // WST-D1: a networked game also runs story events that lack the `Multiplayer` flag (the host's RevisedFeatures.xml value,
     // off in the original). Recorded and hashed like the retreat rule.
     bool untagged_story_events{};
+    bool space_fleet_grouping{};
     std::optional<FleetControlSetup> fleet_control{}; // opt-in GC extension tag 2
     std::optional<FiscalSetup> fiscal{}; // coordinator-reserved opt-in GC tag 6
     std::optional<PlayerEconomySetup> player_economy{}; // coordinator-reserved opt-in GC tag 3
@@ -1441,6 +1452,10 @@ struct GalacticSetup {
     // structure placed last. Zero otherwise (the frontier follows the highest object, and a recorded value that says only that is
     // refused). Recorded at the end of extension tag 2.
     EntityId first_free_entity_id{};
+    // The first record of the campaign's start that the object budget left out, counted from one over the starting forces and then
+    // the multiplayer heroes, in the order they are placed; every later record was left out too. Zero: the start fitted. Only the
+    // story reads it (starting_creation_notices). Recorded after the frontier at the end of extension tag 2.
+    std::uint64_t first_omitted_start_record{};
     [[nodiscard]] bool uses_network_transport() const noexcept {
         return networked_transport.value_or(victory ? victory->context.multiplayer
             : economy_corruption && economy_corruption->multiplayer);

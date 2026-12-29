@@ -51,18 +51,9 @@ std::vector<const ViewUnit*> Engine::freestore_list(const PlayerAi& player, cons
         if (const auto found = player.reserved.find(unit.id); found != player.reserved.end() && found->second != goal.id && !offered)
             continue;
         if (unit.health < data_.constants.health_low_threshold) continue;
-        if (!plan.allow_engaged) {
-            const AiType* type = host_->type(unit.type);
-            const auto fighter = host_->setup.content.categories.find("FIGHTER");
-            if (type != nullptr && unit.container && fighter != host_->setup.content.categories.end() &&
-                (type->category_bits & fighter->second) != 0) {
-                bool engaged = unit.attack_target != 0;
-                for (const sim::EntityId member : unit.members) {
-                    if (const ViewUnit* craft = host_->view->find(member)) engaged = engaged || craft->attack_target != 0;
-                }
-                if (engaged) continue;
-            }
-        }
+        // PL-21: an engaged unit is a squadron that holds a combat cell, which it records only while it fights a team
+        // (space-fighters FD-01); a squadron on a ship or on a lone craft is not engaged. A unit this goal holds stays offered.
+        if (!plan.allow_engaged && holder != goal.id && unit.container && unit.combat_cell) continue;
         out.push_back(&unit);
     }
     return out;
@@ -435,6 +426,17 @@ bool Engine::select_units(PlayerAi& player, const Goal& goal, PotentialPlan& pot
         }
         return false;
     };
+    // HA-03: the first free-store object of the type answers for it with its own script, a squadron through its first craft.
+    // An object the scheduler does not attach (a native stand-in, SOS-44) counts as running, a root that never loaded does not.
+    const auto runs_object_script = [&](const tactical::TypeId type) {
+        const auto first = std::find_if(store.begin(), store.end(), [&](const ViewUnit* unit) { return unit->type == type; });
+        if (first == store.end()) return false;
+        const ViewUnit* unit = *first;
+        if (unit->is_team()) unit = unit->members.empty() ? nullptr : host_->view->find(unit->members.front());
+        const AiType* body = unit == nullptr ? nullptr : host_->type(unit->type);
+        return body != nullptr && (body->hero_object_script || body->special_weapon_object_script) && !host_->object_script_omitted(*body)
+            && !std::binary_search(host_->ended_object_scripts.begin(), host_->ended_object_scripts.end(), unit->id);
+    };
     std::vector<std::size_t> contrast_index(proposals.size());
     std::vector<bool> erased(proposals.size());
     // PL-34: the score of a type against the lists of the groups it can join; none when it has to stay out.
@@ -510,13 +512,16 @@ bool Engine::select_units(PlayerAi& player, const Goal& goal, PotentialPlan& pot
                 }
             }
             if (plan_weight == huge) reject = true;
-            // HA-03, HA-05: a plan that admits the candidate's kind asks a hero (or special weapon in space) with an object
-            // script through that script, and its score needs an escort count that never grows: the candidate is never
-            // chosen. It still joins through a plan that denies its kind and through Collect_All_Free_Units. In a battle
+            // HA-03, HA-05: a plan that admits the candidate's kind asks a hero (or special weapon in space) through the script
+            // its live object runs, else its type's, and its score needs an escort count that never grows: the candidate is
+            // never chosen. Without either script it is an ordinary unit. It still joins through a plan that denies its kind and through Collect_All_Free_Units. In a battle
             // with a parent mode, a candidate with no object in the free store is not asked and stays an ordinary unit.
-            if (!reject && info != nullptr && !plan.magic && (info->hero_candidate || info->special_weapon_candidate)
-                && (plan.allow_heroes || !info->hero_candidate) && (plan.allow_special_weapons || !info->special_weapon_candidate)
-                && (!host_->setup.perception.campaign_game || best != store.size())) reject = true;
+            const bool hero = info != nullptr && (info->hero_candidate || info->hero_object_script);
+            const bool special_weapon = info != nullptr && (info->special_weapon_candidate || info->special_weapon_object_script);
+            if (!reject && !plan.magic && (hero || special_weapon)
+                && (plan.allow_heroes || !hero) && (plan.allow_special_weapons || !special_weapon)
+                && (!host_->setup.perception.campaign_game || best != store.size())
+                && (info->hero_candidate || info->special_weapon_candidate || runs_object_script(type))) reject = true;
             weight = weight + (reject ? Real{} : plan_weight);
             // SAE-03: pooled combat units or affordable new production, after the plan gate.
             if (!reject && best == store.size() && !plan.magic) {

@@ -6,6 +6,8 @@
 
 #include "eawr/assets/assets.hpp"
 #include "eawr/data/xml_fwd.hpp"
+#include "eawr/presentation/live/effect_model.hpp"
+#include "eawr/presentation/live/land_casts.hpp"
 #include "eawr/presentation/live/status_particles.hpp"
 #include "eawr/presentation/particles/render.hpp"
 #include "eawr/presentation/space/shield_hits.hpp"
@@ -94,11 +96,6 @@ protected:
         std::uint32_t root_bone{};
         std::array<space::Vec3d, 3> beam_origins{};
         std::array<std::optional<std::uint32_t>, 3> beam_bones{};
-        // WLAB-55: Drain_Effect_Name and its bones, for the button form [0] and the attack form [1] of a drain.
-        struct LandBeam final {
-            std::string effect, source_bone, target_bone;
-        };
-        std::array<LandBeam, 2> land_beams;
         double target_height{}; // Ranged_Target_Z_Adjust: how far above its position a beam end without a bone lies, as for a shot
         std::string leech_effect;
         std::string laser_owner_particle;  // WSPL-14: attached anew on every frame of the beam
@@ -129,6 +126,8 @@ protected:
         std::map<std::uint32_t, ProjectileLook> charged_weapons;
         std::string death_explosion;                     // Death_Explosions
         std::string spin_explosion;                      // Spin_Away_On_Death_Explosion (#447)
+        std::string own_wreck;                           // land: the type's own key in wrecks_
+        std::vector<std::string> death_clones;           // land: its Death_Clone entries, in XML order
         std::vector<std::string> hardpoint_explosions;   // Death_Explosion_Particles, HardPoints order
         std::vector<sim::math::Vec3> hardpoint_points;   // combat points, HardPoints order (none: origin)
         // BP-63: Damage_Hit_Particles and Shield_Hit_Particles, in XML order.
@@ -151,6 +150,18 @@ protected:
         bool attached_to_collision{};  // Particle_Attach_To_Collision (BP-18)
         bool decoration{};            // WPJ-40: only decorations use terminal culls.
         std::shared_ptr<const particles::SystemDefinition> system;
+        // WLAB-86: a mesh model in place of a particle system. Only an ability's owner effect draws one; its particle children
+        // are types of their own, named "<effect>/<child>".
+        std::shared_ptr<const live::EffectModel> model;
+        std::shared_ptr<const std::vector<live::EffectStep>> steps;
+        // Such a child's mesh to be born on, and that mesh's place as seen from the child.
+        std::shared_ptr<const particles::MeshBinding> surface;
+        particles::EmitterFrame surface_offset{};
+        [[nodiscard]] std::optional<particles::MeshBinding> surface_at(const particles::EmitterFrame& frame) const {
+            if (!surface) return std::nullopt;
+            const auto place = particles::contact_world_frame(frame, surface_offset);
+            return particles::MeshBinding{surface->geometry, {place.origin, place.basis}};
+        }
         std::string cause;
     };
     struct Batch final {
@@ -220,7 +231,10 @@ protected:
     presentation_constants::Lasers laser_scales_;
     std::array<HeroBeamLook, 2> hero_beams_;
     std::map<sim::tactical::TypeId, HeroBeamLook> leech_beams_;
-    std::map<std::string, HeroBeamLook::Lightning> land_beams_; // WLAB-55: by lightning definition
+    std::map<std::string, HeroBeamLook::Lightning> land_beams_; // WLAB-87: by lightning definition
+    std::map<live::LandCastKey, sim::tactical::AbilityLook> land_casts_; // bone names in lower case
+    // WLAB-86: what an ability shows on its caster when it starts, by the type that authors the handler; bones in lower case.
+    std::map<std::pair<sim::tactical::TypeId, sim::tactical::AbilityKind>, sim::tactical::AbilityLook> land_ability_looks_;
     // Reads the named definition of lightningeffecttypes.xml (TBF-07); a missing one leaves the look without a name.
     void load_lightning(const std::string& effect_name, HeroBeamLook::Lightning& lightning) const;
     std::array<std::string, 4> move_particles_; // move, double click, attack move, guard
@@ -233,6 +247,14 @@ protected:
     // Textures decoded ahead by decode_prewarm_textures and not yet asked for; resolve_texture moves them into textures_.
     std::map<std::string, std::optional<assets::Texture>, std::less<>> ahead_textures_;
     std::map<sim::tactical::TypeId, TypeLooks> types_;
+    // UA-17: what the object a destroyed land unit leaves behind explodes with, by lowercase type name.
+    struct WreckLook final {
+        std::string start_explosion, end_explosion; // Death_Explosions, Death_Explosions_End
+        double height{};                            // Ranged_Target_Z_Adjust
+        std::array<double, 2> extent{};             // the scaled hard extents ahead and to the left
+    };
+    std::map<std::string, WreckLook> wrecks_;
+    void add_wreck_look(const std::string& type);
     std::map<std::string, ParticleType> particle_types_;
     // Shielded unit type -> whether its model has a SHIELD sub-object, its collision triangles.
     std::map<std::string, std::pair<bool, std::size_t>> shield_meshes_;

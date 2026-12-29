@@ -521,6 +521,18 @@ avoids other ships and static objects. Ships in other layers are invisible to it
   `Space_Layer` means no collision layer, not an implicit ship layer. The remake preserves
   that default by excluding craft from ship motion profiles and tracked footprints. This
   is default behaviour, not evidence that FoC's parser ignores an authored `Space_Layer`.
+- **AV-24** (debug build: the tracking system's path and position submissions and the arrival's end; data:
+  `Use_Special_Submit_Rules`) In space, an object whose type authors `Use_Special_Submit_Rules` true is untracked
+  whenever its path or its position would be submitted: a move, a stop, a path's end. The removal marks no layer
+  for rebuilding unless the object was tracked. So it never blocks another ship's search, open position search or
+  slot walk, and it changes no layer's windows; its own searches still query its layer (AV-01) and avoid the ships
+  and statics there. The hyperspace arrival's prediction does not test the tag, but the arrival's end clears the
+  object's paths, which untracks it; the remake keeps every arrival out of tracking (WR-33), so it never tracks
+  such a type in space. In land mode the tag does nothing. FoC authors it on the four TRANSPORTUNITS.XML
+  transports (`Imperial_Landing_Craft`, `Gallofree_Transport`, `Shuttle_Tyderium`, `Alliance_Shuttle`) and the three
+  in UNDERWORLD_TRANSPORTUNITS.XML (`Underworld_Vehicle_Transport`, `Underworld_Infantry_Droid_Shuttle`,
+  `Underworld_Hero_Shuttle`). Seen in the Bespin convoy walk: with the first landing craft tracked, the second
+  one's destination was moved by the open position search to (862.5, -926.1).
 - **AV-02** (research E71-12) Each tracked ship carries a prediction: its position for every
   frame from now to the end of its planned path (a ship at rest: its position, held). When a
   ship gets a new path, a turn in place or a stop, its prediction is rebuilt and its layer is
@@ -547,7 +559,10 @@ avoids other ships and static objects. Ships in other layers are invisible to it
 - **AV-05** (research E71-15, E71-18, E71-19; measured) The footprint's half extents are the
   type's custom hard extents if set, else the half extents of its model's collision bounds (the
   union of its collidable meshes' boxes and each hardpoint's attached model's box in the bind
-  pose, DG-41), times `Scale_Factor`. The soft
+  pose, DG-41), times `Scale_Factor`. In the original (`Off`), missing X takes model width and
+  missing Y takes length. [DEV-65](../mod-revised-fixes.md) ships `Missing_Only`, filling
+  nonpositive or absent X from model Y (length) and Y from model X (width). `Always` uses both
+  model axes even with custom values. Target range keeps its single-axis rule. The soft
   radius (the search's occupation radius and an obstacle's square) is
   `Custom_Soft_Footprint_Radius`, else `Space_Obstacle_Radius`, else the larger half extent,
   times `Scale_Factor`. Measured on the FoC data ([unit data](../unit-data.md#motion-table)):
@@ -969,16 +984,21 @@ tick.
   another layer, and the result is the one-at-a-time result of AV-15. Searches in one layer
   keep their order and each submits before the next.
 - **PC-06** (project, path-search performance parity) The bounded search. FoC's first try finishes only on an end leg
-  (AV-14); when a static object stands off the final approach it drops every end leg and the
-  try spends all its 3,500 expansions on a flat fan before the second try finds the path. The
-  remake changes three things and keeps FoC's tries otherwise:
-  1. the first try stops after 500 expansions;
-  2. the second try runs as FoC's (its settings do not depend on the first);
-  3. from the third try on, the estimate (the straight distance over the maximum speed, AV-12)
-     is weighted by 21/20 (1.05).
-  The tries share the farthest reach that FoC's fourth try reads. A search whose first try
-  ends within 500 expansions is FoC's search exactly; FoC's search stays in the code as
-  `PathSearchMode::exact`, the reference the path cost test measures against.
+  (AV-14), so it may spend all its `SpacePathfindMaxExpansions` (3,500 in FoC's data): when a static object stands off
+  the final approach it drops every end leg and the try fans out flat before the second try finds the path. The remake
+  runs FoC's first two tries as they are, the first to the authored limit like FoC's, and from the third try on weights
+  the estimate (the straight distance over the maximum speed, AV-12) by 21/20 (1.05). The tries share the farthest
+  reach that FoC's fourth try reads. A search that ends within its first two tries is FoC's search exactly; FoC's search
+  stays in the code as `PathSearchMode::exact`, the reference the path cost test measures against.
+  Until 12-26 the first try also stopped after 500 expansions. A long move whose first try ends late, on its end leg
+  after a lattice of 15-degree legs (the debug build stops a first try only at the authored limit), then took the
+  second try's path, which may finish on any step, and flew one straight leg instead. In the Bespin piracy mission's
+  convoy (Medium, retail bench capture) retail's landing craft fly -30, then -15 degrees and the second wave -75, then
+  -90; with the cap ours flew -2 and -106 straight, and without it ours flies retail's legs (the craft's first tries
+  end at 1,412 to 1,875 expansions). The cost is in the measured tables below. A saved search in flight records the
+  layout of its tries (search layout 2, child state 13); the same expansion count under the 500-expansion first try
+  names another try, so such a search (layout 1, child state 12 and older) is refused, never resumed
+  ([checkpoint format](../checkpoint-format.md), child state).
 - **PC-07** (project, path-search performance parity) Search lanes and a per-tick budget. A tick's searches (due waits,
   then the orders' single moves and each group's front ships) are queued in planning order and
   planned before anything else reads or changes a layer (a group's slot mapping, a face, stop
@@ -1041,8 +1061,8 @@ compared with the exact search's:
 
 | Measure | Bounded against exact |
 |---|---|
-| Identical plans | 70 of 82 |
-| Expansions | 102,629 against 180,408; at most 4,703 in one search against 8,604 |
+| Identical plans | 77 of 82 (all 77 that FoC ends within its first two tries, 18 of them on a first try past 500 expansions) |
+| Expansions | 174,463 against 180,408; at most 7,702 in one search against 8,604 |
 | Route length | at most x1.018 |
 | Arrival | at most x1.034 of the exact travel time |
 | Largest distance between the routes | 1,157 units |
@@ -1050,7 +1070,8 @@ compared with the exact search's:
 
 "The other side" is a winding test: the loop the two routes close around an obstacle's
 centre. The test pins these bounds (at least 70 identical, at most 2 on the other side,
-length x1.02, arrival x1.035, 1,200 units, 5,000 expansions in one search) and every search's
+length x1.02, arrival x1.035, 1,200 units, 8,000 expansions in one search), that every search FoC ends within its first
+two tries is FoC's search, and every search's
 work counts in `fixtures/path-cost.work.csv` (`--update` re-pins them). Weighting from the
 second try on instead expanded about half as many nodes but put 11 or 12 of the 82 on the
 other side; a 1.1 weight gave routes x1.032 longer.
@@ -1083,7 +1104,7 @@ through the group's own predicted moves, 3,800 to 4,800 expansions with 11 leave
 exact tests an expansion, which a per-tick budget cannot split. PC-08 splits them: in the
 same benchmark 14 searches are given up at the budget and 22 land sliced, at most 12 are in
 flight after a tick (6 MiB of copied views and scratch; the bound is one search per ship, about
-0.5 MiB each, not 12), and no call counts more than 1,502
+0.5 MiB each, not 12), and no slice before a landing counts more than 1,502
 expansions. Run alternately on the owner's PC under the same load (other workers' builds;
 4 workers, two rounds each):
 
@@ -1094,7 +1115,20 @@ expansions. Run alternately on the owner's PC under the same load (other workers
 
 A plain tick there takes 2.2 ms (p50) and up to 6 ms (p99). The slowest ticks of both runs
 (about 20 ms at tick 855, 11 to 14 ms at tick 894) have no path search. `path_bench_owner_work`
-pins every search's and slice's work and checks the budgets (the CTest needs the game data).
+pins every search's and slice's work and checks the budgets (the CTest needs the game data):
+a slice before the landing counts at most the slice size and one parent, a landing slice at
+most 4,000 expansions.
+
+Since FoC's first try runs to its limit (PC-06, 12-26) the benchmark's searches count 1,294 to
+1,319 expansions on average against 1,010 and 61 to 62 searches land in 43 to 44 tries against 53 in
+61; six searches reach their landing unfinished and finish there in landing slices of 1,926 to
+3,553 expansions. Run alternately on the build host (a plain tick about 9.5 ms there, 4 workers,
+two rounds each):
+
+| | Order tick | p50 of the 300 ticks after | p99 | Max (a landing tick) | Its plan-searches phase |
+|---|---:|---:|---:|---:|---:|
+| First try stopped at 500 expansions | 21.7 to 22.9 ms | 10.1 to 10.8 ms | 31.4 to 32.2 ms | 37.4 to 38.5 ms | 5.6 ms |
+| FoC's first try | 21.7 to 36.5 ms | 10.1 to 10.2 ms | 29.4 to 36.5 ms | 53.0 to 54.7 ms | 5.2 to 5.4 ms |
 
 Exceptions to the budget, as in FoC's single-frame search: a search that has not ended by its
 landing frame runs to its end there, so a search whose tries all fail (a boxed-in target) can count
@@ -1209,3 +1243,25 @@ start runs it for each starting company, which before the free-space starting pl
   whether squadron craft are in the collidable set, was not read. On Coruscant the stations are
   more than 1000 units from the spawn markers, so only the craft question can change a placement;
   the remake counts craft as blockers (the less visible choice: craft never start inside each other).
+
+### DEV-66 · Keep fleets together
+
+For space battles with the rule enabled, FM-04 and the debug circle use the greater of the AV-05 route half diagonal times OccupationRadiusCoefficientSpace and the farthest model-space XY distance from the pivot times Scale_Factor. Include attached collision vertices. Use the farthest box corner when no vertices exist. Speed and turn rate do not enter.
+
+AV-19 and AV-23 use that circle for all destinations. In each existing tracking window, a stationary ship of the same layer uses its own circle. Moving leaves keep their directional reach. The static tests, map and hazard filters still apply. FM-05a checks every candidate against earlier circles in XY. The ray tries 30 points at the existing step before falling back to rings. The 40 circular rings step by at least the sum of the searching and largest relevant rooms divided by 32. Angular spacing is at least the radial step, so at most 246 points per ring are tested. Exhaustion keeps the ordered destination. Route edges retain the original tests.
+
+### DEV-66 · Fleet point moves
+
+* FM-01 to FM-03 and FM-07 use one centroid across the tracked selection for a move to a point. A group begins with the mean facing vector and remembers the offsets in its own axes. The same living membership reuses those offsets after losses, on new orders and at each queued leg. A different order breaks membership. Queued legs wait for the surviving members before advancing.
+* FM-04 to FM-05a keep those offsets at the destination, rotated to the final facing or travel bearing. A mean facing shorter than half a unit leaves the layout in place. So does a correction inside the fleet radius without a final facing. Same-layer pairs need separation in just one destination axis. Use the scaled model half length along the heading and half width across it from the Always route box, even when the authored planning box is smaller. Without model bounds, use the planning box. The largest of their minimum separation factors expands every offset equally. Coincident hulls or a radius over three times the equal-area radius of the parking circles use the parking mapper. Each member still clips its own destination for outside obstacles and the map.
+* AV-19, AV-22 and AV-23 read a bounded, sorted list of fleet members. The route, including the braking segment, skips those members when internal avoidance is disabled. Outside ships still enter tracking normally. New searches count members that have stopped or left the order as outside ships.
+* FM-06 and FM-08 to FM-12 use a shared PC-08 landing for paced moves. Each member searches once at its own speed. The longest path duration sets the arrival frame. For each earlier arrival, at most 35 bisections over positive Q24 speed caps choose the closest finish available on the planned curve. `fleet_route_at_speed` retains the actual starting speed, rebuilds straight ramps with the ship's own rates and preserves the MV-30 arc tangents by keeping speed times duration constant. An existing turn or a lead already braking at the limit can delay the reduction until the next straight. Pacing is the sole adjustment after search. It republishes predictions without searching again. The slowest path stays unchanged. Losing the pace setter after departure does not restart the group. Arrival turns still use MV-40. Disabling pacing restores the original delay and speed mapping.
+* The battle derives SpaceMovementRules once. Its live switches independently control parking, retention, rotation, transit queries and timing. Attack orders and single moves keep their own destination selection. Fighters keep their own planner.
+
+### Slow only while turning (DEV-66)
+
+* With this switch off, AV-17 and MV-13 to MV-19 apply unchanged. With it on, ship moves from all order sources use the same speed choice after destination placement. The 40-unit cutoff remains. An aligned run with room to stop uses the full straight cap.
+* AV-17 considers 19 evenly spaced speeds from the configured minimum share (normally one tenth) to the current maximum. For each, allow a straight lead from current speed to arc speed at the applicable acceleration or deceleration. Reflect the target toward the turn, measure its distance from the circle centre and reject inside targets and tangents too short to stop. Minimize lead time plus swept angle divided by turn rate plus tangent travel time. Equal times take the higher speed. If none fit, use AV-17 unchanged.
+* MV-13 to MV-17 use the selected speed for arc entry, whole arcs and tangent matches. A straight through a search cell can reach cruise or finish ready for a turn. A turn always travels, except for the existing blocked-start emergency. AV-12 accounts for range and heading and distinguishes cruise from turn-ready cells. Only a stopping step completes a two-speed search.
+* The first half-speed retry returns to AV-17 at the adjusted destination, halves its speed and restores ordinary destination-cell completion and braking. Later retries keep halving. A sliced save reconstructs this transition from the frozen inputs and expansion count. Without avoidance, if the stepped turn leaves too little room to stop, the planner retries once from the original motion with the switch off.
+* MV-18 and MV-19 use the same straight calculation for scoring, collision windows and emitted nodes. Reserve the distance to change between endpoint speeds. The remaining distance permits an increase in squared peak speed of twice that distance times acceleration times deceleration divided by their sum. Clamp to top speed, cruise over any excess and brake to the next arc speed or zero. Each expansion tests up to three consecutive phases. Candidate evaluation adds no expansions and leaves AV-14 and PC-08 expansion budgets unchanged.

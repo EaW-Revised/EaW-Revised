@@ -1,4 +1,5 @@
 #include "viewer_lan_fixtures.hpp"
+#include "../support/temp_dir.hpp"
 #include "lan_match.hpp"
 #include "../../src/net/platform_socket.hpp"
 #include "eawr/core/build_identity.hpp"
@@ -19,6 +20,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <filesystem>
 #include <iostream>
 #include <memory>
 #include <optional>
@@ -34,6 +36,31 @@ namespace sim = eawr::sim;
 namespace tactical = sim::tactical;
 
 namespace viewer_lan_test {
+namespace {
+namespace fs = std::filesystem;
+
+struct DiagnosticFolders {
+    fs::path root = fs::absolute(fs::temp_directory_path())
+        / ("eawr-lan-recovery-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    fs::path previous;
+
+    DiagnosticFolders() {
+        expect(fs::create_directory(root), "create a fresh folder for loopback diagnostics");
+    }
+    void isolate_working_folder() {
+        previous = fs::current_path();
+        fs::create_directory(root / "work");
+        fs::current_path(root / "work");
+    }
+    ~DiagnosticFolders() {
+        std::error_code error;
+        if (!previous.empty()) fs::current_path(previous, error);
+        eawr::testing::remove_temp_directory(root);
+    }
+};
+}
+
+
 void loopback(bool abrupt, bool departed_ahead, bool closed_before_launch, int final_window,
     bool speed_during_departure, std::shared_ptr<viewer::LanMatch> existing_host,
     std::shared_ptr<viewer::LanMatch> existing_join, unsigned workers, bool fail_recovery,
@@ -54,8 +81,15 @@ void loopback(bool abrupt, bool departed_ahead, bool closed_before_launch, int f
         initial.players[0].faction_id = eawr::skirmish::faction_id("Rebel");
         initial.players[1].faction_id = eawr::skirmish::faction_id("Empire");
         initial.players[2].faction_id = eawr::skirmish::faction_id("Underworld");
-        auto host = existing_host ? existing_host : make_match({}, 5);
-        auto join = existing_join ? existing_join : make_match();
+        DiagnosticFolders folders;
+        const bool no_host_folder = final_window == 2 && script_only;
+        if (no_host_folder) folders.isolate_working_folder();
+        unsigned skipped_bundles{};
+        auto host = existing_host ? existing_host : make_match(no_host_folder ? fs::path{} : folders.root / "host", 5);
+        auto join = existing_join ? existing_join : make_match(folders.root / "join");
+        if (no_host_folder) host->set_diagnostic_logger([&](std::string_view line) {
+            if (line.find("reason=bundle-not-saved no-diagnostic-folder") != std::string_view::npos) ++skipped_bundles;
+        });
         std::optional<net::TcpRejoinAuth> socket_auth;
         if (final_window < 6) {
             // Cases for departure/resync intentionally negotiate no held-seat rejoin.
@@ -787,8 +821,19 @@ void loopback(bool abrupt, bool departed_ahead, bool closed_before_launch, int f
             if (final_window == 2) {
                 for (const auto& match : {host, join}) {
                     expect(match->view().reason == viewer::LanReason::desync, "final-only divergence is reported on both peers");
-                    expect(match->view().desync_tick == (script_only ? 167U : 166U) && !match->view().bundle_path.empty(),
-                        "final rows locate the divergent tick and publish diagnostics before close");
+                    const auto view = match->view();
+                    expect(view.desync_tick == (script_only ? 167U : 166U), "final rows locate the divergent tick");
+                    if (no_host_folder && match == host) {
+                        const bool saved = host->save_diagnostic_details();
+                        expect(fs::is_empty(folders.root / "work"), "no diagnostic folder leaves the working folder empty");
+                        expect(!saved && !view.diagnostic_available && !view.diagnostic_saved && view.bundle_path.empty(),
+                            "no automatic or manual save without a folder");
+                        expect(skipped_bundles == 1, "log the missing diagnostic folder once per match");
+                    } else {
+                        const auto root = folders.root / (match == host ? "host" : "join");
+                        expect(view.diagnostic_saved && !view.bundle_path.empty() && !fs::is_empty(root),
+                            "configured peer saves diagnostics in its own folder before close");
+                    }
                 }
             } else {
                 expect(left && join->view().victory == false && join->view().reason != viewer::LanReason::desync,

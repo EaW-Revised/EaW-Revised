@@ -16,7 +16,9 @@ from unittest.mock import patch
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / 'tools/release'))
+sys.path.insert(0, str(ROOT / 'tests/ci'))
 import kit_manifest  # noqa: E402
+from kit_finish_cases import windows_program  # noqa: E402
 
 
 def load(name):
@@ -36,7 +38,7 @@ def run_git(root, *args):
 class KitRepo:
     """A throwaway repository holding every payload file the plan names, with a kit commit on top of a base."""
 
-    def __init__(self, root):
+    def __init__(self, root, label='0.3.3c', extra=()):
         self.root = pathlib.Path(root)
         run_git(self.root, 'init', '-q')
         run_git(self.root, 'config', 'user.name', 'Test')
@@ -47,6 +49,8 @@ class KitRepo:
         for name in ('finish_kit.py', 'kit_manifest.py'):  # finish refuses to run unless these are the kit commit's own bytes
             path = self.root / 'tools/release' / name
             path.write_bytes((ROOT / 'tools/release' / name).read_bytes())
+        for name, text in dict(extra).items():
+            self.write(name, text)
         self.write('tools/release/revised-layer-manifest.json', json.dumps(
             {'schema': 1, 'files': {'Data/XML/A.xml': {'size': 1, 'sha256': hashlib.sha256(b'a').hexdigest()}}}))
         self.write('tools/offload/windows_build.py', 'windows\n')
@@ -54,7 +58,7 @@ class KitRepo:
         run_git(self.root, 'add', '-A')
         run_git(self.root, 'commit', '-qm', 'base')
         self.base = run_git(self.root, 'rev-parse', 'HEAD')
-        self.write('tools/release/kit-label.txt', '0.3.3c\n')
+        self.write('tools/release/kit-label.txt', label + '\n')
         pin = json.dumps({'launcher_version': '1.2.3', 'artifact': {'file': 'eawr-launcher-1.2.3.zip', 'sha256': 'b' * 64}})
         self.write('config/launcher-pin.json', pin)
         run_git(self.root, 'add', '-A')
@@ -253,7 +257,7 @@ class KitManifestTests(unittest.TestCase):
     def test_short_name_kit_verifies_with_its_short_folder_zip_and_top_folder(self):
         short, manifest, folder, archive = self._short_kit()
         self.assertEqual(manifest['plan']['version']['short_name'], short)
-        self.assertLessEqual(len(short), 22)
+        self.assertLessEqual(len(short), 36)
         self.assertEqual(self.problems(manifest, zip_path=archive, folder=folder, require_finish=True), [])
         self.assertNotIn('short_name', self.repo.plan()['version'])  # opt-in
 
@@ -270,11 +274,11 @@ class KitManifestTests(unittest.TestCase):
         wrong['finish']['delivered']['name'] = 'player.zip'
         self.assertTrue(any('delivers ' + short + '.zip' in p for p in self.problems(wrong)))
 
-    def test_short_name_over_22_characters_or_not_the_kit_version_is_refused(self):
-        long_label = '0.3.3-' + 'x' * 10
+    def test_short_name_over_36_characters_or_not_the_kit_version_is_refused(self):
+        long_label = '0.3.3-' + 'x' * 24
         long_name = f'{long_label}-{self.repo.kit[:8]}'
         manifest = kit_manifest.new_manifest(self.repo.plan(label=long_label, kit_version=long_name, short_name=long_name))
-        self.assertTrue(any('at most 22 characters' in p for p in self.problems(manifest)))
+        self.assertTrue(any('at most 36 characters' in p for p in self.problems(manifest)))
         manifest = kit_manifest.new_manifest(self.repo.plan(short_name='other-' + self.repo.kit[:8]))
         self.assertTrue(any('is not the kit version' in p for p in self.problems(manifest)))
 
@@ -458,8 +462,8 @@ class FinishManifestTests(unittest.TestCase):
     def test_changed_binaries_must_carry_the_kit_identity_or_be_named(self):
         changed = ['EAWR.exe', 'eawr_mods_service.exe', 'project/bin/viewer.dll', 'project/tools/other.exe',
                    'godot/Godot.exe']
-        self.assertEqual(finish_kit.unexplained_binaries(changed, {'project/bin/viewer.dll'}), ['project/tools/other.exe'])
-        self.assertEqual(finish_kit.unexplained_binaries(changed, {'project/bin/viewer.dll', 'project/tools/other.exe'}), [])
+        self.assertEqual(finish_kit.unexplained_binaries(changed, {'project/bin/viewer.dll'}), ['EAWR.exe', 'project/tools/other.exe'])
+        self.assertEqual(finish_kit.unexplained_binaries(changed, {'EAWR.exe', 'project/bin/viewer.dll', 'project/tools/other.exe'}), [])
 
     def test_allow_diff_patterns_that_could_hide_binaries_are_refused(self):
         for pattern in ('*', '*.exe', '*.dll', 'godot/*', 'launcher/*', '*.pck', 'project/bin/*', '*/*.exe'):
@@ -491,14 +495,15 @@ class FinishManifestTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             root = pathlib.Path(temporary)
             (root / 'project/common').mkdir(parents=True)
-            (root / 'EAWR.exe').write_bytes(b'MZ launcher without any identity')
+            (root / 'eawr_steam_start.exe').write_bytes(b'MZ launcher without any identity')
+            (root / 'EAWR.exe').write_bytes(b'MZ names its build in the helper role, so it is no exemption')
             (root / 'Revised Launcher.exe').write_bytes(b'MZ 0.3.3c+' + b'a' * 40 + b' stub')
             (root / 'other.exe').write_bytes(b'not listed')
             found = finish_kit.describe_identityless(root)
-            self.assertEqual(sorted(found), ['EAWR.exe', 'Revised Launcher.exe'])
-            self.assertEqual(found['EAWR.exe']['embedded_identities'], [])
+            self.assertEqual(sorted(found), ['Revised Launcher.exe', 'eawr_steam_start.exe'])
+            self.assertEqual(found['eawr_steam_start.exe']['embedded_identities'], [])
             self.assertEqual(found['Revised Launcher.exe']['embedded_identities'], ['a' * 40])
-            self.assertEqual(found['EAWR.exe']['sha256'], hashlib.sha256(b'MZ launcher without any identity').hexdigest())
+            self.assertEqual(found['eawr_steam_start.exe']['sha256'], hashlib.sha256(b'MZ launcher without any identity').hexdigest())
 
     def test_launcher_folder_must_equal_the_pinned_artifact(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -640,11 +645,18 @@ class FinishManifestTests(unittest.TestCase):
     def test_finish_refuses_a_kit_with_a_damaged_helper(self):
         self.finish_with_updated_changes(stand_in=True, damaged_helper=True)
 
-    def finish_with_updated_changes(self, stand_in, damaged_helper=False):
+    def test_finish_refuses_a_kit_whose_program_reports_the_plain_version(self):
+        self.finish_with_updated_changes(stand_in=True, program='0.3.3')
+
+    def finish_with_updated_changes(self, stand_in, damaged_helper=False, program=None):
+        label = '0.3.3-preview.0.kit.1'
+        # The game reports kit labels: finish refuses a kit whose own build_label.hpp does not.
+        game = {'config/release-version.json': '{"version": "0.3.3"}\n', finish_kit.release_version.BUILD_LABEL:
+                (ROOT / finish_kit.release_version.BUILD_LABEL).read_text(encoding='utf-8')}
         with tempfile.TemporaryDirectory() as temporary:
             root = pathlib.Path(temporary)
             (root / 'repo').mkdir()
-            repo = KitRepo(root / 'repo')
+            repo = KitRepo(root / 'repo', label, game)
             work = root / 'work'
             work.mkdir()
             changes = work / kit_manifest.OWNER_CHANGES
@@ -652,14 +664,21 @@ class FinishManifestTests(unittest.TestCase):
             player = work / 'kit-player.zip'
             with zipfile.ZipFile(player, 'w') as z:
                 z.writestr('kit/README.md', 'guide\n')
-                z.writestr('kit/app.exe', ('0.3.3+' + repo.kit).encode())
+                z.writestr('kit/app.exe', f'{program or label}+{repo.kit}'.encode())
+                for name in finish_kit.PRODUCT_VERSION_FILES:
+                    version = f'ProductVersion\0{label}\0'.encode('utf-16-le')
+                    if name == finish_kit.HELPER and not damaged_helper:
+                        build = f'{label}+{repo.kit}+gcsync1'.encode()
+                        role = finish_kit.HELPER_ROLE.pack(finish_kit.HELPER_ROLE_MARK, finish_kit.HELPER_ROLE_VERSION, 1, 1, 2, len(build), build)
+                        z.writestr('kit/' + name, windows_program('KERNEL32.dll', loads_late=True) + version + role)
+                    else:
+                        z.writestr('kit/' + name, b'MZ ' + version)
                 z.writestr('kit/launcher-pin.json', json.dumps(repo.pin))
                 z.writestr('kit/launcher/a', 'launcher')
                 if stand_in:
                     z.writestr('kit/eawr_steam_start.exe', 'MZ EAWR-STEAM-STANDIN-1')
-                if damaged_helper:
-                    z.writestr('kit/project/common/eawr_shader_helper.exe', 'MZ cut short')
-            manifest = kit_manifest.new_manifest(repo.plan(changes_sha256=kit_manifest.sha256_file(changes)))
+            manifest = kit_manifest.new_manifest(repo.plan(changes_sha256=kit_manifest.sha256_file(changes), label=label,
+                                                              kit_version=f'{label}-{repo.kit[:8]}'))
             kit_manifest.add_host(manifest, {'host': 'h', 'received_from': 'log', 'outputs': [
                 {'name': player.name, 'size': player.stat().st_size, 'sha256': kit_manifest.sha256_file(player)}]})
             kit_manifest.write(work / kit_manifest.MANIFEST_NAME, manifest)
@@ -702,7 +721,13 @@ class FinishManifestTests(unittest.TestCase):
                 (work / 'pkg.json').write_text(json.dumps({'local_inputs': {'launcher_artifact': 'unused'}}))
                 if damaged_helper:
                     self.assertEqual(finish_kit.main(), 4, output.getvalue())
-                    self.assertIn('helper program: project/common/eawr_shader_helper.exe is refused: it is cut short or malformed',
+                    self.assertIn('helper program: EAWR.exe is refused: it is not a Windows x64 program or library',
+                                  (work / 'finish-report.txt').read_text(encoding='utf-8'))
+                    self.assertFalse((root / 'out/kit.zip').exists())
+                    return
+                if program:
+                    self.assertEqual(finish_kit.main(), 4, output.getvalue())
+                    self.assertIn(f'version label: app.exe calls itself {program}, not {label}',
                                   (work / 'finish-report.txt').read_text(encoding='utf-8'))
                     self.assertFalse((root / 'out/kit.zip').exists())
                     return

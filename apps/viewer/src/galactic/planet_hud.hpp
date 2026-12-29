@@ -1,6 +1,7 @@
 #pragma once
 
 #include <cstddef>
+#include "command_bar_scale.hpp"
 #include "galaxy_view.hpp"
 
 #include "eawr/sim/galactic/commands.hpp"
@@ -178,6 +179,18 @@ struct CommandButtonGeometry final {
 // The bar's `slots` production cards and its queue slots have their own icon rule (GHUD-S74, PU-63).
 [[nodiscard]] inline bool command_layers_keep_size(const data::ui::CommandBarComponent& component, const std::size_t slots) {
     return !component.flag(data::ui::Field::swap_texture) && !is_production_component(component, slots);
+}
+
+// GCF-02/WST-144: where a button's flash is drawn, relative to the button. `texture` sizes are those of the picture the flash shows.
+// With a picture of its own (`own_picture`: Flash_Texture_Name, loaded) it has that picture's size at the shell's scale, without
+// the component's Scale. Without one it shows the selected art or the icon at that layer's size. Empty: it covers the button.
+[[nodiscard]] inline std::optional<data::ui::ReferenceRect> command_flash_rect(const data::ui::CommandBarComponent& component,
+    const std::size_t slots, const float width, const float height, const bool own_picture,
+    const float texture_width, const float texture_height, const float shell_scale) {
+    if (texture_width <= 0.0F || texture_height <= 0.0F) return std::nullopt;
+    if (own_picture) return command_layer_rect(width, height, texture_width, texture_height, shell_scale);
+    if (!command_layers_keep_size(component, slots)) return std::nullopt;
+    return command_layer_rect(width, height, texture_width, texture_height, command_bar_component_scale(component, shell_scale));
 }
 
 // GHUD-R01..R03: nonnegative balances truncate; income previews still round.

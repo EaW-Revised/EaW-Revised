@@ -5,7 +5,9 @@
 
 #include "../../support/check.hpp"
 
+#include "eawr/presentation/lighting/caster_reach.hpp"
 #include "eawr/presentation/lighting/clump_turn.hpp"
+#include "eawr/presentation/lighting/light_axis.hpp"
 #include "eawr/presentation/lighting/wind.hpp"
 #include "eawr/presentation/space/view_cull.hpp"
 
@@ -296,6 +298,78 @@ void card_cases() {
     expect(broken.empty(), "a weight that is no number does not spoil the box");
 }
 
+// T-10. The axes a bone ends with, composed as the renderer does it, for bones that stand, lean and are stretched or mirrored.
+void light_axis_cases() {
+    namespace light_axis = eawr::presentation::lighting;
+    using Axis = std::array<float, 3>;
+    using Axes = light_axis::BoneAxes;
+    const std::array<Axes, 5> bones{{{{{1.0F, 0.0F, 0.0F}, {0.0F, 1.0F, 0.0F}, {0.0F, 0.0F, 1.0F}}},
+        {{{0.0F, 0.0F, -3.0F}, {0.0F, 2.0F, 0.0F}, {0.5F, 0.0F, 0.0F}}},                   // turned, every axis stretched differently
+        {{{0.6F, 0.8F, 0.0F}, {-0.8F, 0.6F, 0.0F}, {0.0F, 0.0F, 1.0F}}},                   // leaning
+        {{{1.0F, 0.0F, 0.0F}, {0.4F, 1.5F, 0.0F}, {0.0F, 0.3F, 2.0F}}},                    // sheared
+        {{{-1.0F, 0.0F, 0.0F}, {0.0F, 1.0F, 0.0F}, {0.0F, 0.0F, 1.0F}}}}};                 // mirrored
+    const std::array<Axis, 4> lights{{{0.5F, 0.7F, 0.5F}, {-0.9F, 0.1F, 0.2F}, {0.0F, 0.6F, -0.8F}, {3.0F, 4.0F, 1.0F}}};
+    bool faces = true, upright = true, even = true;
+    for (const auto& bone : bones) for (const auto& light : lights) {
+        const auto turn = light_axis::turn_to_light(bone, light);
+        if (!turn) { faces = false; continue; }
+        Axes made{};
+        for (std::size_t column = 0; column < 3; ++column) for (std::size_t row = 0; row < 3; ++row) for (std::size_t k = 0; k < 3; ++k)
+            made[column][row] += bone[k][row] * (*turn)[column][k];
+        const float size = light_axis::axis_length(bone[1]);
+        faces = faces && near(light_axis::axis_dot(made[0], light), 0.0, 1e-4) && light_axis::axis_dot(made[2], light) > 0.0F;
+        for (std::size_t row = 0; row < 3; ++row) upright = upright && near(made[1][row], static_cast<double>(bone[1][row]), 1e-5);
+        for (std::size_t column = 0; column < 3; ++column) {
+            even = even && near(light_axis::axis_length(made[column]), static_cast<double>(size), 1e-4)
+                && near(light_axis::axis_dot(made[column], made[(column + 1) % 3]), 0.0, 1e-4);
+        }
+    }
+    expect(faces, "the back of a light-axis bone faces the light as far as a turn about its upright axis goes");
+    expect(upright, "its upright axis stays");
+    expect(even, "the turned axes stand straight on each other and are as long as the upright one");
+    const Axes flat{{{1.0F, 0.0F, 0.0F}, {0.0F, 1.0F, 0.0F}, {0.0F, 0.0F, 0.0F}}};
+    expect(!light_axis::turn_to_light(bones[0], {0.0F, 1.0F, 0.0F}) && !light_axis::turn_to_light(bones[0], {0.0F, 0.0F, 0.0F})
+            && !light_axis::turn_to_light(flat, {0.0F, 0.0F, 1.0F}),
+        "a light along the upright axis, no light and a flattened bone give no turn");
+    expect(light_axis::axes_usable(bones[1]) && !light_axis::axes_usable(flat) && !light_axis::axes_usable(Axes{}),
+        "only a flattened or collapsed bone has to be tried again");
+}
+
+// DEV-64: which objects cast, by the ground in view and the light.
+void caster_reach_cases() {
+    using namespace eawr::presentation::lighting::caster_reach;
+    const auto meets = [](const double left, const double right, const double tolerance) { return std::abs(left - right) < tolerance; };
+    // Straight down from a height of 100: the picture is 200 units wide on the ground.
+    const View down{.eye = {0.0F, 100.0F, 0.0F}, .target = {0.0F, 0.0F, 0.0F}, .up = {0.0F, 0.0F, -1.0F}, .half_tan_y = 0.5, .aspect = 2.0, .nearest = 1.0, .farthest = 1000.0};
+    const Ground plain{.low = {-5000.0F, 0.0F, -5000.0F}, .high = {5000.0F, 0.0F, 5000.0F}};
+    expect(meets(sunward_edge(down, plain, {0.8, 0.6, 0.0}), 80.0, 1e-3), "the ground in view ends at the edge of the picture on the sunny side");
+    expect(meets(sunward_edge(down, plain, {0.6, 0.8, 0.0}), 79.8, 1e-3), "under a high sun the lens itself is the furthest point");
+    const Ground narrow{.low = {-5000.0F, 0.0F, -5000.0F}, .high = {40.0F, 0.0F, 5000.0F}};
+    expect(meets(sunward_edge(down, narrow, {1.0, 0.0, 0.0}), 40.0, 1e-3), "there is no ground beyond the map");
+    View flat = down;
+    flat.target = {100.0F, 80.0F, 0.0F};
+    flat.up = {0.0F, 1.0F, 0.0F};
+    const double ahead = sunward_edge(flat, plain, {1.0, 0.0, 0.0});
+    expect(ahead > 900.0 && ahead < 1200.0, "towards the sun the view goes on to its last depth");
+    expect(sunward_edge(flat, plain, {-1.0, 0.0, 0.0}) < 0.0, "with the sun behind the camera only what is near the lens counts");
+    const double limit = 80.0 + default_distance;
+    const Point light{0.8, 0.6, 0.0};
+    expect(!beyond(limit, light, {300.0F, 60.0F, 0.0F, 20.0F}) && !beyond(limit, light, {340.0F, 40.0F, 0.0F, 20.0F}), "what stands near the view casts, also when only its edge does");
+    expect(beyond(limit, light, {700.0F, 200.0F, 0.0F, 60.0F}), "a building on a far hill does not");
+    expect(!beyond(limit, light, {-900.0F, 200.0F, 0.0F, 10.0F}), "away from the light nothing is left out");
+    // A camera that trembles by a few units changes nothing, one that moves on does so once.
+    double present = 300.0;
+    bool still = true;
+    for (int frame = 0; frame < 40; ++frame) {
+        const double next = held(present, 296.0 + (frame % 2 == 0 ? 3.0 : -3.0));
+        still = still && (frame == 0 || meets(next, present, 1e-9));
+        present = next;
+    }
+    expect(still, "a trembling view leaves the limit where it is");
+    expect(meets(held(300.0, 350.0), 350.0, 1e-9) && meets(held(300.0, 200.0), 200.0 + slack, 1e-9) && meets(held(300.0, 295.0), 300.0, 1e-9),
+        "it grows at once and shrinks with the slack");
+}
+
 } // namespace
 
 int main() {
@@ -306,6 +380,8 @@ int main() {
     inverse_cases();
     tree_and_grass_cases();
     card_cases();
+    light_axis_cases();
+    caster_reach_cases();
     if (failures != 0) {
         std::cerr << failures << " foliage wind contract(s) failed\n";
         return 1;

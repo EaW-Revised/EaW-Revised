@@ -108,7 +108,7 @@ std::optional<PreparedAbility> decode_prepared_ability(std::span<const std::uint
     if ((kind == 4 || kind == 5) && (p.item || owned || absence)) return {};
     if (kind == 6 || kind == 7) {
         std::int64_t target_absence{}; std::uint8_t valid{};
-        if (p.item || owned || !in.read_u64(p.target) || !p.target || !in.read_u64(p.company) || (kind == 7 && !p.company)
+        if (p.item || owned || !in.read_u64(p.target) || (kind == 6 && !p.target) || !in.read_u64(p.company) || (kind == 7 && !p.company)
             || !in.read_i64(target_absence) || target_absence < 0 || !in.read_u8(valid) || valid > 1
             || (kind == 6 && (!valid || target_absence || p.company))) return {};
         p.target_absence = math::Fixed::from_raw(target_absence); p.valid = valid != 0;
@@ -119,7 +119,7 @@ std::optional<PreparedAbility> decode_prepared_ability(std::span<const std::uint
     p.absence = math::Fixed::from_raw(absence); p.owned = owned != 0; return p;
 }
 void encode_ability_setup(std::vector<std::uint8_t>& out, const GalacticAbilitySetup& setup) {
-    put_u32(out, 14); put_i64(out, setup.default_hero_absence.raw()); // WGCH-200: per-planet policy replaces tutorial admission
+    put_u32(out, ability_setup_version); put_i64(out, setup.default_hero_absence.raw()); // WGCH-200: per-planet policy replaces tutorial admission
     put_u32(out, static_cast<std::uint32_t>(setup.profiles.size()));
     for (const auto& p : setup.profiles) {
         put_u8(out, static_cast<std::uint8_t>(p.ground_activated.size()));
@@ -224,10 +224,12 @@ void encode_ability_setup(std::vector<std::uint8_t>& out, const GalacticAbilityS
     for (const auto& t : setup.neutralization_targets) {
         put_u64(out, t.type); put_i64(out, t.cost.raw()); put_u8(out, t.major_allowed ? 1 : 0); put_u8(out, t.minor_allowed ? 1 : 0);
     }
+    put_u32(out, static_cast<std::uint32_t>(setup.generic_hero_types.size()));
+    for (const auto type : setup.generic_hero_types) put_u64(out, type);
 }
 std::optional<GalacticAbilitySetup> decode_ability_setup(std::span<const std::uint8_t> bytes) {
     sim::detail::Reader in(bytes); GalacticAbilitySetup result; std::uint32_t version{}, count{}; std::int64_t value{};
-    if (!in.read_u32(version) || version != 14 || !in.read_i64(value)
+    if (!in.read_u32(version) || version != ability_setup_version || !in.read_i64(value)
         || !in.read_u32(count) || count > galactic_max_objects || count > in.remaining() / 32) return {};
     result.default_hero_absence = math::Fixed::from_raw(value); TypeId previous{};
     for (std::uint32_t i = 0; i < count; ++i) {
@@ -434,6 +436,12 @@ std::optional<GalacticAbilitySetup> decode_ability_setup(std::span<const std::ui
             || !in.read_i64(cost) || !in.read_u8(major) || major > 1 || !in.read_u8(minor) || minor > 1) return {};
         t.cost = math::Fixed::from_raw(cost); t.major_allowed = major != 0; t.minor_allowed = minor != 0;
         result.neutralization_targets.push_back(t);
+    }
+    if (!in.read_u32(count) || count > galactic_max_objects || count > in.remaining() / 8) return {};
+    for (std::uint32_t i = 0; i < count; ++i) {
+        TypeId type{};
+        if (!in.read_u64(type) || !type || (!result.generic_hero_types.empty() && type <= result.generic_hero_types.back())) return {};
+        result.generic_hero_types.push_back(type);
     }
     return in.remaining() ? std::nullopt : std::optional(std::move(result));
 }

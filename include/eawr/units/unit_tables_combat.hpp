@@ -58,6 +58,8 @@ struct Weapon final {
     bool opportunity_fire_when_targeting{};
     bool opportunity_fire_when_idle{};
     std::optional<std::uint32_t> appearance_delay_frames; // WAD-37/40, hardpoint only
+    std::vector<std::uint32_t> muzzle_delay_frames; // WWP-54: a land object weapon's delay per muzzle bone
+    bool holds_fire_moving{}; // LC-31: a land gun without a turret whose model has an ATTACK clip
     std::optional<Fixed> full_salvo_delay_multiplier; // Full_Salvo_Weapon_Delay_Multiplier, hardpoint only (WAB-80)
     bool fire_in_rocket_mode{true}, fire_in_normal_mode{true}; // WRA-02
     // #7940: the per-ability hardpoint data: Defend/Turbo/Power_To_Weapons_Mode_Weapon_Delay_Multiplier and
@@ -189,6 +191,8 @@ struct HazardProfile final {
     bool operator==(const HazardProfile&) const = default;
 };
 
+enum class RouteBoxMode : std::uint8_t { off, missing_only, always };
+
 struct SpaceFootprint final {
     bool space_obstacle{};                    // SPACE_OBSTACLE in Behavior or SpaceBehavior
     std::optional<Fixed> custom_hard_x;       // Custom_Hard_XExtent
@@ -197,7 +201,11 @@ struct SpaceFootprint final {
     std::optional<Fixed> obstacle_radius;     // Space_Obstacle_Radius
     std::optional<Fixed> collision_x;         // model collision half extents, unscaled
     std::optional<Fixed> collision_y;
+    bool special_submit{};                    // Use_Special_Submit_Rules (AV-24)
+    std::optional<Fixed> custom_hard_x_deployed; // Custom_Hard_XExtent_Deployed
+    std::optional<Fixed> custom_hard_y_deployed; // Custom_Hard_YExtent_Deployed
     HazardProfile hazard; // WHZ-01: independent flags and authored service attachment
+    RouteBoxMode route_box{};
     bool operator==(const SpaceFootprint&) const = default;
 };
 
@@ -288,6 +296,8 @@ struct ObjectTurret {
     Vec3 rest{};
     std::optional<Fixed> speed, yaw_extent, pitch_extent, rest_delay;
     bool xy_only{};
+    // FC-61: ticks the power-up clip runs, for a type that needs base power and has both power clips; else zero.
+    std::uint32_t power_up_frames{};
     bool operator==(const ObjectTurret&) const = default;
 };
 

@@ -33,7 +33,7 @@ std::optional<std::int64_t> whole(std::string_view text) {
 // a '|' list of categories (every type of those categories that is not a squadron member or a
 // star base) or a '|' list of type names.
 core::Result<void> parse_entry(const Host& host, std::string_view text, TaskForceDef& taskforce, std::vector<std::string>& notes,
-    const bool drop_unresolved_rows) {
+    const bool drop_unresolved_rows, const bool keep_repeats) {
     const std::size_t equals = text.find('=');
     const std::string left = trimmed(text.substr(0, equals));
     std::int64_t minimum = 0;
@@ -123,7 +123,8 @@ core::Result<void> parse_entry(const Host& host, std::string_view text, TaskForc
             // PL-20: the proposal list keeps the authored order, so equal weights resolve to the first
             // name written, as the original's unit enumeration lists them; an id (name hash) order
             // would pick among equals arbitrarily.
-            if (std::find(team.types.begin(), team.types.end(), *id) == team.types.end())
+            // WGA-60/510: a galactic team keeps a type the file names again, for the draw of its start.
+            if (keep_repeats || std::find(team.types.begin(), team.types.end(), *id) == team.types.end())
                 team.types.push_back(*id);
         }
     }
@@ -137,7 +138,7 @@ core::Result<void> parse_entry(const Host& host, std::string_view text, TaskForc
 } // namespace
 
 core::Result<PlanDef> build_plan(const Host& host, std::string name, std::string module, const authoritative::ValueList& globals,
-    std::vector<std::string>& notes, const bool drop_unresolved_rows) {
+    std::vector<std::string>& notes, const bool drop_unresolved_rows, const bool keep_repeats) {
     using PlanResult = core::Result<PlanDef>;
     const auto invalid = [&](std::string message) {
         core::Diagnostic diagnostic;
@@ -165,7 +166,7 @@ core::Result<PlanDef> build_plan(const Host& host, std::string name, std::string
         taskforce.name = *tf_name;
         for (std::size_t index = 1; index < table->size(); ++index) {
             if (const auto* text = std::get_if<std::string>(&(*table)[index].data)) {
-                if (auto parsed = parse_entry(host, *text, taskforce, notes, drop_unresolved_rows); !parsed) return PlanResult::failure(parsed.error());
+                if (auto parsed = parse_entry(host, *text, taskforce, notes, drop_unresolved_rows, keep_repeats); !parsed) return PlanResult::failure(parsed.error());
             } else {
                 notes.push_back(taskforce.name + ": a table entry is not hosted");
             }

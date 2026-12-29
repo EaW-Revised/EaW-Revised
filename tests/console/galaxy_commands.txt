@@ -15,3 +15,5 @@ speed 8
 reveal
 reveal off
 unknown
+instantbuild
+instantbuild off

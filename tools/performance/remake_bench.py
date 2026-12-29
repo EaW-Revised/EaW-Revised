@@ -11,7 +11,9 @@ runs it hidden on a private desktop through tools/rig/Invoke-RigViewer.ps1 and t
 back per-frame CSVs into results.json / results.md: one row per scene with the one-number result
 (median and p95 wall frame ms) plus the controls (viewer main-thread ms, render CPU/GPU ms, draws,
 units, private GiB, first-frame seconds). `analyse <rig-run-dir>` re-reads a finished run; `plan` only
-writes the spec. The same host must be used for any before/after comparison.
+writes the spec. The same host must be used for any before/after comparison. results.json names the compiler of the
+viewer (meta.viewer_toolset, unknown when the build did not record it); compare the two of a before/after pair with
+`build_toolset.py pair --before <results.json> --after <results.json>`.
 
 `run --save-at <tick>` measures from a battle save instead (docs/checkpoint-format.md, "Skirmish battle
 saves"): per live scene and per worker count (1 and 8), a saving run plays to <tick>, writes the save and
@@ -52,6 +54,9 @@ import subprocess
 import sys
 import time
 import xml.etree.ElementTree as ET
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import build_toolset  # noqa: E402
 
 # Engine guard (owner rule 11-03): the accepted patched engines and the known unpatched ones.
 ENGINE_PINS = json.loads((pathlib.Path(__file__).resolve().parents[1] / "engine_pins.json").read_text(encoding="utf-8"))
@@ -848,7 +853,7 @@ def render_markdown(rows: list[dict], meta: dict) -> str:
         return "-" if value is None or (isinstance(value, float) and math.isnan(value)) else f"{value:.{digits}f}"
 
     lines = [f"# Remake bench {meta.get('id', '')}", "",
-             f"Host {meta.get('machine', '?')}, viewer {meta.get('viewer', '?')}, pacing {meta.get('pacing', '?')}; "
+             f"Host {meta.get('machine', '?')}, viewer {meta.get('viewer', '?')} (compiler {build_toolset.label(meta.get('viewer_toolset'))}), pacing {meta.get('pacing', '?')}; "
              "Frames use each scene's tick/frame window; private memory uses post-startup process samples.", "",
              "| Scene | median frame ms | p95 frame ms | viewer main scope ms | native tick ms | render CPU ms | GPU ms | draws | units | "
              "private GiB | first frame s |", "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
@@ -908,6 +913,10 @@ def analyse(directory: pathlib.Path, meta: dict) -> bool:
         details = json.loads(manifest.read_text(encoding="utf-8-sig")) if manifest.is_file() else source
         meta["viewer"] = details.get("builtCommit", details.get("commit"))
         meta["viewer_dll_sha256"] = details.get("sha256")
+        toolset = build_toolset.record_toolset(details)
+        # The build's manifest may be gone when an old run is analysed again: keep what this DLL's first analysis found.
+        kept = build_toolset.is_known(saved_meta.get("viewer_toolset")) and saved_meta.get("viewer_dll_sha256") == details.get("sha256")
+        meta["viewer_toolset"] = saved_meta["viewer_toolset"] if kept and not build_toolset.is_known(toolset) else toolset
     engine_files = meta.get("engine_pins", {}).get("files", {})
     gui = {name: value for name, value in engine_files.items() if name.endswith(".exe") and "console" not in name.lower()}
     if len(gui) == 1:
@@ -959,6 +968,9 @@ def engine_guard_check(meta: dict) -> tuple[list[str], str]:
     if not engine_files:
         return (["engine pins missing: the run does not prove it used our patched engine"] if "rig" in meta else []), ""
     if meta["engine_label"] is not None and ENGINE_PINS["engines"].get(meta["engine_label"]):
+        if meta["engine_override"] == "ab-control":
+            return [], (f"ENGINE CONTROL ARM (-ControlRun): engine {meta['engine_label']}, our patched engine run as a labelled "
+                        "control; compare only inside this A/B series.\n\n")
         return [], ""
     name = meta["engine_label"] or "unknown"
     if meta["engine_override"] == "ab-control":

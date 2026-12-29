@@ -1163,7 +1163,7 @@ void GalacticSession::Impl::execute_land_units(const GameCommand& command, const
         std::vector<FleetMember> landing;
         for (const auto& row : selected) landing.push_back(row.member);
         const auto taken = story_landing(issuer->player, selected.front().fleet, order.planet, landing);
-        if (!taken) { failed = true; return; }
+        if (!taken) return stop(taken.error());
         if (taken.value()) { events.push_back(event); return; }
     }
     const auto* supplied = find_row(control->planets, order.planet, [](const auto& row) { return row.planet; });
@@ -1220,7 +1220,7 @@ void GalacticSession::Impl::execute_landing(const GameCommand& command, const st
     {
         // WST-118: the story hears the landing first and may take it over; then the fleet stays in orbit.
         const auto taken = story_landing(fleet.owner, order.fleet, order.planet, fleet.members);
-        if (!taken) { failed = true; return; }
+        if (!taken) return stop(taken.error());
         if (taken.value()) { events.push_back(event); return; }
     }
     const auto* supplied = find_row(control->planets, order.planet, [](const auto& row) { return row.planet; });
@@ -1342,6 +1342,7 @@ core::Result<GalacticSession::NativeInvasionReceipt> GalacticSession::admit_nati
     auto result = session_detail::admit_native_invasion_rows(impl, player, id, retained_transports, pending_local_conflict);
     if (!result || !result.value().admitted) return result;
     const auto& receipt = result.value();
+    impl.native_invasions.at(receipt.request).origin = NativeInvasion::Origin::ai_plan;
     auto bytes = invasion_words({1, retained_transports.empty() ? 1U : 4U, player, id, pending_local_conflict,
         receipt.admitted, receipt.request, receipt.queued, static_cast<std::uint64_t>(receipt.reason)});
     for (const auto transport : retained_transports) detail::put_u64(bytes, transport);
@@ -1448,6 +1449,31 @@ core::Result<void> GalacticSession::dispatch_native_invasion(std::uint64_t numbe
     impl.dirty[static_cast<std::size_t>(StateSection::native_invasions)] = true;
     return append_native_effect(NativeEffectKind::invasion, invasion_words({1, 2, number, conflict}), NativeEffectPhase::world_service);
 }
+core::Result<void> GalacticSession::Impl::end_ai_invasion(const std::uint64_t number, const std::uint64_t tick, std::vector<GalacticEvent>& events) {
+    const auto at = native_invasions.find(number);
+    auto& request = at->second;
+    // Only the raid's own request owns its fleet's marker; a direct order of the same fleet never touches it.
+    const auto raid = request.origin == NativeInvasion::Origin::ai_raid ? request.fleet : FleetId{};
+    const auto planet = request.planet;
+    native_invasion_transport_count -= request.transports.size(); request.transports.clear();
+    std::erase(native_invasion_queue, number);
+    if (request.reader_released) native_invasions.erase(at); // nobody reads a result
+    else { request.state = NativeInvasion::State::completed; request.success = false; request.conflict = 0; request.taken = false; } // the plan's release frees the row
+    dirty[static_cast<std::size_t>(StateSection::native_invasions)] = true;
+    return raid ? end_waiting_raid(raid, planet, tick, events) : core::Result<void>::success();
+}
+core::Result<void> GalacticSession::Impl::drop_planned_invasions(const PlayerId player, const std::uint64_t tick, std::vector<GalacticEvent>& events) {
+    // The seat command that brings the human is recorded, so a replay ends the same requests at the same tick and nothing is journaled.
+    const auto queued = native_invasion_queue;
+    for (const auto number : queued) {
+        auto& request = native_invasions.at(number);
+        if (request.invader != player || request.origin == NativeInvasion::Origin::other) continue;
+        if (request.state == NativeInvasion::State::conflict) { // already a battle: it goes on
+            request.taken = true; dirty[static_cast<std::size_t>(StateSection::native_invasions)] = true;
+        } else if (auto ended = end_ai_invasion(number, tick, events); !ended) return ended;
+    }
+    return core::Result<void>::success();
+}
 core::Result<bool> GalacticSession::reopen_native_invasion(EntityId conflict) {
     auto& impl = *impl_;
     if (impl.failed) return invalid<bool>("the session has failed");
@@ -1456,6 +1482,12 @@ core::Result<bool> GalacticSession::reopen_native_invasion(EntityId conflict) {
     if (found == impl.native_invasions.end()) return core::Result<bool>::success(false);
     auto& request = found->second;
     if (request.state != NativeInvasion::State::conflict || request.conflict != conflict) return core::Result<bool>::success(false);
+    if (request.taken) { // WGS-P10: the battle never began, and the AI that ordered the invasion has lost the faction since
+        std::vector<GalacticEvent> events(impl.snapshot->events().begin(), impl.snapshot->events().end());
+        if (auto ended = impl.end_ai_invasion(request.request, impl.completed_tick, events); !ended) return core::Result<bool>::failure(ended.error());
+        impl.snapshot = impl.publish_native_snapshot(std::move(events));
+        return core::Result<bool>::success(true);
+    }
     request.state = NativeInvasion::State::pending; request.conflict = 0;
     impl.dirty[static_cast<std::size_t>(StateSection::native_invasions)] = true;
     return core::Result<bool>::success(true);
@@ -1832,6 +1864,8 @@ core::Result<void> GalacticSession::add_tactical_built_structure(PlanetId planet
     if (!supplied || !record.type || record.enable_level > 5 || holder_owner != record.owner
         || !find_row(impl.control->players, record.owner, [](const auto& p) { return p.player; }))
         return invalid<void>("invalid tactical built-object writer context (WGT-84)");
+    if (std::any_of(supplied->built_structures.begin(), supplied->built_structures.end(),
+        [&](const auto& row) { return row.stands_at(record.position); })) return core::Result<void>::success();
     std::size_t total{};
     for (const auto& p : impl.control->planets)
         total += p.built_structures.size() + p.landed.size() + p.special_control.size() + p.caps.size() + p.transition_modifiers.size();
@@ -1849,7 +1883,7 @@ core::Result<void> GalacticSession::remove_tactical_built_structure(PlanetId pla
     const auto* supplied = find_row(impl.control->planets, planet, [](const auto& p) { return p.planet; });
     if (!supplied || !original) return invalid<void>("invalid tactical built-object removal context");
     auto& records = impl.control->planets[static_cast<std::size_t>(supplied - impl.control->planets.data())].built_structures;
-    const auto at = std::find_if(records.begin(), records.end(), [&](const auto& r) { return r.type == original && r.position == position; });
+    const auto at = std::find_if(records.begin(), records.end(), [&](const auto& r) { return r.type == original && r.stands_at(position); });
     if (at == records.end()) return core::Result<void>::success();
     if (auto journaled = append_native_effect(NativeEffectKind::tactical_built,
         built_structure_receipt(false, planet, {original, position, 0, 0}, 0)); !journaled) return journaled;
@@ -2069,7 +2103,8 @@ void encode_control(std::vector<std::uint8_t>& bytes, const PoliticalControlSetu
     // Sparse extension: absent producer and retained source keep the stock control identity.
     const auto retained = std::count_if(s.state.begin(), s.state.end(), [](const auto& row) { return row.alignment_multiplier.has_value(); });
     const auto terminated = std::count_if(s.planets.begin(), s.planets.end(), [](const auto& row) { return row.income_ability_terminated; });
-    if (!s.alignment_modifiers.empty() || retained || terminated) {
+    const auto tutorial = std::count_if(s.players.begin(), s.players.end(), [](const auto& row) { return row.tutorial; });
+    if (!s.alignment_modifiers.empty() || retained || terminated || tutorial) {
         count(s.alignment_modifiers.size());
         for (const auto& row : s.alignment_modifiers) {
             put_u64(bytes, row.planet); put_u32(bytes, row.player); fixed(row.multiplier);
@@ -2079,9 +2114,14 @@ void encode_control(std::vector<std::uint8_t>& bytes, const PoliticalControlSetu
             put_u64(bytes, row.planet); fixed(*row.alignment_multiplier);
         }
     }
-    if (terminated) {
+    if (terminated || tutorial) {
         count(static_cast<std::size_t>(terminated));
         for (const auto& row : s.planets) if (row.income_ability_terminated) put_u64(bytes, row.planet);
+    }
+    // WST-146: the tutorial players follow a terminated list, empty only when they follow.
+    if (tutorial) {
+        count(static_cast<std::size_t>(tutorial));
+        for (const auto& row : s.players) if (row.tutorial) put_u32(bytes, row.player);
     }
 }
 
@@ -2211,7 +2251,8 @@ core::Result<PoliticalControlSetup> decode_control(const std::span<const std::ui
         }
     }
     if (in.remaining()) {
-        if (!count(n, 8, s.planets.size()) || !n) return fail();
+        if (!count(n, 8, s.planets.size())) return fail();
+        if (!n && !in.remaining()) return fail();
         PlanetId previous{};
         for (std::uint32_t i = 0; i < n; ++i) {
             PlanetId planet{};
@@ -2221,6 +2262,16 @@ core::Result<PoliticalControlSetup> decode_control(const std::span<const std::ui
                 [](const auto& row, auto id) { return row.planet < id; });
             if (at == s.planets.end() || at->planet != planet) return fail();
             at->income_ability_terminated = true;
+        }
+    }
+    if (in.remaining()) {
+        if (!count(n, 4, s.players.size()) || !n) return fail();
+        for (std::uint32_t i = 0; i < n; ++i) {
+            PlayerId player{};
+            if (!in.read_u32(player)) return fail();
+            const auto at = std::find_if(s.players.begin(), s.players.end(), [&](const auto& row) { return row.player == player; });
+            if (at == s.players.end() || at->tutorial) return fail();
+            at->tutorial = true;
         }
     }
     if (in.remaining()) return fail();

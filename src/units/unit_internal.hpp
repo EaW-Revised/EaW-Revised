@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <bit>
 #include <cstdint>
+#include <initializer_list>
 #include <map>
 #include <memory>
 #include <optional>
@@ -24,14 +25,18 @@ namespace eawr::units::detail {
 [[nodiscard]] std::string trim(std::string_view value);
 
 // AV-05 / WWP-21: the same scaled geometry for movement and combat, with no layer gate. The footprint carries the
-// pair form of the hard extents; bow_extent and beam_extent are the single-axis form (AT-10).
+// pair form of the hard extents; bow_extent and beam_extent are the single-axis form (AT-10), deployed_bow and
+// deployed_beam that form of a deployed unit (A-07; absent = the ordinary value).
 struct SpaceGeometry {
     sim::tactical::Footprint footprint;
     Fixed bow_extent{};
     Fixed beam_extent{};
+    std::optional<sim::math::Vec2> original_extents{};
+    std::optional<Fixed> deployed_bow{};
+    std::optional<Fixed> deployed_beam{};
 };
 [[nodiscard]] core::Result<SpaceGeometry> space_footprint(const std::string& id,
-    const std::optional<Fixed>& scale_factor, const SpaceFootprint& data, core::LoadNoteBuffer& load_notes);
+    const std::optional<Fixed>& scale_factor, const SpaceFootprint& data, core::LoadNoteBuffer& load_notes, bool route);
 
 // #71: the X and Y half extents of a model's collision bounds in the bind pose, before
 // Scale_Factor (research E71-18). `attached` is the box of the hardpoints' attached models in model space
@@ -169,6 +174,8 @@ struct Object final {
     std::set<std::string> read_single; // lower-case tags read as one value
 
     [[nodiscard]] const data::XmlNode* single(std::string_view tag);
+    void record_sources(std::vector<TagSource>& sources, std::initializer_list<std::string_view> tags,
+                        std::size_t slot = 0) const;
     [[nodiscard]] std::string text(std::string_view tag);
     // A float tag as the retail parser reads it (LSL-P1, AU-82): the leading number, text reads 0, a huge value
     // saturates; each such coercion leaves a note, never an unresolved row. A placeholder (empty/TBD) leaves the
@@ -235,6 +242,9 @@ void include_bounds(std::optional<CollisionBounds>& box, const CollisionBounds& 
 // mesh order; `hardpoint` tags the meshes of a hardpoint's attached model.
 void append_collision_meshes(const assets::Model& model, const std::vector<sim::math::Mat3x4>& frames,
     const sim::math::Mat3x4& base, std::uint32_t hardpoint, std::vector<CollisionMesh>& out);
+// LBS-05: the noncollidable mesh named "shield" of a base shield's model (its dome), placed like the collidable meshes.
+// Empty triangles when the model has none.
+[[nodiscard]] CollisionMesh dome_mesh(const assets::Model& model, const std::vector<sim::math::Mat3x4>& frames);
 
 // The GameObjectCategoryType and GameObjectPropertiesType dynamic enums (#270).
 void load_enums(const vfs::Vfs& filesystem, UnitTables& tables, Report& report);
@@ -244,6 +254,10 @@ void load_enums(const vfs::Vfs& filesystem, UnitTables& tables, Report& report);
 // The OR of named enum bits; each unknown name is reported and adds nothing.
 [[nodiscard]] std::uint64_t enum_bits(const std::vector<EnumValue>& values, const std::vector<std::string>& names,
                                       const std::string& owner, std::string_view field, Report& report);
+// The engine's object classes (schema names, not data names) that make a land object a structure.
+[[nodiscard]] bool land_structure_class(std::string_view xml_type);
+// WRB-01/05: the land bodies whose initially disabled block handler a held upgrade can switch on.
+[[nodiscard]] bool land_block_class(std::string_view xml_type);
 // LC-16..20: land-only trigger enum and logical material settings.
 void load_land_surfaces(const vfs::Vfs& filesystem, UnitTables& tables, Report& report);
 // Needs load_enums first: Attack_Priorities names are classified against both enums.

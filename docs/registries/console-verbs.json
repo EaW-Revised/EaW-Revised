@@ -91,6 +91,34 @@
       "note": "In space battles and single-player land skirmishes, inner opcode 57 kind 5 names the player whose queue fronts and pad structures become due this tick (RCC-101)."
     },
     {
+      "id": 110,
+      "block": "battle",
+      "name": "recharge",
+      "class": "S",
+      "note": "tactical debug command wrapping the battle console command (inner opcode 57, kind 7): value 1 on, 0 off, 2 flip; the issuing player's own standing switch, read off the executed commands in order; while it is on every running recharge of that player's units ends on the next tick"
+    },
+    {
+      "id": 111,
+      "block": "battle",
+      "name": "instantbuild",
+      "class": "S",
+      "note": "tactical debug command wrapping the battle console command (inner opcode 57, kind 8): value 1 on, 0 off, 2 flip; the issuing player's own standing switch, read off the executed commands in order; while it is on the effect of `complete` (verb 109) is applied for that player every tick"
+    },
+    {
+      "id": 112,
+      "block": "battle",
+      "name": "heal",
+      "class": "S",
+      "note": "tactical debug command wrapping the battle console command (inner opcode 57, kind 9), the only kind with a unit list: each listed unit, whoever owns it, is back at full hull and shields with every hardpoint, a destroyed one too; space battles and single-player land skirmishes"
+    },
+    {
+      "id": 113,
+      "block": "battle",
+      "name": "movement",
+      "class": "S",
+      "note": "Space movement settings. Tactical debug wrapper, opcode 57 kind 10. Only the host in multiplayer."
+    },
+    {
       "id": 200,
       "block": "galactic",
       "name": "set_planet_owner",
@@ -146,6 +174,13 @@
       "name": "victory",
       "class": "S",
       "note": "RCC-117: player u32"
+    },
+    {
+      "id": 208,
+      "block": "galactic",
+      "name": "instant_build",
+      "class": "S",
+      "note": "campaign debug executor (native effect 24, operation 5, the resulting state): args player u32 (the issuer's own faction), mode u8 0 off, 1 on, 2 flip"
     }
   ],
   "commands": [
@@ -574,6 +609,48 @@
     },
     {
       "scope": "battle",
+      "name": "movement",
+      "aliases": [],
+      "verb": 113,
+      "args": [
+        {
+          "name": "part",
+          "optional": true,
+          "default": "",
+          "text": "A rule name or `reset`."
+        },
+        {
+          "name": "value",
+          "optional": true,
+          "default": "",
+          "text": "Use Tab for choices. Numeric rules take decimal values."
+        }
+      ],
+      "summary": "Lists space movement rules, marks changed values with * and edits one rule at a time.",
+      "example": "movement routebox always",
+      "record": "Changes and resets are journaled. Listing sends nothing.",
+      "limits": "Space only. Cheats must be allowed. Only the host in multiplayer."
+    },
+    {
+      "scope": "battle",
+      "name": "heal",
+      "aliases": [],
+      "verb": 112,
+      "args": [
+        {
+          "name": "target",
+          "optional": true,
+          "default": "sel",
+          "text": "`sel` (the current selection) or the numeric id of a unit you can see."
+        }
+      ],
+      "summary": "Restores the selected or named unit to full hull and shields, with every hardpoint, a destroyed one too.",
+      "example": "heal sel",
+      "record": "Journaled as a cheat command; replays repeat it exactly.",
+      "limits": "Any unit you can see, whoever owns it. A squad or squadron is healed as a whole. A destroyed hardpoint stands and works again at full health; this is a deliberate difference from the original, where no healing brings one back. Space battles and single-player land skirmishes."
+    },
+    {
+      "scope": "battle",
       "name": "reveal",
       "aliases": [
         "fow",
@@ -715,6 +792,42 @@
     },
     {
       "scope": "battle",
+      "name": "recharge",
+      "aliases": [],
+      "verb": 110,
+      "args": [
+        {
+          "name": "shown",
+          "optional": true,
+          "default": "",
+          "text": "`on` (also `true`, `1`) or `off` (also `false`, `0`). With no word the battle flips the switch itself, in command order; the echo says `toggled`."
+        }
+      ],
+      "summary": "Abilities of your own units recharge at once for as long as it is on.",
+      "example": "recharge on",
+      "record": "Journaled as a cheat command; replays and saves repeat it exactly. The switch is read from executed orders.",
+      "limits": "Your own side only; an AI gains nothing. A recharge ends on the next tick. Weapon reload, planetary weapons, bombardment and pad cooldowns keep their time. Each battle starts with it off."
+    },
+    {
+      "scope": "battle",
+      "name": "instantbuild",
+      "aliases": [],
+      "verb": 111,
+      "args": [
+        {
+          "name": "shown",
+          "optional": true,
+          "default": "",
+          "text": "`on` (also `true`, `1`) or `off` (also `false`, `0`). With no word the battle flips the switch itself, in command order; the echo says `toggled`."
+        }
+      ],
+      "summary": "Your own units, upgrades, research and pad structures finish at once for as long as it is on.",
+      "example": "instantbuild on",
+      "record": "Journaled as a cheat command; replays and saves repeat it exactly. The switch is read from executed orders.",
+      "limits": "Your own side only; an AI gains nothing. One entry per queue finishes each tick, through normal production. Prices, limits and prerequisites still apply. Call finished units from the reinforcement pool. Each battle starts with it off."
+    },
+    {
+      "scope": "battle",
       "name": "speed",
       "aliases": [
         "sp"
@@ -782,6 +895,24 @@
       "example": "complete p1",
       "record": "Journaled as a cheat command; replays and saves repeat it.",
       "limits": "Normal production limits apply."
+    },
+    {
+      "scope": "galactic",
+      "name": "instantbuild",
+      "aliases": [],
+      "verb": 208,
+      "args": [
+        {
+          "name": "shown",
+          "optional": true,
+          "default": "",
+          "text": "`on` (also `true`, `1`) or `off` (also `false`, `0`). With no word the game flips the switch itself, in command order; the echo says `toggled`."
+        }
+      ],
+      "summary": "Everything you build or research on your planets finishes at once for as long as it is on.",
+      "example": "instantbuild on",
+      "record": "Journaled as a cheat command; replays and saves repeat it. A save made while it is on keeps it on.",
+      "limits": "Your own faction only; an AI gains nothing. One entry per queue finishes each tick. Prices, limits, prerequisites and room for ground units still apply. Battles have their own switch."
     },
     {
       "scope": "galactic",

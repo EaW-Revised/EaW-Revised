@@ -12,6 +12,24 @@
     },
     "allow": [
       {
+        "path": "tests/presentation/renderer/journal_append_tests.cpp",
+        "regex": "(?i)C:[\\\\/]+Users[\\\\/]+Some Player",
+        "match_only": true,
+        "patterns": [
+          "user-path"
+        ],
+        "reason": "A made-up player name in the test that log lines never show a path of the player's machine."
+      },
+      {
+        "path": "tests/presentation/renderer/journal_append_tests.cpp",
+        "regex": "/home/spieler-m\\\\u00fcller",
+        "match_only": true,
+        "patterns": [
+          "home-path"
+        ],
+        "reason": "A made-up player name in the test that log lines never show a path of the player's machine."
+      },
+      {
         "path": "tests/ui/skirmish_setup_tests.cpp",
         "regex": "C:[\\\\/]+Users[\\\\/]+Jane Doe",
         "match_only": true,
@@ -236,6 +254,16 @@
       }
     ],
     "identifier_allow": [
+      {
+        "path": "apps/launcher/CMakeLists.txt",
+        "identifier": "EawrBuildIdentity",
+        "reason": "Our CMake file name cmake/EawrBuildIdentity.cmake, not a private account."
+      },
+      {
+        "path": "src/presentation/shader_stage/helper_role.hpp",
+        "identifier": "EawrBuildIdentity",
+        "reason": "Our CMake file name cmake/EawrBuildIdentity.cmake, not a private account."
+      },
       {
         "path": "apps/viewer/src/galactic/galactic_queue_strip.cpp",
         "identifier": "EawrBuildQueueDial",
@@ -1485,7 +1513,7 @@
       "tests/replay/fixtures/tactical-visibility-frame-7.eawr-replay": "74a4215f28f015cae40e791baf58d3be76efb3ba2125ac588e57126d24d7c9c4",
       "tests/replay/fixtures/zero-tick-v1.eawr-replay": "f92cda7a6f86d6a321a1f0a8858b35318959d54b6f35a6457f353d0dbeab9345",
       "tests/skirmish/fixtures/m2-start.eawr-replay": "d255907d9f796dfd1badcdff7e449d11e5ad43873bce687687c370d5a6c3656d",
-      "tests/skirmish/fixtures/saves/tactical-v2-host.eawr-ckp": "ff050ed15a8543825c5ef4590372fbb926519b0be254d46d43f19f8082e3628e",
+      "tests/skirmish/fixtures/saves/tactical-v2-host.eawr-ckp": "5121d96eb71a668696dc6789ceec58aa751430bd3b780c33854f4aa86fcfa6d5",
       "third_party/lua/test/life.lua": "8b6d100472572d4baf4ff06901077aad24d98336cdf7500871f07a486c7a25d2",
       "tests/galactic/fixtures/control-corpus/political-conquest.eawr-gcreplay": "af1f89149f0d644baac5b0c1a652dc30259c80a0736c5499c2001fb7acbc0328",
       "tests/galactic/fixtures/corpus/coop-orders.eawr-gcreplay": "e54f1a900bb59dbd0d44af80f7bc7e77f687ec5c5fd3e2086181176a31c24147",

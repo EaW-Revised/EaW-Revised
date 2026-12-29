@@ -562,7 +562,9 @@ void survey_contracts() {
     for_models.engine_note = "_alamo_Vertex_Proc";
     const Bytes plain = CompiledEffect{}.bytes(), posed = for_models.bytes();
     for (const char* name : {"MeshGloss.fxo", "MeshCollision.fxo", "Ground.fxo", "engine/Screen.fxo"}) write_file(base / name, plain);
-    write_file(base / "Posed.fxo", posed);
+    // The last three say they are for models too, but no surface needs them from the translation, whoever brings the file.
+    for (const char* name : {"Posed.fxo", "MeshOccludedUnit.fxo", "RSkinOccludedUnit.fxo", "FillRateTest.fxo"}) write_file(base / name, posed);
+    write_file(mod / "RSkinOccludedUnit.fxo", posed);
     for (const char* name : {"Hull.fxo", "SourceOnly.fx", "Terrain/Tree.fxo", "engine/Pass.fxo"}) write_file(mod / name, Bytes(4, std::byte{1}));
     write_file(mod / "Hull.fx", Bytes(4, std::byte{1}));
     write_file(mod / "Ground.fxo", plain);

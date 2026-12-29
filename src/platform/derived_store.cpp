@@ -654,6 +654,7 @@ void DerivedStore::compact(std::unique_lock<std::mutex>& lock) {
                 written = static_cast<bool>(out);
             }
         }
+        if (options_.merge_observer) options_.merge_observer->merge_copied();
         if (written) {
             std::filesystem::rename(temporary, target, error);
             written = !error;

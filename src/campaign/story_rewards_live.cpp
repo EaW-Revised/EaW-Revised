@@ -47,10 +47,16 @@ constexpr std::uint8_t op_links = 19; // uint32 player, uint64 the reward's sequ
 constexpr std::uint8_t op_notices = 20; // uint32 player, uint64 the reward's sequence, uint32 count: the entries before this one whose notices are the reward's (WST-20)
 // Every number is a case label of Rewards::replay's one switch, so using a number twice does not compile.
 constexpr std::uint8_t op_buildable_switch = 11; // uint32 player, uint64 type, uint8 disabled (WST-40)
+constexpr std::uint8_t op_tutorial_player = 21; // uint32 player (WST-146 TUTORIAL_PLAYER)
 
 template<class T> core::Result<T> failure(std::string message) {
     core::Diagnostic d; d.code = std::string(gc::diagnostic_codes::invalid_setup);
     d.message = "story rewards: " + std::move(message); return core::Result<T>::failure(std::move(d));
+}
+// Why a write is declined, word for word as the note tells it.
+template<class T> core::Result<T> no_write(std::string reason) {
+    core::Diagnostic d; d.code = std::string(gc::diagnostic_codes::invalid_setup);
+    d.message = std::move(reason); return core::Result<T>::failure(std::move(d));
 }
 core::Result<Outcome> declined(std::string note) { return core::Result<Outcome>::success(Outcome{false, std::move(note)}); }
 core::Result<Outcome> applied() { return core::Result<Outcome>::success(Outcome{true, {}}); }
@@ -140,6 +146,8 @@ struct Rewards {
     core::Result<Outcome> apply(gc::GalacticSession&, const st::Triggered&, const sim::PartitionExecutor&);
     core::Result<Outcome> run(gc::GalacticSession&, const st::Triggered&, const sim::PartitionExecutor&);
     core::Result<void> replay(gc::GalacticSession&, const gc::NativeEffect&, const sim::PartitionExecutor&);
+    // #13477: the player whose account a script's technology call writes; none when run() declines it.
+    std::optional<gc::PlayerId> script_technology(const gc::GalacticSession&, const gc::GalacticSession::ScriptTechnologyCall&) const;
 
 private:
     core::Result<Outcome> spawn(gc::GalacticSession&, const st::Triggered&, const sim::PartitionExecutor&);
@@ -148,7 +156,11 @@ private:
     core::Result<Outcome> script_tech(gc::GalacticSession&, const st::Triggered&, bool unlock);
     core::Result<Outcome> buildable_switch(gc::GalacticSession&, const st::Triggered&);
     core::Result<Outcome> tech(gc::GalacticSession&, const st::Triggered&, bool maximum_only);
+    // The write of a level reward or of a script's type lock, or why it is declined.
+    core::Result<gc::GalacticSession::TechnologyWrite> level_write(const gc::GalacticSession&, const st::Triggered&, bool maximum_only) const;
+    core::Result<gc::GalacticSession::ProductionLockWrite> script_lock_write(const st::Triggered&, bool unlock) const;
     core::Result<Outcome> credits(gc::GalacticSession&, const st::Triggered&);
+    core::Result<Outcome> tutorial_player(gc::GalacticSession&, const st::Triggered&);
     core::Result<Outcome> switch_control(gc::GalacticSession&, const st::Triggered&);
     core::Result<Outcome> planet_faction(gc::GalacticSession&, const st::Triggered&);
     core::Result<Outcome> black_market(gc::GalacticSession&, const st::Triggered&);
@@ -203,6 +215,7 @@ core::Result<Outcome> Rewards::run(gc::GalacticSession& world, const st::Trigger
     if (kind == "SET_TECH_LEVEL") return tech(world, record, false);
     if (kind == "SET_MAX_TECH_LEVEL") return tech(world, record, true);
     if (kind == "CREDITS") return credits(world, record);
+    if (kind == "TUTORIAL_PLAYER") return tutorial_player(world, record);
     if (kind == "SWITCH_CONTROL") return switch_control(world, record);
     if (kind == "RESTRICT_CORRUPTION" || kind == "RESTRICT_BLACK_MARKET" || kind == "REMOVE_CORRUPTION" || kind == "ENABLE_GALACTIC_CORRUPTION_HOLOGRAM")
         return corruption(world, record);
@@ -460,12 +473,27 @@ core::Result<Outcome> Rewards::lock(gc::GalacticSession& world, const st::Trigge
 }
 
 // A script's Lock_Tech / Unlock_Tech (WST-126): no story reward and no post-check.
-core::Result<Outcome> Rewards::script_tech(gc::GalacticSession& world, const st::Triggered& record, bool unlock) {
+core::Result<gc::GalacticSession::ProductionLockWrite> Rewards::script_lock_write(const st::Triggered& record, bool unlock) const {
     const auto named = token(record, 0).empty() ? std::nullopt : type(token(record, 0));
-    if (!named) return declined("names no registered original type");
-    auto written = world.apply_production_lock(gc::GalacticSession::script_tech_write(record.owner, *named, unlock));
+    if (!named) return no_write<gc::GalacticSession::ProductionLockWrite>("names no registered original type");
+    return core::Result<gc::GalacticSession::ProductionLockWrite>::success(gc::GalacticSession::script_tech_write(record.owner, *named, unlock));
+}
+core::Result<Outcome> Rewards::script_tech(gc::GalacticSession& world, const st::Triggered& record, bool unlock) {
+    const auto write = script_lock_write(record, unlock);
+    if (!write) return declined(write.error().message);
+    auto written = world.apply_production_lock(write.value());
     if (!written) return core::Result<Outcome>::failure(written.error());
     return applied();
+}
+std::optional<gc::PlayerId> Rewards::script_technology(const gc::GalacticSession& world, const gc::GalacticSession::ScriptTechnologyCall& call) const {
+    st::Triggered record; record.reward_type = std::string(call.call); record.owner = call.player;
+    record.reward_params[0] = {std::string(call.name)}; record.reward_params[1] = {std::string(call.level)};
+    if (record.reward_type == "SET_TECH_LEVEL") {
+        const auto write = level_write(world, record, false);
+        return write && world.check_technology(write.value()) ? std::optional(write.value().player) : std::nullopt;
+    }
+    const auto write = script_lock_write(record, record.reward_type == "UNLOCK_TECH");
+    return write && world.check_production_lock(write.value()) ? std::optional(write.value().player) : std::nullopt;
 }
 
 // WST-40: DISABLE_BUILDABLE and ENABLE_BUILDABLE (1 type) put the type on the plot owner's disabled list or take it off; it is
@@ -486,28 +514,48 @@ core::Result<Outcome> Rewards::buildable_switch(gc::GalacticSession& world, cons
 // WST-41: SET_TECH_LEVEL (1 faction, 2 level) raises the maximum when needed, then sets the level;
 // SET_MAX_TECH_LEVEL sets the maximum alone. Both parameters are required. LSA-48: SET_TECH_LEVEL reads its level as an
 // integer field (a fraction is cut, text is 0) and holds a negative one at 0.
-core::Result<Outcome> Rewards::tech(gc::GalacticSession& world, const st::Triggered& record, bool maximum_only) {
-    if (token(record, 0).empty() || token(record, 1).empty()) return declined("needs a faction and a level (WST-41)");
+core::Result<gc::GalacticSession::TechnologyWrite> Rewards::level_write(const gc::GalacticSession& world, const st::Triggered& record, bool maximum_only) const {
+    using Write = gc::GalacticSession::TechnologyWrite;
+    if (token(record, 0).empty() || token(record, 1).empty()) return no_write<Write>("needs a faction and a level (WST-41)");
     const auto player = player_of(token(record, 0));
-    if (!player) return declined("no active player of faction " + std::string(token(record, 0)));
+    if (!player) return no_write<Write>("no active player of faction " + std::string(token(record, 0)));
     auto level = integer(token(record, 1));
     if (!maximum_only) level = std::max<std::int64_t>(level, 0); // LSA-48: SET_TECH_LEVEL holds a negative level at 0
-    if (level < 0) return declined("level " + std::string(token(record, 1)) + " is not a non-negative number");
+    if (level < 0) return no_write<Write>("level " + std::string(token(record, 1)) + " is not a non-negative number");
     const auto supported = gc::supported_tech_level(world.setup());
-    if (level > supported) return declined("level " + std::to_string(level) + " is past the highest supported tech level "
+    if (level > supported) return no_write<Write>("level " + std::to_string(level) + " is past the highest supported tech level "
         + std::to_string(supported));
     const auto snapshot = world.snapshot();
     const gc::GalacticPlayerEconomy* account = nullptr;
     if (const auto& economy = snapshot->player_economy())
         for (const auto& row : economy->players) if (row.player == *player) account = &row;
-    if (!account) return declined("the faction has no technology account");
-    if (maximum_only && level < account->current_tech) return declined("a maximum below the current level " + std::to_string(account->current_tech) + " is refused");
-    gc::GalacticSession::TechnologyWrite write;
+    if (!account) return no_write<Write>("the faction has no technology account");
+    if (maximum_only && level < account->current_tech) return no_write<Write>("a maximum below the current level " + std::to_string(account->current_tech) + " is refused");
+    Write write;
     write.player = *player; write.target = level;
     write.process_unlocks = !maximum_only; write.request_sound = !maximum_only;
     write.maximum = maximum_only ? gc::GalacticSession::TechnologyMaximum::set_only : gc::GalacticSession::TechnologyMaximum::raise_to_target;
-    auto written = world.set_technology(write);
+    return core::Result<Write>::success(write);
+}
+core::Result<Outcome> Rewards::tech(gc::GalacticSession& world, const st::Triggered& record, bool maximum_only) {
+    const auto write = level_write(world, record, maximum_only);
+    if (!write) return declined(write.error().message);
+    auto written = world.set_technology(write.value());
     if (!written) return core::Result<Outcome>::failure(written.error());
+    return applied();
+}
+
+// WST-146: TUTORIAL_PLAYER (1 faction) makes that faction's player the tutorial player; no faction, an unknown one and one
+// without a player do nothing.
+core::Result<Outcome> Rewards::tutorial_player(gc::GalacticSession& world, const st::Triggered& record) {
+    if (token(record, 0).empty()) return declined("needs a faction (WST-146)");
+    const auto player = player_of(token(record, 0));
+    if (!player) return declined("no active player of faction " + std::string(token(record, 0)));
+    std::vector<std::uint8_t> bytes{op_tutorial_player};
+    put(bytes, *player, 4);
+    if (auto recorded = world.append_native_effect(gc::NativeEffectKind::story_reward, std::move(bytes)); !recorded)
+        return core::Result<Outcome>::failure(recorded.error());
+    if (auto set = world.set_tutorial_player(*player); !set) return core::Result<Outcome>::failure(set.error());
     return applied();
 }
 
@@ -880,6 +928,10 @@ core::Result<void> Rewards::replay(gc::GalacticSession& world, const gc::NativeE
     case op_notices: // the effects before it have read it (story_reward_of_repeated_effect)
         if (!in.read(a, 8) || !a || !in.read(b, 4) || !b || !in.done()) return failure<void>("invalid story notice journal");
         return core::Result<void>::success();
+    case op_tutorial_player: {
+        if (!in.done()) return failure<void>("invalid story tutorial player journal");
+        return world.set_tutorial_player(static_cast<gc::PlayerId>(player));
+    }
     case op_credits: {
         if (!in.read(a, 8) || !in.done()) return failure<void>("invalid story credits journal");
         return credit(world, static_cast<gc::PlayerId>(player), Fixed::from_raw(static_cast<std::int64_t>(a)));
@@ -1044,23 +1096,191 @@ void pass_repeated_invasion(gc::GalacticSession& world, const gc::PlanetId plane
     }
 }
 
-std::size_t repeated_journal_room(const gc::GalacticSession& world) {
+namespace {
+// The payloads of a technology and a production-lock entry, as set_technology and apply_production_lock write them.
+struct TechnologyEntry {
+    gc::PlayerId player{};
+    bool level{};             // a technology entry; else a production lock
+    std::int64_t target{};    // of a level
+    std::uint8_t mode{};      // of a level: its TechnologyMaximum
+    gc::TypeId unlock{}, lock{};
+    std::uint8_t flags{};     // of a lock: 1 the slicer check, 2 a script's Lock_Tech
+};
+std::optional<TechnologyEntry> read_technology_entry(const gc::NativeEffect& effect) {
+    TechnologyEntry entry; entry.level = effect.kind == gc::NativeEffectKind::technology;
+    if (!entry.level && effect.kind != gc::NativeEffectKind::production_lock) return std::nullopt;
+    Cursor in{effect.payload};
+    std::uint64_t player{}, first{}, second{}, value{};
+    if (!in.read(player, 4) || !in.read(first, 8)) return std::nullopt;
+    entry.player = static_cast<gc::PlayerId>(player);
+    if (entry.level) {
+        entry.target = static_cast<std::int64_t>(first);
+        // Two flags, the previous level and maximum; only a story write carries the mode after them.
+        if (!in.read(value, 2) || !in.read(value, 8) || !in.read(value, 8)) return std::nullopt;
+        if (!in.done()) { if (!in.read(value, 1)) return std::nullopt; entry.mode = static_cast<std::uint8_t>(value); }
+        return entry;
+    }
+    if (!in.read(second, 8) || !in.read(value, 1)) return std::nullopt;
+    entry.unlock = first; entry.lock = second; entry.flags = static_cast<std::uint8_t>(value);
+    return entry;
+}
+// The first entry not passed yet that `relevant` takes; it is passed when it `matches`, and no entry after it is tried.
+template<class Relevant, class Matches>
+void pass_technology_entry(gc::GalacticSession& world, const Relevant& relevant, const Matches& matches) {
+    const auto effects = world.native_effects();
+    for (auto at = first_of_frontier(effects, world.completed_tick()); at < effects.size(); ++at) {
+        if (effects[at].sequence <= world.repeated_order()) continue;
+        const auto entry = read_technology_entry(effects[at]);
+        if (!entry || !relevant(*entry)) continue;
+        if (matches(*entry)) world.pass_repeated_order(effects[at].sequence);
+        return;
+    }
+}
+constexpr auto mode_of(gc::GalacticSession::TechnologyMaximum mode) { return static_cast<std::uint8_t>(mode); }
+// The entries that a script's Set_Tech_Level, Lock_Tech and Unlock_Tech write.
+bool raises_level(const TechnologyEntry& entry) { return entry.level && entry.mode == mode_of(gc::GalacticSession::TechnologyMaximum::raise_to_target); }
+bool locks_type(const TechnologyEntry& entry) { return !entry.level && entry.flags == 2; }
+bool unlocks_type(const TechnologyEntry& entry) { return !entry.level && entry.flags == 0 && entry.unlock && !entry.lock; }
+bool written_by(const TechnologyEntry& entry, const std::string_view call, const gc::PlayerId player) {
+    if (entry.player != player) return false;
+    return call == "SET_TECH_LEVEL" ? raises_level(entry) : call == "LOCK_TECH" ? locks_type(entry) : call == "UNLOCK_TECH" && unlocks_type(entry);
+}
+bool is_landing(const gc::NativeEffect& effect) {
+    return effect.kind == gc::NativeEffectKind::story_reward && !effect.payload.empty() && effect.payload.front() == op_invade_fleet;
+}
+// A technology or type-lock entry that no script call can have written.
+bool foreign_technology(const gc::NativeEffect& effect) {
+    const auto entry = read_technology_entry(effect);
+    return entry && !raises_level(*entry) && !locks_type(*entry) && !unlocks_type(*entry);
+}
+bool resident_service(const gc::GalacticSession& world) { return world.completed_tick() == world.repeated_frontier(); }
+// The first landing of the completed frontier that was not passed yet; the journal's end without one.
+std::size_t next_landing(const gc::GalacticSession& world) {
+    const auto effects = world.native_effects();
+    auto at = first_of_frontier(effects, world.completed_tick());
+    while (at < effects.size() && (effects[at].sequence <= world.repeated_order() || !is_landing(effects[at]))) ++at;
+    return at;
+}
+// The next entry after `after` that this technology call can have written, without those in `orders`. A resident service's own entries
+// stand before its landings and after every foreign one.
+std::optional<std::uint64_t> next_script_technology(const gc::GalacticSession& world, const std::string_view call, const gc::PlayerId player,
+    const std::uint64_t after, const std::set<std::uint64_t>& orders) {
+    const auto effects = world.native_effects();
+    const bool resident = resident_service(world);
+    const auto end = resident ? next_landing(world) : effects.size();
+    std::optional<std::uint64_t> found;
+    for (auto at = first_of_frontier(effects, world.completed_tick()); at < end; ++at) {
+        if (effects[at].sequence <= std::max(after, world.repeated_order())) continue;
+        if (resident && foreign_technology(effects[at])) { found.reset(); continue; }
+        const auto entry = read_technology_entry(effects[at]);
+        if (found || !entry || !written_by(*entry, call, player) || orders.contains(effects[at].sequence)) continue;
+        found = effects[at].sequence;
+    }
+    return found;
+}
+// The player whose account this technology call wrote in the live game; none when its write was declined.
+std::optional<gc::PlayerId> technology_account(const gc::GalacticSession& world, const gc::GalacticSession::ScriptTechnologyCall& call) {
+    if (const auto& rule = world.script_technology_rule()) return rule(world, call);
+    if (call.call != "SET_TECH_LEVEL") return call.player;
+    gc::GalacticSession::TechnologyWrite write; write.player = call.player; write.target = integer(call.level);
+    write.maximum = gc::GalacticSession::TechnologyMaximum::raise_to_target;
+    return write.target <= gc::supported_tech_level(world.setup()) && world.check_technology(write) ? std::optional(call.player) : std::nullopt;
+}
+gc::GalacticSession::ScriptTechnologyCall technology_call(const GalacticScriptOrder& order) {
+    return {order.call, order.player, order.name, order.level};
+}
+} // namespace
+
+void pass_repeated_script_technology(gc::GalacticSession& world, const gc::GalacticSession::ScriptTechnologyCall& call) {
+    const auto player = technology_account(world, call);
+    if (!player) return;
+    // The world calls of its service are passed by now, and their entries stand before it.
+    std::uint64_t after{};
+    const auto effects = world.native_effects();
+    for (auto at = first_of_frontier(effects, world.completed_tick()); at < effects.size(); ++at)
+        if (world.repeated_entry_passed(effects[at].sequence)) after = effects[at].sequence;
+    if (const auto entry = next_script_technology(world, call.call, *player, after, {})) world.pass_repeated_order(*entry);
+}
+
+std::uint64_t entries_before_resident(const gc::GalacticSession& world) {
+    if (!resident_service(world)) return 0;
+    const auto effects = world.native_effects();
+    const auto first = first_of_frontier(effects, world.completed_tick());
+    for (auto at = next_landing(world); at > first; --at) if (foreign_technology(effects[at - 1])) return effects[at - 1].sequence;
+    return 0;
+}
+
+bool writes_no_entry(const gc::GalacticSession& world, const GalacticScriptOrder& order) {
+    return order.call != "INVADE" && !technology_account(world, technology_call(order));
+}
+
+std::optional<std::uint64_t> repeated_order_entry(const gc::GalacticSession& world, const GalacticScriptOrder& order,
+    const std::uint64_t after, const std::set<std::uint64_t>& orders) {
+    if (order.call != "INVADE") {
+        const auto player = technology_account(world, technology_call(order));
+        return player ? next_script_technology(world, order.call, *player, after, orders) : std::nullopt;
+    }
+    const auto effects = world.native_effects();
+    for (auto at = next_landing(world); at < effects.size(); ++at) {
+        if (effects[at].sequence <= after || orders.contains(effects[at].sequence)) continue;
+        const auto read = read_scripted_invasion(effects[at]);
+        if (read && read.value().order.planet == order.planet && std::ranges::equal(read.value().order.transports, order.transports))
+            return effects[at].sequence;
+    }
+    return std::nullopt;
+}
+
+std::size_t repeated_order_room(const gc::GalacticSession& world, const std::uint64_t after, const std::set<std::uint64_t>& orders) {
+    if (!resident_service(world)) return repeated_journal_room(world, after);
+    const auto effects = world.native_effects();
+    const auto landing = next_landing(world);
+    const auto own = static_cast<std::size_t>(std::count_if(effects.begin(), effects.begin() + static_cast<std::ptrdiff_t>(landing),
+        [&](const auto& effect) { return orders.contains(effect.sequence); }));
+    return world.native_journal_room() + (effects.size() - (landing - own));
+}
+
+void pass_repeated_technology_reward(gc::GalacticSession& world, const st::Triggered& reward,
+    const std::map<gc::PlayerId, std::string>& factions, const std::map<gc::TypeId, std::string>& types) {
+    const std::string_view kind = reward.reward_type;
+    const bool maximum = kind == "SET_MAX_TECH_LEVEL", level = maximum || kind == "SET_TECH_LEVEL";
+    if (!level && kind != "LOCK_UNIT" && kind != "BUILDABLE_UNIT") return;
+    const auto named = [&](const auto& names, const auto id, const std::size_t slot) {
+        const auto at = names.find(id);
+        return at != names.end() && !token(reward, slot).empty() && upper(trimmed(at->second)) == upper(token(reward, slot));
+    };
+    // The half of a BUILDABLE_UNIT entry: its type, or none when the parameter names no type.
+    const auto half = [&](const gc::TypeId id, const std::size_t slot) {
+        if (id) return named(types, id, slot);
+        return std::none_of(types.begin(), types.end(), [&](const auto& row) { return named(types, row.first, slot); });
+    };
+    // Rewards::tech reads both level parameters; an empty one declines the reward.
+    const auto target = maximum ? integer(token(reward, 1)) : std::max<std::int64_t>(integer(token(reward, 1)), 0);
+    pass_technology_entry(world, [&](const TechnologyEntry& entry) {
+        return entry.level == level && (level ? named(factions, entry.player, 0) : entry.player == reward.owner);
+    }, [&](const TechnologyEntry& entry) {
+        if (level) return !token(reward, 1).empty() && entry.target == target
+            && entry.mode == mode_of(maximum ? gc::GalacticSession::TechnologyMaximum::set_only : gc::GalacticSession::TechnologyMaximum::raise_to_target);
+        if ((entry.flags & 2U) != 0) return false; // a script's Lock_Tech
+        if (kind == "LOCK_UNIT") return entry.flags == 0 && !entry.unlock && entry.lock && named(types, entry.lock, 0);
+        return half(entry.unlock, 0) && half(entry.lock, 1);
+    });
+}
+
+std::size_t repeated_journal_room(const gc::GalacticSession& world, const std::uint64_t after) {
     const auto effects = world.native_effects();
     const auto first = first_of_frontier(effects, world.completed_tick()), none = effects.size();
     const auto technology = [&](const std::size_t at) {
         return effects[at].kind == gc::NativeEffectKind::technology || effects[at].kind == gc::NativeEffectKind::production_lock;
     };
-    const auto order = [&](const std::size_t at) {
-        return effects[at].kind == gc::NativeEffectKind::story_reward && !effects[at].payload.empty() && effects[at].payload.front() == op_invade_fleet;
-    };
+    const bool resident = resident_service(world);
+    const auto landing = next_landing(world);
     auto live = none; // the journal's length in the live game
-    if (world.completed_tick() == world.repeated_frontier()) { // a resident script
-        for (auto at = first; at < none && live == none; ++at)
-            if (order(at) && effects[at].sequence > world.repeated_order()) live = at;
-        while (live != none && live > first && technology(live - 1)) --live;
-    } else for (auto at = first; at < none; ++at) {
-        if (order(at) && effects[at].sequence <= world.repeated_order()) live = none;
-        else if (live == none && (technology(at) || effects[at].kind == gc::NativeEffectKind::story_reward)) live = at;
+    for (auto at = first; at < none; ++at) {
+        const bool scripted = technology(at) || is_landing(effects[at]);
+        if (effects[at].sequence <= after) live = none;
+        else if (scripted && effects[at].sequence <= world.repeated_order()) live = none;
+        else if (resident && at < landing && foreign_technology(effects[at])) live = none;
+        else if (live == none && (scripted || (!resident && effects[at].kind == gc::NativeEffectKind::story_reward))) live = at;
     }
     return world.native_journal_room() + (none - live);
 }
@@ -1106,6 +1326,9 @@ core::Result<void> bind_story_rewards(GameSession& game, const CampaignSetupPlan
         return state->apply(world, record, executor);
     });
     return game.configure_native_replay_owners([state](gc::GalacticSession& world) {
+        world.set_script_technology_rule([state](const gc::GalacticSession& owner, const gc::GalacticSession::ScriptTechnologyCall& call) {
+            return state->script_technology(owner, call);
+        });
         world.set_native_effect_replayer(gc::NativeEffectKind::story_reward,
             [state](gc::GalacticSession& owner, const gc::NativeEffect& effect, const sim::PartitionExecutor& executor) {
                 return state->replay(owner, effect, executor);

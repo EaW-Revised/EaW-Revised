@@ -264,7 +264,8 @@ std::optional<SpacePopulation::SurfaceUpload> SpacePopulation::upload_planet_sur
         profile.emplace(core::load_profile::Phase::surface_material_build);
         // The scene light of the legacy hull materials (the same state the renderer is given) feeds the planner. The
         // effect clock stays unread: the t0 fallback samples no scrolling cloud.
-        const GodotRenderer::LightingState light = space_populate_detail::lighting_state(options_, 0.0F);
+        const GodotRenderer::LightingState light = !options_.sets_light && renderer.lighting()
+            ? *renderer.lighting() : space_populate_detail::lighting_state(options_, 0.0F);
         space::EnvironmentEffectInputs inputs;
         inputs.id = "space-battle-light-0";
         inputs.time_seconds = 0.0F;

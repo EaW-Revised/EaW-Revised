@@ -9,6 +9,7 @@
 #include "galactic_ai_selection_content.hpp"
 #include "galactic_ai_selection_work.hpp"
 #include "galactic_ai_outbox_state.hpp"
+#include "galactic_ai_plans.hpp"
 #include "eawr/core/sha256.hpp"
 #include "eawr/platform/sim_workers.hpp"
 
@@ -315,7 +316,9 @@ std::string garrison_fact_contracts() {
     expect(!ai::galactic_proposal_garrisons(content, 999, 3, 10), "missing original proposal type refuses");
     expect(!ai::galactic_proposal_garrisons(content, 100, 3, 999), "missing target terrain refuses");
     content.types.at(100).space_escorts.push_back("UNBOUND");
-    expect(!ai::galactic_proposal_garrisons(content, 100, 3, 10), "unbound authored escort refuses the whole fact result");
+    const auto with_null_escort = ai::galactic_proposal_garrisons(content, 100, 3, 10);
+    expect(with_null_escort && with_null_escort.value().size() == rows.size(),
+        "RGC-24: an escort name that resolves to no type adds nothing to the expansion");
     content.types.at(100).space_escorts.pop_back();
     original->starting_spawned_units[1].insert(original->starting_spawned_units[1].begin(), {"Missing", 5});
     const auto with_null = ai::galactic_proposal_garrisons(content, 100, 3, 10);
@@ -504,8 +507,9 @@ std::string indexed_selection_contract(const eawr::sim::PartitionExecutor& execu
     auto missing = ai::galactic_proposal_garrisons(*malformed, 100, 0, 10);
     auto bad = ai::stock_selection_provider(malformed, plans, world, owner.engine, [&] { return published; }, heroes, freestore);
     auto refused = bad(1, 10, goal, plan);
-    expect(!missing && !refused && missing.error().code == refused.error().code && missing.error().message == refused.error().message,
-        "indexed missing names refuse at the same authored entry as the original garrison reader");
+    expect(missing && refused && equal_garrisons(missing.value(), expected_low_tech)
+        && equal_garrisons(refused.value()->types.at(100).garrisons, expected_low_tech),
+        "RGC-24: an escort name without a type adds nothing, in the indexed reader as in the plain one");
     bad = {}; // End this immutable binding before preparing a different content owner.
     malformed = indexed_selection_content();
     std::erase_if(malformed->ai.types, [](const auto& row) { return row.type_id == 99; });
@@ -515,11 +519,16 @@ std::string indexed_selection_contract(const eawr::sim::PartitionExecutor& execu
     expect(!missing && !refused && missing.error().code == refused.error().code && missing.error().message == refused.error().message,
         "indexed missing garrison traits retain the original refusal and ordering");
     bad = {}; malformed = indexed_selection_content(); plan.ignore_target = true;
+    bad = ai::stock_selection_provider(malformed, plans, world, owner.engine, [&] { return published; }, heroes, freestore);
+    const auto untargeted = must(bad(1, 10, goal, plan));
+    expect(!expected_low_tech.empty() && untargeted->types.at(100).garrisons.size() == expected_low_tech.size(),
+        "WGA-443: a plan that ignores its target still knows the units its ships bring");
+    bad = {}; malformed = indexed_selection_content();
     std::erase_if(malformed->ai.types, [](const auto& row) { return row.type_id == 100; });
     bad = ai::stock_selection_provider(malformed, plans, world, owner.engine, [&] { return published; }, heroes, freestore);
     refused = bad(1, 10, goal, plan);
     expect(!refused && refused.error().message == "stock original AI type missing",
-        "missing proposal traits still refuse when target contrast and garrisons are not requested");
+        "missing proposal traits still refuse when target contrast is not requested");
     std::string trace;
     for (const auto& rows : {first->types.at(100).garrisons, third->types.at(100).garrisons})
         for (const auto& row : rows) trace += std::to_string(row.type) + ":" + std::to_string(row.power.repr) + ";";
@@ -598,6 +607,299 @@ void stage_site_order_contracts() {
     const auto selected = must(provider(1, 10, data().goals.at("GOAL"), plan));
     expect(selected->missing_facts.empty(), "the stage fixture supplies every selection fact");
     expect(selected->force_stages == std::vector<gc::PlanetId>{20}, "staging takes the first listed site");
+}
+// WGA-341/345: one ship stands in two TaskForces and both call Produce_Force. Type 101 brings two squadrons of type 100, one for the
+// place of each TaskForce. `reloads` holds a bit for each point at which the game is saved and loaded: before the first service, after
+// the looks, and after the orders. `escort_first` lets the escort TaskForce ask first.
+// `queued` switches the planet queues on (WGA-521..524) and takes the producers away, so that only planet 10's own queue can take an
+// order. The extra purchase then waits for the queue like the one the proposal paid for, with its price booked from the start.
+std::string shared_ship_contract(eawr::platform::ThreadWorkerAdapter& executor, bool present, unsigned reloads, bool escort_first, bool queued = false) {
+    using Access = ai::EngineContractAccess;
+    auto configured = setup();
+    if (present) configured.fleets = {{20, 1, 10, {{21, 101}}}};
+    configured.fleet_control->types.push_back({101, false, true, false});
+    auto offer = configured.production->planets.front().offers.front(); offer.type = 101;
+    configured.production->planets.front().offers.push_back(offer);
+    auto session = must(gc::GalacticSession::create(configured)); Owner owner(session, executor, true);
+    const std::array selected{ga::PlayerSelection{1, "FIXTURE", "NORMAL", {}, {}}};
+    auth::ModuleManifest modules;
+    must(modules.add("fixture.lua", "function Base_Definitions() end\nfunction Main_Thread() end\nfunction Escort_Thread() end\n"));
+    owner.scripts = must(auth::ScriptScheduler::create({}, std::move(modules)));
+    must(owner.engine->begin_galactic_barrier(*owner.world, {}, owner.scripts, owner.sequence, selected, &executor));
+    owner.actions->bind_admission_gate([] { return false; });
+    Access::escort_fixture(*owner.engine, 0, 0);
+    auto& definition = Access::plan(*owner.engine); definition.allow_free_store = true;
+    definition.taskforces.at(0).teams = {{1, 1, 0, false, {100}}}; definition.taskforces.at(1).teams = {{0, 1, 0, false, {100}}};
+    auto ship = owner.facts->types.at(100); ship.terrain_effectiveness = ai::real(1);
+    ship.garrisons.assign(2, {100, gc::ProductionDomain::space}); owner.facts->types.insert_or_assign(101, ship);
+    owner.facts->producers.front().type = 101; // the ship can be bought at planet 10
+    owner.facts->proposal_carriers = {{100, {101}}};
+    if (present) owner.facts->freestore = {{21, ai::real(0), false, 101, false}};
+    owner.facts->contrast = {{gc::ProductionDomain::ground, 1, ai::real(10), false}, {gc::ProductionDomain::ground, 0, ai::real(10), false}};
+    const auto identity = must(owner.engine->allocate_galactic_goal(1, 0, owner.engine->target_of_object(10)->id));
+    const auto* plan = Access::reserve_and_attach(*owner.engine, owner.scripts, owner.sequence);
+    expect(plan && plan->taskforces.size() == 2, "WGA-341 the shared ship makes both TaskForces");
+    const auto instance = plan->instance; auto forces = plan->taskforces;
+    if (escort_first) std::reverse(forces.begin(), forces.end());
+    const auto money = [&] { return owner.funding->ledger(1)->goals.at(identity->goal); };
+    const auto price = present ? f(0) : f(100); // what the proposal paid for
+    expect(money().cost == price && money().unallocated == f(0), "WGA-345 the proposal counts one ship");
+    auth::ServiceReport report;
+    for (std::size_t index = 0; index < forces.size(); ++index) {
+        auth::ScriptCommand produce; produce.issuer = instance; produce.sequence = 17 + index; produce.verb = ai::verb_ai;
+        produce.arguments = {auth::Value::text("produce"), auth::Value{auth::Handle{ai::handle_taskforce, forces[index]}}};
+        report.commands.push_back(std::move(produce));
+    }
+    must(owner.engine->after_service(report));
+    if (queued) {
+        owner.facts->producers.clear();
+        owner.engine->set_galactic_build_sites([](auto, auto, auto, bool, auto, auto planets) {
+            ai::GalacticBuildSites out;
+            for (const auto planet : planets) {
+                ai::GalacticBuildSite site; site.planet = planet; site.build_seconds = site.level_factor = ai::real(1); site.price = f(100);
+                out.sites.push_back(site);
+            }
+            return eawr::core::Result<ai::GalacticBuildSites>::success(std::move(out));
+        });
+    }
+    std::string trace;
+    std::uint64_t frame{};
+    const auto step = [&](unsigned point) {
+        const bool reload = (reloads & (1U << point)) != 0;
+        if (reload) {
+            ai::GoalStateContributor codec(owner.engine, eawr::core::sha256_hex(std::span<const std::uint8_t>{}));
+            const auto saved = must(codec.capture()); const auto native = must(owner.actions->capture());
+            must(codec.restore(saved)); owner.engine->set_galactic_funding(owner.funding); must(owner.actions->restore(native));
+            expect(must(codec.capture()).components == saved.components, "WGA-341 the open requests load as they were saved");
+        }
+        if (reload || queued)
+            must(owner.engine->begin_galactic_barrier(*owner.world, ga::Clocks{frame, 0}, owner.scripts, owner.sequence, selected, &executor));
+        must(owner.engine->service_galactic_system(1, ga::Service::execution, owner.scripts, owner.sequence));
+        for (const auto& task : Access::player(*owner.engine).tasks)
+            trace += std::to_string(task.taskforce) + ":" + std::to_string(task.source) + ":" + std::to_string(task.object) + ":"
+                + std::to_string(task.completion) + ":" + std::to_string(task.finished) + std::to_string(task.failed) + ";";
+        trace += std::to_string(money().cost.raw()) + "," + std::to_string(money().unallocated.raw()) + ","
+            + std::to_string(money().marked.raw()) + "|";
+    };
+    const auto tasks = [&]() -> const std::vector<ai::BuildTask>& { return Access::player(*owner.engine).tasks; };
+    expect(tasks().size() == 2 && tasks()[0].taskforce == forces[0] && tasks()[1].taskforce == forces[1], "WGA-341 each TaskForce makes its own task");
+    const auto open = [&](std::size_t index) {
+        const auto* block = owner.engine->block(ai::block_id(instance, 17 + index));
+        return block && !block->finished;
+    };
+    step(0);
+    if (present) {
+        expect(tasks()[0].object == 21 && tasks()[0].finished && !tasks()[0].failed && !open(0)
+            && Access::player(*owner.engine).assigned == std::map<eawr::sim::EntityId, std::uint64_t>{{21, forces[0]}},
+            "WGA-164 the TaskForce that asks first gets the ship that is there");
+        expect(tasks()[1].source == 2 && !tasks()[1].object && !tasks()[1].finished && !tasks()[1].failed && open(1)
+            && owner.actions->purchases().empty(), "WGA-341 the other one goes on to buy, and its script gets no failure");
+    }
+    const auto balances = [&] { return money().cost == f(present ? 100 : 200) && money().unallocated == f(-100); };
+    expect(balances(), "WGA-345 the extra purchase takes its price from the goal, below zero");
+    if (queued) {
+        // The queue takes a turn every 31 frames: it names its planet in one and takes the order in the next. The game is saved and
+        // loaded before the planet is named (1) and after it (2).
+        std::uint64_t ordered{};
+        for (frame = 3; frame <= 120; frame += 3) {
+            step(frame == 3 ? 1U : frame == 45 ? 2U : 3U);
+            if (!ordered && !owner.actions->purchases().empty()) ordered = frame;
+            if (!ordered) expect(balances() && money().marked == f(0) && std::none_of(tasks().begin(), tasks().end(), [](const auto& task) { return task.failed; }),
+                "WGA-521/345 the extra purchase waits for a planet with its price booked once");
+            if (frame == 45) expect(!ordered && std::all_of(tasks().begin(), tasks().end(), [](const auto& task) {
+                return task.source != 2 || task.request_planet == 10; }), "WGA-523 the planet's queue bids for the extra purchase as for any other");
+        }
+        expect(ordered > 45 && owner.actions->purchases().size() == 1 && balances() && money().marked == f(100) && open(1) && open(0) == !present
+            && std::count_if(tasks().begin(), tasks().end(), [](const auto& task) { return task.completion && task.associated_producer == 10; }) == 1,
+            "WGA-521 the planet's queue places the orders, one at a time");
+        return trace + session.state_sha256() + must(owner.actions->state_hash());
+    }
+    step(1); step(2); step(2);
+    std::set<std::uint64_t> orders;
+    for (const auto& task : tasks()) if (task.completion) { orders.insert(task.completion); expect(!task.finished && task.associated_producer == 10,
+        "WGA-342 the order waits at the producer that was looked for"); }
+    expect(orders.size() == (present ? 1U : 2U) && owner.actions->purchases().size() == orders.size() && open(1) && open(0) == !present,
+        "WGA-341 each open request is one order of its own");
+    expect(balances() && money().marked == (present ? f(100) : f(200)), "WGA-345 later services and loads give out no price twice");
+    return trace + session.state_sha256() + must(owner.actions->state_hash());
+}
+// WGA-341: a reserved ship of type 101 is lost before a TaskForce got it. Both TaskForces call Produce_Force, one after the other, and
+// `loss` says when the ship goes: before the first call, between the two, or after both. A request that was registered with its ship
+// there waits; one that finds it gone buys. `reloads` holds a bit for each point at which the game is saved and loaded.
+// Shared: one ship for both TaskForces. Alone: main has the ship, escort buys a 100. Pair: a ship each. Drained: a pair whose other ship
+// 22 is lost too, after both calls. Triple: two ships and three requests, two of main and one of escort.
+// `queued` (shared only) switches the planet queues on (WGA-521..524): they bid for a request that buys and pass over one that waits.
+enum class LostShip { shared, alone, pair, drained, triple };
+std::string lost_ship_contract(eawr::platform::ThreadWorkerAdapter& executor, LostShip kind, unsigned loss, unsigned reloads, bool queued = false) {
+    using Access = ai::EngineContractAccess;
+    const bool shared = kind == LostShip::shared, drained = kind == LostShip::drained, triple = kind == LostShip::triple;
+    const bool pair = kind == LostShip::pair || drained, second_ship = pair || triple, carrier = shared || triple;
+    auto configured = setup(); configured.fleets = {{30, 1, 10, {{21, 101}}}};
+    if (second_ship) configured.fleets.front().members.push_back({22, 101});
+    configured.fleet_control->types.push_back({101, false, true, false});
+    auto offer = configured.production->planets.front().offers.front(); offer.type = 101;
+    configured.production->planets.front().offers.push_back(offer);
+    if (shared) { // the target of another goal
+        configured.planets.push_back({20, {f(3), f(4), {}}, 1}); configured.fiscal->planets.push_back({20, {}});
+        auto place = configured.production->planets.front(); place.planet = 20; configured.production->planets.push_back(std::move(place));
+    }
+    auto session = must(gc::GalacticSession::create(configured)); Owner owner(session, executor, true);
+    const std::array selected{ga::PlayerSelection{1, "FIXTURE", "NORMAL", {}, {}}};
+    auth::ModuleManifest modules;
+    must(modules.add("fixture.lua", "function Base_Definitions() end\nfunction Main_Thread() end\nfunction Escort_Thread() end\n"));
+    owner.scripts = must(auth::ScriptScheduler::create({}, std::move(modules)));
+    must(owner.engine->begin_galactic_barrier(*owner.world, {}, owner.scripts, owner.sequence, selected, &executor));
+    owner.actions->bind_admission_gate([] { return false; });
+    Access::escort_fixture(*owner.engine, 0, 0);
+    auto& definition = Access::plan(*owner.engine); definition.allow_free_store = true;
+    // A carrier brings two squadrons (100). One fills both places; two fill three places of main and one of escort, so both ships
+    // stand in main and one of them in escort too.
+    definition.taskforces.at(0).teams = {{triple ? 3 : 1, triple ? 3 : 1, 0, false, {carrier ? 100U : 101U}}};
+    definition.taskforces.at(1).teams = {{shared ? 0 : 1, 1, 0, false, {pair ? 101U : 100U}}};
+    auto ship = owner.facts->types.at(100); ship.terrain_effectiveness = ai::real(1);
+    owner.facts->types.at(100).terrain_effectiveness = ai::real(1);
+    if (carrier) {
+        ship.garrisons.assign(2, {100, gc::ProductionDomain::space}); owner.facts->proposal_carriers = {{100, {101}}};
+        owner.facts->producers.clear();
+    }
+    owner.facts->types.insert_or_assign(101, ship);
+    ga::ProducerInput producer; producer.producer = producer.planet = 10; producer.player = 1; producer.type = 101;
+    producer.admission = gc::ProductionAdmission::allowed; producer.reachable = true;
+    producer.cost = f(100); producer.build_seconds = f(1); owner.facts->producers.push_back(producer); // a ship can always be bought
+    owner.facts->freestore = {{21, ai::real(0), false, 101, false}};
+    if (second_ship) owner.facts->freestore.push_back({22, ai::real(0), false, 101, false});
+    owner.facts->contrast = {{gc::ProductionDomain::ground, 1, ai::real(10), false}, {gc::ProductionDomain::ground, 0, ai::real(10), false}};
+    const auto identity = must(owner.engine->allocate_galactic_goal(1, 0, owner.engine->target_of_object(10)->id));
+    const auto* plan = Access::reserve_and_attach(*owner.engine, owner.scripts, owner.sequence);
+    expect(plan && plan->taskforces.size() == 2, "the plan makes both TaskForces");
+    const auto instance = plan->instance; const auto forces = plan->taskforces;
+    std::set<eawr::sim::EntityId> lost;
+    const auto hide_lost = [&] {
+        auto view = std::make_shared<foc::detail::WorldView>(*owner.host->view);
+        std::erase_if(view->units, [&](const auto& unit) { return lost.contains(unit.id); }); owner.host->view = view;
+        std::erase_if(owner.facts->freestore, [&](const auto& row) { return lost.contains(row.object); });
+    };
+    const auto lose = [&](eawr::sim::EntityId object) { lost.insert(object); hide_lost(); };
+    const auto save_and_load = [&] {
+        ai::GoalStateContributor codec(owner.engine, eawr::core::sha256_hex(std::span<const std::uint8_t>{}));
+        const auto saved = must(codec.capture()); const auto native = must(owner.actions->capture());
+        must(codec.restore(saved)); owner.engine->set_galactic_funding(owner.funding); must(owner.actions->restore(native));
+        expect(must(codec.capture()).components == saved.components, "WGA-341 a request loads as it was saved");
+    };
+    const auto reload = [&](unsigned point) {
+        if (!(reloads & (1U << point))) return;
+        save_and_load();
+        must(owner.engine->begin_galactic_barrier(*owner.world, {}, owner.scripts, owner.sequence, selected, &executor));
+        hide_lost(); // the barrier shows the fixture's fleet again
+    };
+    for (unsigned index = 0; index < 2; ++index) {
+        if (loss == index) lose(21);
+        reload(index);
+        auth::ServiceReport report; auth::ScriptCommand produce; produce.issuer = instance; produce.sequence = 17 + index; produce.verb = ai::verb_ai;
+        produce.arguments = {auth::Value::text("produce"), auth::Value{auth::Handle{ai::handle_taskforce, forces[index]}}};
+        report.commands.push_back(std::move(produce)); must(owner.engine->after_service(report));
+    }
+    reload(4); // registered, and no ship given out yet
+    if (loss == 2) lose(21);
+    if (drained) lose(22);
+    reload(2);
+    std::string trace;
+    if (queued) {
+        owner.facts->producers.clear(); // only planet 10's own queue can take an order
+        owner.engine->set_galactic_build_sites([](auto, auto, auto, bool, auto, auto planets) {
+            ai::GalacticBuildSites out;
+            for (const auto planet : planets) if (planet == 10) {
+                ai::GalacticBuildSite site; site.planet = planet; site.build_seconds = site.level_factor = ai::real(1); site.price = f(100);
+                out.sites.push_back(site);
+            }
+            return eawr::core::Result<ai::GalacticBuildSites>::success(std::move(out));
+        });
+        const auto requests = [&]() -> const std::vector<ai::BuildTask>& { return Access::player(*owner.engine).tasks; };
+        expect(requests().size() == 2, "each TaskForce has its own request");
+        if (requests().size() != 2) return trace;
+        // The first `loss` requests were registered with the ship there: they wait and no planet is named for them.
+        const auto waits = [&](std::size_t index) {
+            const auto& task = requests()[index]; const auto* block = owner.engine->block(task.block);
+            return task.source == 0 && !task.object && !task.completion && !task.finished && !task.request_planet && !task.request_until
+                && block && !block->finished;
+        };
+        for (std::uint64_t frame = 3; frame <= 120; frame += 3) {
+            if (frame == 45 && (reloads & 8U)) save_and_load();
+            must(owner.engine->begin_galactic_barrier(*owner.world, ga::Clocks{frame, 0}, owner.scripts, owner.sequence, selected, &executor));
+            hide_lost();
+            must(owner.engine->service_galactic_system(1, ga::Service::execution, owner.scripts, owner.sequence));
+            bool right = true;
+            for (std::size_t index = 0; index < 2; ++index) {
+                const auto& task = requests()[index];
+                right = right && (index < loss ? waits(index) : task.source == 2 && !task.failed && (frame != 45 || task.request_planet == 10));
+                trace += std::to_string(task.source) + ":" + std::to_string(task.request_planet) + ":" + std::to_string(task.completion) + ";";
+            }
+            expect(right, "WGA-341/523 the planet queues bid for a request that buys and pass over one that waits");
+            if (frame == 45) expect(owner.actions->purchases().empty() && requests()[0].request_order && requests()[0].request_order < requests()[1].request_order,
+                "WGA-521 each request has its place on the waiting list from the call that made it");
+        }
+        const int priced = 2 - static_cast<int>(loss), ordered = loss < 2 ? 1 : 0; // one order at a time
+        const auto goal = owner.funding->ledger(1)->goals.at(identity->goal);
+        expect(owner.actions->purchases().size() == static_cast<std::size_t>(ordered) && goal.cost == f(100 * priced)
+            && goal.unallocated == f(-100 * priced) && goal.marked == f(100 * ordered)
+            && (!ordered || (requests()[loss].completion && requests()[loss].associated_producer == 10)),
+            "WGA-521/345 the first request that buys is ordered at the queue's planet; each one that buys takes its price once");
+        return trace + session.state_sha256() + must(owner.actions->state_hash());
+    }
+    for (unsigned service = 0; service < 3; ++service) {
+        must(owner.engine->service_galactic_system(1, ga::Service::execution, owner.scripts, owner.sequence));
+        if (service == 1) reload(3);
+        for (const auto& task : Access::player(*owner.engine).tasks)
+            trace += std::to_string(task.source) + ":" + std::to_string(task.object) + ":" + std::to_string(task.completion) + ":"
+                + std::to_string(task.finished) + std::to_string(task.failed) + ";";
+    }
+    const auto& tasks = Access::player(*owner.engine).tasks;
+    expect(tasks.size() == (triple ? 3U : 2U), "each ship of a TaskForce has its own request");
+    if (tasks.size() != (triple ? 3U : 2U)) return trace;
+    const auto open = [&](std::size_t index) { const auto* block = owner.engine->block(tasks[index].block); return block && !block->finished; };
+    const auto waits = [&](std::size_t index) { const auto& task = tasks[index]; return task.source == 0 && !task.object && !task.completion && !task.finished && !task.failed && open(index); };
+    const auto buys = [&](std::size_t index) { const auto& task = tasks[index]; return task.source == 2 && task.completion && task.associated_producer == 10 && !task.finished && !task.failed && open(index); };
+    if (triple) expect(tasks[0].taskforce == forces[0] && tasks[1].taskforce == forces[0] && tasks[2].taskforce == forces[1]
+        && tasks[0].object == 22 && tasks[0].finished && !tasks[0].failed && (loss == 0 ? buys(1) : waits(1)) && (loss == 2 ? waits(2) : buys(2)),
+        "WGA-341 a request that counted two ships waits when one is lost and one is given out; one that counted only the latter buys");
+    else if (drained) expect(waits(0) && waits(1), "WGA-341 two requests that counted the same ship both wait when nobody got it");
+    else if (pair) expect(tasks[0].object == 22 && tasks[0].finished && !tasks[0].failed && (loss == 2 ? waits(1) : buys(1)),
+        "WGA-341 the ship that is left goes to the first request; the second one waits, or buys when it was registered after the loss");
+    else expect((loss == 0 ? buys(0) : waits(0)) && (shared && loss == 2 ? waits(1) : buys(1)),
+        "WGA-341 a request waits when its ship was lost after its registration, and buys when it was lost before");
+    // The orders beyond the one that the proposal paid for (the 100 of the escort) take their price from the goal.
+    const int orders = shared || triple ? 2 - static_cast<int>(loss) : drained ? 0 : pair ? (loss == 2 ? 0 : 1) : loss == 0 ? 2 : 1, paid = kind == LostShip::alone ? 1 : 0;
+    const auto goal = owner.funding->ledger(1)->goals.at(identity->goal);
+    expect(owner.actions->purchases().size() == static_cast<std::size_t>(orders) && goal.cost == f(100 * orders)
+        && goal.unallocated == f(-100 * (orders - paid)) && goal.marked == f(100 * orders),
+        "WGA-345 each purchase for a lost ship takes one price from the goal, and a waiting request takes none");
+    trace += session.state_sha256() + must(owner.actions->state_hash());
+    if (!orders) {
+        // WGA-495: the plan marks itself as not removable. It keeps its goal and waits on, without an end; the player's other goals go on.
+        const auto running = Access::player(*owner.engine).active.front().plan;
+        const auto still_waits = [&] {
+            const auto& player = Access::player(*owner.engine);
+            bool all = player.running.contains(running) && player.active.front().plan == running && !player.active.front().finished;
+            for (std::size_t index = second_ship && !drained ? 1 : 0; index < (triple ? 3U : 2U); ++index) all = all && index < tasks.size() && waits(index);
+            return all;
+        };
+        if (shared) {
+            const auto outcome = Access::waiting_goal_maintenance(*owner.engine, false, ai::real(100));
+            expect(outcome.waiting_kept && outcome.kept == 2 && still_waits(), "WGA-341/495 another goal is taken up beside a plan that waits");
+            const auto* other = outcome.waiting_kept ? Access::attach_newest(*owner.engine, owner.scripts, owner.sequence) : nullptr;
+            expect(other && !other->taskforces.empty(), "WGA-341 the other goal gets its plan");
+            if (other && !other->taskforces.empty()) {
+                auth::ServiceReport report; auth::ScriptCommand produce; produce.issuer = other->instance; produce.sequence = 30; produce.verb = ai::verb_ai;
+                produce.arguments = {auth::Value::text("produce"), auth::Value{auth::Handle{ai::handle_taskforce, other->taskforces.front()}}};
+                report.commands.push_back(std::move(produce)); must(owner.engine->after_service(report));
+            }
+        } else Access::zero_desire_maintenance(*owner.engine, false, 0);
+        must(owner.engine->service_galactic_system(1, ga::Service::execution, owner.scripts, owner.sequence));
+        expect(still_waits() && owner.actions->purchases().size() == (shared ? 1U : 0U),
+            "WGA-341/495 a plan that may not be removed waits on with its requests open, and only another goal buys");
+        trace += session.state_sha256() + must(owner.actions->state_hash());
+    }
+    return trace;
 }
 // PL-25: a magic plan that names no unit (a cash drop) needs no unit admission facts, so its selection input is complete for a
 // goal without a target. A magic plan that requests units still refuses until those facts are supplied.
@@ -952,6 +1254,7 @@ int main() {
         }
         producer_admission_contracts();
         std::string baseline;
+        std::string stopped_selection_baseline;
         std::array<std::string, 5> running_baselines;
         std::array<std::string, 10> zero_desire_baselines;
         std::array<std::string, 5> refused_invasion_baselines;
@@ -959,10 +1262,40 @@ int main() {
         std::array<std::string, 26> assembly_baselines;
         std::string frontier_baseline;
         std::string pending_switch_baseline;
+        std::array<std::string, 8> shared_ship_baselines;
+        std::array<std::string, 15> lost_ship_baselines;
+        std::array<std::string, 3> queued_loss_baselines;
         std::string sparse_force_baseline;
-        std::string indexed_selection_baseline, named_team_baseline;
+        std::string indexed_selection_baseline, named_team_baseline, escort_selection_baseline;
         for (const auto count : {1U, 2U, 4U, 8U}) {
             eawr::platform::ThreadWorkerAdapter executor(count);
+            for (const auto kind : {LostShip::shared, LostShip::alone, LostShip::pair, LostShip::drained, LostShip::triple}) for (unsigned loss = 0; loss < 3; ++loss) {
+                if (kind == LostShip::drained && loss != 0) continue; // its first ship is lost before the calls
+                const auto straight = lost_ship_contract(executor, kind, loss, 0);
+                for (const unsigned reloads : {1U, 2U, 4U, 8U, 16U, 31U})
+                    expect(lost_ship_contract(executor, kind, loss, reloads) == straight,
+                        "WGA-341 a request for a lost ship waits or buys the same after a save and load at any point");
+                auto& baseline_of = lost_ship_baselines[3 * static_cast<std::size_t>(kind) + loss];
+                if (baseline_of.empty()) baseline_of = straight;
+                else expect(straight == baseline_of, "WGA-341 a request for a lost ship waits or buys the same on 1/2/4/8 workers");
+            }
+            for (unsigned loss = 0; loss < 3; ++loss) {
+                const auto straight = lost_ship_contract(executor, LostShip::shared, loss, 0, true);
+                for (const unsigned reloads : {1U, 2U, 4U, 8U, 16U, 31U})
+                    expect(lost_ship_contract(executor, LostShip::shared, loss, reloads, true) == straight,
+                        "WGA-341/521 a request for a lost ship meets the planet queues the same after a save and load at any point");
+                if (queued_loss_baselines[loss].empty()) queued_loss_baselines[loss] = straight;
+                else expect(straight == queued_loss_baselines[loss], "WGA-341/521 a lost ship and the planet queues agree on 1/2/4/8 workers");
+            }
+            for (const bool queued : {false, true}) for (const bool present : {true, false}) for (const bool escort_first : {false, true}) {
+                const auto straight = shared_ship_contract(executor, present, 0, escort_first, queued);
+                for (unsigned reloads = 1; reloads < 8; ++reloads)
+                    expect(shared_ship_contract(executor, present, reloads, escort_first, queued) == straight,
+                        "WGA-341 a shared ship is given out and bought the same after a save and load at any point");
+                auto& baseline_of = shared_ship_baselines[(queued ? 4U : 0U) + (present ? 2U : 0U) + (escort_first ? 1U : 0U)];
+                if (baseline_of.empty()) baseline_of = straight;
+                else expect(straight == baseline_of, "WGA-341 a shared ship is given out and bought the same on 1/2/4/8 workers");
+            }
             const auto pending_switch = pending_invasion_switch_contract(executor);
             if (pending_switch_baseline.empty()) pending_switch_baseline = pending_switch;
             else expect(pending_switch == pending_switch_baseline, "pending-invasion switch equals on 1/2/4/8 workers");
@@ -1263,6 +1596,7 @@ int main() {
                 auto session = must(gc::GalacticSession::create(setup())); Owner carrier(session, executor);
                 ai::EngineContractAccess::carrier_fixture(*carrier.engine);
                 carrier.facts->types.emplace(102, carrier.facts->types.at(100));
+                carrier.facts->types.at(102).garrisons = {{100, gc::ProductionDomain::space}};
                 auto producer = carrier.facts->producers.front(); producer.type = 102;
                 carrier.facts->producers = {producer};
                 if (carried) carrier.facts->proposal_carriers = {{100, {102}}};
@@ -1276,26 +1610,579 @@ int main() {
                 }
             }
             {
-                // WGA-510: two teams name types with one carrier. The carrier keeps the team that proposed it first, so the second team
-                // cannot be filled by it, and the selection draws no team choice for it.
-                const auto run = [&](const std::optional<std::int32_t> second_minimum) {
+                // WGA-443: the plan wants two to four small ships and may take one capital ship, and only the capital ship can be
+                // built. The squadrons it brings fill the small team, so the plan stands on that one ship.
+                struct Fleet { std::vector<gc::TypeId> brought; std::int32_t minimum_size; bool valid; const char* rule; };
+                for (const auto& row : {
+                        Fleet{{100, 100, 100}, 0, true, "three squadrons meet a minimum of two and the required category"},
+                        Fleet{{100}, 0, false, "one squadron does not meet a minimum of two"},
+                        Fleet{{}, 0, false, "a capital ship without squadrons does not fill the small team"},
+                        Fleet{{101, 101, 101}, 0, false, "squadrons of a type the team does not name join no team"},
+                        Fleet{{100, 100, 100}, 4, true, "the ship and its squadrons all count for the force's minimum size"},
+                        Fleet{{100, 100}, 4, false, "the ship and two squadrons are three, below a minimum size of four"},
+                        Fleet{{100, 100, 100, 100, 100}, 6, false, "a squadron beyond the team's maximum counts nowhere"}}) {
+                    auto session = must(gc::GalacticSession::create(setup())); Owner fleet(session, executor);
+                    ai::EngineContractAccess::fleet_fixture(*fleet.engine, row.minimum_size);
+                    auto ship = fleet.facts->types.at(100); ship.cost = ai::real(150);
+                    for (const auto type : row.brought) ship.garrisons.push_back({type, gc::ProductionDomain::space});
+                    fleet.facts->types.emplace(102, ship);
+                    auto producer = fleet.facts->producers.front(); producer.type = 102; producer.cost = f(150);
+                    fleet.facts->producers = {producer}; fleet.facts->proposal_carriers = {{100, {102}}};
+                    must(fleet.engine->allocate_galactic_goal(1, 0, fleet.engine->target_of_object(10)->id));
+                    const bool selected = ai::EngineContractAccess::selected_reservation(*fleet.engine);
+                    const auto& plan = *ai::EngineContractAccess::player(*fleet.engine).proposed.front().potential;
+                    expect(selected == row.valid && plan.units == std::vector<gc::TypeId>{102}, std::string("WGA-443: ") + row.rule);
+                }
+            }
+            {
+                // WGA-443: the only ship that can be built is proposed for a squadron it does not bring at this tech level, so it
+                // fills no team. Only money ends the buying. Each ship takes a second and brings in two credits more, but income
+                // counts no further than the goal's time limit of 30 seconds: 10 + 2 x 30 pays for 70 ships.
+                auto limited = data(); limited.goals.at("GOAL").time_limit = ai::real(30);
+                struct Idle { std::int32_t cost, income; bool percentage; std::size_t bought; const char* rule; };
+                for (const auto& row : {
+                        Idle{3, 0, false, 3, "a ship that fills no team is bought again while the money lasts"},
+                        Idle{1, 2, false, 70, "projected income counts up to the goal's time limit"},
+                        Idle{1, 2, true, 70, "the same for a percentage team whose members cost nothing"}}) {
+                    auto session = must(gc::GalacticSession::create(setup())); Owner idle(session, executor, false, limited);
+                    if (row.percentage) ai::EngineContractAccess::percentage_fixture(*idle.engine);
+                    else ai::EngineContractAccess::carrier_fixture(*idle.engine);
+                    auto ship = idle.facts->types.at(100); ship.cost = ai::real(row.cost);
+                    ship.garrisons = {{row.percentage ? gc::TypeId{100} : gc::TypeId{101}, gc::ProductionDomain::space}};
+                    idle.facts->types.emplace(102, ship);
+                    auto producer = idle.facts->producers.front(); producer.type = 102; producer.cost = f(row.cost);
+                    idle.facts->producers = {producer}; idle.facts->proposal_carriers = {{100, {102}}};
+                    must(idle.engine->allocate_galactic_goal(1, 0, idle.engine->target_of_object(10)->id));
+                    auto money = idle.funding->state();
+                    money.at(1).categories.at(1).available_cash = f(10); money.at(1).categories.at(1).available_income = f(row.income);
+                    must(idle.funding->restore(std::move(money)));
+                    const auto plan = ai::EngineContractAccess::selection(*idle.engine);
+                    expect(plan.units == std::vector<gc::TypeId>(row.bought, 102) && !plan.valid,
+                        std::string("WGA-443: ") + row.rule);
+                }
+            }
+            {
+                // The hang guard (WGA-443), not a rule of the original: the same ship without a time limit. Each one brings in more
+                // than it costs, so the original would choose for ever. Ours stops, keeps no plan and names it once. The limit is
+                // lowered here, since the real one would only take longer.
+                auto session = must(gc::GalacticSession::create(setup())); Owner endless(session, executor);
+                ai::EngineContractAccess::carrier_fixture(*endless.engine);
+                ai::EngineContractAccess::hang_guard_limit(*endless.engine, 256);
+                auto ship = endless.facts->types.at(100); ship.cost = ai::real(1);
+                ship.garrisons = {{101, gc::ProductionDomain::space}};
+                endless.facts->types.emplace(102, ship);
+                auto producer = endless.facts->producers.front(); producer.type = 102; producer.cost = f(1);
+                endless.facts->producers = {producer}; endless.facts->proposal_carriers = {{100, {102}}};
+                must(endless.engine->allocate_galactic_goal(1, 0, endless.engine->target_of_object(10)->id));
+                auto money = endless.funding->state();
+                money.at(1).categories.at(1).available_cash = f(10); money.at(1).categories.at(1).available_income = f(2);
+                must(endless.funding->restore(std::move(money)));
+                for (const bool first : {true, false}) {
+                    const auto plan = ai::EngineContractAccess::selection(*endless.engine);
+                    expect(plan.units.empty() && !plan.valid, "the hang guard ends a selection without an end and keeps no plan");
+                    expect(endless.engine->take_endless_selections() == (first ? std::set<std::string>{"FIXTURE"} : std::set<std::string>{}),
+                        "the hang guard names a plan once");
+                    expect(!ai::EngineContractAccess::stopped_selection(*endless.engine),
+                        "#13232 a stopped selection that drew random scores is not remembered");
+                }
+            }
+            {
+                // #13232, our own rule: a plan that weighs its target draws nothing while it chooses. Once stopped, it does not run
+                // again until something it reads has changed. A run that is stopped leaves a new record, so the same record after a
+                // selection means that nothing ran.
+                using Access = ai::EngineContractAccess;
+                const auto prepare = [](Owner& owner, bool free_store) {
+                    Access::carrier_fixture(*owner.engine); Access::weigh_target(*owner.engine, free_store);
+                    Access::hang_guard_limit(*owner.engine, 256);
+                    auto ship = owner.facts->types.at(100); ship.cost = ai::real(1); // carries nothing at this tech level
+                    owner.facts->types.emplace(102, ship);
+                    auto producer = owner.facts->producers.front(); producer.type = 102; producer.cost = f(1);
+                    owner.facts->producers = {producer}; owner.facts->proposal_carriers = {{100, {102}}};
+                    must(owner.engine->allocate_galactic_goal(1, 0, owner.engine->target_of_object(10)->id));
+                };
+                const auto money = [](Owner& owner, int cash, int income) {
+                    auto state = owner.funding->state();
+                    state.at(1).categories.at(1).available_cash = f(cash); state.at(1).categories.at(1).available_income = f(income);
+                    must(owner.funding->restore(std::move(state)));
+                };
+                {
+                    auto session = must(gc::GalacticSession::create(setup())); Owner owner(session, executor);
+                    prepare(owner, false); money(owner, 10, 2);
+                    const auto refused = [&] {
+                        const auto plan = Access::selection(*owner.engine);
+                        return plan.units.empty() && !plan.valid;
+                    };
+                    const auto stream = Access::stream_state(*owner.engine);
+                    expect(refused(), "#13232 the hang guard stops the plan");
+                    const auto first = Access::stopped_selection(*owner.engine);
+                    expect(first && refused() && Access::stopped_selection(*owner.engine) == first,
+                        "#13232 the next cycle refuses the stopped plan without a second run");
+                    expect(Access::stream_state(*owner.engine) == stream, "#13232 neither the run nor the refusal moves the random stream");
+                    // A load forgets the record. The selection then runs again and leaves the same state as the game that remembers.
+                    ai::GoalStateContributor codec(owner.engine, eawr::core::sha256_hex(std::span<const std::uint8_t>{}));
+                    const auto saved = must(codec.capture());
+                    const std::array selected{ga::PlayerSelection{1, "FIXTURE", "NORMAL", {}, {}}};
+                    const auto resume = [&] {
+                        must(owner.engine->begin_galactic_barrier(*owner.world, {}, owner.scripts, owner.sequence, selected, &executor));
+                        expect(refused(), "#13232 the stopped plan stays refused");
+                        return must(codec.state_hash());
+                    };
+                    const auto remembering = resume();
+                    expect(Access::stopped_selection(*owner.engine) == first, "#13232 a new barrier alone changes nothing the selection reads");
+                    must(codec.restore(saved)); owner.engine->set_galactic_funding(owner.funding);
+                    expect(!Access::stopped_selection(*owner.engine), "#13232 the record is not saved");
+                    expect(resume() == remembering, "#13232 a loaded game decides as the game that remembers");
+                    expect(Access::stopped_selection(*owner.engine) && Access::stopped_selection(*owner.engine) != first,
+                        "#13232 the loaded game ran the selection again");
+                    if (stopped_selection_baseline.empty()) stopped_selection_baseline = remembering;
+                    else expect(remembering == stopped_selection_baseline, "#13232 a remembered refusal is the same on 1/2/4/8 workers");
+                    // Now the ship brings the squadron the plan asks for: the plan runs again and stands.
+                    owner.facts->types.at(102).garrisons = {{100, gc::ProductionDomain::space}};
+                    const auto plan = Access::selection(*owner.engine);
+                    expect(plan.valid && plan.units == std::vector<gc::TypeId>{102} && !Access::stopped_selection(*owner.engine),
+                        "#13232 a changed input runs the plan again, and a plan that stands is not held back");
+                }
+                {
+                    // Eight stopped selections are remembered. A ninth drops the first one, which then runs again and is refused as
+                    // before. Two teams name type 100, so each selection draws a team start; every one begins at the same seed.
+                    auto session = must(gc::GalacticSession::create(setup())); Owner owner(session, executor);
+                    prepare(owner, false); money(owner, 10, 2);
+                    Access::two_equal_teams(*owner.engine); Access::plan_copies(*owner.engine, 9);
+                    const auto choose = [&](std::size_t plan) {
+                        const auto chosen = Access::selection_of(*owner.engine, plan, 7);
+                        expect(chosen.units.empty() && !chosen.valid, "#13232 a stopped plan is refused, remembered or not");
+                        return Access::stream_state(*owner.engine);
+                    };
+                    const auto held = [&] {
+                        std::vector<std::size_t> plans;
+                        for (const auto& row : Access::player(*owner.engine).stopped_selections) plans.push_back(std::get<0>(row.first));
+                        return plans;
+                    };
+                    const auto stream = choose(0);
+                    expect(stream != 7, "#13232 the selection draws a team start");
+                    for (std::size_t plan = 1; plan < 8; ++plan) expect(choose(plan) == stream, "#13232 equal plans move the stream equally");
+                    expect(held() == std::vector<std::size_t>{0, 1, 2, 3, 4, 5, 6, 7}, "#13232 eight stopped selections are remembered");
+                    static_cast<void>(choose(8));
+                    expect(held() == std::vector<std::size_t>{1, 2, 3, 4, 5, 6, 7, 8}, "#13232 the ninth drops the first");
+                    const auto rows = Access::player(*owner.engine).stopped_selections;
+                    for (std::size_t plan = 1; plan < 9; ++plan) expect(choose(plan) == stream, "#13232 a remembered refusal draws the same start");
+                    expect(Access::player(*owner.engine).stopped_selections == rows, "#13232 the other eight are held without a second run");
+                    expect(choose(0) == stream && held() == std::vector<std::size_t>{2, 3, 4, 5, 6, 7, 8, 0},
+                        "#13232 the dropped one runs again, is refused from the same stream and enters as the newest");
+                }
+                {
+                    auto session = must(gc::GalacticSession::create(setup())); Owner owner(session, executor);
+                    prepare(owner, true); money(owner, 10, 2);
+                    const auto see = [&](ai::Real health) {
+                        auto view = std::make_shared<foc::detail::WorldView>(*owner.host->view);
+                        std::erase_if(view->units, [](const auto& unit) { return unit.id == 21; });
+                        foc::detail::ViewUnit unit; unit.id = 21; unit.owner = 1; unit.type = 102; unit.health = health;
+                        view->units.push_back(unit); owner.host->view = view;
+                    };
+                    see(ai::real(1));
+                    owner.facts->freestore = {{21, ai::real(0), false, 102, false}};
+                    auto& ship = owner.facts->types.at(102);
+                    const std::vector<std::pair<const char*, std::function<void()>>> changes{
+                        {"cash", [&] { money(owner, 11, 2); }}, {"income", [&] { money(owner, 11, 3); }},
+                        {"a production queue", [&] { owner.facts->producers.front().queue_seconds = f(1); }},
+                        {"a build time", [&] { ship.build_seconds = ai::real(2); }},
+                        {"the tech level", [&] { owner.facts->player_tech = 3; }},
+                        {"learned survival", [&] { ship.survival_type = "SHIP"; Access::player(*owner.engine).unit_survival["SHIP"] = {1, 2}; }},
+                        {"the target's strength", [&] { owner.facts->contrast = {{gc::ProductionDomain::space, 0, ai::real(1), false}}; }},
+                        {"a free unit's health", [&] { see(ai::real(1) / ai::real(2)); }},
+                        {"another goal's claim on a free unit", [&] { Access::player(*owner.engine).reserved[21] = 999; }},
+                        {"a free unit", [&] { owner.facts->freestore.clear(); }}};
+                    static_cast<void>(Access::selection(*owner.engine));
+                    for (const auto& [name, change] : changes) {
+                        const auto before = Access::stopped_selection(*owner.engine);
+                        expect(before != nullptr, std::string("#13232 the plan is stopped before a change of ") + name);
+                        static_cast<void>(Access::selection(*owner.engine));
+                        expect(Access::stopped_selection(*owner.engine) == before, std::string("#13232 no second run before a change of ") + name);
+                        change();
+                        static_cast<void>(Access::selection(*owner.engine));
+                        expect(Access::stopped_selection(*owner.engine) != before, std::string("#13232 the plan runs again after a change of ") + name);
+                    }
+                }
+            }
+            {
+                // WGA-60: ship 102 is taken first and brings three of four fighters. Ship 103 may join the fighters' team or the
+                // ships' team. It scores as a fighter (1/4, plus its own 1/2) wherever its start was drawn, so scout 104 (1) goes
+                // second. The drawn start only decides which team 103 gets.
+                auto session = must(gc::GalacticSession::create(setup())); Owner order(session, executor);
+                ai::EngineContractAccess::team_order_fixture(*order.engine);
+                auto ship = order.facts->types.at(100); ship.cost = ai::real(60);
+                order.facts->types.emplace(104, ship);
+                ship.survival = ai::real(1) / ai::real(2); order.facts->types.emplace(103, ship);
+                ship.survival = ai::real(3); ship.garrisons.assign(3, {100, gc::ProductionDomain::space});
+                order.facts->types.emplace(102, ship);
+                auto producer = order.facts->producers.front(); producer.cost = f(60); order.facts->producers.clear();
+                for (const gc::TypeId type : {102, 103, 104}) { producer.type = type; order.facts->producers.push_back(producer); }
+                order.facts->proposal_carriers = {{100, {102, 103}}};
+                must(order.engine->allocate_galactic_goal(1, 0, order.engine->target_of_object(10)->id));
+                std::set<std::size_t> joined;
+                for (int draw = 0; draw < 32; ++draw) {
+                    const auto plan = ai::EngineContractAccess::selection(*order.engine);
+                    expect(plan.units == std::vector<gc::TypeId>{102, 104, 103}, "WGA-60 a type scores by its first open team in plan order");
+                    joined.insert(plan.team_of_unit.back());
+                }
+                expect(joined == std::set<std::size_t>{0, 1}, "WGA-60 the drawn start still decides the team a unit joins");
+            }
+            {
+                // WGA-510: two teams name types with one carrier, and each needs one unit. The carrier counts for both teams, so one ship
+                // with a squadron for each fills both. It is one ship: what it does not bring stays missing.
+                struct Shared { std::vector<gc::TypeId> brought; std::int32_t minimum_size; bool valid; const char* rule; };
+                for (const auto& row : {
+                        Shared{{100, 101}, 2, true, "one carrier fills two teams with the squadrons they ask for"},
+                        Shared{{100, 101}, 3, false, "the carrier takes no place of its own beside its two squadrons"},
+                        Shared{{100}, 0, false, "a carrier does not fill the team whose squadron it does not bring"},
+                        Shared{{101}, 0, false, "nor does it fill the first team with the second one's squadron"}}) {
                     auto session = must(gc::GalacticSession::create(setup())); Owner carrier(session, executor);
                     ai::EngineContractAccess::carrier_fixture(*carrier.engine);
-                    if (second_minimum) ai::EngineContractAccess::second_carried_team(*carrier.engine, *second_minimum);
-                    carrier.facts->types.emplace(102, carrier.facts->types.at(100));
-                    auto producer = carrier.facts->producers.front(); producer.type = 102;
+                    ai::EngineContractAccess::second_carried_team(*carrier.engine, 1);
+                    ai::EngineContractAccess::plan(*carrier.engine).taskforces.front().minimum_size = row.minimum_size;
+                    auto ship = carrier.facts->types.at(100); ship.cost = ai::real(150); // the money buys one ship
+                    for (const auto type : row.brought) ship.garrisons.push_back({type, gc::ProductionDomain::space});
+                    carrier.facts->types.emplace(102, ship);
+                    auto producer = carrier.facts->producers.front(); producer.type = 102; producer.cost = f(150);
                     carrier.facts->producers = {producer};
                     carrier.facts->proposal_carriers = {{100, {102}}, {101, {102}}};
                     must(carrier.engine->allocate_galactic_goal(1, 0, carrier.engine->target_of_object(10)->id));
-                    const bool selected = ai::EngineContractAccess::selected_reservation(*carrier.engine);
-                    const auto teams = selected ? ai::EngineContractAccess::player(*carrier.engine).proposed.front().potential->team_of_unit
-                        : std::vector<std::size_t>{};
-                    return std::tuple{selected, teams, ai::EngineContractAccess::stream_state(*carrier.engine)};
+                    const auto plan = ai::EngineContractAccess::selection(*carrier.engine);
+                    expect(plan.units == std::vector<gc::TypeId>{102} && plan.valid == row.valid, std::string("WGA-510: ") + row.rule);
+                }
+            }
+            {
+                // WGA-510: each type of a team that proposes a ship adds an entry to the ship's list. Team A names 100 and 101, which
+                // ship 102 both carries, so the list is A, A; when team B names the ship it is A, A, B. The one start is drawn from
+                // that list, and nothing else is drawn. The money buys one ship, and a repeated entry counts nothing twice.
+                struct Entries { bool named; std::size_t squadrons; std::int32_t minimum_size; bool valid; const char* rule; };
+                for (const auto& row : {
+                        Entries{false, 1, 1, true, "two types of one team draw from A, A"},
+                        Entries{false, 1, 2, false, "a repeated entry does not count a squadron twice"},
+                        Entries{false, 2, 2, true, "two squadrons of one type add no entry"},
+                        Entries{true, 1, 2, true, "a second team that names the ship draws from A, A, B"},
+                        Entries{true, 1, 3, false, "the ship and its squadron are two units"}}) {
+                    auto session = must(gc::GalacticSession::create(setup())); Owner ship(session, executor);
+                    ai::EngineContractAccess::carrier_fixture(*ship.engine);
+                    auto& definition = ai::EngineContractAccess::plan(*ship.engine); definition.ignore_target = false;
+                    auto& force = definition.taskforces.front(); force.minimum_size = row.minimum_size;
+                    force.teams = {{1, 2, 0, false, {100, 101}}};
+                    if (row.named) force.teams.push_back({0, 1, 0, false, {102}});
+                    auto facts = ship.facts->types.at(100); facts.cost = ai::real(150);
+                    facts.garrisons.assign(row.squadrons, {100, gc::ProductionDomain::space});
+                    ship.facts->types.emplace(102, facts);
+                    auto producer = ship.facts->producers.front(); producer.type = 102; producer.cost = f(150);
+                    ship.facts->producers = {producer}; ship.facts->proposal_carriers = {{100, {102}}, {101, {102}}};
+                    must(ship.engine->allocate_galactic_goal(1, 0, ship.engine->target_of_object(10)->id));
+                    const std::vector<std::size_t> entries = row.named ? std::vector<std::size_t>{0, 0, 1} : std::vector<std::size_t>{0, 0};
+                    std::set<std::int32_t> starts;
+                    for (int draw = 0; draw < 32; ++draw) {
+                        ai::AiRandom stream; stream.set_seed(ai::EngineContractAccess::stream_state(*ship.engine));
+                        const auto start = stream.range(0, static_cast<std::int32_t>(entries.size()) - 1); starts.insert(start);
+                        const auto plan = ai::EngineContractAccess::selection(*ship.engine);
+                        expect(ai::EngineContractAccess::stream_state(*ship.engine) == stream.seed()
+                            && plan.units == std::vector<gc::TypeId>{102} && plan.valid == row.valid
+                            && plan.team_of_unit.front() == entries[static_cast<std::size_t>(start)], std::string("WGA-510: ") + row.rule);
+                    }
+                    expect(starts.size() == entries.size(), "WGA-510 every entry was drawn as the start");
+                }
+            }
+            {
+                // WGA-60/510: a plan file is read, its list resolved to types, and the plan chosen. A type that a team names again
+                // stands in its list again, so its start is drawn from that many entries. A category is written out with each of
+                // its types once. The team takes two units: a repeat fills no place, and buys and counts nothing.
+                using Types = std::vector<gc::TypeId>;
+                struct Written {
+                    const char* row; Types types; std::vector<std::int32_t> draws; Types units; const char* rule;
                 };
-                const auto alone = run({});
-                expect(std::get<0>(alone) && std::get<1>(alone) == std::vector<std::size_t>{0}, "the one-team carrier plan selects its carrier");
-                expect(run(0) == alone, "WGA-510 a later team naming the same carrier adds no binding and no random team choice");
-                expect(!std::get<0>(run(1)), "WGA-510 a later team that needs a unit is not filled by a carrier bound to an earlier team");
+                for (const auto& row : {
+                        Written{"Unit | Unit = 2", {100, 100}, {2}, {100, 100}, "a type written twice is two entries"},
+                        Written{"Unit | Other | Unit = 2", {100, 101, 100}, {2}, {100, 101}, "also with another type between them"},
+                        Written{"Unit | Other = 2", {100, 101}, {}, {100, 101}, "types written once draw nothing"},
+                        Written{"Ships = 2", {100, 101}, {}, {100, 101}, "a category names each of its types once"},
+                        Written{"Ships | Ships = 2", {100, 101}, {}, {100, 101}, "also when the category is written twice"},
+                        Written{"Ships | Unit = 2", {100}, {}, {100, 100}, "beside a type a category is an unknown type name and adds nothing"}})
+                for (const std::int32_t minimum_size : {2, 3}) {
+                    auto session = must(gc::GalacticSession::create(setup())); Owner written(session, executor);
+                    ai::EngineContractAccess::add_type(*written.engine, 101, "OTHER");
+                    auto& content = written.host->setup.content; content.categories.emplace("SHIPS", 1);
+                    for (auto& type : content.types) type.category_bits = 1;
+                    for (const auto& type : content.types) written.host->types_by_name.emplace(type.name, &type);
+                    const std::string script = "function Base_Definitions() Category = \"Goal\"; TaskForce = {{\"Main\", \"TaskForceRequired\", "
+                        "\"MinimumTotalSize = " + std::to_string(minimum_size) + "\", \"" + row.row + "\"}} end\n"
+                        "function DifficultyBasedMinPause(difficulty) return 1 end\n";
+                    const auto catalog = must(ai::galactic_goals::load_plan_catalog({}, {{"data/scripts/ai/written.lua", script}}));
+                    const auto read = must(ai::galactic_goals::materialize_plan_catalog(*written.host, catalog));
+                    const auto& forces = read.plans.at(0).taskforces;
+                    expect(forces.at(0).teams.size() == 1 && forces.at(0).teams.front().types == row.types, std::string("WGA-510: ") + row.rule);
+                    auto& definition = ai::EngineContractAccess::plan(*written.engine);
+                    definition.ignore_target = false; definition.taskforces = forces;
+                    written.facts->types.at(100).cost = ai::real(10); written.facts->types.emplace(101, written.facts->types.at(100));
+                    auto producer = written.facts->producers.front(); producer.cost = f(10); written.facts->producers = {producer};
+                    producer.type = 101; written.facts->producers.push_back(producer);
+                    must(written.engine->allocate_galactic_goal(1, 0, written.engine->target_of_object(10)->id));
+                    for (int draw = 0; draw < 8; ++draw) {
+                        ai::AiRandom stream; stream.set_seed(ai::EngineContractAccess::stream_state(*written.engine));
+                        for (const auto entries : row.draws) static_cast<void>(stream.range(0, entries - 1));
+                        const auto plan = ai::EngineContractAccess::selection(*written.engine);
+                        std::vector<std::size_t> placed;
+                        for (const auto& place : plan.places.value()) placed.push_back(place.unit);
+                        expect(ai::EngineContractAccess::stream_state(*written.engine) == stream.seed(),
+                            std::string("WGA-60 the start is drawn from the written entries: ") + row.rule);
+                        expect(plan.units == row.units && placed == std::vector<std::size_t>{0, 1} && plan.cost == ai::real(20)
+                            && plan.valid == (minimum_size == 2), std::string("WGA-510 a repeat counts, buys and places nothing: ") + row.rule);
+                    }
+                }
+            }
+            {
+                // WGA-510: a fleet plan answers the same whether it lists its capital ships or its small ships first. The capital
+                // ship is there already and is the only unit: it takes its own team's place, its squadrons take theirs, and it is
+                // counted and sent once.
+                for (const bool capital_first : {true, false}) for (const std::int32_t minimum_size : {4, 5}) {
+                    auto session = must(gc::GalacticSession::create(setup())); Owner fleet(session, executor);
+                    ai::EngineContractAccess::fleet_fixture(*fleet.engine, minimum_size);
+                    auto& definition = ai::EngineContractAccess::plan(*fleet.engine); definition.allow_free_store = true;
+                    if (capital_first) std::swap(definition.taskforces.front().teams.at(0), definition.taskforces.front().teams.at(1));
+                    auto view = std::make_shared<foc::detail::WorldView>(*fleet.host->view);
+                    foc::detail::ViewUnit unit; unit.id = 21; unit.owner = 1; unit.type = 102;
+                    view->units.push_back(unit); fleet.host->view = view;
+                    auto ship = fleet.facts->types.at(100); ship.garrisons.assign(3, {100, gc::ProductionDomain::space});
+                    fleet.facts->types.emplace(102, ship);
+                    fleet.facts->freestore = {{21, ai::real(0), false, 102, false}}; fleet.facts->producers.clear();
+                    fleet.facts->proposal_carriers = {{100, {102}}};
+                    must(fleet.engine->allocate_galactic_goal(1, 0, fleet.engine->target_of_object(10)->id));
+                    const auto plan = ai::EngineContractAccess::selection(*fleet.engine);
+                    expect(plan.units == std::vector<gc::TypeId>{102} && plan.freestore == std::vector<eawr::sim::EntityId>{21}
+                        && plan.valid == (minimum_size == 4),
+                        "WGA-510 one ship with three squadrons is four units, in either order of the teams");
+                }
+            }
+            {
+                // WGA-443: a plan with an escort group. Each unit has power 10 and each team takes two at most. The galactic target has
+                // main rows only. The filled places are read; the recorded TaskForce only tells where the start was drawn.
+                struct Sides {
+                    std::int32_t main, main_total, main_minimum, escort_minimum;
+                    std::vector<std::size_t> from_main, from_escort; // the TaskForces filled, for a start at main and at escort
+                    const char* rule;
+                };
+                for (const auto& row : {
+                        Sides{20, 20, 2, 0, {0, 0}, {0, 0}, "main is short until the second unit, so both units fill it"},
+                        Sides{10, 10, 1, 1, {0, 0, 1}, {0, 1}, "main is filled first; once it has its strength the start decides"},
+                        Sides{10, 20, 1, 1, {0, 0, 1}, {0, 1}, "total force alone gives no preference, and the second unit covers it"}}) {
+                    auto session = must(gc::GalacticSession::create(setup())); Owner sides(session, executor);
+                    ai::EngineContractAccess::escort_fixture(*sides.engine, row.main_minimum, row.escort_minimum);
+                    if (row.main_total != row.main) sides.host->contrast[0].push_back({0, 100, ai::real(1)});
+                    sides.facts->unscaled_domain_totals = true;
+                    sides.facts->types.at(100).terrain_effectiveness = ai::real(1); sides.facts->types.at(100).cost = ai::real(10);
+                    sides.facts->producers.front().cost = f(10);
+                    sides.facts->contrast = {{gc::ProductionDomain::ground, 1, ai::real(row.main), false},
+                        {gc::ProductionDomain::ground, 0, ai::real(row.main_total), false}};
+                    must(sides.engine->allocate_galactic_goal(1, 0, sides.engine->target_of_object(10)->id));
+                    std::set<std::size_t> starts;
+                    for (int draw = 0; draw < 32; ++draw) {
+                        const auto plan = ai::EngineContractAccess::selection(*sides.engine);
+                        const auto start = plan.taskforce_of_unit.at(0); starts.insert(start);
+                        std::vector<std::size_t> filled;
+                        for (const auto& place : plan.places.value()) filled.push_back(place.taskforce);
+                        expect(plan.valid && filled == (start == 0 ? row.from_main : row.from_escort), std::string("WGA-443: ") + row.rule);
+                        expect(plan.current_contrast.at(1).force == ai::real(row.main_total - 10 * static_cast<std::int32_t>(plan.units.size())),
+                            "WGA-66 every unit is taken off main's total, also one in the escort");
+                    }
+                    expect(starts.size() == 2, "WGA-443 both starts were drawn");
+                }
+            }
+            {
+                // WGA-66: without an escort group every unit counts against the main target, also past its classified requirement.
+                auto session = must(gc::GalacticSession::create(setup())); Owner plain(session, executor);
+                ai::EngineContractAccess::strength_fixture(*plain.engine);
+                plain.host->contrast[0].push_back({0, 100, ai::real(1)});
+                ai::EngineContractAccess::plan(*plain.engine).taskforces.front().teams = {{0, 4, 0, false, {100}}};
+                plain.facts->types.at(100).terrain_effectiveness = ai::real(1); plain.facts->types.at(100).cost = ai::real(10);
+                plain.facts->producers.front().cost = f(10);
+                plain.facts->contrast = {{gc::ProductionDomain::ground, 1, ai::real(10), false},
+                    {gc::ProductionDomain::ground, 0, ai::real(20), false}};
+                must(plain.engine->allocate_galactic_goal(1, 0, plain.engine->target_of_object(10)->id));
+                const auto plan = ai::EngineContractAccess::selection(*plain.engine);
+                expect(plan.valid && plan.units == std::vector<gc::TypeId>{100, 100} && plan.current_contrast.at(1).force == ai::Real{},
+                    "WGA-66 a plan without an escort group takes every unit off the main target");
+            }
+            {
+                // WGA-66: main has two places for X (100, power 10), the optional escort asks for a type that is not available. The first
+                // X meets main's classified force of 10 and leaves 10 of its total. The second is taken off main as well.
+                auto session = must(gc::GalacticSession::create(setup())); Owner totals(session, executor);
+                ai::EngineContractAccess::escort_fixture(*totals.engine, 0, 0); ai::EngineContractAccess::add_type(*totals.engine, 104, "ESCORT");
+                ai::EngineContractAccess::plan(*totals.engine).taskforces.at(1).teams = {{0, 1, 0, false, {104}}};
+                totals.facts->unscaled_domain_totals = true;
+                totals.facts->types.at(100).terrain_effectiveness = ai::real(1); totals.facts->types.at(100).cost = ai::real(10);
+                totals.facts->producers.front().cost = f(10);
+                totals.facts->contrast = {{gc::ProductionDomain::ground, 1, ai::real(10), false},
+                    {gc::ProductionDomain::ground, 0, ai::real(20), false}};
+                must(totals.engine->allocate_galactic_goal(1, 0, totals.engine->target_of_object(10)->id));
+                const auto plan = ai::EngineContractAccess::selection(*totals.engine);
+                expect(plan.valid && plan.threshold == ai::Real{} && plan.units == std::vector<gc::TypeId>{100, 100}
+                    && plan.current_contrast.at(0).force == ai::Real{} && plan.current_contrast.at(1).force == ai::Real{},
+                    "WGA-66 a unit past main's classified force still counts against main's total, and the plan stands");
+            }
+            for (const bool category : {true, false}) {
+                // WGA-443: the preference plays no part in the choice. Main needs one X (102) and one Y (100), escort can take one X.
+                // X is a free unit that counters nothing; Y covers the target. The escort side has its strength, so X is let in: for
+                // the required category that only X has, or without one for the place that main, still short, needs. X then fills
+                // main's place, and the plan stands, wherever the start of X was drawn.
+                auto session = must(gc::GalacticSession::create(setup())); Owner sides(session, executor);
+                ai::EngineContractAccess::escort_fixture(*sides.engine, 0, 0);
+                ai::EngineContractAccess::add_type(*sides.engine, 102, "X"); // no contrast entry
+                auto& definition = ai::EngineContractAccess::plan(*sides.engine); definition.allow_free_store = true;
+                definition.taskforces.at(0).teams = {{1, 1, 0, false, {102}}, {1, 1, 0, false, {100}}};
+                definition.taskforces.at(1).teams = {{0, 1, 0, false, {102}}};
+                if (category) definition.required_categories = {4};
+                for (auto& row : sides.host->setup.content.types) row.category_bits = row.type_id == 102 ? 4 : 2;
+                auto view = std::make_shared<foc::detail::WorldView>(*sides.host->view);
+                foc::detail::ViewUnit unit; unit.id = 21; unit.owner = 1; unit.type = 102;
+                view->units.push_back(unit); sides.host->view = view;
+                sides.facts->freestore = {{21, ai::real(0), false, 102, false}};
+                sides.facts->types.at(100).terrain_effectiveness = ai::real(1); sides.facts->types.at(100).cost = ai::real(10);
+                sides.facts->types.emplace(102, sides.facts->types.at(100));
+                sides.facts->producers.front().cost = f(10);
+                sides.facts->contrast = {{gc::ProductionDomain::ground, 1, ai::real(10), false},
+                    {gc::ProductionDomain::ground, 0, ai::real(10), false}};
+                must(sides.engine->allocate_galactic_goal(1, 0, sides.engine->target_of_object(10)->id));
+                std::set<std::size_t> recorded;
+                for (int draw = 0; draw < 32; ++draw) {
+                    const auto plan = ai::EngineContractAccess::selection(*sides.engine);
+                    expect(plan.valid && plan.units == std::vector<gc::TypeId>{102, 100}
+                        && plan.freestore == std::vector<eawr::sim::EntityId>{21, 0},
+                        "WGA-443 a side that has its strength lets in a unit that then fills the side that is short");
+                    recorded.insert(plan.taskforce_of_unit.front());
+                }
+                expect(recorded == std::set<std::size_t>{0, 1}, "WGA-60 the recorded team follows the drawn start, not the short side");
+            }
+            {
+                // WGA-443 / PL-40: the filled places decide which TaskForce gets a unit, not the recorded team. Every row runs with the
+                // start of 102 at main and at escort. 102 is a ship that is there already; what it brings are units of type 100.
+                using Forces = std::vector<std::pair<std::string, std::vector<gc::TypeId>>>;
+                struct Attach {
+                    std::vector<ai::TeamDef> main, escort; std::size_t brought; bool built; // built: one 100 can be bought
+                    Forces from_main, from_escort; const char* rule;
+                };
+                const ai::TeamDef one_x{1, 1, 0, false, {102}}, one_y{1, 1, 0, false, {100}}, two_y{2, 2, 0, false, {100}};
+                const ai::TeamDef maybe_x{0, 1, 0, false, {102}}, maybe_y{0, 2, 0, false, {100}}, small_y{0, 1, 0, false, {100}};
+                for (const auto& row : {
+                        Attach{{one_x, one_y}, {maybe_x}, 0, true, {{"Main", {102, 100}}}, {{"Main", {102, 100}}},
+                            "X fills main and goes with main; the optional escort without a unit is not made"},
+                        Attach{{two_y}, {maybe_y}, 2, false, {{"Main", {102}}}, {{"Main", {102}}},
+                            "a carrier goes where its squadrons filled places"},
+                        Attach{{one_y}, {small_y}, 2, false, {{"Main", {102}}, {"Escort", {102}}}, {{"Main", {102}}, {"Escort", {102}}},
+                            "a ship whose squadrons fill both TaskForces stands in each, also in the optional one"},
+                        Attach{{maybe_y}, {maybe_y}, 0, false, {{"Main", {}}}, {{"Main", {}}},
+                            "a carrier without any place goes to no TaskForce; the required one is made empty"}}) {
+                    std::set<std::size_t> recorded;
+                    for (std::uint32_t seed = 0; seed < 8; ++seed) {
+                        auto session = must(gc::GalacticSession::create(setup())); Owner fleet(session, executor);
+                        auth::ModuleManifest modules;
+                        must(modules.add("fixture.lua", "function Base_Definitions() end\nfunction Main_Thread() end\nfunction Escort_Thread() end\n"));
+                        fleet.scripts = must(auth::ScriptScheduler::create({}, std::move(modules)));
+                        ai::EngineContractAccess::carrier_fixture(*fleet.engine);
+                        ai::EngineContractAccess::escort_fixture(*fleet.engine, 0, 0);
+                        auto& definition = ai::EngineContractAccess::plan(*fleet.engine); definition.allow_free_store = true;
+                        definition.taskforces.at(0).teams = row.main; definition.taskforces.at(1).teams = row.escort;
+                        definition.required_categories = {4};
+                        for (auto& type : fleet.host->setup.content.types) type.category_bits = type.type_id == 102 ? 4 : 2;
+                        if (row.built) fleet.host->contrast.at(1) = {{0, 100, ai::real(1)}}; // X counters nothing
+                        auto view = std::make_shared<foc::detail::WorldView>(*fleet.host->view);
+                        foc::detail::ViewUnit unit; unit.id = 21; unit.owner = 1; unit.type = 102;
+                        view->units.push_back(unit); fleet.host->view = view;
+                        fleet.facts->freestore = {{21, ai::real(0), false, 102, false}};
+                        auto& y = fleet.facts->types.at(100); y.terrain_effectiveness = ai::real(1); y.cost = ai::real(10);
+                        auto ship = y; ship.garrisons.assign(row.brought, {100, gc::ProductionDomain::space});
+                        fleet.facts->types.emplace(102, ship);
+                        fleet.facts->producers.front().cost = f(10); if (!row.built) fleet.facts->producers.clear();
+                        if (!row.built) fleet.facts->proposal_carriers = {{100, {102}}};
+                        fleet.facts->contrast = {{gc::ProductionDomain::ground, 1, ai::real(10), false},
+                            {gc::ProductionDomain::ground, 0, ai::real(10), false}};
+                        must(fleet.engine->allocate_galactic_goal(1, 0, fleet.engine->target_of_object(10)->id));
+                        ai::EngineContractAccess::player(*fleet.engine).sync.set_seed(seed);
+                        const auto made = ai::EngineContractAccess::attached_selection(*fleet.engine, fleet.scripts, fleet.sequence);
+                        const auto start = made.selected.taskforce_of_unit.at(0); recorded.insert(start);
+                        const auto& expected = start == 0 ? row.from_main : row.from_escort;
+                        expect(made.selected.valid && made.forces == expected, std::string("WGA-443: ") + row.rule);
+                        const bool placed = !expected.front().second.empty();
+                        expect(std::count(made.selected.units.begin(), made.selected.units.end(), gc::TypeId{102}) == 1
+                            && std::count(made.selected.freestore.begin(), made.selected.freestore.end(), eawr::sim::EntityId{21}) == 1
+                            && made.selected.current_contrast.at(1).force == ai::Real{}, "WGA-443 the plan reserves and counts one ship");
+                        expect(made.stored.at(0) == (placed ? 0U : start),
+                            "WGA-443 the plan stores the first TaskForce with the ship, and the recorded one for a ship without a place");
+                    }
+                    expect(recorded == std::set<std::size_t>{0, 1}, "WGA-443 both starts were drawn");
+                }
+            }
+            {
+                // WGA-443: the units a ship brings follow the same order. The carrier alone covers the target; its two squadrons go
+                // to the main team, which needs two. The same choice comes out after a save and load, and on every worker count.
+                auto session = must(gc::GalacticSession::create(setup())); Owner sides(session, executor);
+                ai::EngineContractAccess::carrier_fixture(*sides.engine);
+                ai::EngineContractAccess::escort_fixture(*sides.engine, 2, 0);
+                auto ship = sides.facts->types.at(100); ship.terrain_effectiveness = ai::real(1); ship.cost = ai::real(10);
+                ship.garrisons.assign(2, {100, gc::ProductionDomain::space});
+                sides.facts->types.at(100).terrain_effectiveness = ai::real(1); sides.facts->types.emplace(102, ship);
+                auto producer = sides.facts->producers.front(); producer.type = 102; producer.cost = f(10);
+                sides.facts->producers = {producer}; sides.facts->proposal_carriers = {{100, {102}}};
+                sides.facts->contrast = {{gc::ProductionDomain::ground, 1, ai::real(10), false},
+                    {gc::ProductionDomain::ground, 0, ai::real(10), false}};
+                must(sides.engine->allocate_galactic_goal(1, 0, sides.engine->target_of_object(10)->id));
+                const auto choose = [&] {
+                    std::string trace;
+                    for (int draw = 0; draw < 16; ++draw) {
+                        const auto plan = ai::EngineContractAccess::selection(*sides.engine);
+                        expect(plan.valid && plan.units == std::vector<gc::TypeId>{102}, // main needs both squadrons
+                            "WGA-443 the squadrons of a carrier fill the side that lacks strength");
+                        trace += std::to_string(plan.taskforce_of_unit.front()) + ":"
+                            + std::to_string(ai::EngineContractAccess::stream_state(*sides.engine)) + ";";
+                    }
+                    return trace;
+                };
+                ai::GoalStateContributor codec(sides.engine, eawr::core::sha256_hex(std::span<const std::uint8_t>{}));
+                const auto saved = must(codec.capture());
+                const auto straight = choose();
+                must(codec.restore(saved)); sides.engine->set_galactic_funding(sides.funding);
+                const std::array selected{ga::PlayerSelection{1, "FIXTURE", "NORMAL", {}, {}}};
+                must(sides.engine->begin_galactic_barrier(*sides.world, {}, sides.scripts, sides.sequence, selected, &executor));
+                expect(choose() == straight, "a plan with a carrier and an escort group chooses the same after a save and load");
+                if (escort_selection_baseline.empty()) escort_selection_baseline = straight;
+                else expect(straight == escort_selection_baseline, "a plan with a carrier and an escort group chooses the same on 1/2/4/8 workers");
+            }
+            {
+                // A plan without carriers, damaged units or an escort group chooses as before. The expected answer is worked out here:
+                // one start is drawn for the type, and each unit joins the first team from it that has room. Nothing else is drawn.
+                auto session = must(gc::GalacticSession::create(setup())); Owner plain(session, executor);
+                ai::EngineContractAccess::strength_fixture(*plain.engine);
+                auto& forces = ai::EngineContractAccess::plan(*plain.engine).taskforces;
+                forces.front().teams = {{0, 2, 0, false, {100}}, {0, 1, 0, false, {100}}};
+                auto second = forces.front(); second.name = "Second"; second.teams = {{0, 3, 0, false, {100}}}; forces.push_back(second);
+                plain.facts->types.at(100).terrain_effectiveness = ai::real(1); plain.facts->types.at(100).cost = ai::real(10);
+                plain.facts->producers.front().cost = f(10);
+                plain.facts->contrast = {{gc::ProductionDomain::ground, 1, ai::real(60), false},
+                    {gc::ProductionDomain::ground, 0, ai::real(60), false}};
+                must(plain.engine->allocate_galactic_goal(1, 0, plain.engine->target_of_object(10)->id));
+                const std::vector<std::pair<std::size_t, std::size_t>> teams{{0, 0}, {0, 1}, {1, 0}};
+                const std::array<int, 3> room{2, 1, 3};
+                std::set<std::int32_t> starts;
+                for (int draw = 0; draw < 32; ++draw) {
+                    ai::AiRandom stream; stream.set_seed(ai::EngineContractAccess::stream_state(*plain.engine));
+                    const auto start = stream.range(0, 2); starts.insert(start);
+                    std::vector<std::pair<std::size_t, std::size_t>> expected;
+                    for (std::size_t step = 0; step < teams.size(); ++step) {
+                        const auto team = (static_cast<std::size_t>(start) + step) % teams.size();
+                        expected.insert(expected.end(), static_cast<std::size_t>(room[team]), teams[team]);
+                    }
+                    const auto plan = ai::EngineContractAccess::selection(*plain.engine);
+                    std::vector<std::pair<std::size_t, std::size_t>> joined;
+                    for (std::size_t unit = 0; unit < plan.units.size(); ++unit)
+                        joined.emplace_back(plan.taskforce_of_unit[unit], plan.team_of_unit[unit]);
+                    expect(plan.valid && plan.units == std::vector<gc::TypeId>(6, 100) && joined == expected
+                        && ai::EngineContractAccess::stream_state(*plain.engine) == stream.seed(),
+                        "a plan without carriers, damaged units or an escort group chooses as before");
+                }
+                expect(starts.size() == 3, "every start of the plain plan was drawn");
             }
             {
                 // WGA-510: the highest non-empty tech level at or below the player's answers alone; bases, structures and
@@ -1390,14 +2277,15 @@ int main() {
                 player.tasks.front().source = 0; player.tasks.front().producer = 0;
                 if (wrong_original) player.tasks.front().type = 101;
                 must(converted.engine->service_galactic_system(1, ga::Service::execution, converted.scripts, converted.sequence));
-                if (wrong_original) expect(player.tasks.front().finished && player.tasks.front().failed && !player.tasks.front().object
+                if (wrong_original) expect(player.tasks.front().source == 2 && !player.tasks.front().finished && !player.tasks.front().object
                     && store.contains(1, 20) && ai::EngineContractAccess::force(*converted.engine).units.empty(),
                     "WGA-312 current representation cannot satisfy a genuinely different original task type");
                 else expect(player.tasks.front().finished && !player.tasks.front().failed && player.tasks.front().object == 20
                     && !store.contains(1, 20) && ai::EngineContractAccess::force(*converted.engine).units == std::vector<eawr::sim::EntityId>{20},
                     "WGA-312 source-zero execution assigns the reserved original type through the actual native owner");
             }
-            for (unsigned scenario = 0; scenario < 4; ++scenario) {
+            // 0 and 4: the reserved ship is under way; it arrives in 0 and is lost in 4. 1 and 2: its reservation is gone. 3: its view is late.
+            for (unsigned scenario = 0; scenario < 5; ++scenario) {
                 auto configured = setup(); configured.fleets = {{30, 1, 10, {{20, 100}, {21, 100}}}};
                 auto session = must(gc::GalacticSession::create(configured)); Owner pending(session, executor);
                 ai::EngineContractAccess::staging_fixture(*pending.engine);
@@ -1434,10 +2322,22 @@ int main() {
                     fallback.enroute = true; must(store.update(fallback)); pending.facts->freestore.back().in_transit = true;
                 }
                 must(pending.engine->service_galactic_system(1, ga::Service::execution, pending.scripts, pending.sequence));
-                if (scenario == 0 || scenario == 3) {
+                if (scenario == 0 || scenario >= 3) {
                     expect(!player.tasks.front().finished && !player.tasks.front().failed && !player.tasks.front().object
                         && store.contains(1, 20) && store.contains(1, 21),
                         "WGA-164/307 own reserved transit or pending view waits despite a ready unreserved fallback");
+                    if (scenario == 4) {
+                        store.remove_membership(1, 20); pending.facts->freestore.erase(pending.facts->freestore.begin());
+                        auto lost = std::make_shared<foc::detail::WorldView>(*live_view);
+                        std::erase_if(lost->units, [](const auto& unit) { return unit.id == 20; }); pending.host->view = lost;
+                        for (int service = 0; service < 2; ++service)
+                            must(pending.engine->service_galactic_system(1, ga::Service::execution, pending.scripts, pending.sequence));
+                        const auto& task = player.tasks.front();
+                        expect(task.source == 0 && !task.object && !task.finished && !task.failed && store.contains(1, 21)
+                            && pending.actions->purchases().empty(),
+                            "WGA-164 a ship lost while the look waited for it: the task stays open, it neither buys nor fails");
+                        continue;
+                    }
                     actor.enroute = false; must(store.update(actor)); pending.facts->freestore.front().in_transit = false;
                     pending.host->view = live_view;
                     must(pending.engine->service_galactic_system(1, ga::Service::execution, pending.scripts, pending.sequence));
@@ -1446,9 +2346,10 @@ int main() {
                         && ai::EngineContractAccess::force(*pending.engine).units == std::vector<eawr::sim::EntityId>{20},
                         "arrival assigns the exact reserved actor and leaves the fallback free");
                 } else {
-                    expect(player.tasks.front().finished && player.tasks.front().failed && !player.tasks.front().object
+                    expect(player.tasks.front().source == 2 && !player.tasks.front().finished && !player.tasks.front().object
+                        && player.tasks.front().pool_token == ai::SharedShip::lost && player.tasks.front().allocated
                         && store.contains(1, 20) && store.contains(1, 21),
-                        "unreserved-only ready or transit rows still fail a nonnull requester instead of waiting forever");
+                        "WGA-164/341 unreserved ready or transit rows refuse the look, which goes on to buy instead of waiting forever");
                 }
             }
             {
@@ -1579,6 +2480,45 @@ int main() {
                 } catch (const std::exception& error) {
                     expect(false, std::string("refused-invasion scenario ") + std::to_string(scenario) + " threw at " + stage + ": " + error.what());
                 }
+            }
+            // GS-31 / WGA-21: pass 2 draws only what the money left covers at the proposed cost; the protected running goal holds
+            // 100 of `cash` in every row and stays.
+            struct WaitingGoal { std::int64_t cash; bool blocked; std::int64_t quote; std::size_t kept; std::int64_t failures; const char* rule; };
+            for (const auto& row : {
+                    WaitingGoal{200, true, 100, 2, 0, "pass 2 draws and activates a goal the money covers"},
+                    WaitingGoal{200, true, 10000, 1, 0, "a goal proposed above the money is not drawn, though a new selection would fit"},
+                    WaitingGoal{150, false, 100, 1, 1, "a goal pass 1 refuses and the money cannot cover fails once"},
+                    WaitingGoal{150, false, 0, 1, 2, "a goal proposed for nothing is drawn after its failed selection and fails again"},
+                    WaitingGoal{100, false, 100, 1, 0, "pass 1 ends without a failure when the category's capital is spent"}}) {
+                auto configured = setup();
+                configured.planets.push_back({20, {f(3), f(4), {}}, 1});
+                configured.fiscal->planets.push_back({20, {}});
+                auto producer = configured.production->planets.front(); producer.planet = 20;
+                configured.production->planets.push_back(std::move(producer));
+                auto tracked = data(); tracked.goals.at("GOAL").activation_tracking_duration = ai::real(1000);
+                auto waiting_session = must(gc::GalacticSession::create(configured)); Owner waiting(waiting_session, executor, false, std::move(tracked));
+                const auto identity = must(waiting.engine->allocate_galactic_goal(1, 0, waiting.engine->target_of_object(10)->id));
+                expect(identity && ai::EngineContractAccess::selected_reservation(*waiting.engine), "waiting goal fixture selects a paid roster");
+                auto& p = ai::EngineContractAccess::player(*waiting.engine); p.next_function = p.functions.size();
+                must(waiting.engine->service_galactic_system(1, ga::Service::goals, waiting.scripts, waiting.sequence));
+                const auto plan = p.active.front().plan;
+                expect(plan && p.active.front().id == identity->goal && p.running.contains(plan), "waiting goal fixture starts beside its running goal");
+                ai::EngineContractAccess::add_tasks(*waiting.engine);
+                must(waiting.engine->service_galactic_system(1, ga::Service::execution, waiting.scripts, waiting.sequence));
+                auto state = waiting.funding->state(); state.at(1).categories.at(1).cash = f(row.cash);
+                state.at(1).goals.at(identity->goal).unallocated = {};
+                must(waiting.funding->restore(std::move(state)));
+                const auto outcome = ai::EngineContractAccess::waiting_goal_maintenance(*waiting.engine, row.blocked, ai::real(row.quote));
+                const auto running = std::find_if(p.active.begin(), p.active.end(), [&](const auto& goal) { return goal.id == identity->goal; });
+                expect(running != p.active.end() && running->plan == plan && !running->finished && p.running.contains(plan),
+                    std::string("GS-31/WGA-21: the running goal and its plan stay: ") + row.rule);
+                const auto ledger = waiting.funding->ledger(1);
+                expect(ledger->goals.contains(identity->goal) && ledger->goals.at(identity->goal).reassessed
+                    && ledger->goals.at(identity->goal).capital == f(100),
+                    std::string("GS-31/WGA-21: the running goal holds 100 again before any waiting goal: ") + row.rule);
+                expect(outcome.kept == row.kept && outcome.failures == row.failures && outcome.waiting_kept == (row.kept == 2),
+                    std::string("GS-31/WGA-21: ") + row.rule + " (kept " + std::to_string(outcome.kept) + ", failures "
+                    + std::to_string(outcome.failures) + ", waiting goal " + (outcome.waiting_kept ? "in" : "out") + ")");
             }
             for (unsigned scenario = 0; scenario < 5; ++scenario) {
                 auto configured = setup();
@@ -1875,7 +2815,7 @@ int main() {
                 ai::EngineContractAccess::total_force_fixture(*total.engine, true);
                 total.facts->types.at(100).terrain_effectiveness = ai::real(1);
                 total.facts->contrast = {{gc::ProductionDomain::ground, 0, ai::real(100), false},
-                    {gc::ProductionDomain::ground, 1, ai::Real{}, false}};
+                    {gc::ProductionDomain::ground, 1, ai::real(1), false}}; // the one unit covers it
                 must(total.engine->allocate_galactic_goal(1, 0, total.engine->target_of_object(10)->id));
                 expect(!ai::EngineContractAccess::selected_reservation(*total.engine),
                     "attempted total deficit refuses a plan even when classified force is met");
@@ -1888,12 +2828,93 @@ int main() {
                     {gc::ProductionDomain::ground, 1, ai::Real{}, false}};
                 must(untouched.engine->allocate_galactic_goal(1, 0, untouched.engine->target_of_object(10)->id));
                 expect(ai::EngineContractAccess::selected_reservation(*untouched.engine),
-                    "an unattempted domain's total deficit does not refuse the plan");
+                    "WGA-508 a unit that only counts against the total force attempts no domain, so its deficit does not refuse the plan");
+            }
+            for (const bool main_joins : {false, true}) {
+                // WGA-508: 102 counts against category 1. While it can only join the escort TaskForce it does not make the domain
+                // attempted for main's row, so main's open total force does not refuse the plan; once it can join main, it does.
+                // 100 itself counts against nothing. The squadron it brings covers main's category 1, but is no proposal.
+                auto session = must(gc::GalacticSession::create(setup())); Owner sides(session, executor);
+                ai::EngineContractAccess::escort_fixture(*sides.engine, 1, 0);
+                ai::EngineContractAccess::add_type(*sides.engine, 102, "ESCORT_ONLY");
+                ai::EngineContractAccess::add_type(*sides.engine, 103, "SQUADRON");
+                sides.host->contrast.at(1) = {{0, 102, ai::real(1)}, {0, 103, ai::real(1)}};
+                auto& forces = ai::EngineContractAccess::plan(*sides.engine).taskforces;
+                forces.at(0).teams = {{1, 1, 0, false, {100}}}; forces.at(1).teams = {{0, 1, 0, false, {102}}};
+                if (main_joins) forces.at(0).teams.push_back({0, 1, 0, false, {102}});
+                auto& ship = sides.facts->types.at(100); ship.terrain_effectiveness = ai::real(1); ship.cost = ai::real(10);
+                sides.facts->types.emplace(102, ship);
+                ship.garrisons = {{103, gc::ProductionDomain::ground, ai::real(1), ai::real(1)}};
+                auto producer = sides.facts->producers.front(); producer.cost = f(10); sides.facts->producers = {producer};
+                producer.type = 102; sides.facts->producers.push_back(producer);
+                sides.facts->contrast = {{gc::ProductionDomain::ground, 1, ai::real(1), false},
+                    {gc::ProductionDomain::ground, 0, ai::real(100), false}};
+                must(sides.engine->allocate_galactic_goal(1, 0, sides.engine->target_of_object(10)->id));
+                const auto plan = ai::EngineContractAccess::selection(*sides.engine);
+                expect(!plan.units.empty() && plan.units.front() == 100 && plan.current_contrast.at(0).force == ai::Real{}
+                    && plan.current_contrast.at(1).force == ai::real(99) && plan.valid == !main_joins,
+                    "WGA-508 a proposal attempts a domain only through a side it can join");
+            }
+            {
+                // WGA-508: nothing in the plan counts against the target's classified force, so no domain is attempted and neither
+                // test refuses the plan. It still has to meet everything else.
+                using Units = std::vector<gc::TypeId>;
+                struct Unattempted {
+                    std::int32_t team_minimum, minimum_size, minimum_force, minimum_cost, maximum_cost; std::uint64_t category;
+                    bool required, attempted, valid; Units units; const char* rule;
+                };
+                for (const auto& row : {
+                        Unattempted{1, 1, 0, 0, 0, 0, false, false, true, {100}, "the plan stands on its minimums"},
+                        Unattempted{1, 1, 0, 0, 0, 0, false, true, false, {}, "the same plan is refused once a type attempts the domain"},
+                        Unattempted{2, 0, 0, 0, 0, 0, false, false, false, {100}, "a team below its minimum refuses it"},
+                        Unattempted{1, 2, 0, 0, 0, 0, false, false, false, {100}, "a TaskForce below its minimum size refuses it"},
+                        Unattempted{1, 0, 1, 0, 0, 0, false, false, false, {100}, "a TaskForce below its minimum force refuses it"},
+                        Unattempted{1, 1, 0, 500, 0, 0, false, false, false, {100}, "a plan below its minimum cost is refused"},
+                        Unattempted{1, 1, 0, 0, 50, 0, false, false, false, {100}, "a plan above its maximum cost is refused"},
+                        Unattempted{1, 1, 0, 0, 0, 4, false, false, false, {100}, "a missing required category refuses it"},
+                        Unattempted{0, 0, 0, 0, 0, 0, false, false, false, {}, "a plan without a need takes no unit, and an empty one does not stand"},
+                        Unattempted{0, 0, 0, 0, 0, 0, true, false, true, {}, "only a required TaskForce lets an empty plan stand, as in every plan"}}) {
+                    auto session = must(gc::GalacticSession::create(setup())); Owner idle(session, executor);
+                    ai::EngineContractAccess::contrast_fixture(*idle.engine, false);
+                    if (row.attempted) ai::EngineContractAccess::attempted_zero_power_fixture(*idle.engine);
+                    auto& definition = ai::EngineContractAccess::plan(*idle.engine); auto& force = definition.taskforces.front();
+                    force.teams = {{row.team_minimum, 2, 0, false, {100}}}; force.required = row.required;
+                    force.minimum_size = row.minimum_size; force.minimum_force = ai::real(row.minimum_force);
+                    if (row.category) definition.required_categories = {row.category};
+                    idle.facts->minimum_cost = ai::real(row.minimum_cost); idle.facts->maximum_cost = ai::real(row.maximum_cost);
+                    idle.facts->population_check = true; idle.facts->remaining_population = ai::real(1); // room for one unit
+                    idle.facts->types.at(100).population = ai::real(1);
+                    idle.facts->contrast = {{gc::ProductionDomain::space, 1, ai::real(10), false},
+                        {gc::ProductionDomain::space, 0, ai::real(10), false}};
+                    must(idle.engine->allocate_galactic_goal(1, 0, idle.engine->target_of_object(10)->id));
+                    const auto plan = ai::EngineContractAccess::selection(*idle.engine);
+                    expect(plan.units == row.units && plan.valid == row.valid && plan.current_contrast.at(0).force == ai::real(10),
+                        std::string("WGA-508 nothing attempted: ") + row.rule);
+                }
+            }
+            for (const bool attempted : {false, true}) {
+                // WGA-508: type 100 covers the ground force. The target's space force has another category. The plan stands while
+                // nothing in it counts against that category, and is refused when 100 does, which cannot reach space.
+                auto session = must(gc::GalacticSession::create(setup())); Owner domains(session, executor);
+                ai::EngineContractAccess::strength_fixture(*domains.engine);
+                if (attempted) domains.host->contrast[2].push_back({0, 100, ai::real(1)});
+                domains.facts->types.at(100).terrain_effectiveness = ai::real(1); domains.facts->types.at(100).cost = ai::real(10);
+                domains.facts->producers.front().cost = f(10);
+                domains.facts->contrast = {{gc::ProductionDomain::ground, 0, ai::real(10), false},
+                    {gc::ProductionDomain::space, 0, ai::real(10), false}, {gc::ProductionDomain::ground, 1, ai::real(10), false},
+                    {gc::ProductionDomain::space, 2, ai::real(10), false}};
+                must(domains.engine->allocate_galactic_goal(1, 0, domains.engine->target_of_object(10)->id));
+                const auto plan = ai::EngineContractAccess::selection(*domains.engine);
+                expect(plan.units == std::vector<gc::TypeId>{100} && plan.current_contrast.at(2).force == ai::Real{}
+                    && plan.current_contrast.at(3).force == ai::real(10) && plan.valid == !attempted,
+                    "WGA-508 a domain that nothing attempted does not refuse a plan that covers the other one");
             }
             {
                 auto qualified_session = must(gc::GalacticSession::create(setup())); Owner qualified(qualified_session, executor);
                 ai::EngineContractAccess::contrast_fixture(*qualified.engine, false);
                 ai::EngineContractAccess::plan_contrast_fixture(*qualified.engine);
+                // The parent has no power, but it counts against the category, so space is attempted (WGA-508).
+                ai::EngineContractAccess::plan(*qualified.engine).galactic_contrast[1].push_back({0, 100, ai::real(1)});
                 qualified.facts->unscaled_domain_totals = true;
                 qualified.facts->contrast = {{gc::ProductionDomain::ground, 0, ai::Real{}, false},
                     {gc::ProductionDomain::space, 0, ai::real(10), false},
@@ -2000,6 +3021,34 @@ int main() {
                 const auto choice = ai::EngineContractAccess::held_type_choice(*held.engine);
                 expect(choice.freestore == std::vector<eawr::sim::EntityId>{23},
                     "the nearer held unit beats a farther free one of another type");
+            }
+            {
+                // WGA-443: a unit counts with its full power of 10 for the TaskForce's minimum strength, whatever its damage.
+                // Against the target it counts with the share its health leaves (WGA-66).
+                struct Damaged { bool half; std::int32_t minimum, target; bool valid; std::int32_t left; const char* rule; };
+                for (const auto& row : {
+                        Damaged{true, 10, 5, true, 0, "a damaged unit meets a minimum of its full power"},
+                        Damaged{true, 11, 5, false, 0, "a damaged unit does not meet a minimum above its full power"},
+                        Damaged{true, 0, 10, false, 5, "a damaged unit still covers only its health's share of the target"},
+                        Damaged{false, 10, 10, true, 0, "an undamaged unit counts fully for both"}}) {
+                    auto session = must(gc::GalacticSession::create(setup())); Owner fleet(session, executor);
+                    ai::EngineContractAccess::strength_fixture(*fleet.engine);
+                    auto& definition = ai::EngineContractAccess::plan(*fleet.engine);
+                    definition.allow_free_store = true; definition.taskforces.front().minimum_force = ai::real(row.minimum);
+                    auto view = std::make_shared<foc::detail::WorldView>(*fleet.host->view);
+                    foc::detail::ViewUnit unit; unit.id = 21; unit.owner = 1; unit.type = 100;
+                    if (row.half) unit.health = ai::real(1) / ai::real(2);
+                    view->units.push_back(unit); fleet.host->view = view;
+                    fleet.facts->types.at(100).terrain_effectiveness = ai::real(1);
+                    fleet.facts->freestore = {{21, ai::real(0), false, 100, false}}; fleet.facts->producers.clear();
+                    fleet.facts->contrast = {{gc::ProductionDomain::ground, 1, ai::real(row.target), false},
+                        {gc::ProductionDomain::ground, 0, ai::real(row.target), false}};
+                    must(fleet.engine->allocate_galactic_goal(1, 0, fleet.engine->target_of_object(10)->id));
+                    const auto plan = ai::EngineContractAccess::selection(*fleet.engine);
+                    expect(plan.freestore == std::vector<eawr::sim::EntityId>{21} && plan.valid == row.valid
+                        && plan.current_contrast.at(0).force == ai::real(row.left) && plan.current_contrast.at(1).force == ai::real(row.left),
+                        std::string("WGA-443: ") + row.rule);
+                }
             }
             auto combined = setup(); combined.planets.push_back({20, {f(12), {}, {}}, 1});
             combined.fiscal->planets.push_back({20, {}});

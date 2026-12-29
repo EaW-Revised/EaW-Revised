@@ -233,9 +233,11 @@ namespace wide = math::detail;
     return detail::diagnostic(diagnostic_codes::invalid_setup, "motion table: " + message);
 }
 
+} // namespace
+
 // MV-30: a straight leg at one speed is the same line at the same speed when it is cut into equal
 // parts, so a leg longer than max_leg_frames is cut to stay in hermite()'s exact range.
-void split_long_legs(Calc& calc, std::vector<PathNode>& nodes) {
+void motion_detail::split_long_legs(Calc& calc, std::vector<PathNode>& nodes) {
     constexpr std::int64_t limit = max_leg_frames * Fixed::scale;
     for (std::size_t index = 0; index + 1 < nodes.size() && calc.ok(); ++index) {
         const PathNode from = nodes[index];
@@ -257,7 +259,92 @@ void split_long_legs(Calc& calc, std::vector<PathNode>& nodes) {
     }
 }
 
-} // namespace
+motion_detail::Straight motion_detail::plan_straight(Calc& calc, const MotionProfile& limits, PathNode from,
+    const Vec3 end, const Fixed cap, const Fixed arrival) {
+    Straight result;
+    const auto dx = calc.sub(end.x, from.position.x);
+    const auto dy = calc.sub(end.y, from.position.y);
+    const auto length = calc.length(dx, dy);
+    if (length.raw() <= 0 || cap.raw() <= 0 || arrival > cap) return result;
+    const auto a = limits.acceleration;
+    const auto b = limits.deceleration;
+    const auto distance = [&](Fixed lo, Fixed hi, Fixed rate) {
+        return calc.div(calc.mul(calc.sub(hi, lo), calc.add(hi, lo)), calc.mul(whole(2), rate));
+    };
+    const Fixed v = from.speed;
+    const auto minimum = v > arrival ? distance(arrival, v, b) : distance(v, arrival, a);
+    // Allow Q24 coordinate rounding at a tangency or braking boundary.
+    if (minimum.raw() > length.raw() + 16) return result;
+    const auto spare = std::max(Fixed{}, calc.sub(length, minimum));
+    const auto base = std::max(v, arrival);
+    const auto gain = calc.mul(spare, calc.div(calc.mul(whole(2), calc.mul(a, b)), calc.add(a, b)));
+    const auto peak = std::min(cap, std::max(base, calc.sqrt(calc.add(calc.mul(base, base), gain))));
+    if (!peak.raw()) return result;
+    const auto ramp = peak > v ? distance(v, peak, a) : distance(peak, v, b);
+    const auto brake = distance(arrival, peak, b);
+    const auto cruise = peak == cap ? std::max(Fixed{}, calc.sub(calc.sub(length, ramp), brake)) : Fixed{};
+    auto frame = from.frame;
+    const auto append = [&](Fixed offset, Fixed duration, Fixed speed) {
+        const auto next = calc.add(frame, duration);
+        if (next <= frame) return;
+        frame = next;
+        const auto t = calc.div(offset, length);
+        result.nodes[result.count++] = {frame, {calc.add(from.position.x, calc.mul(dx, t)),
+            calc.add(from.position.y, calc.mul(dy, t)), from.position.z}, from.yaw, speed};
+    };
+    if (peak != v) append(ramp, calc.div(calc.abs(calc.sub(peak, v)), peak > v ? a : b), peak);
+    if (cruise.raw()) append(calc.add(ramp, cruise), calc.div(cruise, peak), peak);
+    if (peak > arrival) append(length, calc.div(calc.sub(peak, arrival), b), arrival);
+    if (result.count) {
+        result.nodes[result.count - 1].position = end;
+        if (result.nodes[result.count - 1].speed != arrival) return Straight{};
+    }
+    return result;
+}
+
+// DEV-66. Reflect into the half-plane containing the destination. In local
+// forward/lateral coordinates the circle centre is (lead, radius).
+Fixed motion_detail::turning_speed(const MotionProfile& limits, const Vec3 start, const Fixed yaw,
+    const Fixed speed, const Vec3 end) {
+    if (limits.turning_floor.raw() <= 0) return {};
+    Calc calc;
+    const auto h = heading(calc, yaw);
+    const auto dx = calc.sub(end.x, start.x);
+    const auto dy = calc.sub(end.y, start.y);
+    const auto along = calc.dot(dx, dy, h.x, h.y);
+    const auto across = calc.abs(calc.dot(dx, dy, calc.neg(h.y), h.x));
+    const auto top = limits.max_speed;
+    const auto low = calc.mul(top, limits.turning_floor);
+    if (!calc.ok() || low.raw() <= 0 || low > top) return {};
+    if (along.raw() > 0 && calc.atan2_deg(across, along) < aligned_degrees
+        && plan_straight(calc, limits, {{}, start, yaw, speed}, end, top, {}).count) return top;
+    Fixed best{}, earliest{};
+    for (int i = 0; i <= 18; ++i) {
+        Calc c;
+        const auto u = c.add(low, c.div(c.mul(c.sub(top, low), whole(i)), whole(18)));
+        const auto rate = u >= speed ? limits.acceleration : limits.deceleration;
+        const auto lead_time = c.div(c.abs(c.sub(speed, u)), rate);
+        const auto lead = c.div(c.mul(c.add(u, speed), lead_time), whole(2));
+        const auto radius = c.div(c.mul(u, whole(360)), c.mul(two_pi, limits.rate_of_turn));
+        const auto x = c.sub(along, lead);
+        const auto y = c.sub(across, radius);
+        const auto d = c.length(x, y);
+        if (!c.ok() || d <= radius) continue;
+        // Take roots before multiplying to keep large map distances in range.
+        const auto tangent = c.mul(c.sqrt(c.sub(d, radius)), c.sqrt(c.add(d, radius)));
+        auto angle = c.add(c.atan2_deg(y, x), c.atan2_deg(radius, tangent));
+        if (angle.raw() < 0) angle = c.add(angle, whole(360));
+        const auto frames = c.add(lead_time, c.div(angle, limits.rate_of_turn));
+        const auto leg = plan_straight(c, limits, {frames, {}, {}, u}, {tangent, {}, {}}, top, {});
+        if (!c.ok() || !leg.count) continue;
+        const auto arrival = leg.nodes[leg.count - 1].frame;
+        if (!best.raw() || arrival <= earliest) {
+            earliest = arrival;
+            best = u;
+        }
+    }
+    return best;
+}
 
 void motion_detail::finish_path(Calc& calc, const MotionProfile& profile, const Fixed theta, std::vector<PathNode>& nodes) {
     auto& last = nodes.back();
@@ -345,6 +432,10 @@ bool MotionTable::space_locomotor(const TypeId type_id) const noexcept {
     return std::binary_search(hyperspace_cancel_types.begin(), hyperspace_cancel_types.end(), type_id);
 }
 
+bool MotionTable::special_submit(const TypeId type_id) const noexcept {
+    return std::binary_search(special_submit_types.begin(), special_submit_types.end(), type_id);
+}
+
 const Footprint* MotionTable::footprint(const TypeId type_id) const noexcept {
     const auto found = std::lower_bound(footprints.begin(), footprints.end(), type_id,
         [](const Footprint& footprint, const TypeId id) { return footprint.type_id < id; });
@@ -393,6 +484,8 @@ void normalize_squadrons(SquadronTable& table, core::LoadNoteBuffer& notes, cons
         row(craft.lift, 0, rate, "Max_Lift", object);
         row(craft.thrust, 1, rate, "Max_Thrust", object);
         row(craft.roll_rate, 0, rate, "Max_Rate_Of_Roll", object);
+        row(craft.arrival_extents.x, 0, distance, "Custom_Hard_XExtent", object);
+        row(craft.arrival_extents.y, 0, distance, "Custom_Hard_YExtent", object);
         row(craft.strafe_distance, 0, distance, "Strafe_Distance", object);
         row(craft.follow_distance, 0, distance, "Minimum_Follow_Distance", object);
         row(craft.attack_distance, 0, distance, "Targeting_Max_Attack_Distance", object);
@@ -482,6 +575,9 @@ void normalize_motion(MotionTable& table, core::LoadNoteBuffer& notes) {
           "Nebula_Ability_Disable_Time", "motion rules", "invalid nebula service content");
     clamp(table.squadrons.space_idle_speed, 0, rate_limit_raw, "EAWR-LOAD-0158", "SpaceIdleMovementSpeed",
           "motion rules", "the idle speed must be in [0, 1024]");
+    // SMS-01: the multiplier scales script overrides at run time, so it must be positive and bounded like a rate.
+    clamp(table.rules.speed_multiplier, 1, rate_limit_raw, "EAWR-LOAD-0155", "Object_Max_Speed_Multiplier_Space",
+          "motion rules", "the space speed multiplier must be in (0, 1024]");
     normalize_squadrons(table.squadrons, notes, clamp);
     // An unbound table has no path rules to normalize; keep its identity unchanged.
     if (table.profiles.empty() && table.footprints.empty() && !table.avoidance) return;
@@ -518,6 +614,7 @@ void normalize_motion(MotionTable& table, core::LoadNoteBuffer& notes) {
         };
         extent(footprint.x_extent, "Custom_Hard_XExtent");
         extent(footprint.y_extent, "Custom_Hard_YExtent");
+        extent(footprint.hull_sweep, "Scale_Factor");
         extent(footprint.radius, "Custom_Soft_Footprint_Radius");
         for (auto* value : {&footprint.obstacle_offset.x, &footprint.obstacle_offset.y})
             clamp(*value, -coordinate_limit_raw, coordinate_limit_raw, "EAWR-LOAD-0157", "Space_Obstacle_Offset",
@@ -577,6 +674,13 @@ void normalize_motion(MotionTable& table, core::LoadNoteBuffer& notes) {
         return low;
     };
     for (auto& footprint : table.footprints) {
+        if (!footprint.obstacle && footprint.layer != SpaceLayer::static_object && footprint.layer != SpaceLayer::none) {
+            Calc calc;
+            const auto hull = calc.mul(calc.length(footprint.x_extent, footprint.y_extent), rules.occupation_radius);
+            footprint.parking_room = std::max(hull, footprint.hull_sweep);
+            clamp(footprint.parking_room, 0, coordinate_limit_raw, "EAWR-LOAD-0157", "OccupationRadiusCoefficientSpace",
+                std::to_string(footprint.type_id), "parking room exceeds the movement coordinate limit");
+        }
         if (footprint.radius.raw() == 0 || (footprint.layer == SpaceLayer::static_object && !footprint.locomotor
             && table.find(footprint.type_id) == nullptr)) continue;
         if (fits(footprint.radius.raw(), rules.occupation_radius)) continue;
@@ -595,8 +699,10 @@ void normalize_motion(MotionTable& table, core::LoadNoteBuffer& notes) {
 
 core::Result<MotionTable> prepare_motion(const MotionTable& source, core::LoadNoteBuffer& notes) {
     return core::normalize_owned_load_table(source, notes, normalize_motion, [](const MotionTable& table) {
-        if (table.profiles.empty() && table.footprints.empty() && !table.avoidance)
+        if (table.profiles.empty() && table.footprints.empty() && !table.avoidance) {
+            if (auto multiplier = validate_speed_multiplier(table.rules.speed_multiplier); !multiplier) return multiplier;
             return validate_squadron_table(table.squadrons);
+        }
         return validate_motion(table);
     });
 }
@@ -605,6 +711,9 @@ core::Result<void> validate_motion(const MotionTable& table) {
     if (!std::is_sorted(table.hyperspace_cancel_types.begin(), table.hyperspace_cancel_types.end())
         || std::adjacent_find(table.hyperspace_cancel_types.begin(), table.hyperspace_cancel_types.end()) != table.hyperspace_cancel_types.end())
         return core::Result<void>::failure(invalid("invalid hyperspace cancel content"));
+    if (!std::is_sorted(table.special_submit_types.begin(), table.special_submit_types.end())
+        || std::adjacent_find(table.special_submit_types.begin(), table.special_submit_types.end()) != table.special_submit_types.end())
+        return core::Result<void>::failure(invalid("invalid special submit content"));
     if (table.nebula_disable_seconds.raw() < 0 || table.nebula_disable_seconds.raw() > 3600 * math::Fixed::scale
         || !std::is_sorted(table.nebula_service_types.begin(), table.nebula_service_types.end())
         || std::adjacent_find(table.nebula_service_types.begin(), table.nebula_service_types.end()) != table.nebula_service_types.end()) {
@@ -622,6 +731,7 @@ core::Result<void> validate_motion(const MotionTable& table) {
     if (table.rules.guard_range.raw() < 0 || table.rules.guard_range.raw() > coordinate_limit_raw) {
         return core::Result<void>::failure(invalid("the guard range is out of range"));
     }
+    if (auto multiplier = validate_speed_multiplier(table.rules.speed_multiplier); !multiplier) return multiplier;
     for (std::size_t index = 0; index < table.profiles.size(); ++index) {
         const auto& profile = table.profiles[index];
         const auto context = "type " + std::to_string(profile.type_id) + ": ";
@@ -704,6 +814,15 @@ core::Result<void> validate_motion(const MotionTable& table) {
     return validate_squadron_table(table.squadrons);
 }
 
+core::Result<void> validate_speed_multiplier(const Fixed multiplier) {
+    if (!within(multiplier, 1)) return core::Result<void>::failure(invalid("the space speed multiplier must be in (0, 1024]"));
+    return core::Result<void>::success();
+}
+
+Fixed normalized_max_speed(const Fixed speed) noexcept {
+    return Fixed::from_raw(std::clamp(speed.raw(), min_speed_raw, rate_limit_raw));
+}
+
 core::Result<MotionProfile> scaled_profile(const MotionProfile& profile, const Fixed speed_factor) {
     if (speed_factor == whole(1)) {
         return core::Result<MotionProfile>::success(profile);
@@ -746,8 +865,10 @@ core::Result<MotionState> plan_move(const MotionProfile& profile, const MotionRu
     auto& nodes = state.nodes;
     nodes.push_back({whole(static_cast<std::int64_t>(tick)), position, start_yaw, speed});
 
-    const Fixed vmax = profile.max_speed;
+    const auto turn = motion_detail::turning_speed(profile, position, yaw, speed, target);
+    const Fixed vmax = turn.raw() ? turn : profile.max_speed;
     const Fixed length = calc.length(dx, dy);
+    if (profile.turning_floor.raw() && length < whole(40)) return core::Result<MotionState>::success(MotionState{});
 
     // MV-12: a target inside the planner's start cell gets a direct two-node path.
     Fixed cell = rules.expansion_distance;
@@ -756,7 +877,7 @@ core::Result<MotionState> plan_move(const MotionProfile& profile, const MotionRu
     }
     cell = std::max(cell, vmax);
     const Fixed cell_limit = calc.mul(whole(2), cell);
-    if (dx.raw() >= 0 && dy.raw() >= 0 && calc.mul(whole(3), dx) < cell_limit && calc.mul(whole(3), dy) < cell_limit) {
+    if (!turn.raw() && dx.raw() >= 0 && dy.raw() >= 0 && calc.mul(whole(3), dx) < cell_limit && calc.mul(whole(3), dy) < cell_limit) {
         nodes.push_back({calc.add(nodes.front().frame, calc.div(length, vmax)), {tx, ty, z}, calc.atan2_deg(dy, dx), Fixed{}});
         if (!calc.ok()) {
             return core::Result<MotionState>::failure(calc.error("move plan"));
@@ -771,7 +892,9 @@ core::Result<MotionState> plan_move(const MotionProfile& profile, const MotionRu
     Fixed v = speed;
 
     // MV-13: reach full speed on a straight line along the current yaw first.
-    if (v != vmax) {
+    const bool direct = turn.raw() && calc.abs(clamp180(calc.sub(calc.atan2_deg(dy, dx), psi))) < aligned_degrees
+        && motion_detail::plan_straight(calc, profile, nodes.back(), {tx, ty, z}, profile.max_speed, {}).count;
+    if (v != vmax && !direct) {
         const bool faster = v < vmax;
         const Fixed rate = faster ? profile.acceleration : profile.deceleration;
         const Fixed change = calc.abs(calc.sub(vmax, v));
@@ -847,9 +970,21 @@ core::Result<MotionState> plan_move(const MotionProfile& profile, const MotionRu
     }
     // MV-16: the final straight leg to the target.
     const Fixed leg = calc.length(calc.sub(tx, x), calc.sub(ty, y));
-    frame = calc.add(frame, calc.div(leg, v));
-    nodes.push_back({frame, {tx, ty, z}, psi, v});
-    motion_detail::finish_path(calc, profile, rules.arc_degrees, nodes);
+    if (turn.raw()) {
+        const auto tail = motion_detail::plan_straight(calc, profile, nodes.back(), {tx, ty, z}, profile.max_speed, {});
+        if (!tail.count) {
+            // The stepped arc can leave less braking room than the scoring tangent.
+            auto fallback = profile;
+            fallback.turning_floor = {};
+            return plan_move(fallback, rules, tick, position, yaw, speed, target);
+        }
+        nodes.insert(nodes.end(), tail.nodes, tail.nodes + tail.count);
+    } else {
+        frame = calc.add(frame, calc.div(leg, v));
+        nodes.push_back({frame, {tx, ty, z}, psi, v});
+    }
+    if (turn.raw()) motion_detail::split_long_legs(calc, nodes);
+    else motion_detail::finish_path(calc, profile, rules.arc_degrees, nodes);
     if (!calc.ok()) {
         return core::Result<MotionState>::failure(calc.error("move plan"));
     }

@@ -1,5 +1,6 @@
 #include "session_impl.hpp"
 #include "motion_internal.hpp"
+#include "pathfind_internal.hpp"
 #include "session_tick.hpp"
 #include "session_cmd.hpp"
 #include "session_land_combat_internal.hpp" // include-guard: keep
@@ -66,8 +67,8 @@ GroundSample ground_sample(const LandOccupancy& grid, const LandMovingMember& me
 // Idle recovery can cross multiple waypoints. A move can carry past its last node.
 bool climb_land_member(const LandTerrain& terrain, UnitState& state, const LandMovingMember& member,
                        Fixed floor, Fixed hover, Fixed lift, const math::Vec3& origin,
-                       const math::Quat& orientation, const math::Vec3& goal, std::span<const Vec2> recovery,
-                       bool fly_through) {
+                       const math::Quat& orientation, const math::Vec3& goal, std::span<const Vec2> prediction,
+                       bool fly_through, std::span<const session_detail::LandSession::FlightRoof> roofs) {
     using motion_detail::whole;
     motion_detail::Calc calc;
     const auto matrix = math::to_matrix(orientation, {});
@@ -76,7 +77,8 @@ bool climb_land_member(const LandTerrain& terrain, UnitState& state, const LandM
     const auto previous = calc.atan2_deg(calc.neg(axes[2][0]), calc.length(axes[0][0], axes[1][0]));
     auto& pos = state.position;
     auto dx = calc.sub(pos.x, origin.x), dy = calc.sub(pos.y, origin.y);
-    const auto speed = calc.length(dx, dy);
+    const auto speed = member.strafe_leg == LandStrafeLeg::inbound && (dx != Fixed{} || dy != Fixed{})
+        ? calc.div(member.speed, whole(logical_frames_per_second)) : calc.length(dx, dy);
     const auto range = calc.length(calc.sub(goal.x, pos.x), calc.sub(goal.y, pos.y));
     auto limit = whole(30);
     if (goal.z < origin.z && range > Fixed{})
@@ -95,9 +97,9 @@ bool climb_land_member(const LandTerrain& terrain, UnitState& state, const LandM
         if (requested > height)
             height = calc.add(height, calc.mul(calc.sub(requested, height), calc.div(whole(60 - frame), whole(60))));
         if (frame == 59 || speed == Fixed{}) break;
-        if (!recovery.empty()) {
-            x = recovery[static_cast<std::size_t>(frame)].x;
-            y = recovery[static_cast<std::size_t>(frame)].y;
+        if (!prediction.empty()) {
+            x = prediction[static_cast<std::size_t>(frame)].x;
+            y = prediction[static_cast<std::size_t>(frame)].y;
             continue;
         }
         // A flyer continues along the incoming tangent while acquiring its
@@ -117,6 +119,27 @@ bool climb_land_member(const LandTerrain& terrain, UnitState& state, const LandM
         const auto axis = math::sin_cos_turn(yaw);
         x = calc.add(x, calc.mul(axis.cosine, speed));
         y = calc.add(y, calc.mul(axis.sine, speed));
+    }
+    // LR6-16. The same-frame tracking query spans the chord to the last
+    // forecast point. The two directional reaches change along the chord.
+    if (!roofs.empty()) {
+        LinearQuery query;
+        query.start = {pos.x, pos.y};
+        query.end = {x, y};
+        query.facing = pathfind_detail::unit(calc, pathfind_detail::minus(calc, query.end, query.start));
+        query.x_extent = member.hard_x;
+        query.y_extent = member.hard_y;
+        for (const auto& roof : roofs) {
+            if (roof.top <= height) continue;
+            const auto& box = roof.footprint;
+            TrackedLeaf leaf;
+            leaf.start = leaf.end = box.centre;
+            leaf.facing = {box.cosine, box.sine};
+            leaf.x_extent = box.half_x;
+            leaf.y_extent = box.half_y;
+            if (pathfind_detail::linear_intersection(calc, query, leaf, query.start, query.end, leaf.start,
+                    leaf.end, pathfind_detail::facing_of(query))) height = roof.top;
+        }
     }
     const auto gap = std::clamp(calc.sub(height, origin.z), whole(-100), whole(100));
     if (gap > Fixed{}) limit = whole(30);
@@ -183,20 +206,23 @@ bool session_detail::LandSession::pose_member(UnitState& state, const LandMoving
             state.rotation = rotation.value();
         }
     }
-    if (grounded || (pose.flying && !flight_origin)) return true;
-    if (!pose.flying) return math::try_add(z, pose.height, z);
+    if (!pose.flying) return math::try_add(z, member.hover, z);
+    if (grounded || !flight_origin) return true;
     const auto base = water && water->mode ? std::max(z, water->height) : z;
     std::array<Vec2, 59> prediction;
-    std::span<const Vec2> recovery;
+    std::span<const Vec2> forecast;
     const auto& group = movement.squads()[member.squad];
     const bool fly_through = !group.generic_team && pose.loiter > Fixed{} && state.order.kind != OrderKind::attack;
-    if (fly_through && (group.order == LandMoveOrder::reached || group.order == LandMoveOrder::dropped)) {
+    if (member.strafe_leg == LandStrafeLeg::inbound) {
+        if (!LandMovement::predict_approach(member, prediction)) return false;
+        forecast = prediction;
+    } else if (fly_through && (group.order == LandMoveOrder::reached || group.order == LandMoveOrder::dropped)) {
         if (!movement.predict_recovery(occupancy.terrain(), member, pose.loiter, content.flight_expansion, prediction))
             return false;
-        recovery = prediction;
+        forecast = prediction;
     }
     return orientation && destination && climb_land_member(occupancy.terrain(), state, member, base, pose.height,
-        pose.lift, *flight_origin, *orientation, *destination, recovery, fly_through);
+        pose.lift, *flight_origin, *orientation, *destination, forecast, fly_through, flight_roofs);
 }
 
 namespace {
@@ -230,12 +256,12 @@ bool land_block_box(const LandMemberBinding& body, const Vec2 position, const Fi
 }
 
 // RCC-031a: the original's free-spot test. No mover is passed, so the cell under the centre alone must be Clear, whatever
-// the body's own movement class may cross; LP-20's padding belongs to move destinations.
+// the body's own movement class may cross.
 bool land_console_query(const LandMemberBinding& body, const std::uint32_t clear_bit, const Fixed facing,
     LandSpawnFilter& filter, LandPlacementQuery& query) {
     filter.admitted = query.desired;
     const auto plan = land_tried_plan(body);
-    query.mask = clear_bit; query.radius = {}; query.formation_spacing = {};
+    query.mask = clear_bit; query.radius = {};
     query.creation = land_creation_rings(plan.half.x, plan.half.y, facing);
     return land_box_at(plan, filter.tried);
 }
@@ -387,7 +413,7 @@ core::Result<std::vector<LandSpawnSlot>> land_row_slots(const LandCompanyBinding
         if (!math::try_multiply(accumulated, direction.sine, dx) || !math::try_multiply(accumulated, direction.cosine, dy)
             || !math::try_subtract(origin.x, dx, x) || !math::try_add(origin.y, dy, y))
             return Slots::failure(detail::diagnostic(diagnostic_codes::invalid_setup, "land spawn slot overflow"));
-        slots[i] = {{x, y}, {Fixed{}, accumulated}, std::nullopt, Fixed{}};
+        slots[i] = {{x, y}, {Fixed{}, accumulated}, std::nullopt, Fixed{}, std::nullopt};
     }
     return Slots::success(std::move(slots));
 }
@@ -414,6 +440,11 @@ core::Result<void> TacticalSession::Impl::spawn_land_company(const LandTerrain& 
     if (!facing) return core::Result<void>::failure(facing.error());
     const auto direction = math::sin_cos_turn(facing.value());
     const auto& company = binding->company;
+    // LR5-13: `at_transport` members are created where the transport stands. Their `position` is their spot until the squads
+    // are planned around it.
+    const Vec2 transport{entry.position.x, entry.position.y};
+    const bool unload = !filter.unload_slots.empty();
+    const bool generic_company = core::to_lower(company.team_locomotor) == "team_locomotor";
     std::vector<std::uint8_t> created(company.members.size()), at_transport(company.members.size());
     std::vector<LandMovingMember> members(company.members.size());
     const bool container_layout = uses_container_layout(company);
@@ -468,16 +499,35 @@ core::Result<void> TacticalSession::Impl::spawn_land_company(const LandTerrain& 
         filter.radius = member.profile.radius;
         LandPlacementQuery query;
         query.mask = *mask; query.from = {entry.position.x, entry.position.y}; query.desired = desired;
-        query.radius = member.profile.radius; query.formation_spacing = binding->formation_spacing; query.filter = &filter;
+        // The original searches a new team's place without an object, so without a radius and with no facing of its own: every
+        // ring starts at heading zero, world +X (WLPA-25).
+        query.facing = Fixed{}; query.filter = &filter;
         if (filter.nearest_free && !land_console_query(content, land->content.clear_bit, facing.value(), filter, query))
             return invalid("land spawn box overflow");
-        // LR5-13/14: a transport creates its members where it stands. A slot the straight line from there cannot reach leaves
-        // the member at the transport, on any ground and on top of the others. A reachable slot without room nearby is taken
-        // as it is, so a transport loses nobody for lack of room.
-        const bool unload = !filter.unload_slots.empty();
-        at_transport[i] = unload && !land_segment_admitted(land->occupancy, query.from, desired, Fixed{}, *mask);
-        auto placement = at_transport[i] ? LandPlacement{LandPlacementStatus::exact, query.from, 0}
-                                         : land_find_open_position(land->occupancy, query);
+        // LR5-13/14: a transport creates its members where it stands and they walk to their spots. A soldier walks with his
+        // squad (below). A spot the straight line from the transport cannot reach leaves a lone unit at the transport, on any
+        // ground and on top of the others. A type that does not move off (`Should_Reinforcements_Move` off, or a flying
+        // locomotor) stands on its spot at once, without the line test. A spot without room nearby is taken as it is, so a
+        // transport loses nobody for lack of room; no route fits the body there, so it is not walked to either.
+        // A generic team's members share one route without slots, so they still stand on their spots at once.
+        const bool soldier = unload && company.members[i].create_team && !generic_company;
+        const bool walks = soldier || (unload && !(company.members[i].create_team && generic_company)
+            && !core::iequals(company.members[i].locomotor, "FLYING_LOCOMOTOR")
+            && (i >= company.locomotion.size() || company.locomotion[i].reinforcements_move));
+        const bool blocked = walks && !soldier && !land_segment_admitted(land->occupancy, transport, desired, Fixed{}, *mask);
+        auto placement = blocked ? LandPlacement{LandPlacementStatus::exact, transport, 0}
+            : soldier ? LandPlacement{LandPlacementStatus::exact, desired, 0} : land_find_open_position(land->occupancy, query);
+        // DELIBERATE DIFFERENCE, the owner's decision is pending (LP-21): the original searches once for the whole team, ignores
+        // every other unit and takes the wanted place when no ground is open. Ours searches per member and keeps new units off
+        // each other. A body that finds no room on those few places therefore looks again with its own hard radius, on more and
+        // wider rings, so a crowded start loses nobody.
+        if (placement.status == LandPlacementStatus::none && !query.creation) {
+            const auto hard = math::length(Vec2{member.hard_x > Fixed{} ? member.hard_x : member.profile.radius,
+                member.hard_y > Fixed{} ? member.hard_y : member.profile.radius});
+            query.radius = hard ? hard.value() : member.profile.radius;
+            placement = land_find_open_position(land->occupancy, query);
+        }
+        at_transport[i] = walks && placement.status != LandPlacementStatus::none;
         if (unload && placement.status == LandPlacementStatus::none) placement = {LandPlacementStatus::exact, desired, 0};
         if (exact_paths && !filter.nearest_free && placement.status != LandPlacementStatus::exact) return invalid("land spawn slot is blocked");
         if (placement.status == LandPlacementStatus::none) continue;
@@ -491,7 +541,7 @@ core::Result<void> TacticalSession::Impl::spawn_land_company(const LandTerrain& 
         if (filter.nearest_free) {
             if (!land_block_box(content, member.position, facing.value(),
                     member.position == desired ? filter.peer_boxes : filter.boxes)) return invalid("land spawn box overflow");
-        } else if (at_transport[i] || (filter.admitted && member.position == *filter.admitted))
+        } else if (blocked || (filter.admitted && member.position == *filter.admitted))
             filter.exact_peers.push_back({member.position, member.profile.radius});
         else if (!exact_paths) filter.bodies.push_back({member.position, member.profile.radius});
     }
@@ -513,7 +563,7 @@ core::Result<void> TacticalSession::Impl::spawn_land_company(const LandTerrain& 
             const auto anchor = anchor_of[squad_of[group.members.front()]];
             if (created[anchor] && std::find(group.members.begin(), group.members.end(), anchor) != group.members.end())
                 squad.position = members[anchor].position;
-            // Soldiers left at the transport have no rows yet: the first move lays them out.
+            // Soldiers created at the transport have no rows yet: the walk lays them out.
             squad.has_mapped = std::none_of(group.members.begin(), group.members.end(),
                 [&](const auto index) { return at_transport[index] != 0; });
             squad.mapped_axis = facing.value();
@@ -554,6 +604,15 @@ core::Result<void> TacticalSession::Impl::spawn_land_company(const LandTerrain& 
             for (const auto index : group.members)
                 squad.maximum_speed = std::min(squad.maximum_speed, members[index].profile.maximum_speed);
         } else squad.maximum_speed = members[group.members.front()].profile.maximum_speed;
+        const bool leaves_transport = at_transport[group.members.front()] != 0;
+        if (leaves_transport && squad.has_formation) {
+            // The squad's order goes to its centre. A squad that stays (below 40 units) spreads out where it stands, but not
+            // on ground it cannot enter: there every soldier stays at the transport until the first move.
+            if (filter.squad_centre) squad.position = *filter.squad_centre;
+            const auto& lead = members[group.members.front()];
+            if (land_segment_admitted(land->occupancy, transport, transport, Fixed{}, lead.mask)) squad.order = LandMoveOrder::reached;
+        }
+        if (unload) filter.walks.push_back({squad.object, squad.position});
         // Later rope groups join the first group's controller and selection.
         // Do not register another wrapper, target or path request.
         auto index_of_squad = moving.squads.size();
@@ -563,9 +622,10 @@ core::Result<void> TacticalSession::Impl::spawn_land_company(const LandTerrain& 
             index_of_squad = static_cast<std::size_t>(prior - moving.squads.begin());
             squad = *prior;
         } else {
+            const auto stand = leaves_transport ? transport : squad.position;
             auto root = entry; root.entity_id = squad.object;
-            root.position.x = squad.position.x; root.position.y = squad.position.y;
-            root.position.z = terrain.height_at(squad.position.x, squad.position.y).value_or(Fixed{});
+            root.position.x = stand.x; root.position.y = stand.y;
+            root.position.z = terrain.height_at(stand.x, stand.y).value_or(Fixed{});
             auto wrapper = new_unit(root, 0);
             // LC-01/05: a direct object's binding may share its type with its member.
             // The command wrapper is never a second physical body, gun or health pool.
@@ -588,6 +648,7 @@ core::Result<void> TacticalSession::Impl::spawn_land_company(const LandTerrain& 
                 || !math::try_multiply(delta.x, direction.sine, b)
                 || !math::try_subtract(a, b, member.slot.y)) return invalid("land member slot overflow");
             if (filter.ropes && container_layout) member.slot = spawn_at[index].local;
+            if (at_transport[index]) member.position = transport;
             // WLPA-30: measure the ideal formation's rear in its local forward axis.
             // Slots are immutable after creation; facing rotates the same ideal box.
             Fixed rear;
@@ -606,7 +667,7 @@ core::Result<void> TacticalSession::Impl::spawn_land_company(const LandTerrain& 
                     return invalid("land unique-ground passenger attachment failed");
             }
             live.push_back(new_unit(state, 0));
-            // A new member has had no order: walkers take their hover height, flyers stay on the ground (LR6-21).
+            // A new member has had no order: hovering walkers (LR13-26) and flyers (LR6-21) stand on the ground.
             if (!land->pose_member(live.back().state, member, false)) return invalid("land member clearance overflow");
             masks.push_back(member.mask);
             largest = std::max(largest, member.profile.radius);
@@ -630,6 +691,7 @@ core::Result<void> TacticalSession::Impl::spawn_land_company(const LandTerrain& 
             land->requests.emplace(squad.object, request);
             land->combat_state.targets.emplace(squad.object, std::pair{invalid_entity_id, std::uint64_t{0}});
         }
+        if (leaves_transport) squad.position = transport;
         moving.squads.push_back(std::move(squad));
     }
     return core::Result<void>::success();
@@ -724,7 +786,8 @@ core::Result<void> TacticalSession::Impl::initialize_land(const TacticalContent&
     for (const auto& row : combat.profiles) {
         auto extent = detail::type_soft_radius(combat, &motion, row.type_id);
         if (const auto* footprint = combat.footprint(row.type_id))
-            extent = std::max({extent, footprint->x_extent, footprint->y_extent});
+            extent = std::max({extent, footprint->x_extent, footprint->y_extent,
+                footprint->deployed_bow_extent.value_or(Fixed{}), footprint->deployed_beam_extent.value_or(Fixed{})});
         land->target_query_margin = std::max(land->target_query_margin, extent);
     }
     if (auto committed = land->occupancy.commit(source.land.occupations, InlineExecutor{}); !committed) return committed;
@@ -749,8 +812,8 @@ core::Result<void> TacticalSession::Impl::initialize_land(const TacticalContent&
         const auto slot = profile ? ability_slot(*profile, AbilityKind::deploy) : std::nullopt;
         if (slot) fire.discard_unsupported_clocks(profile->abilities[*slot].expiration_frames != 0);
         if (!fire.clocks) continue;
-        if (!slot || fire.clocks->rate <= Fixed{})
-            return invalid("land fire deployment requires a modal ability and a positive rate");
+        if (fire.automatic == slot.has_value() || fire.clocks->rate <= Fixed{})
+            return invalid("land fire deployment requires one controller and a positive rate");
         if (!valid_clip(fire.clocks->deploy) || !valid_clip(fire.clocks->undeploy))
             return invalid("invalid land fire deployment clock");
     }
@@ -775,6 +838,9 @@ core::Result<void> TacticalSession::Impl::initialize_land(const TacticalContent&
     if (!land_member_widths(source.land)) return invalid("ambiguous land member occupation grid within one company");
     for (const auto type : source.land.static_objects)
         if (!type || !bound.insert(type).second) return invalid("invalid or duplicate land static-object content binding");
+    for (const auto& [type, box] : source.land.flight_obstacles)
+        if (!type || box.half_x <= Fixed{} || box.half_y <= Fixed{})
+            return invalid("invalid land flight obstacle footprint");
     // LE-OCCUPY: pad body rows are strictly ordered with positive extents and a class. A row whose type has no static root
     // in the session is never matched (a caller may trim the static types of a content it reuses).
     for (std::size_t i = 0; i < source.land.pad_bodies.size(); ++i) {
@@ -899,6 +965,7 @@ core::Result<void> TacticalSession::Impl::initialize_land(const TacticalContent&
         if (auto marked = fog->advance(0, false, revealers(sensing.value(), states), InlineExecutor{}); !marked) return marked;
         if (tracks_player_reveal()) last_fog_multipliers = fog_multipliers(command_ledger);
     }
+    initialize_land_strikes();
     publish_staged(live, {}, {});
     return core::Result<void>::success();
 }
@@ -914,18 +981,23 @@ bool land_flyer_under_way(const LandSession& land, const EntityId object, const 
     const auto order = land.movement.squads()[member->squad].order;
     return order != LandMoveOrder::idle && order != LandMoveOrder::reached && order != LandMoveOrder::dropped;
 }
-// LC-31/WLAB-17: limit the observed order switches to independent, single-body artillery whose one bound gun fires
-// deployed only. Mounts that fire packed (the SPMA-T's small guns, not bound yet) do not change that. WLAB-19 launchers keep
-// manual control.
-bool LandSession::order_artillery(const LandMovingSquad& squad, TypeId type,
-    const CombatTable& combat, const AbilityTable& abilities) const {
-    if (squad.has_formation || squad.generic_team || !content.combat_deployment(type)) return false;
+// LDA-04. The gate belongs to the physical target, including redirected hits.
+bool LandSession::shield_stowed(const UnitState& unit) const {
+    const auto policy = content.fire_deployments.find(unit.type_id);
+    if (policy == content.fire_deployments.end() || !policy->second.shield_only_deployed) return false;
+    const auto members = movement.members();
+    const auto body = std::lower_bound(members.begin(), members.end(), unit.entity_id,
+        [](const auto& member, EntityId id) { return member.object < id; });
+    return body == members.end() || body->object != unit.entity_id || body->state != LandWalkState::deployed;
+}
+// LC-31/WLAB-90: an attack order switches independent, single-body artillery whose one bound gun fires deployed only.
+// Mounts that fire packed (the SPMA-T's small guns, not bound yet) do not change that.
+bool LandSession::order_artillery(const LandMovingSquad& squad, TypeId type, const CombatTable& combat) const {
+    if (squad.has_formation || squad.generic_team || !content.combat_deployment(type) || !content.auto_deploys(type)) return false;
     const auto& policy = content.fire_deployments.at(type);
-    if (!policy.clocks || policy.body.mobile || !policy.body.deployed) return false;
+    if (policy.body.mobile || !policy.body.deployed) return false;
     const auto* gun = combat.find(type);
-    const auto* profile = abilities.find(type);
-    return gun && gun->weapons.size() == 1 && gun->weapons.front().hardpoint == object_weapon
-        && profile && !ability_slot(*profile, AbilityKind::swap_weapons);
+    return gun && gun->weapons.size() == 1 && gun->weapons.front().hardpoint == object_weapon;
 }
 
 bool land_refresh_pads(LandSession& land, const std::map<EntityId, PadState>& pad_states, std::span<const LiveUnit> live) {
@@ -934,7 +1006,20 @@ bool land_refresh_pads(LandSession& land, const std::map<EntityId, PadState>& pa
     const auto& rows = land.content.pad_bodies;
     const auto& open = land.content.console_structures;
     const auto by_type = [](const auto& entry, const TypeId type) { return entry.type < type; };
-    if (!rows.empty() || !open.empty()) for (const auto& [id, root] : land.static_roots) {
+    land.flight_roofs.clear();
+    const auto& obstacles = land.content.flight_obstacles;
+    const bool flying = land.loiters && !obstacles.empty();
+    if (flying || !rows.empty() || !open.empty()) for (const auto& [id, root] : land.static_roots) {
+        if (flying) {
+            const auto roof = obstacles.find(root.type_id);
+            if (roof != obstacles.end()) {
+                const auto& shape = roof->second;
+                const auto box = land_box(root, {root.type_id, shape.half_x, shape.half_y});
+                Fixed top;
+                if (!box || !math::try_add(root.position.z, shape.top, top)) return false;
+                land.flight_roofs.push_back({*box, top});
+            }
+        }
         auto row = std::lower_bound(rows.begin(), rows.end(), root.type_id, by_type);
         if (row == rows.end() || row->type != root.type_id) {
             // #10887: a console-created child with no pad under it is a free-standing structure with its own body.
@@ -994,6 +1079,15 @@ const Player* session_detail::land_quit_enemy(const TacticalSetup& setup, const 
     return nullptr;
 }
 
+bool TacticalSession::Impl::deployed_extents(const EntityId id, const TargetFootprint* footprint) const noexcept {
+    if (!land || footprint == nullptr || (!footprint->deployed_bow_extent && !footprint->deployed_beam_extent)) return false;
+    const auto members = land->movement.members();
+    const auto member = std::lower_bound(members.begin(), members.end(), id,
+        [](const auto& row, const EntityId key) { return row.object < key; });
+    return member != members.end() && member->object == id
+        && (member->state == LandWalkState::deploying || member->state == LandWalkState::deployed);
+}
+
 core::Result<bool> TacticalSession::Impl::land_builder_open(PlayerId issuer, const UnitState& source,
     const LandSessionContent::BuilderSeller& seller, std::span<const session_detail::LiveUnit> live,
     const PartitionExecutor& executor) const {
@@ -1042,6 +1136,9 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
     core::tick_profile::Scope profile("serial.tactical.land");
     const auto tick = completed_tick;
     const auto first_new = next_id;
+    land->cues.clear(); // a failed step can leave some
+    const auto held_before = land->lifts();
+    land->quick_reveals.clear();
     auto live = [&] {
         core::tick_profile::Scope phase("land-serial-prepare");
         return sorted_live();
@@ -1153,6 +1250,12 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
             command = pending.erase(command);
             continue;
         }
+        if (const auto* strike = std::get_if<LandStrikePayload>(&command->second.payload)) {
+            command_events.push_back(land_strike_command(live, command->second, *strike, tick));
+            executed.push_back(command->second);
+            command = pending.erase(command);
+            continue;
+        }
         if (const auto* reveal = std::get_if<RevealAllPayload>(&command->second.payload)) {
             pending_reveals.push_back({reveal->player, reveal->restore});
             command_events.push_back(Event{tick, EventKind::order_accepted, command->first.player_id, command->first.sequence,
@@ -1213,19 +1316,31 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
             command = pending.erase(command);
             continue;
         }
+        // Replay keeps the command as issued. The filters below only shorten the working selection.
+        const auto original = command->second;
+        // LR5-14/16: no unit of a company takes an order before the whole company is out of its transport. The order is
+        // dropped for it, not kept for the finalize step; the other units of the selection still obey.
+        if (std::erase_if(command->second.units, [&](const EntityId id) { return land->unloading(id); })) {
+            diagnostics.push_back(detail::diagnostic(diagnostic_codes::command_rejected,
+                "a company that is still unloading takes no order", {}, core::Severity::warning));
+            if (command->second.units.empty()) {
+                executed.push_back(original);
+                command = pending.erase(command);
+                continue;
+            }
+        }
         // WLAB-02..11, WLAB-77: an ability command delegates any order changes to the switch.
         if (std::holds_alternative<AbilityPayload>(command->second.payload)
             || std::holds_alternative<AreaAbilityPayload>(command->second.payload)) {
             land_ability_command(live, command->second, diagnostics, prior.objects_off, pending_ability_projectiles);
             if (const auto* use = std::get_if<AbilityPayload>(&command->second.payload);
                 use && use->ability == AbilityKind::hunt && use->action == AbilityAction::activate) hunt_due = true;
-            executed.push_back(command->second);
+            executed.push_back(original);
             command = pending.erase(command);
             continue;
         }
         // G-02/G-07: a garrison order sends the accepted squads to the host as a move (the entry decides the rest); an unload
         // order only releases occupants, it moves nothing. Both stay in the replay record as issued.
-        const auto original = command->second;
         const auto locked_count = std::erase_if(command->second.units, [&](EntityId selected) {
             if (land->duel(selected)) return true;
             if (const auto* attack = std::get_if<AttackPayload>(&original.payload); attack && land->duel(attack->target))
@@ -1279,8 +1394,8 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
                 }
             }
         }
-        // WLAB-17: keep the replay selection. A fully deployed launcher can
-        // accept a ground move alone, never a formation slot or boarding walk.
+        // WLAB-17/90: keep the replay selection. A deployed holder accepts a ground
+        // move alone, never a formation slot or boarding walk.
         std::map<EntityId, const LandMovingMember*> artillery;
         if ((!land->content.builders.empty() || !land->content.fire_deployments.empty())
             && !std::holds_alternative<LandUnloadPayload>(original.payload)) {
@@ -1300,21 +1415,26 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
                 const auto member = std::find_if(members.begin(), members.end(), [index](const auto& m) { return m.squad == index; });
                 if (member == members.end()) return held;
                 const auto* body = session_detail::land_live_unit(live, member->object);
-                if (!body || !land->content.combat_deployment(body->state.type_id)) return held;
-                if ((attack || move || stop) && land->order_artillery(*squad, body->state.type_id, combat, abilities)) {
+                if (!body) return held;
+                // WLAB-90: a pack-up under way takes any new order. Otherwise the type's flag decides, and a
+                // standing child keeps its builder in place.
+                const auto type = body->state.type_id;
+                const bool exiting = member->state == LandWalkState::undeploying;
+                const bool armed = land->content.combat_deployment(type);
+                // Packing up asks for the flag alone. The gun layout only decides who deploys to fire (order_artillery).
+                const bool leaves = held && armed && land->content.auto_deploys(type) && squad->speed_limit() > Fixed{};
+                const bool strikes = attack && ((exiting && armed) || leaves || land->order_artillery(*squad, type, combat));
+                const bool travels = move && squad->speed_limit() > Fixed{} && (exiting || (land->content.auto_deploys(type)
+                    && !(land->content.builders.contains(type) && session_detail::builder_has_child(pads, member->object))));
+                const bool cancels = stop && exiting
+                    && (unit->state.order.kind == OrderKind::move || unit->state.order.kind == OrderKind::attack);
+                if (strikes || travels || cancels) {
                     if (body->state.owner != issuer || controller_admission(setup, original, unit->state) != RejectReason::none
-                        || controller_admission(setup, original, body->state) != RejectReason::none
-                        || std::any_of(land->landings.begin(), land->landings.end(), [&](const auto& landing) {
-                            return std::binary_search(landing.deployed.begin(), landing.deployed.end(), member->object);
-                        })) return true;
-                    if ((!held && attack) || (move && member->state == LandWalkState::deployed
-                            && member->gates.deployment_almost_finished && squad->speed_limit() > Fixed{})
-                        || (stop && member->state == LandWalkState::undeploying && unit->state.order.kind == OrderKind::move)) {
-                        artillery.emplace(id, &*member);
-                        return false;
-                    }
+                        || controller_admission(setup, original, body->state) != RejectReason::none) return true;
+                    artillery.emplace(id, &*member);
+                    return false;
                 }
-                return held && (!(attack || stop) || member->state == LandWalkState::undeploying);
+                return held && (!armed || !(attack || stop) || exiting);
             });
             if (locked) {
                 diagnostics.push_back(detail::diagnostic(diagnostic_codes::command_rejected,
@@ -1362,7 +1482,7 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
             command->second.payload = MovePayload{host->state.position};
             garrison_move = true;
         } else if (const auto* unload = std::get_if<LandUnloadPayload>(&original.payload)) {
-            if (session_detail::admit_land_unload(*land, live, command->first.player_id, original, *unload, snapshot_players,
+            if (session_detail::admit_land_unload(*land, live, command->first.player_id, command->second, *unload, snapshot_players,
                     tick) == 0)
                 diagnostics.push_back(detail::diagnostic(diagnostic_codes::command_rejected,
                     "land unload needs an owned host, or an ally's with an own squad inside"));
@@ -1448,7 +1568,9 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
                 continue;
             }
             const auto launcher = artillery.find(id);
-            bool deploying = false;
+            const bool exiting = launcher != artillery.end() && launcher->second->state == LandWalkState::undeploying;
+            const bool deployed = launcher != artillery.end() && !exiting && launcher->second->state >= LandWalkState::deploying;
+            bool deploying = false, packs = false;
             // G-04: leave a pending transit visible to WLAB-06 until it has
             // checked the switch. Ordinary orders retain their replacement rule.
             const auto replace_entry = [&] {
@@ -1513,14 +1635,25 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
                         if (!world) return core::Result<TacticalTick>::failure(world.error());
                         attack_world.emplace(std::move(world).value());
                     }
-                    // An order out of reach does not switch here: the chase deploys the piece once it has walked into reach.
-                    deploying = land_deploy_attack(*attack_world, launcher->second->object, attack->target, attack->hardpoint);
+                    // An order out of reach does not deploy here: the chase does once the piece has walked into reach.
+                    // WLAB-90: a deployed piece packs up for that walk, at the order only.
+                    using session_detail::LandDeployAttack;
+                    const auto answer = exiting ? LandDeployAttack::refused
+                        : land_deploy_attack(*attack_world, launcher->second->object, attack->target, attack->hardpoint);
+                    deploying = !deployed && answer == LandDeployAttack::engage;
+                    packs = deployed && answer == LandDeployAttack::walk;
                 }
             }
             auto request = land->requests.at(id);
             const auto planned = move ? group_slots.find(id) : group_slots.end();
             const bool in_formation = planned != group_slots.end();
             const bool packing = move && launcher != artillery.end();
+            packs = packs || (packing && !exiting);
+            const auto* aircraft = !in_formation && !garrison_move && (move || stop)
+                ? land->movement.single_flyer(index) : nullptr;
+            const auto* pilot = aircraft ? session_detail::land_live_unit(live, aircraft->object) : nullptr;
+            const auto flight = pilot ? land->member_clearance.find(pilot->state.type_id) : land->member_clearance.end();
+            const bool airborne = flight != land->member_clearance.end() && flight->second.loiter > Fixed{};
             // WLPA-88: only a team container keeps walking to its splice anchor. A lone vehicle
             // redirects from its current position, even on a long unobstructed segment.
             const auto anchor = move && !in_formation && squad->has_formation
@@ -1532,17 +1665,28 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
                 if (boarding != land->garrison_entries.end()) {
                     if (const auto door = session_detail::land_garrison_entrance(*land, live, boarding->second)) request.end = *door;
                 }
-                // A boarding walk places no formation box round the host it is walking into.
-                if (!place_move(request, squad->generic_team || garrison_move, packing)) continue;
+                if (airborne) {
+                    // LR6-18. Ground reachability and occupation do not snap the flight goal.
+                    request.start = aircraft->position;
+                    if (!land->occupancy.terrain().height_at(request.end.x, request.end.y)) {
+                        diagnostics.push_back(detail::diagnostic(diagnostic_codes::command_rejected,
+                            "flight destination is outside the map"));
+                        continue;
+                    }
+                } else if (!place_move(request, squad->generic_team || garrison_move, packing)) continue;
             }
+            // WLPA-105: a squad that a contact route holds keeps walking it when the new order goes to the same end. Its new
+            // order path goes under the route once the search ends.
+            const bool under_route = move && !in_formation && !packing && !anchor && land->movement.held_by_contact(index)
+                && !squad->path.nodes.empty() && squad->path.nodes.back() == request.end;
             // WLAB-17 runs its normal admission, switch and stop. Commit only
             // the actual order over that stop, with no synthetic replay input.
-            if (packing || deploying) {
-                const auto action = packing ? AbilityAction::deactivate : AbilityAction::activate;
+            if (packs || deploying) {
+                const auto action = packs ? AbilityAction::deactivate : AbilityAction::activate;
                 const PlayerCommand toggle{original.key, {id}, AbilityPayload{AbilityKind::deploy, action},
                     original.issuing_seat, original.origin, original.debug};
                 land_ability_command(live, toggle, diagnostics, prior.objects_off, pending_ability_projectiles);
-                if (launcher->second->state != (packing ? LandWalkState::undeploying : LandWalkState::deploying)) continue;
+                if (launcher->second->state != (packs ? LandWalkState::undeploying : LandWalkState::deploying)) continue;
             }
             if (launcher != artillery.end()) replace_entry();
             // A refused replacement leaves the current tracker and any pending search intact.
@@ -1551,10 +1695,11 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
             // (but not the orders this command just planned).
             session_detail::release_land_formation_member(*land, id, group_leads);
             land->searches.erase(id);
-            if (!anchor && !land->movement.drop_order(index)) return core::Result<TacticalTick>::failure(
-                detail::diagnostic(diagnostic_codes::invalid_command, "land stop rejected"));
-            // Stop cancels a held destination without restarting the exit clock.
-            const auto start = stop && launcher != artillery.end() ? unit->state.order.issued_tick : tick;
+            if (!anchor && !under_route && !land->movement.drop_order(index, move != nullptr, airborne))
+                return core::Result<TacticalTick>::failure(
+                    detail::diagnostic(diagnostic_codes::invalid_command, "land stop rejected"));
+            // A new order replaces a held destination without restarting the exit clock.
+            const auto start = exiting ? unit->state.order.issued_tick : tick;
             const bool replacing_attack = unit->state.order.kind == OrderKind::attack;
             unit->state.order = Order{};
             unit->state.order.issued_tick = start;
@@ -1602,7 +1747,14 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
                 } else {
                     static_cast<void>(land->movement.set_formation(index, 0, {}));
                     land->requests[id] = request;
-                    if (!packing) land->searches.emplace(id, LandPathService::begin(land->occupancy, land->arena, request));
+                    if (airborne) {
+                        motion_detail::Calc calc;
+                        const auto length = calc.length(calc.sub(request.end.x, request.start.x), calc.sub(request.end.y, request.start.y));
+                        if (!calc.ok()) return core::Result<TacticalTick>::failure(calc.error("flight path length"));
+                        if (!land->movement.install_path(index, {LandPathStatus::found, {request.start, request.end}, length}, tick))
+                            return core::Result<TacticalTick>::failure(detail::diagnostic(diagnostic_codes::invalid_command,
+                                "flight path rejected"));
+                    } else if (!packing) land->searches.emplace(id, LandPathService::begin(land->occupancy, land->arena, request));
                 }
                 unit->state.order.kind = OrderKind::move; unit->state.order.destination = move->destination;
             } else if (attack) {
@@ -1619,6 +1771,7 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
             const bool release_target = move || replacing_attack;
             if (!packing && attack) land->combat_state.targets[id] = {attack->target, tick};
             else if (!packing && release_target) land->combat_state.targets[id].first = invalid_entity_id;
+            session_detail::land_forget_mines(abilities, *unit);
             // Commands are sparse ordered commits. The ordinary member target/fire service is partitioned.
             for (const auto& member : land->movement.members()) if (member.squad == index) {
                 const auto child = std::lower_bound(live.begin(), live.end(), member.object,
@@ -1649,6 +1802,7 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
                     }
                 }
                 child->state.order = unit->state.order;
+                session_detail::land_forget_mines(abilities, *child);
                 if (child->abilities) {
                     const auto* profile = abilities.find(child->state.type_id);
                     const auto area = profile ? ability_slot(*profile, AbilityKind::barrage) : std::nullopt;
@@ -1721,9 +1875,19 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
                         && math::try_length(math::Vec2{dx, dy}, distance)
                         && land_ability_range(quake->range, true, distance, Fixed{}) == AbilityRange::in_range) {
                         CombatRandom roll(setup.seed, tick, member.object, land_attack_activation_slot);
-                        if (roll.uniform(0, static_cast<std::uint32_t>(Fixed::scale - 1)) < quake->chance.raw())
+                        if (roll.uniform(0, static_cast<std::uint32_t>(Fixed::scale - 1)) < quake->chance.raw()) {
                             land->ongoing_effects.emplace_back(session_detail::LandEarthquake{
                                 {member.object, attack->target, tick, tick + quake->interval}});
+                            land->cue(LandAbilityCue::Moment::activated, AbilityKind::none, tick, *child, *child, attack->target);
+                            // WLAB-47, WLAB-58: the start ends the caster's cloak: a Force cloak with its own fade,
+                            // any other cloak with the 0.3 s fade.
+                            if (child->abilities && child->abilities->stealth_on) {
+                                const auto* holder = abilities.find(child->state.type_id);
+                                if (!holder || !ability_slot(*holder, AbilityKind::force_cloak))
+                                    land->quick_reveals.insert(member.object);
+                                clear_stealth(*child);
+                            }
+                        }
                     }
                 }
                 if (move && !land->ongoing_effects.empty()) {
@@ -1767,8 +1931,14 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
         auto chase = session_detail::land_chase_plan(*this, *land, live);
         if (!chase) return core::Result<TacticalTick>::failure(chase.error());
         using ChaseKind = session_detail::LandChaseAction::Kind;
+        land->body_aims.clear();
         for (const auto& action : chase.value()) {
             const auto index = action.squad;
+            if (action.kind == ChaseKind::aim) {
+                if (action.body_aim.target != invalid_entity_id) land->movement.settle(index);
+                land->body_aims.push_back(action.body_aim);
+                continue;
+            }
             if (action.kind == ChaseKind::clip) {
                 if (point_clips.empty()) point_clips.resize(land->movement.squads().size());
                 point_clips[index] = action.distance;
@@ -1791,7 +1961,8 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
                 std::vector<LiveUnit> units;
                 const auto world = launcher_world(units, saved.target, sources);
                 if (!world) return core::Result<TacticalTick>::failure(world.error());
-                if (!land_deploy_attack(world.value(), launcher->object, saved.target, saved.hardpoint)) continue;
+                if (land_deploy_attack(world.value(), launcher->object, saved.target, saved.hardpoint)
+                    != session_detail::LandDeployAttack::engage) continue;
                 // The switch ends the order like any manual one; the order and its target come back once it has taken.
                 const PlayerCommand toggle{{tick, root->state.owner, 0}, {id}, AbilityPayload{AbilityKind::deploy, AbilityAction::activate}};
                 std::vector<core::Diagnostic> refused; // a refusal retries on the next cadence frame
@@ -1811,6 +1982,18 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
                     child->combat->next_scan_frame = tick;
                     for (auto& weapon : child->combat->weapons) weapon.opportunity.target = invalid_entity_id;
                 }
+                continue;
+            }
+            if (action.kind == ChaseKind::lay) {
+                // WLAB-70: the waiting mine order is in reach. It runs as an ordinary one; a refusal retries on the next frame.
+                auto* holder = session_detail::land_live_unit(live, action.holder);
+                const auto* waiting = holder ? session_detail::land_mine_order(abilities, *holder) : nullptr;
+                if (!waiting) continue;
+                AbilityPayload order{AbilityKind::proximity_mines, AbilityAction::activate};
+                order.position = waiting->position;
+                std::vector<core::Diagnostic> refused;
+                land_ability_command(live, {{tick, root->state.owner, 0}, {id}, order}, refused, prior.objects_off,
+                    pending_ability_projectiles, action.holder == id ? invalid_entity_id : action.holder);
                 continue;
             }
             auto request = land->requests.at(id);
@@ -1969,7 +2152,10 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
             // WLPA-88/89: a result that starts at the squad's current splice anchor joins the walk without a stop. A
             // too-sharp corner or a stale result searches once from standing (the stop and turn of WLPA-68).
             bool again = false;
-            if (path.status == LandPathStatus::found) {
+            if (path.status == LandPathStatus::found && land->movement.held_by_contact(index) && !squad->path.nodes.empty()
+                && !path.nodes.empty() && path.nodes.back() == squad->path.nodes.back()) {
+                static_cast<void>(land->movement.place_under_route(index, std::move(path)));
+            } else if (path.status == LandPathStatus::found) {
                 auto result = LandMovement::SpliceResult::rejected;
                 if (const auto anchor = land->movement.splice_anchor(index); anchor && !path.nodes.empty() && path.nodes.front() == *anchor)
                     result = land->movement.splice_path(index, path);
@@ -1986,7 +2172,7 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
             search = land->searches.erase(search);
             if (again) {
                 auto request = land->requests.at(id);
-                if (!land->movement.drop_order(index)) return core::Result<TacticalTick>::failure(
+                if (!land->movement.drop_order(index, true)) return core::Result<TacticalTick>::failure(
                     detail::diagnostic(diagnostic_codes::invalid_command, "land stop rejected"));
                 request.start = land->movement.squads()[index].position;
                 land->requests[id] = request;
@@ -2075,69 +2261,101 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
                 const auto& clearance = flight->second;
                 // LR6-18. Fly to a visible ordered target even outside firing
                 // range. The stationary squad anchor does not fly the pass.
-                Fixed inside;
-                // The original holds its heading inside 0.3 x Strafe_Distance plus the target's soft radius.
-                Fixed radius;
-                for (const auto& other : members)
-                    if (other.object == target->id) {
-                        radius = other.profile.radius;
-                        break;
-                    }
-                if (!math::try_multiply(clearance.strafe, Fixed::from_ratio(3, 10).value(), inside)
-                    || !math::try_add(inside, radius, inside)) continue;
-                // LR6-18. Change destination only at a leg boundary. The extension
-                // starts at the adjusted target and retains the incoming heading.
                 const auto& member = members[i];
                 motion_detail::Calc calc;
-                // LR6-18. A direct attack can start from rest or from a recovery
-                // leg. Use the same accelerated stride for arrival and travel.
-                const auto fps = motion_detail::whole(logical_frames_per_second);
-                const auto speed = std::min(member.speed_limit(),
-                    calc.add(member.speed, calc.div(member.profile.acceleration, fps)));
-                const auto step = calc.div(speed, fps);
-                if (!calc.ok()) return core::Result<TacticalTick>::failure(calc.error("land attack speed"));
-                if (step <= Fixed{}) continue;
+                // LR6-18. Test arrival at the current leg's speed. A replacement
+                // path gets its own limit once its endpoint has been chosen.
+                auto length = member.strafe_length;
+                auto travel = land_flight_step(member, member.speed, length);
+                if (!travel) return core::Result<TacticalTick>::failure(detail::diagnostic(
+                    diagnostic_codes::invalid_setup, "land attack speed overflow"));
                 auto goal = target->position;
-                goal.z = calc.add(goal.z, target->profile ? target->profile->flight_target_adjustment()
-                                                         : motion_detail::whole(6));
                 const auto point = member.terrain_target;
                 const auto distance = [&](Vec2 xy) {
                     return calc.length(calc.sub(xy.x, member.position.x), calc.sub(xy.y, member.position.y));
                 };
-                const auto separation = calc.length(calc.sub(point.x, goal.x), calc.sub(point.y, goal.y));
-                const bool extension = point != Vec2{} && clearance.strafe > Fixed{}
-                    && calc.abs(calc.sub(separation, clearance.strafe)) <= step;
-                bool turn_back = extension && distance(point) <= step;
+                // LR6-18. A path owns the destination chosen when it began. The
+                // closest live member of a ground squad can change mid-pass.
+                // It cannot end a leg or pull its endpoint sideways.
+                const bool extension = member.strafe_leg == LandStrafeLeg::outbound;
+                const auto remaining = distance(point);
+                bool turn_back = extension && remaining <= travel->distance;
                 if (extension && !turn_back && member.profile.turn_rate > Fixed{}) {
                     // LR6-18. Approximate the end of the outbound path by the
                     // tangent where the returning arc reaches the strafe extent.
                     // Its centre is one turn radius to the side of the aircraft.
                     const auto omega = calc.mul(member.profile.turn_rate, motion_detail::two_pi);
-                    const auto bend = calc.div(speed, omega);
+                    const auto bend = calc.div(travel->speed, omega);
                     if (bend < calc.sub(clearance.strafe, bend)) {
-                        const auto range = distance({goal.x, goal.y});
+                        const auto range = std::max(Fixed{}, calc.sub(clearance.strafe, remaining));
                         turn_back = calc.add(calc.length(range, bend), bend) >= clearance.strafe;
                     }
                 }
-                if (extension && !turn_back) {
+                const bool started = member.strafe_leg == LandStrafeLeg::none || turn_back
+                    || (!extension && remaining <= travel->distance);
+                auto leg = LandStrafeLeg::inbound;
+                if (!started) {
+                    // Object approaches track physical height each tick. An
+                    // extension is a fixed position, including its height.
                     goal.x = point.x;
                     goal.y = point.y;
-                    goal.z = calc.add(goal.z, clearance.prepare);
-                } else if (!turn_back && distance({goal.x, goal.y}) < inside && (point == Vec2{} || distance(point) <= step)) {
-                    const auto axis = math::sin_cos_turn(member.facing);
-                    goal.x = calc.add(goal.x, calc.mul(axis.cosine, clearance.strafe));
-                    goal.y = calc.add(goal.y, calc.mul(axis.sine, clearance.strafe));
-                    goal.z = calc.add(goal.z, clearance.prepare);
+                    if (extension) goal.z = member.strafe_height;
+                    leg = member.strafe_leg;
+                } else {
+                    // LR6-18, WWP-21. The same soft footprint applies to buildings
+                    // and mobile targets. Only an object approach goes to the far
+                    // side. An extension is already an explicit position.
+                    const auto radius = detail::target_soft_radius(world.motion, *target);
+                    const auto inside = calc.add(radius, calc.mul(clearance.strafe, Fixed::from_ratio(3, 10).value()));
+                    if (!turn_back && clearance.strafe > Fixed{} && distance({goal.x, goal.y}) < inside) {
+                        const auto axis = math::sin_cos_turn(member.facing);
+                        goal.x = calc.add(goal.x, calc.mul(axis.cosine, clearance.strafe));
+                        goal.y = calc.add(goal.y, calc.mul(axis.sine, clearance.strafe));
+                        goal.z = calc.add(goal.z, target->profile ? target->profile->flight_target_adjustment()
+                                                                 : motion_detail::whole(6));
+                        goal.z = calc.add(goal.z, clearance.prepare);
+                        leg = LandStrafeLeg::outbound;
+                    } else if (radius > Fixed{}) {
+                        // Normalize before projecting to XY. The vertical component
+                        // uses the physical centres, independent of the pitch goal.
+                        const auto dx = calc.sub(target->position.x, member.position.x);
+                        const auto dy = calc.sub(target->position.y, member.position.y);
+                        const auto dz = calc.sub(target->position.z, unit->state.position.z);
+                        const auto separation = calc.length(calc.length(dx, dy), dz);
+                        if (separation > Fixed{}) {
+                            goal.x = calc.add(goal.x, calc.mul(radius, calc.div(dx, separation)));
+                            goal.y = calc.add(goal.y, calc.mul(radius, calc.div(dy, separation)));
+                        }
+                    }
+                    length = distance({goal.x, goal.y});
+                    travel = land_flight_step(member, member.speed, length);
+                    if (!travel) return core::Result<TacticalTick>::failure(detail::diagnostic(
+                        diagnostic_codes::invalid_setup, "land attack speed overflow"));
                 }
                 if (!calc.ok()) return core::Result<TacticalTick>::failure(calc.error("land attack destination"));
-                land->loiter_steps[i] = step;
-                land->attack_runs[i] = LandAttackRun{goal, turn_back};
+                if (travel->distance <= Fixed{}) continue;
+                land->loiter_steps[i] = travel->distance;
+                land->attack_runs[i] = LandAttackRun{goal, turn_back, leg, started, travel->speed, length,
+                    {target->position.x, target->position.y}};
             }
         }
     }
     // WLAB-61: turn in place through the normal movement rate clamp. Track the
     // target position seen at proposal time even if it moves in the same tick.
     std::vector<std::optional<Fixed>> aim_headings;
+    // LC-31: the same turn brings a gun without a turret to bear. No order, path or leg clip takes part.
+    std::sort(land->body_aims.begin(), land->body_aims.end(), [](const auto& a, const auto& b) { return a.body < b.body; });
+    for (const auto& aim : land->body_aims) {
+        const auto members = land->movement.members();
+        const auto body = std::lower_bound(members.begin(), members.end(), aim.body,
+            [](const auto& member, EntityId key) { return member.object < key; });
+        if (body == members.end() || body->object != aim.body) continue;
+        // The gun does not wait for a slower visible hull, so its target can be gone first. The hull then finishes the turn.
+        if (aim.target == invalid_entity_id && (body->hull_facing() == body->facing
+                || land->movement.squads()[body->squad].facing != body->facing)) continue;
+        if (aim_headings.empty()) aim_headings.resize(members.size());
+        aim_headings[static_cast<std::size_t>(body - members.begin())] = aim.heading;
+    }
     for (const auto& effect : land->ongoing_effects) {
         const auto* area = std::get_if<session_detail::LandAreaAttack>(&effect);
         if (!area || area->kind != AbilityKind::flame_thrower) continue;
@@ -2159,6 +2377,53 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
         if (aim_headings.empty()) aim_headings.resize(members.size());
         aim_headings[static_cast<std::size_t>(body - members.begin())] = heading.value();
     }
+    // WLAB-67/68: a hacker and a repairer keep facing their target; their company's heading would turn them back.
+    const auto face_on = [&](const EntityId caster, const EntityId victim) {
+        const auto* target = session_detail::land_live_unit(live, victim);
+        const auto members = land->movement.members();
+        const auto body = std::lower_bound(members.begin(), members.end(), caster,
+            [](const auto& member, EntityId key) { return member.object < key; });
+        Fixed dx, dy;
+        if (!target || body == members.end() || body->object != caster || body->profile.turn_rate <= Fixed{}
+            || !math::try_subtract(target->state.position.x, body->position.x, dx)
+            || !math::try_subtract(target->state.position.y, body->position.y, dy)
+            || (dx == Fixed{} && dy == Fixed{})) return;
+        const auto heading = math::atan2_turn(dy, dx);
+        if (!heading) return;
+        if (aim_headings.empty()) aim_headings.resize(members.size());
+        aim_headings[static_cast<std::size_t>(body - members.begin())] = heading.value();
+    };
+    // WLAB-42: the order turned the caster of Force lightning to its victim, which dies in the same service, so there is nothing
+    // left to face on. The caster keeps that heading until the clip ends. A lone body's container turned with it and holds it already.
+    const auto hold_facing = [&](const EntityId caster) {
+        const auto members = land->movement.members();
+        const auto body = std::lower_bound(members.begin(), members.end(), caster,
+            [](const auto& member, EntityId key) { return member.object < key; });
+        if (body == members.end() || body->object != caster || land->movement.single_body(body->squad)) return;
+        if (aim_headings.empty()) aim_headings.resize(members.size());
+        aim_headings[static_cast<std::size_t>(body - members.begin())] = body->facing;
+    };
+    for (const auto& effect : land->ongoing_effects) {
+        if (const auto* hack = std::get_if<session_detail::LandHack>(&effect)) face_on(hack->member, hack->target);
+        else if (const auto* bolt = std::get_if<session_detail::LandLightning>(&effect)) hold_facing(bolt->caster);
+    }
+    if (land_repairs()) for (const auto& unit : live) if (unit.abilities)
+        if (const auto repair = land_repair_view(unit.state.type_id, *unit.abilities)) face_on(repair->caster, repair->victim);
+    // LDA-01. Use the accepted paths, including chase, stop and replacement orders.
+    if (land->automatic_deployment) {
+        const auto advanced = land_phase(executor, "land-automatic-deployment", tick_partition_count, [&](std::size_t partition) {
+            const auto members = land->movement.members();
+            const auto range = partition_range(partition, members.size());
+            for (auto i = range.begin; i < range.end; ++i) {
+                const auto* body = session_detail::land_live_unit(live, members[i].object);
+                if (!body) continue;
+                const auto policy = land->content.fire_deployments.find(body->state.type_id);
+                if (policy != land->content.fire_deployments.end() && policy->second.automatic)
+                    land->movement.advance_automatic(i, policy->second);
+            }
+        });
+        if (!advanced) return core::Result<TacticalTick>::failure(advanced.error());
+    }
     // Hold only during movement proposals. The deployment gate belongs to its own
     // animation, so preserve any pre-existing lock and never serialize a borrowed gate.
     std::vector<EntityId> held_members;
@@ -2175,11 +2440,51 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
         gates.animation_prevents_movement = true;
         if (land->movement.set_gates(body.object, gates)) held_members.push_back(body.object);
     }
+    // LR13-26: a hovering walker rises before its first step and comes down for passengers, standing still for both.
+    if (land->hovers) {
+        const auto members = land->movement.members();
+        land->hover_holds.assign(members.size(), 0);
+        struct {
+            session_detail::LandSession& land;
+            std::vector<LiveUnit>& units;
+        } context{*land, live};
+        const auto served = land_phase(executor, "land-hover", tick_partition_count, [&context](const std::size_t partition) {
+            auto& field = context.land;
+            const auto bodies = field.movement.members();
+            const auto range = partition_range(partition, bodies.size());
+            for (auto i = range.begin; i < range.end; ++i) {
+                const auto* unit = session_detail::land_live_unit(context.units, bodies[i].object);
+                const auto found = unit ? field.member_clearance.find(unit->state.type_id) : field.member_clearance.end();
+                if (found == field.member_clearance.end() || found->second.flying || found->second.height <= Fixed{}) continue;
+                field.hover_holds[i] = field.movement.service_hover(i, found->second.height,
+                    Fixed::from_raw(Fixed::scale / logical_frames_per_second)) ? 1 : 0;
+            }
+        });
+        if (!served) return core::Result<TacticalTick>::failure(served.error());
+        for (std::size_t i = 0; i < members.size(); ++i) {
+            if (!land->hover_holds[i] || members[i].gates.animation_prevents_movement) continue;
+            auto gates = members[i].gates;
+            gates.animation_prevents_movement = true;
+            const auto id = members[i].object;
+            if (land->movement.set_gates(id, gates)) held_members.push_back(id);
+        }
+    }
     // WLPA-57 (#6062): each squad's side for the contact rules, from its owner and the immutable player table (WHZ-51).
     {
         const auto squads = land->movement.squads();
         land->contact_sides.assign(squads.size(), -1);
+        land->contact_team_gaps.assign(squads.size(), Fixed{});
         for (std::size_t i = 0; i < squads.size(); ++i) {
+            if (squads[i].has_formation && !squads[i].generic_team) {
+                const auto root = land->bindings.find(squads[i].object);
+                const auto company = root == land->bindings.end() ? land->content.companies.end()
+                    : std::find_if(land->content.companies.begin(), land->content.companies.end(),
+                        [&](const auto& item) { return item.type == root->second.first; });
+                if (company != land->content.companies.end()
+                    && !math::try_multiply(company->company.team_formation_spacing.value_or(Fixed{}),
+                        Fixed::from_raw(land_formation_spacing_scale * Fixed::scale), land->contact_team_gaps[i]))
+                    land->contact_team_gaps[i] = Fixed{};
+            }
             const auto unit = std::lower_bound(live.begin(), live.end(), squads[i].object,
                 [](const auto& row, EntityId key) { return row.state.entity_id < key; });
             if (unit == live.end() || unit->state.entity_id != squads[i].object) continue;
@@ -2232,6 +2537,7 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
             if (entry.phase == session_detail::LandGarrisonPhase::moving || entry.phase == session_detail::LandGarrisonPhase::fading)
                 boarding.emplace_back(entrant, entry.host);
         land->movement.set_boarding(boarding);
+        land->movement.set_airborne(session_detail::land_airborne_squads(*land));
         // The animation gate alone still permits a pivot. Keep a queued
         // pack-up order, but hold both the parent and the physical feet.
         auto left_behind = land->standing_burners();
@@ -2267,7 +2573,7 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
     // LR1-03/D5: a late contact path may affect the next ordinary invocation, never a second move here.
     auto contacts = [&] {
         core::tick_profile::Scope phase("land-contacts");
-        return land->movement.service_contacts(land->occupancy, executor, tick, land->contact_sides);
+        return land->movement.service_contacts(land->occupancy, executor, tick, land->contact_sides, land->contact_team_gaps);
     }();
     if (!contacts) return core::Result<TacticalTick>::failure(contacts.error());
     {
@@ -2277,29 +2583,32 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
         if (commit_observer) commit_observer("land-occupancy-commit", false);
         if (!committed) return core::Result<TacticalTick>::failure(committed.error());
     }
+    const auto expire_landing = [tick](LiveUnit& unit) {
+        if (unit.arrival_vulnerable_until && tick + 1 >= *unit.arrival_vulnerable_until) unit.arrival_vulnerable_until.reset();
+    };
     {
         core::tick_profile::Scope phase("land-publication");
         const auto squads = land->movement.squads();
         const auto members = land->movement.members();
-        // LR8-08, G-04..07: use the admitted transfer until the garrison commit. A carried squad
-        // alone does not ground the host. Exiting passengers are placed by leave_host.
+        // LR8-08, G-04..07: a flyer that boards stays on the ground until the garrison commit. Exiting passengers are
+        // placed by leave_host.
         auto& transferring = land->ground_transfers;
         transferring.clear();
         if (!land->member_clearance.empty()) {
             for (const auto& [entrant, entry] : land->garrison_entries) {
                 if (entry.phase == session_detail::LandGarrisonPhase::inside) continue;
                 transferring.push_back(entrant);
-                const auto* host = session_detail::land_garrison_data(*land, entry.host_type);
-                if (host && host->hovering) transferring.push_back(entry.host);
             }
             std::sort(transferring.begin(), transferring.end());
         }
         const auto grounded = [&](EntityId id) { return std::binary_search(transferring.begin(), transferring.end(), id); };
         std::array<std::uint8_t, tick_partition_count> publication_errors{};
         std::array<std::vector<EntityId>, tick_partition_count> released_moves;
+        // LR5-22: the landing vulnerability ends before this frame's combat.
         const auto published = executor.execute_phase("land-publication", tick_partition_count, [&](const std::size_t partition) {
             const auto range = partition_range(partition, live.size());
             for (auto i = range.begin; i < range.end; ++i) {
+                expire_landing(live[i]);
                 auto& state = live[i].state;
                 // Static roots keep their authored pose and skip both movement lookups.
                 if (land->static_roots.contains(state.entity_id)) continue;
@@ -2355,8 +2664,14 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
                 const auto waypoint = recovering && member->terrain_target != Vec2{} ? member->terrain_target
                     : !group.path.nodes.empty() ? group.path.nodes.back() : group.position;
                 math::Vec3 destination{waypoint.x, waypoint.y, {}};
-                if (recovering && index < land->attack_runs.size() && land->attack_runs[index])
-                    destination = land->attack_runs[index]->destination;
+                if (recovering && index < land->attack_runs.size() && land->attack_runs[index]) {
+                    const auto& run = *land->attack_runs[index];
+                    destination = run.destination;
+                    if (run.leg == LandStrafeLeg::inbound) {
+                        destination.x = run.target_centre.x;
+                        destination.y = run.target_centre.y;
+                    }
+                }
                 if (!land->pose_member(state, *member, grounded(state.entity_id) || grounded(group.object),
                         group.order != LandMoveOrder::idle ? &previous : nullptr, &orientation, &destination)) {
                     publication_errors[partition] = 1; continue;
@@ -2381,11 +2696,15 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
     std::vector<EntityId> unloaded;
     if (auto garrisoned = land_garrison_service(live, executor, unloaded); !garrisoned)
         return core::Result<TacticalTick>::failure(garrisoned.error());
+    // The timer of a unit inside a garrison runs on; it was not in the pass above.
+    for (const auto id : unloaded) if (auto* unit = session_detail::land_live_unit(live, id)) expire_landing(*unit);
     // WLAB-09 (#3238): the abilities whose time limit is up end before combat reads their multipliers.
     land_control_service(live, object_commands);
     land_complete_hacks(live);
     std::vector<EntityId> flares;
     land_ability_service(live, flares);
+    if (const auto players = console_switch_players(prior.instant_recharge, tick); !players.empty())
+        if (auto ended = land_instant_recharge(live, players, executor); !ended) return core::Result<TacticalTick>::failure(ended.error());
     if (auto cast = land_attack_service(live, executor, aim_headings, prior.cease_fire); !cast)
         return core::Result<TacticalTick>::failure(cast.error());
     land_charge_service(live, object_commands, pending_ability_projectiles);
@@ -2395,6 +2714,10 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
     land_weapon_swap_service(live);
     // WLAB-16 (#7084): the jet-pack flights take the published pose of their units before combat reads it.
     land_jump_service(live);
+    // LBS-02: shield state is set from the committed owners and hulls before combat and the bombing checks read it.
+    land_base_shield_service(live);
+    // LBS-07: the units on a dome's edge, from the shield states just set, before combat reads their factors.
+    land_shield_crossing_service(live);
     Tick phases(session, this, executor, prior);
     // WLAB-33: use the same journal as explicit damage so death removes the
     // movement member and its empty command wrapper in the ordinary commit.
@@ -2441,6 +2764,11 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
     if (auto healed = service_healing(live, arrivals, tick, executor, combat_events); !healed)
         return core::Result<TacticalTick>::failure(healed.error());
     const auto force_sight_players = land_channel_service(live);
+    // LC-66: the bombardment fires after the frame's combat, before the economy (the original's frame order); its shots
+    // start flight on the next service, like the ability projectiles.
+    std::vector<PlayerId> spent_bombardments;
+    if (auto struck = land_strike_service(live, pending_ability_projectiles, spent_bombardments); !struck)
+        return core::Result<TacticalTick>::failure(struck.error());
     // The newly ordered projectiles start flight on the next service. The reveal
     // circle can mark this tick even for a projectile with a zero lifetime.
     if (!pending_ability_projectiles.empty()) {
@@ -2467,6 +2795,7 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
     const bool previously_held = held_speed();
     if (auto serviced = phases.land_economy(live, economy_commands, unloaded, events, diagnostics); !serviced)
         return core::Result<TacticalTick>::failure(serviced.error());
+    land_strike_spend(spent_bombardments);
     // Both scripted transfers in combat and pad captures in economy follow the entrant poll.
     if (!land->garrison_entries.empty()) {
         for (const auto& event : events)
@@ -2478,6 +2807,7 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
         return core::Result<TacticalTick>::failure(garrisons.error());
     if (auto landed = phases.land_reinforcements(live, events, diagnostics); !landed)
         return core::Result<TacticalTick>::failure(landed.error());
+    auto duel_wins = session_detail::land_duel_wins(*land, live, events);
     session_detail::release_lost_duels(*land, live);
     // Economy can sell a converted child or destroy its linked pad after combat.
     // Prune against the final roster, including residents hidden in a garrison.
@@ -2591,6 +2921,21 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
         if (next_multipliers) last_fog_multipliers = *next_multipliers;
     }
     {
+        // WLAB-85: a hold can end in an order, in its service or with its caster, so the tick's two ends are compared.
+        const auto held = land->lifts();
+        const auto changed = [&](const auto& from, const auto& other, const LandAbilityCue::Moment moment) {
+            for (const auto& lift : from) {
+                if (std::ranges::binary_search(other, lift.key(), {}, &session_detail::LandSession::Lift::key)) continue;
+                const auto* object = session_detail::land_live_unit(live, lift.object);
+                if (object && object->durability && object->durability->hull.raw() > 0)
+                    land->cues.push_back({tick, moment, lift.kind, lift.holder, lift.caster, lift.object, {},
+                        object->state.type_id, object->state.owner, object->state.position, 0});
+            }
+        };
+        changed(held, held_before, LandAbilityCue::Moment::lifted);
+        changed(held_before, held, LandAbilityCue::Moment::released);
+    }
+    {
         core::tick_profile::Scope rebuild_phase("land-rebuild");
         rebuild(live, false);
     }
@@ -2603,6 +2948,9 @@ core::Result<TacticalTick> TacticalSession::Impl::step_land(TacticalSession& ses
     }
     TacticalTick result;
     result.completed_tick = completed_tick; result.snapshot = current_snapshot; result.diagnostics = std::move(diagnostics);
+    result.damage_changes = phases.take_damage_changes();
+    result.land_notices = phases.take_land_notices();
+    result.duel_wins = std::move(duel_wins);
     if (hash_policy == StateHashPolicy::on_demand) return core::Result<TacticalTick>::success(std::move(result));
     auto bytes = [&] {
         core::tick_profile::Scope phase("land-canonical-state");
@@ -2653,19 +3001,23 @@ core::Result<std::vector<LandSpawnSlot>> land_placement_slots(const LandCompanyB
             use == LandSlotUse::preview ? land_preview_squad_pitch : land_unload_squad_pitch);
         if (!local) return Slots::failure(detail::diagnostic(diagnostic_codes::invalid_setup, "invalid land rollout layout"));
         slots.resize(count);
+        const auto world = [&](const Vec2 at, Vec2& result) {
+            Fixed xx, xy, yx, yy, dx, dy;
+            return math::try_multiply(at.x, direction.cosine, xx) && math::try_multiply(at.x, direction.sine, xy)
+                && math::try_multiply(at.y, direction.sine, yx) && math::try_multiply(at.y, direction.cosine, yy)
+                && math::try_subtract(xx, yx, dx) && math::try_add(xy, yy, dy)
+                && math::try_add(origin.x, dx, result.x) && math::try_add(origin.y, dy, result.y);
+        };
         for (std::size_t i = 0; i < count; ++i) {
             const auto& planned = (*local)[i];
-            const auto [x, y] = planned.local;
-            Fixed xx, xy, yx, yy, dx, dy;
             auto& slot = slots[i];
             slot.local = planned.local;
             if (planned.unturned != planned.local) slot.unturned = planned.unturned;
             slot.bearing = planned.bearing;
-            if (!math::try_multiply(x, direction.cosine, xx) || !math::try_multiply(x, direction.sine, xy)
-                || !math::try_multiply(y, direction.sine, yx) || !math::try_multiply(y, direction.cosine, yy)
-                || !math::try_subtract(xx, yx, dx) || !math::try_add(xy, yy, dy)
-                || !math::try_add(origin.x, dx, slot.position.x) || !math::try_add(origin.y, dy, slot.position.y))
+            Vec2 centre;
+            if (!world(planned.local, slot.position) || !world(planned.centre, centre))
                 return Slots::failure(detail::diagnostic(diagnostic_codes::invalid_setup, "land rollout position overflow"));
+            slot.centre = centre;
         }
     } else if (container_layout) {
         auto layout = land_container_layout(binding, origin, direction);
@@ -2763,8 +3115,8 @@ core::Result<bool> TacticalSession::Impl::land_company_admission(const LandCompa
             if (!land_slot_fits(binding, slots, i)) return Admitted::success(false);
             filter.radius = content.locomotion.radius;
             LandPlacementQuery query;
-            query.mask = *mask; query.from = origin; query.desired = at; query.radius = content.locomotion.radius;
-            query.formation_spacing = binding.formation_spacing; query.filter = &filter;
+            query.mask = *mask; query.from = origin; query.desired = at;
+            query.filter = &filter;
             if (!land_console_query(content, land->content.clear_bit, facing.value(), filter, query)) return Admitted::success(false);
             const auto found = land_find_open_position(land->occupancy, query);
             if (found.status == LandPlacementStatus::none) return Admitted::success(false);

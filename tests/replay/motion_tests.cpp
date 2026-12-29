@@ -91,6 +91,20 @@ void test_validation() {
     auto still = foc_table();
     still.profiles[0].max_speed = Fixed{};
     expect(!tactical::validate_motion(still), "a zero speed is rejected");
+    for (const auto bad : {Fixed{}, units(-1), units(1025)}) {
+        auto multiplied = foc_table();
+        multiplied.rules.speed_multiplier = bad;
+        expect(!tactical::validate_motion(multiplied), "a space speed multiplier outside (0, 1024] is rejected");
+        eawr::core::LoadNoteBuffer notes;
+        tactical::normalize_motion(multiplied, notes);
+        eawr::core::LoadNoteCollector collected;
+        collected.merge(notes);
+        const auto snapshot = collected.snapshot();
+        expect(multiplied.rules.speed_multiplier == (bad.raw() > 0 ? units(1024) : Fixed::from_raw(1))
+                   && snapshot.size() == 1 && snapshot.front().tag == "Object_Max_Speed_Multiplier_Space"
+                   && static_cast<bool>(tactical::validate_motion(multiplied)),
+            "normalization holds the space speed multiplier to (0, 1024] with a note");
+    }
     auto fast = foc_table();
     fast.profiles[0].turn_in_place_slowdown = decimal("0.5");
     expect(static_cast<bool>(tactical::validate_motion(fast)), "MV-20: a positive slowdown below 1 is supported");
@@ -1753,7 +1767,8 @@ void test_max_speed_override() {
     // override covers less ground than the same move without one, false clears it for the next plan, the command
     // round-trips through opcode 52, a checkpoint keeps it, and the hashes agree on 1 and 8 workers.
     const auto ground = [&](const bool override_first, const bool clear_before_move, std::vector<std::string>& hashes,
-                            const std::size_t workers) -> std::int64_t {
+                            const std::size_t workers, const Fixed override_speed = units(1),
+                            const Fixed multiplier = units(1), const std::optional<Fixed> type_speed = std::nullopt) -> std::int64_t {
         tactical::TacticalReplay replay;
         replay.setup = setup({{1, corvette_type, 1, at(0, 0, -20), yaw(0), {}}});
         replay.final_tick_count = 200;
@@ -1761,7 +1776,7 @@ void test_max_speed_override() {
         if (override_first) {
             // A slow override: one unit per frame, against the corvette's 3.72.
             replay.commands.push_back(command(0, 1, sequence++, 1,
-                tactical::ScriptMaxSpeedOverridePayload{true, units(1)}));
+                tactical::ScriptMaxSpeedOverridePayload{true, override_speed}));
             if (clear_before_move) replay.commands.push_back(command(1, 1, sequence++, 1, tactical::ScriptMaxSpeedOverridePayload{false, {}}));
         }
         replay.commands.push_back(command(2, 1, sequence++, 1, tactical::MovePayload{at(3000, 0, -20)}));
@@ -1771,7 +1786,10 @@ void test_max_speed_override() {
             const auto parsed = tactical::parse_replay(encoded.value());
             expect(parsed && parsed.value().commands == replay.commands, "speed override: replay commands round trip");
         }
-        auto created = tactical::TacticalSession::from_replay(replay, {}, {}, foc_table());
+        auto table = foc_table();
+        table.rules.speed_multiplier = multiplier;
+        if (type_speed) table.profiles[0].max_speed = *type_speed;
+        auto created = tactical::TacticalSession::from_replay(replay, {}, {}, table);
         expect(static_cast<bool>(created), "speed override: session creates");
         if (!created) return -1;
         auto world = std::move(created).value();
@@ -1783,7 +1801,7 @@ void test_max_speed_override() {
             hashes.push_back(stepped.value().state_sha256);
             if (override_first && !clear_before_move && tick == 50) {
                 auto saved = world.save_checkpoint_state();
-                auto fresh = tactical::TacticalSession::from_replay(replay, {}, {}, foc_table());
+                auto fresh = tactical::TacticalSession::from_replay(replay, {}, {}, table);
                 expect(saved && fresh && fresh.value().load_checkpoint_state(saved.value()), "speed override: a flagged checkpoint restores");
                 if (saved && fresh)
                     expect(world.canonical_state_bytes() == fresh.value().canonical_state_bytes(),
@@ -1800,10 +1818,28 @@ void test_max_speed_override() {
         expect(free_run > 0 && slow_run >= 0 && slow_run < free_run,
             "speed override: a move planned under the override covers less ground");
         expect(cleared_run == free_run, "speed override: false restores the type's speed for the next plan");
+        std::vector<std::string> doubled, two;
+        const auto doubled_run = ground(true, false, doubled, workers, units(1), units(2));
+        const auto two_run = ground(true, false, two, workers, units(2), units(1));
+        expect(doubled_run > slow_run && doubled_run == two_run,
+            "speed override: the space speed multiplier scales the override (1 at multiplier 2 flies as 2 at multiplier 1)");
         static std::vector<std::string> slow_reference;
         if (slow_reference.empty()) slow_reference = slow;
         else expect(slow_reference == slow, "speed override: hashes agree across worker counts");
     }
+    // A positive product outside the planner's speed interval is held to it, as a type's Max_Speed is: 1 at multiplier
+    // 1/32 flies as a type speed of 1/32 (normalized to 1/16), 600 at multiplier 2 as a type speed of 1200 (to 1024).
+    std::vector<std::string> unused;
+    const auto low_run = ground(true, false, unused, 1, units(1), Fixed::from_raw(Fixed::scale / 32));
+    const auto low_type_run = ground(false, false, unused, 1, units(1), Fixed::from_raw(Fixed::scale / 32),
+        Fixed::from_raw(Fixed::scale / 32));
+    expect(low_run > 0 && low_run == low_type_run,
+        "speed override: a product below 1/16 is raised to 1/16 and the ship still moves");
+    const auto high_run = ground(true, false, unused, 1, units(600), units(2));
+    const auto high_type_run = ground(false, false, unused, 1, units(1), units(2), units(1200));
+    expect(high_run > 0 && high_run == high_type_run,
+        "speed override: a product above 1024 is cut to 1024 and the ship still moves");
+    expect(ground(true, false, unused, 1, Fixed{}, units(2)) == 0, "speed override: an override of zero holds the ship");
 }
 
 } // namespace

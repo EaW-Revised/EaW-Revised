@@ -26,7 +26,8 @@ drives.
 | T-06 | Base sampler: point min/mag, linear mip. |
 | T-07 | Wind: world position += BendScale × WIND_BEND_VECTOR.xyz × z² × WIND_BEND_VECTOR.w, z being the vertex's height in its own mesh space (the pivot at the base, z up). The bent position feeds the specular half vector; the normal is not bent. The effect has no time term: the engine animates WIND_BEND_VECTOR (W-02). |
 | T-08 | Project policy: LIGHT_SCALE.a is 1, so the pass is drawn alpha-tested in the opaque pass. It takes no shadow, because the original draws trees after its shadows, and it takes the land fog of war at the tree's own place (FOW-04 and FOW-06 in [land-fog-of-war-draw.md](land-fog-of-war-draw.md)). The wind inputs follow W-09. |
-| T-09 | The shadow of a plant stands still while the plant bends. In the original a shadow comes from the shadow volume of the model, and the program of `MeshShadowVolume.fx` reads no wind. We draw shadows with a shadow map, from the plant itself, and leave the bend out there (project policy, also for a translated `Tree.fx`). |
+| T-09 | The shadow of a plant stands still while the plant bends. In the original a shadow comes from the shadow volume of the model, and the program of `MeshShadowVolume.fx` reads no wind. That mesh is a flat outline of the whole plant with its leaves, or a trunk with a flat outline of the crown (T-10). We draw shadows with a shadow map: for a placed plant from its shadow mesh, which does not bend. Any other surface that bends casts from itself, with the bend left out (project policy, also for a translated `Tree.fx`). |
+| T-10 | The flat outline hangs on a bone with billboard mode 4: the bone turns about its own upright axis (local z) until its local -y axis points to the sun as far as that turn allows (debug build). The sun is the first light of the record in use, also after a script chose another one. Mode 5 does the same with the wind; we leave it alone. Only the meshes on the bone itself turn, not those on its children. An outline drawn in the x-z plane, as in every stock tree, then lies broadside to the sun and its whole crown falls on the ground. One drawn in the y-z plane, as the crowns (`shadow_leaves`) in mod 1770851727, then stands edge-on and leaves hardly more than a line beside the shadow of the trunk. The turned bone gets one scale on all axes, that of its upright one. We turn every piece that draws without a skeleton and whose meshes all hang on one such bone, whatever its effect: once when it is made or moved and once for each new light, and the shared batches still draw it. While a pose has collapsed the bone, the turn waits until it is back. A piece that needs a skeleton keeps the pose of the file. An idle clip that sways the bone carries the turn along instead of facing the light anew in each frame (project policy). In the stock game 94 shadow meshes in 51 models and one glow (`w_kamino_tower_lrg`) have such a bone, in that mod 81 shadow meshes in 33 models. Two stock lamps have a light on one, which shines the same way after any such turn. |
 
 ## Grass.fx
 
@@ -85,5 +86,7 @@ drives.
 - That the effect `TIME` is exactly W-01's clock (the scene hands over one of its fields; the
   field was matched by position, not by name).
 - Unit wind disturbances: the scene keeps a list of wind disturbances that units with a wind
-  disturbance behaviour add; which effect reads them was not followed, and they are not modelled.
+  disturbance behaviour add. In the debug build only particle systems read that list; the tree and
+  grass shaders do not, so a passing unit does not bend vegetation. The land particle feed is
+  WLEN-44 (walks/land-environment.md).
 - The distance-fade constants (G-09).

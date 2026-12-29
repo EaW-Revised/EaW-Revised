@@ -675,7 +675,8 @@ void test_large_range_roundtrip() {
         std::vector<std::string> hashes;
         bool fired = false;
         bool full_travel = false;
-        for (int tick = 0; tick < 30; ++tick) {
+        // The acquisition is the shooter's first scan (FC-06).
+        for (std::uint64_t tick = 0; tick < live.combat_state(1)->next_scan_frame + 30; ++tick) {
             auto step = live.step(executor);
             expect(static_cast<bool>(step), "large-range acquisition step succeeds");
             if (!step) return;

@@ -8,11 +8,13 @@ from collections import defaultdict
 from pathlib import Path
 
 from . import bindings as bindings_mod
-from . import collect, extract, objects
+from . import collect, extract, objects, story
+from .ownership import Closure, Ownership
 
 TOOL_VERSION = 1
 SEVERITY_ORDER = {"critical": 4, "high": 3, "medium": 2, "low": 1, "parked": 0}
 MAX_SITES = 12
+UNPROVEN = "function of the scripts that something else may replace"
 
 
 def load_config(path: Path) -> dict:
@@ -92,23 +94,27 @@ _NS_FUNC = re.compile(r"^\s*function\s+([A-Za-z_]\w*)[.:]", re.M)
 
 
 def classify_call(call: extract.Call, defined: set[str], declared_globals: set[str], declared_members: set[str],
-                  wrappers: set[str]) -> tuple[str, str, str | None]:
+                  wrappers: set[str], ownership: Ownership) -> tuple[str, str, str | None]:
     """(class, kind, name): class in std | script | engine | unresolved; kind global | member."""
     symbol, kind = call.symbol, call.kind
     if extract.is_standard(symbol, kind):
         return "std", "global", symbol
-    if kind == "global":
-        if symbol in defined:
+    if kind == "global":  # also through a local variable, which holds what the global one held (`local f = Name`)
+        if ownership.is_script_function(symbol):
             return "script", "global", symbol
         if symbol in declared_globals:
             return "engine", "global", symbol
         return "unresolved", "global", symbol
-    if kind == "method":
+    # A handle that merely shares a method name with a script table does not count (ownership.py).
+    if call.callee and ownership.is_script_function(call.callee):
+        return "script", "member", symbol
+    if kind in {"method", "field"}:
         return ("engine" if symbol in declared_members else "unresolved"), "member", symbol
     first, _, rest = symbol.partition(".")
     last = symbol.rsplit(".", 1)[-1]
     if first in defined:
-        return "script", "global", symbol
+        # The table is the script's, the function is not: a handle kept in the table, or something the scan cannot see.
+        return ("engine" if last in declared_members else "unresolved"), "member", last
     if first in wrappers:
         return ("engine" if last in declared_members else "unresolved"), "member", last
     if first in declared_globals:
@@ -120,6 +126,7 @@ def run_scan(repo: Path, config: dict, roots: dict[str, Path], profile_ids: list
              progress=None) -> dict:
     declared_globals, declared_members = declared_api(repo)
     wrappers = set(config["wrapper_variables"])
+    host_names = declared_globals | wrappers
     ground_names = set(config["ground_api_names"])
     hosts_cfg = {h["id"]: h for h in config["hosts"]}
     host_bind = bindings_mod.read_all(repo, config["hosts"], config.get("follow"))
@@ -143,6 +150,8 @@ def run_scan(repo: Path, config: dict, roots: dict[str, Path], profile_ids: list
     # (profile, host, kind, name) -> {"sites": {...}, "roots": set, ...}
     demand: dict[tuple, dict] = {}
     unresolved: dict[tuple, dict] = {}
+    # (profile, host, reason) -> {(script, line): site}
+    skipped: dict[tuple, dict] = {}
     for row in rows_cfg:
         profile = collect.build_profile(row, cache)
         if not profile.scripts:
@@ -153,13 +162,9 @@ def run_scan(repo: Path, config: dict, roots: dict[str, Path], profile_ids: list
             progress(f"{row['id']}: {len(profile.scripts)} scripts")
         files = profile.scripts
         parsed = {logical: parsed_of(sf) for logical, sf in files.items()}
-        by_stem: dict[str, list[str]] = defaultdict(list)
-        for logical in files:
-            by_stem[Path(logical).stem].append(logical)
         xml_refs = objects.references(objects.xml_roots_of(roots, [la for la in profile.layers_leaf_first] + ["stock"]),
                                       config["object_modes"])
-        xml_dirs = objects.xml_roots_of(roots, [la for la in profile.layers_leaf_first] + ["stock"])
-        gc_story = objects.galactic_story_scripts(xml_dirs)
+        gc_story = story.campaign_story_scripts(collect.effective_xml(profile.layers_leaf_first, cache), files)
         roots_by_host: dict[str, list[tuple[str, str]]] = defaultdict(list)
         unreferenced_objects = 0
         unreferenced_story = 0
@@ -169,7 +174,7 @@ def run_scan(repo: Path, config: dict, roots: dict[str, Path], profile_ids: list
                 continue
             targets = [rule["host"]] + list(rule.get("also", []))
             if rule.get("needs") == "gc_story":
-                if Path(logical).stem not in gc_story:
+                if logical not in gc_story.scripts:
                     unreferenced_story += 1
                     targets = list(rule.get("also", []))
             if rule["host"] == "object":
@@ -182,22 +187,36 @@ def run_scan(repo: Path, config: dict, roots: dict[str, Path], profile_ids: list
             for host in targets:
                 roots_by_host[host].append((logical, rule["label"]))
         parse_errors = sorted(p for p, v in parsed.items() if v.parse_error)
+        missing_modules: set[tuple[str, str, str]] = set()
+        closures: dict[tuple, Closure] = {}  # two hosts can run one script
         ground_hosts = {h["id"] for h in config["hosts"] if h.get("mode") == "ground"}
         for host, entries in roots_by_host.items():
             for logical, label in entries:
                 ground_script = host in ground_hosts
-                members = extract.closure(logical, parsed, by_stem, [
-                    "data/scripts/library/", "data/scripts/" + ("ai/" if "galactic_ai" in host or "plan" in host else "gameobject/"),
-                    "data/scripts/"])
+                members, unknown_modules = extract.closure(logical, parsed, hosts_cfg[host]["script_directories"])
+                missing_modules |= {(m, name, host) for m, name in unknown_modules}
                 defined: set[str] = set()
                 for m in members:
                     defined |= _defined_names(parsed[m], text_cache[str(files[m].path)])
+                unread = bool(unknown_modules)  # what a module does that no layer holds loose is not known
+                key = (unread, *members)
+                if key not in closures: closures[key] = Closure([parsed[m].held for m in members], unread, host_names)
+                together = closures[key]
                 reachable = start_reachable(members, parsed, {m: extract._decode(files[m].read()) for m in members}, config)
                 for m in members:
+                    for skip in parsed[m].skipped:
+                        skipped.setdefault((row["id"], host, skip.reason), {}).setdefault(
+                            (m, skip.line), f"{files[m].layer}:{m}:{skip.line}")
+                    ownership = Ownership(parsed[m].held, together)
                     for call in parsed[m].calls:
-                        klass, kind, name = classify_call(call, defined, declared_globals, declared_members, wrappers)
+                        klass, kind, name = classify_call(call, defined, declared_globals, declared_members, wrappers,
+                                                          ownership)
                         if klass in {"std", "script"} or name is None:
                             continue
+                        called = call.symbol if call.kind == "global" else call.callee
+                        if called and ownership.is_unproven(called):
+                            skipped.setdefault((row["id"], host, UNPROVEN), {}).setdefault(
+                                (m, call.line), f"{files[m].layer}:{m}:{call.line}")
                         timing = _timing(call.function, config, reachable)
                         site = Site(files[m].layer, m, call.line, call.function, timing, logical)
                         target = demand if klass == "engine" else unresolved
@@ -213,9 +232,14 @@ def run_scan(repo: Path, config: dict, roots: dict[str, Path], profile_ids: list
             "configured_title": row["title"], "owner_stack": row["owner_stack"], "available": True,
             "scripts": len(files), "script_roots": {h: len(v) for h, v in sorted(roots_by_host.items())},
             "unreferenced_object_scripts": unreferenced_objects, "story_scripts_not_in_a_campaign_plot": unreferenced_story, "parse_errors": len(parse_errors),
-            "approximate_parses": parse_errors[:20], "missing_layers": profile.missing_layers,
+            "campaign_plots": len(gc_story.plots), "campaign_registry_found": gc_story.registry_found,
+            "campaign_files_not_found": sorted(gc_story.missing),
+            "modules_not_found": [f"{m}: {name} ({host})" for m, name, host in sorted(missing_modules)],
+            "approximate_parses": parse_errors[:20],
+            "parse_diagnostics": [f"{p}: {parsed[p].parse_error}" for p in parse_errors], "missing_layers": profile.missing_layers,
+            "complete": collect.is_complete(profile, cache),
             "layers_leaf_first": row["layers_leaf_first"]})
-    return build_report(config, hosts_cfg, host_bind, profiles_out, demand, unresolved, ground_names)
+    return build_report(config, hosts_cfg, host_bind, profiles_out, demand, unresolved, ground_names, skipped)
 
 
 def _severity(sites: list[Site], ground: bool, config: dict) -> tuple[str, str]:
@@ -226,7 +250,7 @@ def _severity(sites: list[Site], ground: bool, config: dict) -> tuple[str, str]:
     return config["severity"][best], best
 
 
-def build_report(config, hosts_cfg, host_bind, profiles_out, demand, unresolved, ground_names) -> dict:
+def build_report(config, hosts_cfg, host_bind, profiles_out, demand, unresolved, ground_names, skipped) -> dict:
     rows: dict[tuple, dict] = {}
     pending_demand: dict[tuple, dict] = {}
     forbidden = set(config.get("intentionally_unbound", []))
@@ -287,8 +311,13 @@ def build_report(config, hosts_cfg, host_bind, profiles_out, demand, unresolved,
                                  "problems": hb.problems, "title": hosts_cfg[host_id].get("title")}
     pending = [{"host": h, "kind": k, "name": n, "per_profile": v["profiles"]}
                for (h, k, n), v in sorted(pending_demand.items(), key=lambda it: (it[0][0], -sum(it[1]["profiles"].values()), it[0][2]))]
+    skipped_rows: dict[tuple, dict] = {}
+    for (profile, host, reason), sites in sorted(skipped.items()):
+        entry = skipped_rows.setdefault((host, reason), {"host": host, "reason": reason, "per_profile": {}})
+        entry["per_profile"][profile] = {"call_sites": len(sites), "example_sites": [sites[k] for k in sorted(sites)][:MAX_SITES]}
     report = {"schema_version": 1, "tool_version": TOOL_VERSION, "profiles": profiles_out, "hosts": host_summary,
-              "rows": result_rows, "unresolved": unresolved_list, "demand_for_unread_hosts": pending}
+              "rows": result_rows, "unresolved": unresolved_list,
+              "skipped_calls": [skipped_rows[k] for k in sorted(skipped_rows)], "demand_for_unread_hosts": pending}
     report["runtime_crosscheck"] = crosscheck(config, report, host_bind)
     return report
 

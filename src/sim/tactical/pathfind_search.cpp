@@ -26,7 +26,7 @@ Finder::Step Finder::begin(const Config& config, const Fixed weight, std::vector
         if (!calc_.ok()) return Step::failed;
         const Signature start = signature({start_.x, start_.y}, clamp180(start_yaw_));
         end_signature_ = signature({end_.x, end_.y}, Fixed{});
-        if (start.x == end_signature_.x && start.y == end_signature_.y) {
+        if (!config_.straight_cap.raw() && start.x == end_signature_.x && start.y == end_signature_.y) {
             // Make_Trivial_Path (MV-12).
             auto trivial = motion_detail::trivial_path(calc_, config_.max_speed, forward_speed_, now_, start_,
                 start_yaw_, start_speed_, end_);
@@ -59,7 +59,7 @@ Finder::Step Finder::resume(Fixed& farthest, std::vector<PathNode>& nodes, const
             const Header header = open_.extract();
             const Component parent = components_[static_cast<std::size_t>(header.component)];
             work_.stats.set_ticks += work_.now() - mark;
-            const Signature here = signature(parent.position, parent.facing);
+            const Signature here = cell_for(parent, parent.op);
             if (reached(here, parent.op)) {
                 build_final(header.component, nodes);
                 return calc_.ok() ? Step::found : Step::failed;
@@ -68,15 +68,24 @@ Finder::Step Finder::resume(Fixed& farthest, std::vector<PathNode>& nodes, const
             if (Record* const found = records_.find(here); found != nullptr) found->closed = true;
             work_.stats.set_ticks += work_.now() - mark;
             const auto h = heading_of(parent.facing);
+            const bool two = config_.straight_cap.raw() > 0;
             for (int op = op_forward; op <= last_op_ && calc_.ok(); ++op) {
                 Component child;
                 if (!expand(op, parent, h, child)) continue;
+                motion_detail::Straight leg;
+                if (two && (op == op_forward || op == op_end || op == op_slow_speed)) {
+                    leg = straight_leg(parent, child);
+                    if (!leg.count) continue;
+                    child.frame = leg.nodes[leg.count - 1].frame;
+                }
                 ++work_.stats.children;
-                const Signature cell = signature(child.position, child.facing);
+                const Signature cell = cell_for(child, op);
                 mark = work_.now();
                 Record* const record = records_.find(cell);
                 work_.stats.set_ticks += work_.now() - mark;
-                if (record != nullptr && record->closed && culls(op)) continue;
+                const bool prune = two ? op != op_end && op != op_match && op != op_full_speed && !is_emergency(op)
+                                       : culls(op);
+                if (record != nullptr && record->closed && prune) continue;
                 // the remaining-estimate distance (AV-12), which an arc's cost also reads (#520: once).
                 child.distance = distance3(child.position);
                 LinearQuery query;
@@ -97,15 +106,42 @@ Finder::Step Finder::resume(Fixed& farthest, std::vector<PathNode>& nodes, const
                     return *facing;
                 };
                 Fixed cost = calc_.sub(child.frame, parent.frame);
-                if (!linear_cost(cost, op, query, parent.velocity, child.distance, query_facing)) continue;
+                if (leg.count) {
+                    cost = {};
+                    bool clear = true;
+                    for (unsigned i = 0; i < leg.count; ++i) {
+                        const auto& node = leg.nodes[i];
+                        query.end = {node.position.x, node.position.y};
+                        query.end_frame = node.frame;
+                        auto part = calc_.sub(query.end_frame, query.start_frame);
+                        if (!linear_cost(part, op, query, parent.velocity, child.distance, query_facing)) {
+                            clear = false;
+                            break;
+                        }
+                        cost = calc_.add(cost, part);
+                        query.start_frame = query.end_frame;
+                        query.start = query.end;
+                    }
+                    if (!clear) continue;
+                } else if (!linear_cost(cost, op, query, parent.velocity, child.distance, query_facing)) continue;
                 const Fixed path_cost = calc_.add(cost, header.path_cost);
                 const bool counts = !(config_.only_finish_on_end && cell.x == end_signature_.x && cell.y == end_signature_.y);
                 if (record != nullptr) {
-                    if (record->cost <= path_cost && culls(op)) continue;
+                    if (record->cost <= path_cost && prune) continue;
                     if (counts) record->cost = path_cost;
                 }
                 // The remaining estimate (AV-12): straight distance over the maximum speed.
-                const Fixed estimate = calc_.div(child.distance, config_.max_speed);
+                Fixed estimate = calc_.div(child.distance, two ? config_.straight_cap : config_.max_speed);
+                if (two && child.distance.raw() && op != op_match) {
+                    // Account for heading as well as range. During a turn only
+                    // the arc speed can contribute to closing that range.
+                    const auto bearing = calc_.atan2_deg(calc_.sub(end_.y, child.position.y),
+                        calc_.sub(end_.x, child.position.x));
+                    const auto frames = calc_.div(calc_.abs(clamp180(calc_.sub(bearing, child.facing))),
+                        config_.rate_of_turn);
+                    const auto remaining = std::max(Fixed{}, calc_.sub(child.distance, calc_.mul(frames, config_.max_speed)));
+                    estimate = calc_.add(frames, calc_.div(remaining, config_.straight_cap));
+                }
                 const Fixed reach_distance = calc_.mul(calc_.sub(child.frame, now_), config_.max_speed);
                 if (reach_distance > farthest) farthest = reach_distance;
                 const Fixed w = config_.distance_cutoff <= reach_distance ? whole(1) : weight_;
@@ -177,7 +213,7 @@ void Finder::initialize() {
     }
 
 [[nodiscard]] bool Finder::reached(const Signature& here, const int op) const noexcept {
-        if (config_.only_finish_on_end && op != op_end) return false;
+        if ((config_.straight_cap.raw() || config_.only_finish_on_end) && op != op_end) return false;
         return here.x == end_signature_.x && here.y == end_signature_.y;
     }
 
@@ -203,9 +239,43 @@ void Finder::frame_and_velocity(const Fixed frame, const Fixed v, const Fixed di
     }
 
 bool Finder::expand(const int op, const Component& parent, const motion_detail::Heading& h, Component& child) {
-        if (is_wait(op) && !config_.allow_wait) return false;
+        const bool two = config_.straight_cap.raw() > 0;
         const Fixed v = parent.velocity;
-        if (!is_emergency(op)) {
+        if (two && !is_emergency(op)) {
+            if (op == op_wait || (parent.op == op_match && op != op_end)) return false;
+            if (op == op_end) {
+                // A straight ending in a stop already includes its own ramp.
+                if (parent.distance.raw() <= 0 || parent.op == op_slow_speed || parent.op == op_full_speed) return false;
+                if (parent.op != op_match) {
+                    const auto bearing = calc_.atan2_deg(calc_.sub(end_.y, parent.position.y),
+                        calc_.sub(end_.x, parent.position.x));
+                    if (calc_.abs(clamp180(calc_.sub(bearing, parent.facing))) >= motion_detail::aligned_degrees)
+                        return false;
+                }
+                child.position = {end_.x, end_.y};
+                child.facing = parent.facing;
+                child.velocity = {};
+                return true;
+            }
+            if (op == op_forward || op == op_slow_speed) {
+                // A through step reaches cruise. The alternative ends at arc
+                // speed, with room for braking even on a short grid step.
+                if (parent.op == op_slow_speed || parent.op == op_full_speed) return false;
+                const auto target = op == op_forward ? config_.straight_cap : config_.max_speed;
+                if (op == op_slow_speed && target == config_.straight_cap) return false;
+                const auto rate = v > target ? limits_.deceleration : limits_.acceleration;
+                const auto ramp = calc_.div(calc_.mul(calc_.abs(calc_.sub(v, target)), calc_.add(v, target)),
+                    calc_.mul(whole(2), rate));
+                const auto step = std::max(forward_speed_, calc_.add(ramp, whole(1)));
+                child.position = {calc_.add(parent.position.x, calc_.mul(h.x, step)),
+                    calc_.add(parent.position.y, calc_.mul(h.y, step))};
+                child.facing = parent.facing;
+                child.velocity = target;
+                return true;
+            }
+            if (op != op_full_speed && v != config_.max_speed) return false;
+        } else if (!is_emergency(op)) {
+            if (is_wait(op) && !config_.allow_wait) return false;
             const bool at_full = calc_.abs(calc_.sub(v, config_.max_speed)) < limits_.acceleration;
             const bool at_slow = calc_.abs(calc_.sub(v, slow_speed_)) < limits_.acceleration;
             if (!at_full && !is_slow(op) && op != op_full_speed) return false;
@@ -259,6 +329,7 @@ bool Finder::expand(const int op, const Component& parent, const motion_detail::
                 calc_.mul(whole(2), rate));
             child.position = along(distance);
             child.frame = calc_.add(parent.frame, calc_.div(calc_.abs(calc_.sub(target, v)), rate));
+            if (two && (child.frame <= parent.frame || child.position == parent.position)) return false;
             child.velocity = target;
             return true;
         }
@@ -299,7 +370,9 @@ bool Finder::match(const Component& parent, const motion_detail::Heading& h, Com
         const Fixed distance = calc_.length(back.x, back.y);
         if (!(turn_radius_ < distance)) return false;
         // Rotate the target-to-centre direction by asin(R / d) toward the turn.
-        const Fixed tangent = calc_.sqrt(calc_.sub(calc_.mul(distance, distance), calc_.mul(turn_radius_, turn_radius_)));
+        const Fixed tangent = config_.straight_cap.raw()
+            ? calc_.mul(calc_.sqrt(calc_.sub(distance, turn_radius_)), calc_.sqrt(calc_.add(distance, turn_radius_)))
+            : calc_.sqrt(calc_.sub(calc_.mul(distance, distance), calc_.mul(turn_radius_, turn_radius_)));
         const Fixed opening = calc_.sub(whole(90), calc_.atan2_deg(tangent, turn_radius_));
         const Fixed rotate = std::clamp(opening, Fixed{}, whole(90));
         const Fixed base = calc_.atan2_deg(back.y, back.x);
@@ -308,10 +381,17 @@ bool Finder::match(const Component& parent, const motion_detail::Heading& h, Com
         child.position = {calc_.add(end_.x, calc_.mul(d.x, tangent)), calc_.add(end_.y, calc_.mul(d.y, tangent))};
         child.facing = clamp180(calc_.add(direction, whole(180)));
         const Fixed turn = calc_.abs(clamp180(calc_.sub(child.facing, parent.facing)));
+        if (config_.straight_cap.raw() && (child.position == parent.position || !turn.raw())) return false;
         const Fixed arc = calc_.div(calc_.mul(config_.max_speed, turn), config_.rate_of_turn);
         frame_and_velocity(parent.frame, parent.velocity, arc, op_match, child);
         return true;
     }
+
+motion_detail::Straight Finder::straight_leg(const Component& parent, const Component& child) {
+    return motion_detail::plan_straight(calc_, limits_,
+        {parent.frame, {parent.position.x, parent.position.y, start_.z}, parent.facing, parent.velocity},
+        {child.position.x, child.position.y, start_.z}, config_.straight_cap, child.velocity);
+}
 
 void Finder::build_final(const int last, std::vector<PathNode>& nodes) {
         std::vector<int> chain;
@@ -322,12 +402,18 @@ void Finder::build_final(const int last, std::vector<PathNode>& nodes) {
         nodes.clear();
         for (const int index : chain) {
             const auto& component = components_[static_cast<std::size_t>(index)];
+            if (config_.straight_cap.raw() && (component.op == op_forward || component.op == op_end
+                    || component.op == op_slow_speed)) {
+                const auto leg = straight_leg(components_[static_cast<std::size_t>(component.previous)], component);
+                nodes.insert(nodes.end(), leg.nodes, leg.nodes + leg.count);
+                continue;
+            }
             nodes.push_back({component.frame, {component.position.x, component.position.y, start_.z},
                 clamp180(component.facing), component.velocity});
             if (is_emergency(component.op) && nodes.size() >= 2) nodes[nodes.size() - 2].speed = Fixed{};
         }
-        MotionProfile profile = limits_;
-        motion_detail::finish_path(calc_, profile, theta_, nodes);
+        if (config_.straight_cap.raw()) motion_detail::split_long_legs(calc_, nodes);
+        else motion_detail::finish_path(calc_, limits_, theta_, nodes);
     }
 // The formation centre path's maximum speed reduction for short moves (research
 // E71-22): the planning speed drops until the target lies outside both turn circles (or ahead

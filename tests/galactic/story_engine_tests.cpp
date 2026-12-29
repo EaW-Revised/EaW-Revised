@@ -1532,6 +1532,59 @@ void victory_and_forced_triggers() {
     expect(!e.force_trigger("M.xml", "NOPE"), "an unknown event cannot be forced");
 }
 
+// WGT-31: SET_SANDBOX_OBJECTIVES writes the battle's objective text and winner into the objectives plot before the objective
+// events that follow it in the same chain read them; the plot's other STORY_VICTORY (no faction) never fires. Without that
+// plot the reward is diagnosed and changes nothing.
+void sandbox_objectives() {
+    const auto plot = [] {
+        auto complete = make("OBJ_1_COMPLETE", "STORY_VICTORY", {}, {{"OBJ_1"}});
+        complete.reward_type = "OBJECTIVE_COMPLETE";
+        auto failed = make("OBJ_1_FAILED", "STORY_VICTORY", {}, {{"OBJ_1"}});
+        failed.reward_type = "OBJECTIVE_FAILED";
+        auto display = make("DISPLAY", "STORY_ELAPSED", {"0"});
+        display.reward_type = "ENABLE_OBJECTIVE_DISPLAY";
+        auto set = make("SET", "STORY_ELAPSED", {"2"});
+        set.reward_type = "SET_SANDBOX_OBJECTIVES";
+        return sub("sandbox_standard.xml", 1, {display, set, trig("OBJ_1", {{"SET"}}, "ADD_OBJECTIVE"), complete, failed});
+    };
+    st::Config config;
+    config.tactical_plot = true;
+    config.factions = {{"EMPIRE", 2}, {"UNDERWORLD", 1}};
+    using Op = st::PlotCommand::Op;
+    config.sandbox_objectives = {{Op::reward_param, "sandbox_standard.xml", "OBJ_1", 0, {"TEXT_TACTICAL_PRIMARY_SPACE_DEFEND"}},
+        {Op::reward_param, "sandbox_standard.xml", "OBJ_1_COMPLETE", 0, {"TEXT_TACTICAL_PRIMARY_SPACE_DEFEND"}},
+        {Op::event_param, "sandbox_standard.xml", "OBJ_1_COMPLETE", 0, {"UNDERWORLD"}}};
+    auto e = engine({plot()}, config);
+    take(e.service(sec(0), false));
+    expect(names(e.take_triggered()) == Names{"DISPLAY"}, "WGT-31: the objectives display is enabled at the battle's start");
+    take(e.service(sec(1), false));
+    expect(e.take_triggered().empty(), "WGT-31: no objective before two seconds");
+    take(e.service(sec(2), false));
+    const auto set = e.take_triggered();
+    expect(names(set) == Names{"SET", "OBJ_1"} && set[0].engine_applied && !set[1].reward_params[0].empty()
+            && set[1].reward_params[0].front() == "TEXT_TACTICAL_PRIMARY_SPACE_DEFEND",
+        "WGT-31: at two seconds the objectives are set and the win objective, added in the same chain, carries its text");
+    st::BattleNotice won; won.kind = st::Battle::victory; won.faction = "EMPIRE";
+    take(e.notify(std::nullopt, won));
+    expect(e.take_triggered().empty(), "WGT-31: another faction's win completes nothing, and the objective's failure never fires");
+    won.faction = "UNDERWORLD";
+    take(e.notify(std::nullopt, won));
+    const auto done = e.take_triggered();
+    expect(names(done) == Names{"OBJ_1_COMPLETE"} && !done[0].reward_params[0].empty()
+            && done[0].reward_params[0].front() == "TEXT_TACTICAL_PRIMARY_SPACE_DEFEND",
+        "WGT-31: the local faction's win completes the objective by its text");
+    auto restored = engine({plot()}, config);
+    take(restored.restore(e.state()));
+    expect(restored.definitions()[0].events[3].params[0] == std::vector<std::string>{"UNDERWORLD"},
+        "WGT-31: the objectives written into the plot are saved with it");
+    auto bare = engine({plot()}, st::Config{});
+    take(bare.service(sec(0), false)); take(bare.service(sec(2), false));
+    const auto plain = bare.take_triggered();
+    expect(names(plain) == Names{"DISPLAY", "SET", "OBJ_1"} && plain[2].reward_params[0].empty()
+            && std::any_of(bare.diagnostics().begin(), bare.diagnostics().end(), [](const auto& row) { return row.what == "SET_SANDBOX_OBJECTIVES"; }),
+        "WGT-31: without an objectives plot SET_SANDBOX_OBJECTIVES is diagnosed and fills nothing in");
+}
+
 // WST-118: which landings an armed STORY_DEPLOY or STORY_LAND_ON event with a LINK_TACTICAL reward takes over. A deploy event
 // needs its planet (parameter 2) and, when an object is named, one of its heroes (parameter 1, case-insensitive); the planet
 // alone (no object) is the refused-invasion question. STORY_LAND_ON is asked only with `land_on` and needs its planet. An
@@ -2788,6 +2841,160 @@ void story_camera_requests() {
         "a selection without its planet is refused by name");
 }
 
+// WST-142: ZOOM_IN is a camera request with no parameter; ENABLE_FLEET_COMBINE a control request whose missing
+// parameter enables combining and whose non-integer one is refused.
+void story_tutorial_hud_rewards() {
+    const auto note = [](const char* name, const char* trigger, const char* reward, std::vector<std::string> param) {
+        auto e = make(name, "STORY_CLICK_GUI", {trigger}); e.perpetual = true; e.reward_type = reward;
+        e.reward_params[0] = std::move(param);
+        return e;
+    };
+    const std::vector<st::SubPlotDef> plots{sub("H.xml", 1, {
+        note("IN", "b_a", "ZOOM_IN", {}), note("OFF", "b_b", "ENABLE_FLEET_COMBINE", {"0"}),
+        note("ON", "b_c", "ENABLE_FLEET_COMBINE", {}), note("ON_SET", "b_d", "ENABLE_FLEET_COMBINE", {" 3 "}),
+        note("BAD", "b_e", "ENABLE_FLEET_COMBINE", {"x"})})};
+    eawr::platform::ThreadWorkerAdapter executor(1);
+    auto game = take(eawr::campaign::GameSession::create(session_setup()));
+    take(game.install_story({}, {{1, "h.xml"}}, plots));
+    std::uint64_t sequence{};
+    std::vector<std::string> seen, outcomes;
+    for (const char* control : {"b_a", "b_b", "b_c", "b_d", "b_e"}) {
+        take(game.submit(gc::GameCommand{{game.completed_tick(), {1}, ++sequence}, gc::GuiClick{control}}));
+        const auto tick = take(game.step(executor));
+        for (const auto& row : tick.story_presentation) {
+            const auto* request = std::get_if<st::ConsumerRequest>(&row.payload);
+            if (!request || row.owner != 1 || (request->consumer != st::Consumer::camera && request->consumer != st::Consumer::control)) continue;
+            std::string text = request->reward_name + (request->consumer == st::Consumer::camera ? "/camera" : "/control");
+            for (const auto& p : request->parameters) text += ":" + p;
+            seen.push_back(std::move(text));
+        }
+        for (const auto& row : tick.story_triggers) outcomes.push_back(row.outcome);
+    }
+    expect(seen == (std::vector<std::string>{"ZOOM_IN/camera", "ENABLE_FLEET_COMBINE/control:0", "ENABLE_FLEET_COMBINE/control:1",
+        "ENABLE_FLEET_COMBINE/control:1"}), "ZOOM_IN and ENABLE_FLEET_COMBINE reach the plot owner's seat as HUD requests");
+    expect(outcomes.size() == 5 && outcomes[0] == "applied" && outcomes[2] == "applied"
+        && outcomes[4].starts_with("refused: ENABLE_FLEET_COMBINE needs an integer"), "a non-integer combine flag is refused by name");
+}
+
+// WST-143: FORCE_RESPAWN makes the queued return of its type due now, and the next return service places the hero; a
+// type nobody waits for changes nothing, and a missing or unknown type is refused. Equal on every worker count.
+void story_force_respawn() {
+    const auto note = [](const char* name, const char* trigger, std::vector<std::string> param) {
+        auto e = make(name, "STORY_CLICK_GUI", {trigger}); e.perpetual = true; e.reward_type = "FORCE_RESPAWN";
+        e.reward_params[0] = std::move(param);
+        return e;
+    };
+    const auto setup = session_setup();
+    constexpr gc::TypeId team = 901, other = 902;
+    const std::vector<st::SubPlotDef> plots{sub("H.xml", 1, {note("NONE", "b_a", {}), note("UNKNOWN", "b_b", {"Nobody_Team"}),
+        note("OTHER", "b_c", {"Other_Team"}), note("URAI", "b_d", {" urai_fen_team "})})};
+    std::optional<std::vector<std::string>> reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto game = take(eawr::campaign::GameSession::create(setup));
+        game.set_story_identities({}, {}, {{team, "Urai_Fen_Team"}, {other, "Other_Team"}}, {}, {});
+        take(game.install_story({}, {{1, "h.xml"}}, plots));
+        std::vector<std::pair<gc::TypeId, gc::PlanetId>> placed;
+        game.set_hero_placement([&](const gc::HeroReturnRecord& record, const gc::PlanetId planet) {
+            placed.emplace_back(record.type, planet);
+            return eawr::core::Result<bool>::success(true);
+        });
+        gc::HeroDefeat defeat; defeat.id = 9001; defeat.type = defeat.respawn_type = team; defeat.named = true;
+        defeat.owner = 1; defeat.planet = setup.planets.front().id;
+        defeat.default_seconds = Fixed::from_raw(500 * Fixed::scale);
+        expect(take(game.schedule_hero_defeat(defeat, executor)).scheduled, "the defeat queues a return");
+        const auto deadline = game.return_state().heroes.front().deadline;
+        std::uint64_t sequence{};
+        std::vector<std::string> outcomes;
+        for (const char* control : {"b_a", "b_b", "b_c"}) {
+            take(game.submit(gc::GameCommand{{game.completed_tick(), {1}, ++sequence}, gc::GuiClick{control}}));
+            for (const auto& row : take(game.step(executor)).story_triggers) outcomes.push_back(row.outcome);
+        }
+        expect(outcomes.size() == 3 && outcomes[0].starts_with("refused: FORCE_RESPAWN needs a hero type")
+            && outcomes[1].starts_with("refused: FORCE_RESPAWN names no type") && outcomes[2] == "applied: 0 queued return(s) due now",
+            "a missing or unknown type is refused, a type nobody waits for changes nothing");
+        expect(game.return_state().heroes.size() == 1 && game.return_state().heroes.front().deadline == deadline && placed.empty(),
+            "the return keeps its own time until its type is forced");
+        take(game.submit(gc::GameCommand{{game.completed_tick(), {1}, ++sequence}, gc::GuiClick{"b_d"}}));
+        const auto forced = take(game.step(executor));
+        expect(forced.story_triggers.size() == 1 && forced.story_triggers.front().outcome == "applied: 1 queued return(s) due now",
+            "the hero's own type, in any case, makes its return due");
+        for (int i = 0; i < 3 && placed.empty(); ++i) static_cast<void>(take(game.step(executor)));
+        expect(placed.size() == 1 && placed.front().first == team && game.return_state().heroes.empty(),
+            "the next return service places the hero long before its own deadline");
+        expect(game.galaxy().clock().galactic_frame < deadline, "the forced return comes before the timer would have");
+        std::vector<std::string> run{std::to_string(placed.front().second), std::to_string(game.completed_tick()), take(game.step(executor)).state_hash.get()};
+        if (!reference) reference = run;
+        else expect(run == *reference, "every worker count forces the same return at the same tick");
+    }
+}
+
+// WST-147: LOCK_PLANET_SELECTION is a control request for the plot owner's seat (1 locks, 0 unlocks); without an integer
+// it is refused, and the plot that set it releases it when it ends, as LOCK_CONTROLS does.
+void story_planet_selection_lock() {
+    const auto note = [](const char* name, const char* trigger, std::vector<std::string> param) {
+        auto e = make(name, "STORY_CLICK_GUI", {trigger}); e.perpetual = true; e.reward_type = "LOCK_PLANET_SELECTION";
+        e.reward_params[0] = std::move(param);
+        return e;
+    };
+    const std::vector<st::SubPlotDef> plots{sub("H.xml", 1, {note("LOCK", "b_a", {"1"}), note("UNLOCK", "b_b", {"0"}), note("BAD", "b_c", {})})};
+    eawr::platform::ThreadWorkerAdapter executor(1);
+    auto game = take(eawr::campaign::GameSession::create(session_setup()));
+    take(game.install_story({}, {{1, "h.xml"}}, plots));
+    std::uint64_t sequence{};
+    std::vector<std::string> seen, outcomes;
+    for (const char* control : {"b_a", "b_b", "b_c"}) {
+        take(game.submit(gc::GameCommand{{game.completed_tick(), {1}, ++sequence}, gc::GuiClick{control}}));
+        const auto tick = take(game.step(executor));
+        for (const auto& row : tick.story_presentation) {
+            const auto* request = std::get_if<st::ConsumerRequest>(&row.payload);
+            if (request && row.owner == 1 && request->consumer == st::Consumer::control) seen.push_back(request->reward_name + ":" + request->parameters.front());
+        }
+        for (const auto& row : tick.story_triggers) outcomes.push_back(row.outcome);
+    }
+    expect(seen == (Names{"LOCK_PLANET_SELECTION:1", "LOCK_PLANET_SELECTION:0"}), "the lock and the unlock reach the plot owner's seat");
+    expect(outcomes.size() == 3 && outcomes[2].starts_with("refused: LOCK_PLANET_SELECTION needs an integer"), "a lock without its flag is refused");
+}
+
+// WST-145: SHOW_SPECIAL_SLOT is a HUD request for the plot owner's seat with the planet, the slot keyword and a show flag;
+// an empty third parameter shows, a zero or unreadable one clears; a missing planet or slot, an unknown planet and a
+// keyword the original does not have are refused.
+void story_special_slot() {
+    const auto note = [](const char* name, const char* trigger, std::vector<std::vector<std::string>> params) {
+        auto e = make(name, "STORY_CLICK_GUI", {trigger}); e.perpetual = true; e.reward_type = "SHOW_SPECIAL_SLOT";
+        for (std::size_t slot = 0; slot < params.size(); ++slot) e.reward_params[slot] = std::move(params[slot]);
+        return e;
+    };
+    const std::vector<st::SubPlotDef> plots{sub("H.xml", 1, {note("SHOW", "b_a", {{"ryloth"}, {"CORRUPTION_SLOT"}, {}}),
+        note("HIDE", "b_b", {{"Ryloth"}, {"CORRUPTION_SLOT"}, {"0"}}), note("WORD", "b_c", {{"Ryloth"}, {"RAID_SLOT"}, {"x"}}),
+        note("SHOW_2", "b_d", {{"Ryloth"}, {"BLACK_MARKET_SLOT"}, {"2"}}), note("NO_SLOT", "b_e", {{"Ryloth"}}),
+        note("NOWHERE", "b_f", {{"Nowhere"}, {"RAID_SLOT"}}), note("NEUTRALIZE", "b_g", {{"Ryloth"}, {"NEUTRALIZE_HERO_SLOT"}})})};
+    eawr::platform::ThreadWorkerAdapter executor(1);
+    const auto setup = session_setup();
+    auto game = take(eawr::campaign::GameSession::create(setup));
+    game.set_story_identities({{setup.planets.front().id, "Ryloth"}}, {}, {}, {}, {});
+    take(game.install_story({}, {{1, "h.xml"}}, plots));
+    std::uint64_t sequence{};
+    std::vector<std::string> seen, outcomes;
+    for (const char* control : {"b_a", "b_b", "b_c", "b_d", "b_e", "b_f", "b_g"}) {
+        take(game.submit(gc::GameCommand{{game.completed_tick(), {1}, ++sequence}, gc::GuiClick{control}}));
+        const auto tick = take(game.step(executor));
+        for (const auto& row : tick.story_presentation) {
+            const auto* request = std::get_if<st::ConsumerRequest>(&row.payload);
+            if (!request || row.owner != 1 || request->reward_name != "SHOW_SPECIAL_SLOT") continue;
+            std::string text = request->consumer == st::Consumer::gui ? "gui" : "other";
+            for (const auto& p : request->parameters) text += ":" + p;
+            seen.push_back(std::move(text));
+        }
+        for (const auto& row : tick.story_triggers) outcomes.push_back(row.outcome);
+    }
+    expect(seen == (Names{"gui:ryloth:CORRUPTION_SLOT:1", "gui:Ryloth:CORRUPTION_SLOT:0", "gui:Ryloth:RAID_SLOT:0",
+        "gui:Ryloth:BLACK_MARKET_SLOT:1"}), "the slot requests reach the plot owner's seat with a normalised show flag");
+    expect(outcomes.size() == 7 && outcomes[4].starts_with("refused: SHOW_SPECIAL_SLOT needs a planet and a slot type")
+        && outcomes[5].starts_with("refused: SHOW_SPECIAL_SLOT names no planet") && outcomes[6].starts_with("refused: SHOW_SPECIAL_SLOT names no slot type"),
+        "a missing slot, an unknown planet and a keyword without a slot are refused by name");
+}
+
 // WST-38/76: a SELECT_PLANET reward raises STORY_SELECT_PLANET itself, once for every plot however many human seats there
 // are, with no viewer command; a name that is no planet raises nothing.
 void story_scripted_selection() {
@@ -3040,6 +3247,36 @@ void story_summary_close_completes_goal() {
     expect(!game.story_goals(1)->goals[0].completed, "a click on a control of that name is not the closing");
     click(std::string(st::close_story_dialog_click).c_str());
     expect(game.story_goals(1)->goals[0].completed, "the closing completes the goal: it moves to the Completed tab");
+}
+
+// WST-140: the command bar's mouse press and a planet fleet icon's drag are STORY_GENERIC CLICK and START_FLEET_DRAG, raised as
+// reserved GuiClick components that the listener list names only for a plot with such an event; a plain click of those words
+// is a STORY_CLICK_GUI, not the generic.
+void hud_generic_clicks() {
+    auto pressed = make("PRESSED", "STORY_GENERIC", {"click"});
+    auto dragged = make("DRAGGED", "STORY_GENERIC", {"Start_Fleet_Drag"});
+    pressed.reward_type = dragged.reward_type = "CREDITS"; pressed.reward_params[0] = dragged.reward_params[0] = {"1"};
+    const std::vector<st::SubPlotDef> plots{sub("H.xml", 1, {pressed, dragged})};
+    expect(engine(plots).click_listeners() == Names{"STORY_GENERIC:CLICK", "STORY_GENERIC:START_FLEET_DRAG"},
+        "a plot that hears the press and the drag lists both reserved components");
+    expect(st::generic_click_name(st::click_generic) == "CLICK" && st::generic_click_name("click").empty(),
+        "only the reserved component names a generic");
+    eawr::platform::ThreadWorkerAdapter executor(1);
+    auto game = take(eawr::campaign::GameSession::create(session_setup()));
+    take(game.install_story({}, {{1, "h.xml"}}, plots));
+    static_cast<void>(take(game.step(executor)));
+    std::uint64_t sequence{};
+    const auto click = [&](std::string_view control) {
+        take(game.submit(gc::GameCommand{{game.completed_tick(), {1}, ++sequence}, gc::GuiClick{std::string(control)}}));
+        static_cast<void>(take(game.step(executor)));
+    };
+    click("click"); click("START_FLEET_DRAG");
+    const auto* story = game.story_engine();
+    expect(!story->triggered("H.xml", "PRESSED") && !story->triggered("H.xml", "DRAGGED"), "a click on a control of that name is not the generic");
+    click(st::click_generic);
+    expect(story->triggered("H.xml", "PRESSED") && !story->triggered("H.xml", "DRAGGED"), "the reserved press is STORY_GENERIC click");
+    click(st::start_fleet_drag_generic);
+    expect(story->triggered("H.xml", "DRAGGED"), "the reserved drag is STORY_GENERIC start_fleet_drag");
 }
 
 // WST-38: a planet selection fires the events whose planet list names the planet (any case), an empty list every planet. The
@@ -3329,7 +3566,8 @@ int case_galactic_story_engine_tests(int argc, char** argv) {
         loader(argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path("story-engine"));
         campaign_story_routes(argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path("story-engine"));
         check_destroyed_events(); battle_events(); battle_perpetual_and_classes(); conquest_events(); loss_events(); accumulate_events(); credit_and_base_loss_in_the_session(); counters_save_and_digest(); counter_restart_after_lua_edit(); travel_events(); planet_destroyed_events(); planetless_travel_events(); reward_notices_reach_only_live_events(); waiting_reward_keeps_its_place(); waiting_reward_survives_a_save(); move_events(); hero_moves_per_arrival(); hero_defeat_events(); tactical_destroy_events(); construct_events();
-        session(); counters_in_the_game_checkpoint(); speech_queue(); speech_in_the_session(); text_and_corruption_events(); victory_and_forced_triggers(); landing_takeover(); land_mission_owner_side(); holocron_goals(); forced_clicks(); click_reaches_unseated_plots(); click_gates(); story_pause_toggle(); story_hud_requests(); story_tutorial_cursor_requests(); story_camera_requests(); story_scripted_selection(); story_selections_past_the_depth_limit(); story_lock_release(); story_objectives(); story_goal_rewards(); story_summary_close_completes_goal(); planet_selection(); ability_type_locks(); space_tactical_plots(); retreat_blocks(); battle_switches(); click_every_control(); session_rewards(); published_story_fault(); hero_respawn_after_auto_resolve();
+        session(); counters_in_the_game_checkpoint(); speech_queue(); speech_in_the_session(); text_and_corruption_events(); victory_and_forced_triggers(); landing_takeover(); land_mission_owner_side(); holocron_goals(); forced_clicks(); click_reaches_unseated_plots(); click_gates(); story_pause_toggle(); story_hud_requests(); story_tutorial_cursor_requests(); story_camera_requests(); story_tutorial_hud_rewards(); story_force_respawn(); story_planet_selection_lock(); story_special_slot(); story_scripted_selection(); story_selections_past_the_depth_limit(); story_lock_release(); story_objectives(); story_goal_rewards(); story_summary_close_completes_goal(); hud_generic_clicks(); planet_selection(); ability_type_locks(); space_tactical_plots(); retreat_blocks(); battle_switches(); click_every_control(); session_rewards(); published_story_fault(); hero_respawn_after_auto_resolve();
+        sandbox_objectives();
     } catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

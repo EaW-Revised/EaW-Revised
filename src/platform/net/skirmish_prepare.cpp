@@ -49,6 +49,8 @@ core::Result<core::PreparedContentIdentity> skirmish_room_content(const vfs::Vfs
         }
         layer.name = net::sanitize_lobby_text(layer.name, 192);
     }
+    const auto& fixes = identity.value().revised_fixes_digest;
+    if (!fixes.empty()) hash.update(std::span(reinterpret_cast<const std::uint8_t*>(fixes.data()), fixes.size()));
     content.digest = hash.digest();
     return Result::success(std::move(content));
 }
@@ -362,7 +364,7 @@ core::Result<net::LobbyGame> encode_lan_lobby_game(const skirmish::FixtureOption
     }
     std::ostringstream out; out.imbue(std::locale::classic());
     const auto& m = *options.match;
-    out << 5 << ' ' << input_delay << ' ' << options.cheats_permitted << ' ' << options.seed.has_value() << ' ' << options.seed.value_or(0)
+    out << 6 << ' ' << input_delay << ' ' << options.cheats_permitted << ' ' << options.space_fleet_grouping << ' ' << options.seed.has_value() << ' ' << options.seed.value_or(0)
         << ' ' << options.victory_condition.has_value() << ' ' << static_cast<unsigned>(options.victory_condition.value_or(sim::tactical::VictoryCondition::none))
         << ' ' << m.allow_heroes << ' ' << m.allow_superweapons << ' ' << m.free_starting_units << ' ' << m.pre_built_base
         << ' ' << m.allow_random_events << ' ' << m.credits.raw() << ' ' << m.start_tech << ' ' << m.max_tech
@@ -403,9 +405,9 @@ core::Result<skirmish::FixtureOptions> decode_lan_lobby_game(const net::LobbySna
     skirmish::FixtureOptions result; result.map = snapshot.game.map; result.match.emplace();
     auto& m = *result.match;
     if (!(in >> version)) return bad();
-    if (version != 5) return Result::failure(net::lobby_diagnostic(net::LobbyReason::invalid_choice,
+    if (version != 6) return Result::failure(net::lobby_diagnostic(net::LobbyReason::invalid_choice,
         "Unsupported skirmish staging options version; all peers must use the same build."));
-    if (!(in >> delay >> result.cheats_permitted >> seed_given >> seed >> victory_given >> victory >> m.allow_heroes >> m.allow_superweapons >> m.free_starting_units >> m.pre_built_base
+    if (!(in >> delay >> result.cheats_permitted >> result.space_fleet_grouping >> seed_given >> seed >> victory_given >> victory >> m.allow_heroes >> m.allow_superweapons >> m.free_starting_units >> m.pre_built_base
         >> m.allow_random_events >> credits >> m.start_tech >> m.max_tech >> m.game_timer >> m.win_integer >> m.auto_resolve >> win
         >> std::quoted(m.win_condition) >> std::quoted(m.tactical_win_condition) >> count)
         || delay == 0 || delay > net::max_input_delay || victory > static_cast<unsigned>(sim::tactical::VictoryCondition::all_enemy_units_destroyed)

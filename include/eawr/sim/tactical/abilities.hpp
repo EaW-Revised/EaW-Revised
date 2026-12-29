@@ -60,10 +60,29 @@ struct ChargedBlastProfile {
 };
 enum class HealingLightKind : std::uint8_t { color_flash, linear_pulse, two_way_pulse };
 
+// ABG-02: one authored light effect of a handler. No frames: the handler has none.
+struct AbilityLight {
+    HealingLightKind kind{};
+    std::array<math::Fixed, 3> colour{}, colour2{};
+    std::uint32_t frames{}, pulses{1};
+    friend bool operator==(const AbilityLight&, const AbilityLight&) = default;
+};
+// WLAB-87: what a land handler shows and plays when its bolts start. Presentation only: nothing here changes a battle.
+struct AbilityLook {
+    std::string lightning{}, source_bone{}, target_bone{};
+    std::string activate_sfx{}, target_sfx{}, owner_particle{}, target_particle{};
+    // WLAB-85: the bribe's two answers, and the sound of what the handler makes appear.
+    std::string success_sfx{}, fail_sfx{}, object_sfx{};
+    std::vector<std::string> owner_bones{}, target_bones{}; // the first one the model has, else its root
+    AbilityLight owner_light{}, target_light{};
+    friend bool operator==(const AbilityLook&, const AbilityLook&) = default;
+};
+
 struct LandChannelProfile {
     std::uint32_t windup_frames{}, active_frames{};
     TypeId team_member{};
     math::Fixed min_range{}, max_range{};
+    AbilityLook look{};
     friend bool operator==(const LandChannelProfile&, const LandChannelProfile&) = default;
 };
 
@@ -423,6 +442,8 @@ struct LandPayloadProfile {
     std::uint64_t categories{};
     math::Fixed min_range{}, max_range{}, trigger_radius{}, radius{}, damage{};
     std::uint32_t count{1}, delay{}, fuse{}, interval{}, limit{};
+    math::Fixed scatter{}; // WLAB-70: how far from the marker a mine may lie
+    math::Fixed mark_front{}, mark_side{}; // WLAB-70: half sizes of the marker a mine order aims at, along its X axis and across
     // A later wave starts from the last held pose of the preceding descent.
     struct Rope {
         math::Vec2 first{}, held{};
@@ -572,6 +593,10 @@ inline constexpr std::uint32_t max_ability_frames = 30U * 3600U;
 // WLAB-39 to WLAB-41: the bombs a unit throws, which stick where they land.
 [[nodiscard]] constexpr bool thrown_bomb_kind(const AbilityKind kind) noexcept {
     return kind == AbilityKind::sticky_bomb || kind == AbilityKind::place_remote_bomb;
+}
+// WLAB-25, WLAB-39 to WLAB-41: a bomb a land unit leaves behind. It goes off without its unit, which may be gone by then.
+[[nodiscard]] constexpr bool land_bomb_kind(const AbilityKind kind) noexcept {
+    return kind == AbilityKind::untargeted_sticky_bomb || thrown_bomb_kind(kind);
 }
 // #10843: the two spawned-object kinds a space unit carries beyond the 32 space kinds (the original takes the kind from the
 // type table in both domains). Their command payloads follow the land rule: an object when targeted (CBA-09), else none.
@@ -859,6 +884,9 @@ inline constexpr std::uint32_t rate_window_frames = 30;
 inline constexpr std::int64_t defend_rate_threshold = 20;
 [[nodiscard]] bool rate_window_closes(std::uint64_t tick) noexcept;
 void close_rate_window(DurabilityState& state) noexcept;
+
+// RCC-101: every running recharge ends on the next tick, where the ability service sees it become ready.
+void end_recharges(AbilityState& state, std::uint64_t tick) noexcept;
 
 // The canonical record of a unit's abilities (docs/replay-format.md).
 void append_abilities(std::vector<std::uint8_t>& bytes, const AbilityState& state);

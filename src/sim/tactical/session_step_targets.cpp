@@ -202,8 +202,9 @@ core::Result<void> session_detail::Tick::retry_buzz_targets(std::vector<LiveUnit
             const auto range = partition_range(partition, moving.size());
             for (auto index = range.begin; index < range.end; ++index) {
                 const auto& source = moving[index];
+                // TL-22: nor does a departing one release its droids.
                 if (!source.abilities || !source.abilities->pending_buzz_position
-                    || arrivals.contains(source.state.entity_id)) continue;
+                    || arrivals.contains(source.state.entity_id) || impl_->departing(source.state.entity_id)) continue;
                 const auto mind = minds.find(source.state.entity_id);
                 if (mind == minds.end()) {
                     buzz_requests[partition].push_back({index, false});
@@ -908,9 +909,19 @@ core::Result<void> session_detail::Tick::orders() {
             }
         });
         if (!checked) return core::Result<void>::failure(checked.error());
+        // DEV-66. A queued fleet leg enters the mapper once, with all survivors.
+        std::set<CommandKey> waiting;
+        if (impl_->movement_rules.keep_formation || impl_->movement_rules.arrive_together) {
+            for (std::size_t index = 0; index < moving.size(); ++index) {
+                const auto& route = moving[index].waypoints;
+                if (route && route->fleet && !route->points.empty() && !ready[index]) waiting.insert(*route->fleet);
+            }
+        }
         // HCB-59: each ship formation or squadron team advances independently.
         // FM-02, FC-66/67, FSC-67: a fast formation never waits for another.
         for (std::size_t index = 0; index < moving.size(); ++index) {
+            const auto& route = moving[index].waypoints;
+            if (route && route->fleet && waiting.contains(*route->fleet)) continue;
             if (ready[index] != 0U) orders_->waypoint_ready.push_back(moving[index].state.entity_id);
         }
     }

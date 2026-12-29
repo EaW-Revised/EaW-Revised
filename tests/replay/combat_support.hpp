@@ -85,6 +85,7 @@ void test_randomized_fire_bones();
 void test_hardpoint_min_range();
 void test_launcher_cone();
 void test_object_turret();
+void test_object_turret_power_up();
 void test_object_turret_squadron_reach();
 void test_hardpoint_turret();
 void test_fire_bone_pole();
@@ -93,6 +94,7 @@ void test_fires_forward();
 void test_fixed_scatter_radius();
 void test_immobile_kept_hardpoint();
 void test_ship_formation_hardpoint();
+void test_ordered_hardpoint_split();
 void test_unit_weapon_targeting_and_muzzles();
 void test_deploy_pose_weapon_bones();
 void test_deploy_pose_checkpoint();
@@ -115,6 +117,8 @@ void test_orders_regained_target();
 void test_orders_workers_and_replay();
 void test_hardpoint_orders();
 void test_ship_hardpoint_handoff();
+void test_ship_attack_order_handoff();
+void test_handed_target_owner_change();
 void test_hardpoint_orders_replay();
 
 } // namespace combat_test_support

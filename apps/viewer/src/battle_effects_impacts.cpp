@@ -1,8 +1,11 @@
 #include "eawr/core/load_profile.hpp"
 #include "battle_effects.hpp"
 #include "frame_timer.hpp"
+#include "eawr/presentation/animation/unit_clips.hpp"
+#include "eawr/presentation/live/ability_blasts.hpp"
 #include "eawr/presentation/render_categories.hpp"
 #include "eawr/presentation/particles/contact_frame.hpp"
+#include "eawr/presentation/particles/step_clock.hpp"
 #include "eawr/presentation/space/debris.hpp"
 #include "eawr/presentation/space/event_snapshot_cache.hpp"
 #include "eawr/presentation/space/snapshot_index.hpp"
@@ -42,7 +45,7 @@ struct FighterEffectScope final {
 };
 
 // A detached effect that never reports finished is released after this many further samples.
-constexpr std::uint32_t drain_limit_frames = 300;
+constexpr std::uint32_t drain_limit_frames = 334; // 10 s of the particles' clock
 // The report keeps this many placed shield hits.
 constexpr std::size_t shield_sample_limit = 64;
 [[nodiscard]] space::Vec3d dvec(const V value) { return {value.x, value.y, value.z}; }
@@ -119,7 +122,10 @@ BattleEffects::SpawnOutcome BattleEffects::spawn(const std::string& particle, co
     }
     backend_->set_spawn_context(particle, tick, fighter_effect_context
         || (render_categories::fighter_experiment() && render_categories::fighter_entities.contains(owner)));
-    auto handle = registry_->spawn_authored(type->system, request_seed);
+    particles::EmitterFrame frame;
+    frame.origin = {static_cast<float>(position[0]), static_cast<float>(position[1]), static_cast<float>(position[2])};
+    frame.basis = basis;
+    auto handle = registry_->spawn_authored(type->system, request_seed, type->surface_at(frame));
     struct Unpublished final {
         particles::EffectRegistry* registry;
         particles::EffectHandle handle;
@@ -135,9 +141,6 @@ BattleEffects::SpawnOutcome BattleEffects::spawn(const std::string& particle, co
         return {SpawnState::refused, handle.refusal};
     }
     try {
-        particles::EmitterFrame frame;
-        frame.origin = {static_cast<float>(position[0]), static_cast<float>(position[1]), static_cast<float>(position[2])};
-        frame.basis = basis;
         if (!registry_->set_frame(handle.handle, frame)) {
             ++spawn_failed_[key];
             return {SpawnState::refused, particles::EffectRegistry::Refusal::definition_failure};
@@ -145,6 +148,7 @@ BattleEffects::SpawnOutcome BattleEffects::spawn(const std::string& particle, co
         const std::size_t row = spawn_log_.size() < spawn_log_limit ? spawn_log_.size() : spawn_log_limit;
         if (row < spawn_log_limit) spawn_log_.push_back({tick, key, std::nullopt, frame, owner, bone});
         LiveEffect effect{handle.handle, particle, birth_, 0U, type->lifetime_frames, false, false, row, std::nullopt, 0U, frame};
+        if (type->surface) effect.surface_offset = type->surface_offset;
         if (type->attached_to_collision && owner != sim::invalid_entity_id) {
             const auto posed = contact_bones_ ? contact_bones_(owner, bone) : std::nullopt;
             const auto offset = posed ? particles::contact_local_frame(posed->frame, frame) : std::nullopt;
@@ -191,7 +195,7 @@ BattleEffects::SpawnOutcome BattleEffects::spawn(const std::string& particle, co
 
 bool BattleEffects::step_effect(LiveEffect& effect, bool& gone, const std::uint32_t elapsed) {
     gone = false;
-    auto advanced = registry_->advance(effect.handle, static_cast<float>(elapsed) * presentation_constants::logical_frame_seconds, camera_frame_);
+    auto advanced = registry_->advance(effect.handle, static_cast<float>(elapsed) * particles::step_clock::seconds_per_frame, camera_frame_);
     if (!advanced) {
         failure_ = "battle effect " + effect.particle + ": " + core::format_diagnostic(advanced.error());
         return false;
@@ -227,8 +231,10 @@ bool BattleEffects::follow_contacts(const tactical::TacticalSnapshot& latest) {
         if (!effect->contact || effect->detached) { ++effect; continue; }
         auto& contact = *effect->contact;
         const auto owner = space::find_instance(latest, contact.owner);
-        const auto posed = owner && contact_bones_ ? contact_bones_(contact.owner, contact.bone) : std::nullopt;
-        if (!owner || !posed) {
+        auto posed = owner && contact_bones_ ? contact_bones_(contact.owner, contact.bone) : std::nullopt;
+        if (!contact.clone_bone.empty() && clone_bones_)
+            if (const auto clone = clone_bones_(contact.owner, contact.clone_bone)) posed = clone->bone;
+        if (!posed) {
             // PS-04: removal freezes the final frame and obeys the group's leave-particles flag.
             auto detached = registry_->detach(effect->handle);
             effect->detached = true;
@@ -239,11 +245,14 @@ bool BattleEffects::follow_contacts(const tactical::TacticalSnapshot& latest) {
                 continue;
             }
         } else {
-            const auto frame = particles::contact_world_frame(posed->frame, contact.offset);
+            const auto frame = effect->steps
+                ? particles::contact_world_frame(live::effect_frame(posed->frame,
+                      live::effect_step(*effect->steps, due_ > effect->born ? due_ - effect->born : 0U).scale), effect->in_model)
+                : particles::contact_world_frame(posed->frame, contact.offset);
             if (posed->visible && contact.hidden) {
                 // PS-03: showing the same bone resets its group; the particle object's timer continues.
                 const ParticleType* type = particle_type(effect->particle);
-                auto reset = type && type->system ? registry_->spawn_authored(type->system, seed_++)
+                auto reset = type && type->system ? registry_->spawn_authored(type->system, seed_++, type->surface_at(frame))
                     : particles::EffectRegistry::Admission{0, particles::EffectRegistry::Refusal::definition_failure};
                 if (reset) {
                     if (!registry_->set_frame(reset.handle, frame)) {
@@ -268,6 +277,13 @@ bool BattleEffects::follow_contacts(const tactical::TacticalSnapshot& latest) {
             if (!registry_->set_frame(effect->handle, frame)) {
                 failure_ = "battle contact frame could not be placed";
                 return false;
+            }
+            if (effect->surface_offset) {
+                const auto place = particles::contact_world_frame(frame, *effect->surface_offset);
+                if (!registry_->set_mesh_frame(effect->handle, {place.origin, place.basis})) {
+                    failure_ = "battle contact mesh could not be placed";
+                    return false;
+                }
             }
             contact.last = frame;
             effect->frame = frame;
@@ -307,7 +323,7 @@ bool BattleEffects::advance_until(const std::uint64_t target) {
 
                 batch_handles_.push_back(effect.handle);
                 elapsed.push_back(static_cast<std::uint32_t>(count));
-                deltas.push_back(static_cast<float>(count) * presentation_constants::logical_frame_seconds);
+                deltas.push_back(static_cast<float>(count) * particles::step_clock::seconds_per_frame);
             }
             if (auto advanced = registry_->advance_all(batch_handles_, deltas, camera_frame_, batch_stats_); !advanced) {
                 failure_ = "folded effect: " + core::format_diagnostic(advanced.error());
@@ -343,7 +359,7 @@ bool BattleEffects::advance_until(const std::uint64_t target) {
         for (const LiveEffect& effect : effects_) {
             if (effect.born <= samples_) batch_handles_.push_back(effect.handle);
         }
-        if (auto advanced = registry_->advance_all(batch_handles_, presentation_constants::logical_frame_seconds, camera_frame_, batch_stats_);
+        if (auto advanced = registry_->advance_all(batch_handles_, particles::step_clock::seconds_per_frame, camera_frame_, batch_stats_);
             !advanced) {
             failure_ = "battle effect: " + core::format_diagnostic(advanced.error());
             return false;
@@ -884,15 +900,21 @@ bool BattleEffects::present_reached_effects(const std::span<const platform::Live
         std::erase_if(seen_deaths_, [&](const auto& death) { return death.second + 8 < record.tick; });
         if (before_spawn) for (const auto& spawn_state : before_spawn->ability_spawns()) {
             if (spawn_state.kind == tactical::AbilityKind::cluster_bomb || spawn_state.kind == tactical::AbilityKind::fow_reveal_ping) continue;
-            if (spawn_state.detonated || spawn_state.due + 1 != record.tick) continue;
+            if (!live::ability_spawn_blasted(spawn_state, after_refill, record.tick)) continue;
             // WSD-11: a self-destruct's source has left the world; the blast shows if it was seen dying.
+            // WPJ-40: a land bomb's blast shows where its own place is in view, whatever became of its unit.
             if (spawn_state.kind == tactical::AbilityKind::self_destruct ? !seen_deaths_.contains(spawn_state.source)
-                                                                         : !units(spawn_state.source)) continue;
+                : tactical::land_bomb_kind(spawn_state.kind) && projectile_observer_
+                    ? !projectile_observer_(spawn_state.owner, spawn_state.position, record.tick, true)
+                    : !units(spawn_state.source)) continue;
+            const std::array<double, 3> position{to_float(spawn_state.position.x), to_float(spawn_state.position.y), to_float(spawn_state.position.z)};
+            if (tactical::land_bomb_kind(spawn_state.kind))
+                terminal_sounds_.push_back({{}, {static_cast<float>(position[0]), static_cast<float>(position[1]),
+                    static_cast<float>(position[2])}, false, spawn_state.type});
             const auto type = types_.find(spawn_state.type);
             if (type == types_.end()) continue;
             const auto look = type->second.weapons.find(tactical::object_weapon);
             if (look == type->second.weapons.end()) continue;
-            const std::array<double, 3> position{to_float(spawn_state.position.x), to_float(spawn_state.position.y), to_float(spawn_state.position.z)};
             const auto& terminal = look->second.death_explosion.empty()
                 ? look->second.lifetime_detonation : look->second.death_explosion;
             if (!process_spawn(terminal, position, {}, "hero_detonation", record.tick)) return false;
@@ -1002,7 +1024,12 @@ bool BattleEffects::present_reached_effects(const std::span<const platform::Live
                 continue;
             }
             if (event.kind == tactical::EventKind::unit_destroyed || event.kind == tactical::EventKind::spin_away_ended) {
-                if (!process_spawn(type->second.death_explosion, death.position, death.basis, "death", record.tick)) return false;
+                // UA-17: on land the wreck plays its own type's explosion, at the height that type is aimed at.
+                const WreckLook* const wreck = land_ ? wreck_of(type->second, event, record.tick) : nullptr;
+                auto place = death.position;
+                if (wreck) place[2] += wreck->height;
+                if (!process_spawn(wreck ? wreck->start_explosion : type->second.death_explosion, place, death.basis,
+                                   "death", record.tick)) return false;
                 if (event.kind == tactical::EventKind::unit_destroyed) seen_deaths_[event.unit] = record.tick;
                 last_seen_.erase_slot(seen);
                 continue;
@@ -1011,6 +1038,14 @@ bool BattleEffects::present_reached_effects(const std::span<const platform::Live
         }
     }
     return true;
+}
+
+const BattleEffects::WreckLook* BattleEffects::wreck_of(const TypeLooks& looks, const tactical::Event& event,
+                                                        const std::uint64_t death_tick) const {
+    const auto clone = animation::death_clone_type(looks.death_clones, tactical::damage_kind_name(event.damage_kind),
+        death_clone_draw_ ? death_clone_draw_(event.unit, death_tick) : 0U);
+    const auto found = wrecks_.find(clone ? core::to_lower(*clone) : looks.own_wreck);
+    return found == wrecks_.end() ? nullptr : &found->second;
 }
 
 bool BattleEffects::frame(const std::span<const platform::LiveTickEvents> reached,
@@ -1069,6 +1104,20 @@ bool BattleEffects::frame(const std::span<const platform::LiveTickEvents> reache
         return snapshot_at ? event_snapshots.get(tick, snapshot_at) : nullptr;
     };
     if (!present_reached_effects(reached, units, bones, camera, due, sample_of, snapshot_for)) return false;
+    for (const WreckEnd& end : std::exchange(wreck_ends_, {})) {
+        const auto look = wrecks_.find(core::to_lower(end.type));
+        if (look == wrecks_.end()) continue;
+        // One hard extent ahead of the wreck and one to its left, along its heading.
+        const auto heading = space::live_unit_axes(end.yaw_degrees, 0.0, 0.0);
+        auto place = end.position;
+        for (std::size_t axis = 0; axis < 2; ++axis)
+            place[axis] += heading.x[axis] * look->second.extent[0] + heading.y[axis] * look->second.extent[1];
+        place[2] += look->second.height;
+        birth_ = sample_of(end.presented_tick);
+        if (!process_spawn(look->second.end_explosion, place,
+                death_frame(end.position, end.yaw_degrees, end.roll_degrees, end.pitch_degrees).basis, "wreck_end",
+                static_cast<std::uint64_t>(std::max(0.0, end.presented_tick)) + 1U)) return false;
+    }
     owner_events.finish();
     FrameTimer owner_projectiles(measure_owner_ ? &owner_timings_[5] : nullptr);
     if (!draw_projectiles(previous, latest, alpha, units, depth_camera)) return false;
@@ -1087,6 +1136,7 @@ bool BattleEffects::frame(const std::span<const platform::LiveTickEvents> reache
         failure_ = "battle contact particles could not be presented";
         return false;
     }
+    if (!draw_model_effects(units)) return false;
     owner_advance.finish();
     FrameTimer owner_finish(measure_owner_ ? &owner_timings_[7] : nullptr);
     // What this frame draws: each new effect's age now is the one it is first seen at.

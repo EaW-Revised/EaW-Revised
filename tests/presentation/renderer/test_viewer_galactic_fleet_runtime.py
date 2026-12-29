@@ -450,9 +450,11 @@ func _process(delta):
     return false
 ''' % (json.dumps(action), json.dumps(action), json.dumps(action), json.dumps(str(capture).replace("\\", "/"))), encoding="utf-8")
         focus = [] if action in {"overview", "double-click"} else ["--eawr-galactic-focus", "101"]
+        # The advanced map opens only over a planet with a known owner and a reachable surface; fleet-count has no surface.
+        fixture = "ground-contents" if action in {"wheel-up", "wheel-down"} else "fleet-count"
         result = subprocess.run([os.environ["EAWR_GODOT_EXECUTABLE"], "--resolution", "1280x720",
             "--path", str(support.ROOT / "apps/viewer/project"), "--script", str(driver), "--",
-            "--eawr-galactic", "synthetic", "--eawr-galactic-hud-fixture", "fleet-count",
+            "--eawr-galactic", "synthetic", "--eawr-galactic-hud-fixture", fixture,
             "--eawr-game-root", support.GAME_ROOT, "--eawr-galactic-paused", "yes",
             "--eawr-report", str(report), *focus], cwd=support.ROOT,
             capture_output=True, text=True, timeout=300, check=False)

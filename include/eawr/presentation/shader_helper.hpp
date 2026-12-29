@@ -13,9 +13,12 @@
 
 namespace eawr::presentation::shader_runtime {
 struct HelperSettings {
-    // Full paths, only handed to the system and the helper; this side opens neither.
+    // Full paths, only handed to the system and the helper; this side opens only the program, and only for `role_build`.
     std::wstring program; // the helper's executable
     std::wstring package; // the translator package, which the helper verifies and loads itself
+    // Not empty: `program` is EAWR.exe, which becomes the helper when it is asked to (SHP-10). It is started only when the file
+    // itself says that it belongs to the build with this identity (core::build_identity).
+    std::string role_build{};
     std::chrono::milliseconds time_limit{20000}; // for the start and for each stage
     std::size_t memory_bytes{1024U * 1024U * 1024U};
     // How many effects one helper serves at most; 0 means every effect of one layer.
@@ -37,7 +40,7 @@ public:
     // Called before each effect with the layer its file comes from (the stock game, one mod or submod). Another layer gets a
     // new helper: the effects of one mod come from the same hand, those of two mods do not.
     void next_effect(std::string_view layer);
-    // True once after a stage that stopped the helper, ran over a limit or got an answer that is not valid.
+    // True once after a stage that stopped the helper or got an answer that is not valid. Running over the time limit is none.
     [[nodiscard]] bool take_failure() noexcept;
     // One line about the last start or failure, empty when there is nothing new. No text of a mod or the compiler.
     [[nodiscard]] std::string take_note();

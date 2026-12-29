@@ -175,19 +175,27 @@ void write_searches_csv(const std::string& path, const Run& run) {
 }
 
 // PC-07, PC-08 in a 1-worker run: a search starts only while its layer has spent less than
-// the budget in its tick and stops within one parent (10 children) past it; a slice counts at
-// most the slice size and one parent. Returns the violations.
+// the budget in its tick and stops within one parent (10 children) past it; a slice before the
+// landing counts at most the slice size and one parent. The landing slice runs the search to
+// its end (PC-08); in the owner benchmark it counts at most landing_slice_bound. Returns the violations.
 [[nodiscard]] std::vector<std::string> budget_violations(const Run& run, const tactical::AvoidanceRules& rules) {
     constexpr std::uint64_t parent = 10;
+    constexpr std::uint64_t landing_slice_bound = 4000;
     std::vector<std::string> violations;
     for (const auto& record : run.after) {
         std::map<std::size_t, std::uint64_t> spent;
         for (const auto& call : record.calls) {
             if (call.slot) continue;
             const auto where = "tick " + std::to_string(record.tick) + " unit " + std::to_string(call.entity);
-            if (call.part == tactical::PathSearchPart::slice || call.part == tactical::PathSearchPart::last_slice) {
+            if (call.part == tactical::PathSearchPart::slice) {
                 if (call.expansions > rules.search_slice + parent) {
                     violations.push_back(where + ": a slice of " + std::to_string(call.expansions) + " expansions");
+                }
+                continue;
+            }
+            if (call.part == tactical::PathSearchPart::last_slice) {
+                if (call.expansions > landing_slice_bound) {
+                    violations.push_back(where + ": a landing slice of " + std::to_string(call.expansions) + " expansions");
                 }
                 continue;
             }

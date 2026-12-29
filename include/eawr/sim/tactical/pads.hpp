@@ -69,6 +69,8 @@ struct PadRules {
     std::uint32_t capture_countdown_frames{};
     [[nodiscard]] const CaptureProfile* point(TypeId type) const noexcept;
     [[nodiscard]] const ConstructionProfile* child(TypeId type) const noexcept;
+    // The first construction whose finished object is `constructed`, or null.
+    [[nodiscard]] const ConstructionProfile* product(TypeId constructed) const noexcept;
     [[nodiscard]] const CaptureInfluence* candidate(TypeId type) const noexcept;
     [[nodiscard]] const RespawnProfile* replacement(TypeId type) const noexcept;
     friend bool operator==(const PadRules&, const PadRules&) = default;
@@ -129,6 +131,23 @@ struct CaptureCandidate {
 [[nodiscard]] math::Fixed service_construction(math::Fixed hull, math::Fixed maximum,
     const ConstructionState& state) noexcept;
 inline constexpr math::Fixed initial_construction_hull = math::Fixed::from_raw(math::Fixed::scale / 100);
+
+// WBP-13: the build attachment of a pad that stands at `position`. A child the campaign restores stands exactly here, with the
+// pad's rotation; one finished in the battle stands 0.1 code units higher (WBP-18).
+[[nodiscard]] core::Result<math::Vec3> pad_attachment_position(const CaptureProfile& profile,
+    const math::Vec3& position, const math::Quat& rotation);
+
+struct PadChild {
+    EntityId pad{}, child{};
+    friend constexpr bool operator==(const PadChild&, const PadChild&) noexcept = default;
+};
+struct StandingPadChild {
+    EntityId pad{};
+    UnitState child;
+};
+// WGT-84: the children a campaign space battle starts with, ascending pad. A setup states the link by the pose alone: a unit of
+// a type that pad construction finishes, exactly at the pad's attachment and with its rotation. The owners are not compared.
+[[nodiscard]] std::vector<PadChild> standing_pad_children(const PadRules& rules, std::span<const UnitState> units);
 
 struct RespawnState {
     TypeId type{};

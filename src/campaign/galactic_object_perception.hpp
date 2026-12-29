@@ -2,7 +2,7 @@
 
 // EvaluatePerception for galactic object and story scripts (#6473, GOL-17). A script may ask any data-authored perception
 // equation for a player and a planet. The equations are the mounted data's own (data/xml/ai/perceptualequations); their
-// lookups read the completed world and the calling story's staged values (L-55, GOL-23). They do not depend on whether
+// lookups read the completed world and the calling story's staged values (L-55, GOL-24). They do not depend on whether
 // the galactic AI runs, how many workers the step uses, or any AI lane.
 
 #include "eawr/core/result.hpp"
@@ -92,7 +92,7 @@ private:
     mutable std::vector<sim::galactic::PlayerId> budget_players_;
 };
 
-// A story's staged GlobalValue writes (L-55) and the level visible to the next placement (GOL-23).
+// A story's staged GlobalValue writes (L-55) and the level visible to the next placement (GOL-24).
 struct GalacticScriptStaged {
     virtual ~GalacticScriptStaged() = default;
     [[nodiscard]] virtual std::optional<std::optional<script::authoritative::Value>> global_value(const std::string&) const = 0;

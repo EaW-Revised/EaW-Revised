@@ -7,7 +7,7 @@ namespace eawr::campaign {
 
 namespace {
 namespace verbs = sim::galactic::debug_verbs;
-constexpr std::array<DebugVerbExecutor, 8> table{{
+constexpr std::array<DebugVerbExecutor, 9> table{{
     {verbs::set_planet_owner, DebugVerbRoute::world_effect},
     {verbs::set_fleet_orbit, DebugVerbRoute::world_effect},
     {verbs::money, DebugVerbRoute::campaign_effect},
@@ -16,6 +16,7 @@ constexpr std::array<DebugVerbExecutor, 8> table{{
     {verbs::tech, DebugVerbRoute::campaign_effect},
     {verbs::complete, DebugVerbRoute::campaign_effect},
     {verbs::victory, DebugVerbRoute::campaign_effect},
+    {verbs::instant_build, DebugVerbRoute::campaign_effect},
 }};
 } // namespace
 

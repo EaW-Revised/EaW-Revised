@@ -1,4 +1,4 @@
-#include "eawr/sim/tactical/economy.hpp"
+#include "eawr/sim/tactical/economy_load.hpp"
 
 #include "eawr/sim/math/trig.hpp"
 #include "eawr/sim/tactical/motion.hpp"
@@ -51,7 +51,7 @@ std::string decimal(const math::Fixed value) {
     return text;
 }
 
-void append(core::LoadNoteBuffer& notes, const char* code, const std::string& object, const std::string& tag,
+core::LoadNote make_note(const char* code, const std::string& object, const std::string& tag,
     std::string authored, std::string effective, const std::string& message,
     const core::LoadAction action, const bool retail_default, const std::string_view diagnostic_code) {
     core::LoadNote note;
@@ -67,7 +67,14 @@ void append(core::LoadNoteBuffer& notes, const char* code, const std::string& ob
         note.classification = core::LoadCategory::retail_accepts;
         note.retail = "LSA-P5";
     }
-    notes.append(std::move(note));
+    return note;
+}
+
+void append(core::LoadNoteBuffer& notes, const char* code, const std::string& object, const std::string& tag,
+    std::string authored, std::string effective, const std::string& message,
+    const core::LoadAction action, const bool retail_default, const std::string_view diagnostic_code) {
+    notes.append(make_note(code, object, tag, std::move(authored), std::move(effective), message,
+                           action, retail_default, diagnostic_code));
 }
 } // namespace economy_load
 
@@ -234,20 +241,37 @@ const CommandBonusProfile* held_land_profile(const EconomyRules& rules, const Ty
 
 const CommandBonusProfile* EconomyRules::capture_upgrade(const TypeId type) const noexcept {
     const auto* found = held_land_profile(*this, type);
-    return found && shortening(found->capture_delta) && !found->deploy_delta.raw() ? found : nullptr;
+    return found && shortening(found->capture_delta) && !found->deploy_delta.raw() && !found->spares_landed_squads
+            && !found->base_shield_upgrade
+        ? found : nullptr;
 }
 
 const CommandBonusProfile* EconomyRules::deploy_upgrade(const TypeId type) const noexcept {
     const auto* found = held_land_profile(*this, type);
-    return found && shortening(found->deploy_delta) && !found->capture_delta.raw() ? found : nullptr;
+    return found && !found->capture_delta.raw() && !found->base_shield_upgrade
+            && (shortening(found->deploy_delta) || (found->spares_landed_squads && !found->deploy_delta.raw()))
+        ? found : nullptr;
+}
+
+const CommandBonusProfile* EconomyRules::base_shield_upgrade(const TypeId type) const noexcept {
+    const auto* found = held_land_profile(*this, type);
+    return found && found->base_shield_upgrade && !found->capture_delta.raw() && !found->deploy_delta.raw()
+            && !found->spares_landed_squads
+        ? found : nullptr;
 }
 
 const CommandBonusProfile* EconomyRules::reveal_upgrade(const TypeId type) const noexcept {
     const auto* found = held_profile(*this, type);
-    return found && found->reveal_delta.raw() && !found->capture_delta.raw() && !found->deploy_delta.raw() ? found : nullptr;
+    return found && found->reveal_delta.raw() && !found->capture_delta.raw() && !found->deploy_delta.raw()
+            && !found->spares_landed_squads && !found->base_shield_upgrade
+        ? found : nullptr;
 }
 
 void normalize_economy(EconomyRules& rules, core::LoadNoteBuffer& notes) {
+    economy_load::normalize(rules, notes, nullptr, nullptr);
+}
+
+void economy_load::normalize(EconomyRules& rules, core::LoadNoteBuffer& notes, const Stamp stamp, const void* const context) {
     constexpr auto unit = math::Fixed::scale;
     constexpr auto coordinate = max_motion_coordinate * unit;
     const auto name = [&](const TypeId type) {
@@ -256,14 +280,19 @@ void normalize_economy(EconomyRules& rules, core::LoadNoteBuffer& notes) {
     };
     const auto emit = [&](const char* code, const std::string& object, const char* tag,
                           std::string authored, std::string effective, const char* message,
-                          const core::LoadAction action = core::LoadAction::clamped) {
-        economy_load::append(notes, code, object, tag, std::move(authored), std::move(effective), message, action);
+                          const core::LoadAction action = core::LoadAction::clamped, Origin origin = {}) {
+        auto note = make_note(code, object, tag, std::move(authored), std::move(effective), message,
+                              action, false, diagnostic_codes::invalid_setup);
+        if (stamp) stamp(context, note, origin);
+        notes.append(std::move(note));
     };
     const auto clamp = [&](math::Fixed& value, const std::int64_t low, const std::int64_t high,
-                           const char* code, const std::string& object, const char* tag, const char* message) {
+                           const char* code, const std::string& object, const char* tag, const char* message,
+                           Origin origin = {}) {
         const auto effective = std::clamp(value.raw(), low, high);
         if (effective == value.raw()) return;
-        emit(code, object, tag, decimal(value), decimal(math::Fixed::from_raw(effective)), message);
+        emit(code, object, tag, decimal(value), decimal(math::Fixed::from_raw(effective)), message,
+             core::LoadAction::clamped, origin);
         value = math::Fixed::from_raw(effective);
     };
     const auto frames = [&](std::uint32_t& value, const std::string& object, const char* tag, const char* code) {
@@ -275,9 +304,9 @@ void normalize_economy(EconomyRules& rules, core::LoadNoteBuffer& notes) {
     for (auto& profile : rules.command_bonuses) {
         // WBR-01: reveal contributions have no authored cap; checked aggregation
         // and sensor multiplication diagnose numeric overflow at their consumers.
-        for (auto& value : profile.bonus.percentages)
-            clamp(value, -8 * unit, 8 * unit, "EAWR-LOAD-0356", name(profile.type),
-                "command_bonus", "command bonus outside supported bounds");
+        for (std::size_t stat = 0; stat < profile.bonus.percentages.size(); ++stat)
+            clamp(profile.bonus.percentages[stat], -8 * unit, 8 * unit, "EAWR-LOAD-0356", name(profile.type),
+                "command_bonus", "command bonus outside supported bounds", {profile.slot, stat});
     }
     for (auto& point : rules.pads.capture) {
         clamp(point.radius, 0, coordinate, "EAWR-LOAD-0357", name(point.type), "Capture_Radius", "invalid capture profile");
@@ -318,7 +347,8 @@ void normalize_economy(EconomyRules& rules, core::LoadNoteBuffer& notes) {
                 || option.build_frames == 0 || option.ai_build_frames == 0));
         if (!bad) continue;
         emit("EAWR-LOAD-0355", name(option.type), "purchase", decimal(option.price),
-            "unavailable offer", "an available option has no valid price or build time", core::LoadAction::skipped_object);
+            "unavailable offer", "an available option has no valid price or build time", core::LoadAction::skipped_object,
+            {.kind = option.kind});
         option.available = false;
         option.disabled_reason = "Invalid purchase price or build time";
         option.price = math::Fixed::from_raw(std::clamp(option.price.raw(), std::int64_t{0}, max_credits_raw));
@@ -326,9 +356,9 @@ void normalize_economy(EconomyRules& rules, core::LoadNoteBuffer& notes) {
     for (auto& stream : rules.income) {
         clamp(stream.per_frame, 0, max_credits_raw, "EAWR-LOAD-0359", name(stream.source),
             "income", "an income amount is out of range");
-        for (auto& bonus : stream.bonuses)
-            clamp(bonus.per_frame, 0, max_credits_raw, "EAWR-LOAD-0359", name(stream.source),
-                "income_bonus", "an income bonus is out of range");
+        for (std::size_t i = 0; i < stream.bonuses.size(); ++i)
+            clamp(stream.bonuses[i].per_frame, 0, max_credits_raw, "EAWR-LOAD-0359", name(stream.source),
+                "income_bonus", "an income bonus is out of range", {i});
     }
     for (auto& entry : rules.prevention)
         clamp(entry.radius, 0, coordinate, "EAWR-LOAD-0360", name(entry.type),
@@ -355,29 +385,33 @@ void normalize_economy(EconomyRules& rules, core::LoadNoteBuffer& notes) {
             "Bounty", "invalid bounty value ordering or amount");
     std::vector<TypeId> disabled(rules.disabled_types.begin(), rules.disabled_types.end());
     for (auto& upgrade : rules.upgrades) {
-        for (auto& bounty : upgrade.bounties)
-            clamp(bounty.percentage, 0, std::numeric_limits<std::int64_t>::max(), "EAWR-LOAD-0362", name(upgrade.type),
-                "Bounty_Percentage", "invalid bounty source percentage or factions");
+        for (std::size_t i = 0; i < upgrade.bounties.size(); ++i)
+            clamp(upgrade.bounties[i].percentage, 0, std::numeric_limits<std::int64_t>::max(), "EAWR-LOAD-0362", name(upgrade.type),
+                "Bounty_Percentage", "invalid bounty source percentage or factions", {i});
+        std::size_t modifier_row{};
         std::erase_if(upgrade.income_modifiers, [&](const auto& modifier) {
             const auto* stream = rules.stream(modifier.target_source);
             const bool bad = !stream || stream->base_value.raw() < 0 || stream->base_value.raw() > max_credits_raw
                 || stream->interval_seconds.raw() <= 0;
             if (bad) emit("EAWR-LOAD-0359", name(upgrade.type), "income_modifier", "invalid target stream",
                 "omitted modifier", "an income modifier requires an authored target stream value and interval",
-                core::LoadAction::skipped_object);
+                core::LoadAction::skipped_object, {modifier_row});
+            ++modifier_row;
             return bad;
         });
-        for (auto& modifier : upgrade.stealth_duration)
-            clamp(modifier.percentage, -unit + 1, 8 * unit, "EAWR-LOAD-0363", name(upgrade.type),
-                "stealth_duration", "a stealth duration modifier is outside supported bounds");
-        const bool unsupported = std::any_of(upgrade.bonuses.begin(), upgrade.bonuses.end(), [](const auto& bonus) {
-            return std::any_of(bonus.percentages.begin(), bonus.percentages.end(), [](const auto value) {
-                return value.raw() > 8 * math::Fixed::scale;
-            });
+        for (std::size_t i = 0; i < upgrade.stealth_duration.size(); ++i)
+            clamp(upgrade.stealth_duration[i].percentage, -unit + 1, 8 * unit, "EAWR-LOAD-0363", name(upgrade.type),
+                "stealth_duration", "a stealth duration modifier is outside supported bounds", {i});
+        const auto too_high = [](auto value) { return value.raw() > 8 * math::Fixed::scale; };
+        const auto unsupported = std::find_if(upgrade.bonuses.begin(), upgrade.bonuses.end(), [&](const auto& bonus) {
+            return std::any_of(bonus.percentages.begin(), bonus.percentages.end(), too_high);
         });
-        if (unsupported && !rules.disabled_types.contains(upgrade.type)) {
+        if (unsupported != upgrade.bonuses.end() && !rules.disabled_types.contains(upgrade.type)) {
+            const auto& values = unsupported->percentages;
+            const auto stat = std::find_if(values.begin(), values.end(), too_high);
             emit("EAWR-LOAD-0364", name(upgrade.type), "upgrade_bonus", "above +8", "unavailable offer",
-                "upgrade bonus above project support limit requires an unavailable upgrade", core::LoadAction::skipped_object);
+                "upgrade bonus above project support limit requires an unavailable upgrade", core::LoadAction::skipped_object,
+                {static_cast<std::size_t>(unsupported - upgrade.bonuses.begin()), static_cast<std::size_t>(stat - values.begin())});
             disabled.push_back(upgrade.type);
             for (auto& menu : rules.menus) for (auto& option : menu.options) if (option.type == upgrade.type) {
                 option.available = false;
@@ -626,7 +660,8 @@ RejectReason queue_build(PlayerEconomy& state, const EconomyPlayer& player, cons
         state.credits = math::Fixed::from_raw(state.credits.raw() - option.price.raw());
     }
     QueueEntry entry{option.type, station, billed_later ? math::Fixed{} : option.price,
-        player.ai ? scaled_ai_frames(option.ai_build_frames, player.ai_build_time_multiplier) : option.build_frames, 0};
+        player.tutorial ? 5U * logical_frames_per_second
+            : player.ai ? scaled_ai_frames(option.ai_build_frames, player.ai_build_time_multiplier) : option.build_frames, 0};
     entry.entry_id = state.next_queue_entry_id++;
     if (queue.empty()) entry.complete_frame = frame + entry.frames;
     queue.push_back(entry);

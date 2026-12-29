@@ -69,6 +69,7 @@ core::Result<std::optional<GalacticGoalIdentity>> Engine::allocate_galactic_goal
     if (!galactic_goals::proposable(counts, function.goal_name)) { player->count_refusal(GalacticRefusal::blocked, function_index); return core::Result<Answer>::success({}); }
     part.emplace(gc_profile::Phase::goal_alloc_like);
     Goal goal; goal.function = function_index; goal.target = target_id;
+    goal.proposal_frame = static_cast<std::uint64_t>(std::max<std::int64_t>(0, frame_)); // WGA-524
     // GS-04 / WGA-18: only an ACTIVE alike goal culls; the original's cull does not consult the proposed set.
     for (const auto& retained : player->active)
         if (!retained.finished && like(*player, retained, goal)) return core::Result<Answer>::success({});

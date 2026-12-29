@@ -56,7 +56,7 @@ they choose to share one; neither the viewer nor the symbol tools upload them.
 
 The release version lives in one place, `config/release-version.json`. The root and viewer CMake projects read it (so the
 project version, the mods service version and the default build identity follow it), a kit label is that version plus a
-suffix (`python tools/release/release_version.py label <suffix>`), and a release tag starts with `v` plus that version
+suffix `-preview.<P>.kit.<N>` (`python tools/release/release_version.py label -preview.2.kit.6`), and a release tag starts with `v` plus that version
 (`python tools/release/release_version.py check-tag <tag>`; `cut_kit.py --release-tag` runs the same check). A release candidate
 is tagged `v<version>-rc<N>` (`v0.3.6-rc1`, N from 1 to 999) with the release version unchanged: its label and archive names carry the
 `-rc<N>`, and its update manifest is on the preview channel. A preview tag uses `v<version>-preview.<N>` with the same numbering and channel rules. A hotfix is
@@ -299,7 +299,8 @@ The launcher does not replace the app: it opens the release page (its `docs/desi
 The zip is built from the public tag, which need not be the commit of the other archives, so online and on the LAN it meets
 only Macs of the same zip:
 `check_release_builds.py` asks only that its own files and its manifest name one unchanged build, and `upload_release.py`
-that its name carries the tag. A folder without the Mac app is refused too; `--without-mac` is for a release the owner lets go out
+that its name carries the tag. The build takes its label from the tag, and both tools refuse an app that reports another version
+than the tag (the first Mac preview had no label and showed plain 0.3.16). A folder without the Mac app is refused too; `--without-mac` is for a release the owner lets go out
 without it, for example when no hosted Mac runner is free. The job has no write access to releases.
 
 ## What a release contains
@@ -556,9 +557,16 @@ python tools/release/publish_kit.py --kit <kit>.zip [--notes changelog.md] [--dr
   and the manifest's `notes`, which the launcher shows to the tester.
 - **Repository.** `--repo`, else the `EAWR_KIT_REPO` environment variable, else this checkout's `origin`. The command asks
   `gh` whether the repository is private and refuses a public one. Nothing in the source names a repository.
-- **Tag.** `kit-<release version>-kit.<n>` (for example `kit-0.3.6-kit.1`): the release version is the kit commit's
-  `config/release-version.json`, and `n` is the next free number for that version among the repository's releases (drafts
-  included) and tags. The launcher lists only non-draft `kit-*` tags, so a kit never shows up in Stable or Preview, and a public
+- **Version and tag.** The version is the label compiled into the kit, `<version>-preview.<P>.kit.<N>` (for example
+  `0.3.16-preview.2.kit.6`): `P` is the last published preview of that version, 0 when there is none yet, and `N` the kit number.
+  The launcher's header, its update check and the tag `kit-<label>` therefore name the same thing, and the order is
+  0.3.16-preview.2 < 0.3.16-preview.2.kit.6 < 0.3.16-preview.3 < 0.3.16. The operator picks the label at the cut
+  (`cut_kit.py --label`); the command does not number kits itself.
+- **Suffix gate.** A kit or preview whose programs report the plain version is refused at every step: `cut_kit.py` (a label the
+  game does not report, or a base commit whose `game_release()` does not know kit labels), `finish_kit.py` (the label in every
+  program), `publish_kit.py` (the same, read from the zip, and a kit that does not rank above the published ones),
+  `check_release_builds.py` and `upload_release.py` (every archive of every platform and every update manifest against the tag).
+- **Repository listing.** The launcher lists only non-draft `kit-*` tags, so a kit never shows up in Stable or Preview, and a public
   tag in the same repository is never offered as a kit. An existing tag is refused, never reused.
 - **Manifest.** `update-manifest.json` is built by the generator the public release uses (`update_manifest.py`) with channel
   `private`, tag `kit-<version>`, the kit commit as the build id, and every file's SHA-256, then validated with the launcher's
@@ -690,7 +698,7 @@ The details of each step follow.
 4. The maintainer fetches the result and runs `python tools/release/sign_release.py verify <release dir> --final <final dir> --subject <name>`
    (and the fresh-user gate on the signed bytes), uploads the final archives to the draft, and the rest of the recipe applies unchanged.
 
-What gets signed: `EAWR.exe`, `Revised Launcher.exe`, `eawr_steam_start.exe`, `eawr_mods_service.exe`, `eawr_loadcheck.exe`, the viewer DLL, the Bink helper
+What gets signed: `EAWR.exe`, `Revised Launcher.exe`, `eawr_steam_start.exe`, `eawr_mods_service.exe`, `eawr_loadcheck.exe`, the viewer DLL
 and the headless tools, in the player, Debug, tools and viewer archives. **Not** the patched Godot exe: its SHA-256 is the
 engine pin (`tools/engine_pins.json`, `kit_engine.py verify`, `godot_sha256` in `runtime.json`), and signing it needs a pin
 change of its own. Run the clean-PC check below with Smart App Control on; if the unsigned engine is blocked there, that pin

@@ -130,6 +130,9 @@ public:
         std::optional<std::size_t> power_type{};
         // Borrowed from the active infantry clone until the joined clip pass returns.
         std::span<const animation::BonePose> last_stance{};
+        // WLAN-20: the holster bone and the translation it takes on top of the pose above.
+        std::optional<std::size_t> holster_bone{};
+        std::array<float, 3> holster_offset{};
     };
 
     struct LiveShipBox final {
@@ -249,6 +252,8 @@ public:
     [[nodiscard]] virtual bool land_attack_layered(std::size_t) const noexcept { return false; }
     // The lowercase .ala stem of a bound land clip (the key of AnimationSFXMaps.txt).
     [[nodiscard]] virtual const std::string* land_clip_stem(std::size_t, std::size_t) const noexcept { return nullptr; }
+    // WLAN-20: the bone a land ship's Holster_Weapon_Bone_Name names in its model; none without HOLSTER_WEAPON or the bone.
+    [[nodiscard]] virtual std::optional<std::size_t> land_holster_bone(std::size_t) const noexcept { return {}; }
     // WBS-03: the highest alternate the ship's model has any part for; empty when it has none or is not composed.
     [[nodiscard]] virtual std::optional<std::uint32_t> live_highest_alternate(std::size_t) const noexcept { return {}; }
     // Both are standing loops. Never manufacture a shot, stride or death to fill a missing idle.

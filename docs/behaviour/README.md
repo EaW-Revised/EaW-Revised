@@ -82,6 +82,8 @@ Per-document Source tags map as follows: “data” is Confirmed for the value i
 - [Land fog of war: drawing](land-fog-of-war-draw.md) (what it darkens, and the order of a land frame)
 - [Open water, ice and lava on land maps](land-water-draw.md) (LWD-01 to LWD-26: mesh, soft shore, waves, colour, mirror and below pictures, holes, sky cube)
 - [Map cloud layer](map-cloud-layer.md) (the moving cloud shadows of land maps: which effects read them and how)
+- [Land ground marks](land-ground-marks.md) (scorch marks, walker footprints, vehicle tracks and infantry footprints: LGM-01 to LGM-16, what lays them, how they fade)
+- [Lens flare of the sun](sun-lens-flare.md) (LFL-01 to LFL-09: the list, the texture, where the parts stand, how strong, what covers it)
 - [MeshAdditive shader and reference billboard](meshadditive-sun-billboard.md), with [retail mode-7 placement](meshadditive-sun-mode7-retail.md)
 - [Map effect admission](map-effect-admission.md), [mesh emission](particle-mesh-emission.md), [parent lifecycle](particle-parent-lifecycle.md), [attachment visibility](particle-attachment-visibility.md), and [system detach](particle-system-detach.md)
 

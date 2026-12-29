@@ -16,8 +16,10 @@
 #include <cstdint>
 #include <functional>
 #include <map>
+#include <mutex>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <set>
 #include <span>
 #include <tuple>
@@ -25,6 +27,13 @@
 #include <vector>
 
 namespace eawr::sim::galactic {
+
+// #13514: the price of a prepared row whose price cannot be worked out (too large for our numbers). The row stays listed, and
+// nobody can buy it, not even a player with exactly these credits.
+inline constexpr math::Fixed unworkable_price = math::Fixed::from_raw(std::numeric_limits<std::int64_t>::max());
+[[nodiscard]] constexpr bool affords(const math::Fixed credits, const math::Fixed price) noexcept {
+    return price != unworkable_price && credits >= price;
+}
 
 namespace session_detail {
 
@@ -153,7 +162,14 @@ public:
     CorruptionMenu corruption_display_menu(PlayerId, PlanetId, const AbilityPreparation*, CorruptionDisplayRequirements&) const;
     std::shared_ptr<const std::vector<CorruptionMenu>> publish_corruption_information(PlayerId, std::span<const ObservedPlanet>) const;
     std::shared_ptr<const CorruptionMenu> publish_corruption_menu(PlayerId, std::span<const ObservedPlanet>) const;
-    core::Result<bool> begin_corruption(PlanetId, corruption_fixture::Type, math::Fixed);
+    // WST-141: a begun transition tells the story (`story`); a change of the planet's owner starts its own without telling.
+    core::Result<bool> begin_corruption(PlanetId, corruption_fixture::Type, math::Fixed, bool story = true);
+    // WST-146: a tutorial player's galactic items all take this long.
+    [[nodiscard]] bool tutorial_player(PlayerId player) const {
+        return control && std::any_of(control->players.begin(), control->players.end(),
+            [&](const auto& row) { return row.player == player && row.tutorial; });
+    }
+    static constexpr math::Fixed tutorial_build_seconds = math::Fixed::from_raw(5 * math::Fixed::scale);
     core::Result<void> finish_corruption_mission(std::uint64_t, CorruptionMissionState);
     core::Result<void> service_corruption(const PartitionExecutor&, std::uint64_t tick, std::vector<GalacticEvent>& events);
     // `revolt_events` is set only by a due completion (service_corruption): removing a corrupt-militia type then
@@ -242,21 +258,25 @@ public:
         bool explicit_use, bool script = false);
     void execute_ability(const GameCommand&, std::uint64_t, std::vector<GalacticEvent>&, bool script = false);
     [[nodiscard]] std::optional<HeroDefeat> prepare_ability_defeat(const CensusObject&, math::Fixed, bool bypass);
+    // The type authors the generic hero mark. A type can carry both hero marks, or neither (WGCH-22/52).
+    [[nodiscard]] bool generic_hero(TypeId) const;
+    // WGCH-25/31/39: the planet captures this acting hero instead of letting it act.
+    [[nodiscard]] bool planet_captures(const CensusObject& actor, PlanetId) const;
     // WGCH-27..30/96..99: live structure sabotage and WGCH-20..26/91..95 hero neutralization on the shared host.
     void release_structure_object(PlanetProduction&, const ProductionObject&);
     [[nodiscard]] bool sabotage_admitted(const CensusObject& actor, PlanetId) const;
-    [[nodiscard]] bool sabotage_captures(const CensusObject& actor, PlanetId) const;
     void capture_saboteur(const CensusObject&, PlanetId, std::uint64_t preparation, GalacticEvent, std::vector<GalacticEvent>&);
     void prepare_sabotage(const GameCommand&, const CensusObject&, std::uint64_t, std::vector<GalacticEvent>&);
     // WGCH-29/30: removal, story notice and history of a sabotaged structure; false when the notice failed. Without `told` the
     // story hears nothing: a computer player's direct route reports no structure (WST-113).
-    [[nodiscard]] bool remove_sabotaged_structure(std::size_t planet_index, ProductionObject, PlayerId saboteur, bool told);
+    [[nodiscard]] core::Result<void> remove_sabotaged_structure(std::size_t planet_index, ProductionObject, PlayerId saboteur, bool told);
     void execute_sabotage(const GameCommand&, const CensusObject&, const PreparedAbility&, std::uint64_t, std::vector<GalacticEvent>&);
     // WGP-204: the acting owner's faction cue for an ability result, delivered to a local human owner only.
     void voice_ability_result(GalacticFeedbackNotice::Kind, PlayerId owner, PlanetId planet, std::size_t preceding_events);
     // WGP-50, WGCH-135: the planet effect of a carried-out sabotage or hack, for every human observer; `revealed_only` keeps it
     // to those who have discovered the planet (WGCH-77: an AI's direct sabotage).
-    void show_ability_effect(AbilityKind, PlanetId planet, std::size_t preceding_events, bool revealed_only);
+    void show_ability_effect(AbilityKind, PlanetId planet, std::size_t preceding_events, bool revealed_only,
+        const CensusObject* bearer = nullptr);
     // WGUI-187-S8 (legacy #9823): queue one advisor line for each human observer that `recipient` selects (a player id, or 0 for
     // every human observer). Presentation only: the notice is never saved, hashed or replayed.
     void advise(const GalacticFeedbackNotice& notice, PlayerId recipient, std::size_t preceding_events);
@@ -437,7 +457,18 @@ public:
     void unpublish_surface_departures(PlanetId, std::span<const EntityId>);
     // A faction that began under the AI buys, pays and meets the black market as a human's while a human controls it, and as the AI's
     // again when the last one has left (WGS-P10). A faction that began under a human keeps its rules, as before.
-    void follow_faction_control(PlayerId player, std::uint64_t tick, std::vector<GalacticEvent>& events);
+    [[nodiscard]] bool human_controls(PlayerId player) const;
+    void follow_faction_control(PlayerId player, bool human_before, std::uint64_t tick, std::vector<GalacticEvent>& events);
+    // WGS-P10: a human controls the faction now, so the invasions its AI's plans left waiting in the queue end.
+    [[nodiscard]] core::Result<void> drop_planned_invasions(PlayerId player, std::uint64_t tick, std::vector<GalacticEvent>& events);
+    // Takes one request of the AI out of the queue: a failed result for a plan that still reads it, else the row goes.
+    [[nodiscard]] core::Result<void> end_ai_invasion(std::uint64_t number, std::uint64_t tick, std::vector<GalacticEvent>& events);
+    // The fleet of a raid that arrived and will not land after all: it stands in orbit as a fleet whose raid landing is refused at arrival,
+    // its marker cleared. A conflict with what is in that orbit is carried to the next step without a pending battle.
+    [[nodiscard]] core::Result<void> end_waiting_raid(FleetId, PlanetId, std::uint64_t tick, std::vector<GalacticEvent>& events);
+    void carry_conflict(PlanetId, PlayerId invader);
+    [[nodiscard]] core::Result<void> refresh_movement_access(const PartitionExecutor& executor);
+    FactionTakenHandler faction_taken_handler;
     // The AI's ledger knows the bills of its own orders only, so none of a human's may reach it: as the last human leaves, an order still
     // being paid for is paid in full, or, when the account cannot cover the rest, cancelled with what was paid for it (WGEP-46).
     void settle_human_orders(PlayerId player, std::uint64_t tick, std::vector<GalacticEvent>& events);
@@ -453,6 +484,10 @@ public:
     void execute_observer(const GameCommand&, std::uint64_t, std::vector<GalacticEvent>&);
     [[nodiscard]] core::Result<void> service_discovery(const PartitionExecutor&, std::uint64_t, std::vector<GalacticEvent>&);
     std::set<std::size_t> active_producers;
+    std::vector<PlayerId> instant_build_players; // #13445: ascending; empty in every clean game
+    // RCC-101: makes the current front of both queues on each of the player's planets due. `standing` leaves a front that is due
+    // already (it waits for room) as it is.
+    void complete_production_fronts(PlayerId player, bool standing);
     std::uint64_t production_producers{}, production_entries{};
     void execute_production(const GameCommand&, std::uint64_t, std::vector<GalacticEvent>&);
     void execute_object_sale(const GameCommand&, std::uint64_t, std::vector<GalacticEvent>&);
@@ -568,9 +603,49 @@ public:
     bool native_replaying{}, native_applying{};
     bool repeated_step{}; // the running step repeats a recording, its scripts and story included; false between steps
     std::uint64_t repeated_frontier{}, repeated_order{}; // WST-57: of a replay's scripts, see GalacticSession::repeated_order
+    // #12995: of one frontier, see GalacticSession::repeated_rows and pass_repeated_entry.
+    std::map<EntityId, std::vector<GalacticSession::RepeatedRow>> repeated_rows;
+    std::set<std::uint64_t> repeated_passed;
+    std::uint64_t repeated_rows_frontier{};
+    using RepeatedRows = std::vector<std::pair<EntityId, GalacticSession::RepeatedRow>>;
+    [[nodiscard]] const NativeEffect* repeated_effect() const noexcept; // the entry that a replay applies now
+    void add_repeated_row(RepeatedRows&, EntityId, bool late) const;    // the object and the fleet of that identity as they stand
+    [[nodiscard]] RepeatedRows repeated_rows_before(const NativeEffect&) const; // what the entry is about to change
+    void keep_repeated_rows(std::uint64_t sequence, RepeatedRows);      // after the entry
+    void open_repeated_frontier();
+    // #13295: what one entry of that frontier changed in the published world, as it stood before; see GalacticSession::repeated_snapshot.
+    // Rows by position; `whole` instead when the table grew or shrank.
+    template<class Row> struct RowsBefore { std::vector<std::pair<std::size_t, Row>> rows; std::optional<std::vector<Row>> whole; };
+    struct RepeatedChange {
+        std::uint64_t sequence{};
+        EntityId next_id{};         // the world's counters before the entry (#13298)
+        std::size_t live_objects{};
+        std::vector<std::pair<EntityId, std::optional<CensusObject>>> actors; // none: the entry created it
+        std::vector<std::pair<FleetId, std::optional<Fleet>>> fleets;
+        std::vector<std::pair<EntityId, std::optional<MovementContents>>> contents; // by container
+        RowsBefore<Planet> planets;
+        RowsBefore<GalacticPlayerEconomy> accounts;
+        RowsBefore<PlanetProduction> production_planets;
+        RowsBefore<ProductionPlayer> production_players;
+        RowsBefore<NestedCreationRelation> creation_relations;
+        RowsBefore<ControlPlanet> control_planets;
+        RowsBefore<PlanetControl> control_state;
+        RowsBefore<ControlRelation> control_relations;
+    };
+    std::vector<RepeatedChange> repeated_changes; // ascending sequence
+    void keep_repeated_change(RepeatedChange change, const GalacticSnapshot& before, const GalacticSnapshot& after);
+    [[nodiscard]] std::shared_ptr<const GalacticSnapshot> snapshot_after(std::shared_ptr<const GalacticSnapshot> now, std::uint64_t last) const;
+    std::uint64_t repeated_revision{}; // moves whenever repeated_snapshot can answer differently
+    struct RepeatedView {
+        std::mutex guard;
+        std::uint64_t revision{};
+        std::shared_ptr<const GalacticSnapshot> of, view; // the completed snapshot, and it as the service found it
+    };
+    mutable RepeatedView repeated_view;
     // Set while the ordered script commit replays a story lift or merge: the commit delivers the batch's actor changes once, at its end.
     bool hold_script_delivery{};
     std::map<NativeEffectKind, NativeEffectReplayer> native_replayers;
+    ScriptTechnologyRule script_technology_rule; // #13477
     [[nodiscard]] core::Result<void> journal_native_receipt(GalacticSession&, NativeEffectKind,
         PlayerId, EntityId, EntityId, bool, const CommandPayload*, const NativeFleetReceipt&);
 
@@ -621,6 +696,17 @@ public:
         operator bool() const noexcept { return value.load(std::memory_order_relaxed); }
         FailureFlag& operator=(bool value_to_store) noexcept { value.store(value_to_store, std::memory_order_relaxed); return *this; }
     } failed;
+    // The first reported cause of `failed`, for the step's message only: never state, hashed or saved.
+    std::mutex failure_mutex;
+    std::optional<core::Diagnostic> failure_cause;
+    void stop(const core::Diagnostic& cause) {
+        {
+            const std::lock_guard lock(failure_mutex);
+            if (!failure_cause) failure_cause = cause;
+        }
+        failed = true;
+    }
+    void stop(const char* cause) { stop(detail::diagnostic(diagnostic_codes::resource_limit, cause)); }
     bool prebattle_autosave_window{}; // WGS-99/142: owner-derived per step, never saved
     bool launch_leg{}; // a native surface launch is running its fleet-admission leg: policy kind surface_deploy
     bool system_hold{}; // WGM-07: derived from campaign conflict/summary ownership; native journals retain the effective gate
@@ -636,6 +722,7 @@ public:
     // command-limit arithmetic and the absolute native sequence (native_sequence == native_dropped + journal + 1) unchanged.
     std::uint64_t executed_dropped{}, native_dropped{};
     // The command-journal entries this session takes: galactic_max_commands unless a host lowered it.
+    std::size_t live_object_bound{galactic_max_objects};
     std::uint64_t journal_bound{galactic_max_commands};
     std::uint64_t journal_reserved{}; // entries kept for the story's ordered commit; zero between steps
 

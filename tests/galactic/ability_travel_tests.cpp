@@ -7,7 +7,9 @@
 #include "eawr/sim/galactic/ability_host.hpp"
 #include "../../apps/viewer/src/galactic/ability_drop.hpp"
 #include <array>
+#include <limits>
 #include <optional>
+#include <string>
 #include <iostream>
 
 namespace {
@@ -349,6 +351,166 @@ void siphon_arrival(const eawr::sim::PartitionExecutor& pool) {
     expect(take(cp::save_game_checkpoint(loaded.session, ids)) == saved, "save retains the siphon record and the siphon service state");
     expect(economy_row(loaded.session.galaxy(), enemy_planet)->siphon == row->siphon, "a loaded save keeps the sampled fraction and deadline");
 }
+// #13514: percentages too far apart for our numbers install no siphon; the bearer stays and the campaign goes on.
+void siphon_percentage_out_of_range() {
+    std::optional<std::string> state;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        eawr::platform::ThreadWorkerAdapter pool(workers);
+        const auto config = siphon_setup(false, Fx::from_raw(std::numeric_limits<std::int64_t>::min()), ability_fixture::whole(1));
+        auto game = take(Game::create(config)); submit(game, move(config)); (void)take(game.step(pool));
+        finish(game, pool); (void)take(game.step(pool));
+        expect(!economy_row(game.galaxy(), enemy_planet)->siphon.active && alive(game.galaxy(), first), "no siphon is installed and the bearer stays");
+        if (!state) state = game.state_sha256();
+        expect(*state == game.state_sha256(), "equal on 1/2/4/8 workers");
+    }
+}
+// WGCH-20/105 (legacy #13344): the whole way. A siphon bearer lands on an enemy planet and is consumed; the planet's owner then
+// drops a hunter there and ends the siphon, although nothing of its deployer is left at the planet.
+void siphon_neutralized(const eawr::sim::PartitionExecutor& pool) {
+    auto config = siphon_setup(false);
+    std::erase_if(config.census->objects, [](const auto& row) { return row.id == second; }); // the bearer travels alone
+    config.movement->contents = {{transport, {{first, 1000}}}};
+    auto& host = *config.ability_host;
+    auto& hunt = host.profiles[0].neutralize.emplace(); hunt.name = "MOD_HUNT"; hunt.initially_enabled = true;
+    hunt.minor_modifier = hunt.major_modifier = whole(1); hunt.can_minor = hunt.can_major = true;
+    host.profiles[0].ground_activated.push_back(gc::AbilityKind::hero_neutralization);
+    host.activated_neutralize_abilities = {"MOD_HUNT"};
+    host.neutralization_targets = {{1000, whole(20), true, true}};
+    const auto hunter = config.fleets[0].members[0].id;
+    auto game = take(Game::create(config)); submit(game, move(config)); (void)take(game.step(pool)); finish(game, pool);
+    const auto row = economy_row(game.galaxy(), enemy_planet);
+    expect(row && row->siphon.active && row->siphon.source_type == 1000 && row->siphon.company_type == 2000 && !alive(game.galaxy(), first),
+        "the siphon keeps its source's current type and the transport's type after the source left");
+    const auto order = [&](std::uint64_t sequence, gc::CommandPayload payload) {
+        take(game.submit({{game.completed_tick(), {1}, sequence}, std::move(payload)})); (void)take(game.step(pool)); };
+    order(1, gc::DeployGroundAbility{hunter, enemy_planet});
+    const auto& menus = game.galaxy().ability_state()->preparations;
+    const auto menu = std::find_if(menus.begin(), menus.end(), [&](const auto& m) { return m.actor == hunter; });
+    expect(menu != menus.end() && menu->target_choices.size() == 1 && !menu->target_choices[0].target && menu->target_choices[0].valid
+        && menu->target_choices[0].company == 2000 && menu->target_choices[0].price == whole(20), "the hunter's menu holds the siphon");
+    if (menu == menus.end()) return;
+    order(2, gc::ExecutePreparedAbility{gc::prepared_ability(*menu, 0)});
+    expect(!economy_row(game.galaxy(), enemy_planet)->siphon.active && !alive(game.galaxy(), hunter)
+        && game.galaxy().snapshot()->player_economy()->players[0].credits == whole(980), "the planet's owner pays and the siphon ends");
+}
+// WGCH-63/92/94: between the menu and the choice the prepared siphon runs out, and another one can take its place. Player 1's hero
+// and player 2's transport with two heroes stand at player 1's planet, which carries a siphon of player 3 (source 3000, company 4000).
+void siphon_replaced(const eawr::sim::PartitionExecutor& pool) {
+    enum class Then { runs_out, own_side, ally, other_enemy };
+    using Reason = gc::GalacticRejectReason;
+    for (const auto then : {Then::runs_out, Then::own_side, Then::ally, Then::other_enemy}) {
+        auto config = siphon_setup(false);
+        config.rules.fiscal_cycle_frames = 3;
+        config.fleets[1].orbit = enemy_planet;
+        for (auto& row : config.census->objects) if (row.owner == 2) row.planet = enemy_planet;
+        auto& host = *config.ability_host; host.profiles[0].siphon->cycles = 100000;
+        auto& hunt = host.profiles[0].neutralize.emplace(); hunt.name = "MOD_HUNT"; hunt.initially_enabled = true;
+        hunt.minor_modifier = hunt.major_modifier = whole(1); hunt.can_minor = hunt.can_major = true;
+        host.activated_neutralize_abilities = {"MOD_HUNT"};
+        // The replacing source, 1000, has another price and no permission at all: neither may reach the prepared option.
+        host.neutralization_targets = {{1000, whole(20), false, false}, {3000, whole(80), true, true}};
+        config.economy_corruption->planets[0].siphon = {true, 3, fraction(1, 2), 1, 3000, 4000};
+        ability_fixture::add_observer(config, 2, {1000, 2000});
+        config.observer->human_observers = {1, 2}; config.observer->solo_reference_human = 0;
+        const gc::PlayerId side = then == Then::own_side ? 2 : 1;
+        const auto hunter = side == 2 ? second : config.fleets[0].members[0].id;
+        auto game = take(Game::create(config));
+        std::uint64_t sequence = 0;
+        const auto order = [&](gc::PlayerId player, gc::CommandPayload payload) {
+            take(game.submit({{game.completed_tick(), {player}, ++sequence}, std::move(payload)})); (void)take(game.step(pool)); };
+        order(side, gc::PrepareGalacticAbility{hunter, enemy_planet, gc::AbilityKind::hero_neutralization});
+        std::optional<gc::PreparedAbility> choice;
+        for (const auto& menu : game.galaxy().ability_state()->preparations) if (menu.actor == hunter)
+            for (std::uint32_t i = 0; i < menu.target_choices.size(); ++i) if (!menu.target_choices[i].target) choice = gc::prepared_ability(menu, i);
+        expect(choice && choice->valid && choice->price == whole(80) && choice->company == 4000, "the first siphon is offered by its own type");
+        if (!choice) continue;
+        const auto active = [&] { return economy_row(game.galaxy(), enemy_planet)->siphon.active; };
+        for (unsigned tick = 0; tick < 50 && active(); ++tick) (void)take(game.step(pool));
+        expect(!active(), "the prepared siphon runs out while the menu is open");
+        if (then != Then::runs_out) {
+            order(2, gc::DeployGroundAbility{transport, enemy_planet});
+            const auto row = economy_row(game.galaxy(), enemy_planet);
+            expect(row->siphon.active && row->siphon.recipient == 2 && row->siphon.source_type == 1000 && row->siphon.company_type == 2000,
+                "another siphon takes its place");
+        }
+        if (then == Then::ally) // stands in for a story script's Make_Ally
+            take(const_cast<gc::GalacticSession&>(game.galaxy()).set_player_stance(1, 2, gc::GalacticSession::PlayerStance::ally));
+        std::vector<gc::GalacticFeedbackNotice> lines;
+        game.set_feedback_notice_handler([&](const auto& notice) {
+            if (notice.kind == gc::GalacticFeedbackNotice::Kind::advisor_line) lines.push_back(notice); });
+        const auto credits = [&] { return game.galaxy().snapshot()->player_economy()->players[side - 1].credits; };
+        const auto before = credits();
+        order(side, gc::ExecutePreparedAbility{*choice});
+        auto reason = Reason::none;
+        const auto snapshot = game.galaxy().snapshot();
+        for (const auto& event : snapshot->events()) if (event.kind == gc::GalacticEventKind::command_rejected) reason = event.reason;
+        const auto& history = game.galaxy().ability_state()->neutralization_history;
+        if (then == Then::runs_out) {
+            expect(reason == Reason::neutralize_no_hero && credits() == before && alive(game.galaxy(), hunter) && history.empty() && lines.empty(),
+                "a siphon that ran out refuses: no credits, no hunter, no history, no line");
+            continue;
+        }
+        // The option is bought as it was prepared: its price, permission and company. The siphon that ends is the current one, whatever
+        // side it is on by now: the side is asked only when the menu is made.
+        expect(reason == Reason::none && !active() && !alive(game.galaxy(), hunter)
+            && take(eawr::sim::math::subtract(before, credits())) == whole(80), "the current siphon ends for the prepared price and permission");
+        expect(history.size() == 1 && history[0].company == 4000 && history[0].attacker == side && history[0].count == 1,
+            "the history counts the prepared company");
+        using Advisor = gc::GalacticFeedbackNotice::Advisor;
+        expect(lines.size() == 2 && lines[0].player == side && lines[0].advisor == Advisor::neutralize_attacker && lines[0].target_type == 1000
+            && lines[1].player == 2 && lines[1].advisor == Advisor::neutralize_victim && lines[1].target_type == 1000,
+            "the result lines name the siphon that ended and go to its owner");
+    }
+}
+// WGCH-22/94: earlier neutralizations raise the price of a living named hero, never of a siphon, though its success is counted.
+// Player 1 has two hunters at its planet; the siphon of player 3 there came from the same named type and transport type as player 2's.
+void siphon_history(const eawr::sim::PartitionExecutor& pool) {
+    constexpr eawr::sim::EntityId other_hunter = 60010;
+    auto config = siphon_setup(false);
+    config.fleets[1].orbit = enemy_planet;
+    for (auto& row : config.census->objects) if (row.owner == 2) row.planet = enemy_planet;
+    config.fleets[0].members.push_back({other_hunter, 1000});
+    config.census->objects.push_back(ability_fixture::census_actor(other_hunter, 1000, 1, enemy_planet, config.fleets[0].id));
+    auto& host = *config.ability_host;
+    auto& hunt = host.profiles[0].neutralize.emplace(); hunt.name = "MOD_HUNT"; hunt.initially_enabled = true;
+    hunt.minor_modifier = hunt.major_modifier = whole(1); hunt.can_minor = hunt.can_major = true;
+    hunt.history_curve = {{{}, {}}, {whole(1), fraction(1, 2)}};
+    host.activated_neutralize_abilities = {"MOD_HUNT"};
+    host.neutralization_targets = {{1000, whole(80), true, true}};
+    config.economy_corruption->planets[0].siphon = {true, 3, fraction(1, 2), 1000000, 1000, 2000};
+    const auto first_hunter = config.fleets[0].members[0].id;
+    auto game = take(Game::create(config));
+    std::uint64_t sequence = 0;
+    const auto order = [&](gc::PlayerId player, gc::CommandPayload payload) {
+        take(game.submit({{game.completed_tick(), {player}, ++sequence}, std::move(payload)})); (void)take(game.step(pool)); };
+    struct Offers { std::optional<gc::PreparedAbility> hero, siphon; };
+    const auto offers = [&](eawr::sim::EntityId hunter) {
+        Offers result;
+        order(1, gc::PrepareGalacticAbility{hunter, enemy_planet, gc::AbilityKind::hero_neutralization});
+        for (const auto& menu : game.galaxy().ability_state()->preparations) if (menu.actor == hunter)
+            for (std::uint32_t i = 0; i < menu.target_choices.size(); ++i)
+                (menu.target_choices[i].target ? result.hero : result.siphon) = gc::prepared_ability(menu, i);
+        return result;
+    };
+    const auto before = offers(first_hunter);
+    expect(before.hero && before.siphon && before.hero->company == 2000 && before.siphon->company == 2000
+        && before.hero->price == whole(80) && before.siphon->price == whole(80), "without a history the named hero and the named siphon cost the same");
+    if (!before.siphon) return;
+    order(1, gc::ExecutePreparedAbility{*before.siphon});
+    const auto count = [&] {
+        const auto& rows = game.galaxy().ability_state()->neutralization_history;
+        return rows.size() == 1 && rows[0].company == 2000 && rows[0].attacker == 1 ? rows[0].count : 0U;
+    };
+    expect(!economy_row(game.galaxy(), enemy_planet)->siphon.active && count() == 1, "the siphon's end is counted for its company");
+    order(2, gc::DeployGroundAbility{transport, enemy_planet});
+    expect(economy_row(game.galaxy(), enemy_planet)->siphon.active, "the next siphon begins");
+    const auto after = offers(other_hunter);
+    expect(after.hero && after.hero->company == 2000 && after.hero->price == whole(120), "a named hero of that company pays the surcharge");
+    expect(after.siphon && after.siphon->company == 2000 && after.siphon->price == whole(80), "the next siphon does not");
+    if (!after.siphon) return;
+    order(1, gc::ExecutePreparedAbility{*after.siphon});
+    expect(count() == 2 && game.galaxy().snapshot()->player_economy()->players[0].credits == whole(840), "it is counted again and paid without a surcharge");
+}
 // WGCH-103 / WGCH-134: the landing of a siphoning hero reaches every player's plots, on every worker count.
 void siphon_landing_story() {
     std::optional<std::string> reference;
@@ -395,7 +557,7 @@ void siphon_refusals(const eawr::sim::PartitionExecutor& pool) {
 }
 void siphon_generic_capture(const eawr::sim::PartitionExecutor& pool) {
     // WGCH-39: a generic actor on a planet that captures minor heroes is captured instead of siphoning.
-    auto config = siphon_setup(false); config.ability_host->profiles[0].named = false;
+    auto config = siphon_setup(false); config.ability_host->profiles[0].named = false; config.ability_host->generic_hero_types = {1000};
     config.ability_host->theft_planets.push_back({enemy_planet, ability_fixture::whole(1), ability_fixture::whole(1), {}, true});
     auto game = take(Game::create(config)); submit(game, move(config)); (void)take(game.step(pool)); finish(game, pool);
     expect(!economy_row(game.galaxy(), enemy_planet)->siphon.active && !alive(game.galaxy(), first),
@@ -407,6 +569,31 @@ void siphon_generic_capture(const eawr::sim::PartitionExecutor& pool) {
     auto kept = take(Game::create(named)); submit(kept, move(named)); (void)take(kept.step(pool)); finish(kept, pool);
     expect(economy_row(kept.galaxy(), enemy_planet)->siphon.active, "a named hero is not captured by that planet flag");
 }
+// #13528 (WGCH-39): the planet captures a siphon bearer by the generic mark alone, not by the lack of a name.
+void siphon_capture_marks() {
+    std::vector<std::string> baseline;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        eawr::platform::ThreadWorkerAdapter pool(workers); std::vector<std::string> states;
+        for (const auto flag : {std::optional<bool>{}, std::optional<bool>{false}, std::optional<bool>{true}})
+            for (const bool named : {false, true}) for (const bool generic : {false, true}) {
+                const std::string who = std::string(named ? generic ? " (both marks" : " (named only" : generic ? " (generic only" : " (neither mark")
+                    + (flag ? *flag ? ", flag set)" : ", flag unset)" : ", flag absent)");
+                auto config = siphon_setup(false);
+                config.ability_host->profiles[0].named = named;
+                if (generic) config.ability_host->generic_hero_types = {1000};
+                config.ability_host->theft_planets.push_back({enemy_planet, ability_fixture::whole(1), ability_fixture::whole(1), {}, flag});
+                auto game = take(Game::create(config)); submit(game, move(config)); (void)take(game.step(pool)); finish(game, pool);
+                const bool captured = generic && flag.value_or(false);
+                const auto& results = game.galaxy().ability_state()->results;
+                expect(results.size() == 1 && results[0].outcome == (captured ? gc::AbilityOutcome::refused : gc::AbilityOutcome::purchased)
+                    && !alive(game.galaxy(), first), "the bearer is captured or acts" + who);
+                expect(economy_row(game.galaxy(), enemy_planet)->siphon.active == !captured, "a captured bearer installs no siphon" + who);
+                states.push_back(game.state_sha256());
+            }
+        if (baseline.empty()) baseline = states;
+        expect(states == baseline, "captured or not, equal on 1/2/4/8 workers");
+    }
+}
 // WGUI-187-S8 (legacy #9823): the siphon's advisor lines. A begun siphon tells the acting owner, in the colour of the planet's
 // owner; a generic hero the planet captures tells its owner it failed and the planet's allegiance player it was prevented.
 void siphon_advisor(const eawr::sim::PartitionExecutor& pool) {
@@ -414,7 +601,7 @@ void siphon_advisor(const eawr::sim::PartitionExecutor& pool) {
     for (const bool captured : {false, true}) {
         auto config = siphon_setup(false);
         if (captured) {
-            config.ability_host->profiles[0].named = false;
+            config.ability_host->profiles[0].named = false; config.ability_host->generic_hero_types = {1000};
             config.ability_host->theft_planets.push_back({enemy_planet, ability_fixture::whole(1), ability_fixture::whole(1), {}, true});
         }
         ability_fixture::add_observer(config, 2, {1000, 2000}); config.observer->human_observers = {1, 2}; config.observer->solo_reference_human = 0;
@@ -434,6 +621,49 @@ void siphon_advisor(const eawr::sim::PartitionExecutor& pool) {
                 && notices[1].colour_player == 1 && notices[1].planet == enemy_planet, "a captured generic siphon bearer: failed to its owner, prevented to the planet's allegiance player");
         }
     }
+}
+// WGCH-207 (#13120): a begun siphon publishes the bearer's activation once for every human player, whoever acts, and the text line
+// only for a human acting owner. The bearer is player 2's; with humans {1, 3} player 2 is a computer player. A refusal, a capture
+// and the later income and end publish nothing.
+void siphon_activation(const eawr::sim::PartitionExecutor& pool) {
+    using Notice = gc::GalacticFeedbackNotice;
+    enum class Case { begun, captured, refused };
+    for (const auto which : {Case::begun, Case::captured, Case::refused})
+        for (const std::vector<gc::PlayerId>& humans : {std::vector<gc::PlayerId>{1, 2, 3}, std::vector<gc::PlayerId>{1, 3}}) {
+            auto config = siphon_setup(false);
+            config.rules.fiscal_cycle_frames = 50; config.ability_host->profiles[0].siphon->cycles = 1;
+            if (which == Case::captured) {
+                config.ability_host->profiles[0].named = false; config.ability_host->generic_hero_types = {1000};
+                config.ability_host->theft_planets.push_back({enemy_planet, ability_fixture::whole(1), ability_fixture::whole(1), {}, true});
+            }
+            if (which == Case::refused) config.economy_corruption->planets[0].siphon = {true, 1, fraction(1, 2), 1000000};
+            auto& observer = ability_fixture::add_observer(config, 2, {1000, 2000});
+            observer.human_observers = humans; observer.solo_reference_human = 0;
+            for (auto& player : observer.players) player.ai = std::find(humans.begin(), humans.end(), player.player) == humans.end();
+            const auto type = config.ability_host->profiles[0].type;
+            auto game = take(Game::create(config));
+            std::vector<gc::PlayerId> heard; unsigned lines{};
+            game.set_feedback_notice_handler([&](const auto& notice) {
+                if (notice.kind == Notice::Kind::advisor_line && notice.advisor == Notice::Advisor::siphon_begin) {
+                    ++lines; expect(notice.player == 2, "only the acting owner gets the text line");
+                }
+                if (notice.kind != Notice::Kind::ability_effect) return;
+                expect(notice.ability == gc::AbilityKind::credit_siphon && notice.planet == enemy_planet && notice.actor_type == type
+                    && notice.acting_player == 2, "the activation names the consumed bearer's type and owner and the planet");
+                heard.push_back(notice.player);
+            });
+            submit(game, move(config)); (void)take(game.step(pool)); finish(game, pool);
+            const bool begun = which == Case::begun, human = humans.size() == 3;
+            const auto row = economy_row(game.galaxy(), enemy_planet);
+            expect(row && row->siphon.active == (which != Case::captured), "the fixture reaches the intended outcome");
+            expect(heard == (begun ? humans : std::vector<gc::PlayerId>{}), begun
+                ? "every human player is asked for the activation exactly once" : "a refused or captured siphon plays nothing");
+            expect(lines == (begun && human ? 1U : 0U), "a text line only for a human player's begun siphon");
+            if (!begun) continue;
+            const auto before = heard.size(); // the siphon lasts one short fiscal cycle; a collection after its end removes it
+            for (unsigned tick = 0; tick < 200 && economy_row(game.galaxy(), enemy_planet)->siphon.active; ++tick) (void)take(game.step(pool));
+            expect(!economy_row(game.galaxy(), enemy_planet)->siphon.active && heard.size() == before, "income and the end of a siphon play nothing");
+        }
 }
 // Counts every command refusal the seat is told about while the fleet is still travelling and on its arrival step.
 template <class Session> unsigned refusals_until_arrival(Session& game, const eawr::sim::PartitionExecutor& pool) {
@@ -557,7 +787,7 @@ int case_galactic_ability_travel_tests() {
         eawr::platform::ThreadWorkerAdapter pool(1);
         final_and_save(pool); clear_and_stale(pool); paths_launch_merge(pool); destruction_uses_qualified_bearer(pool);
         consumed_spy_arrival();
-        siphon_viewer_admission(pool); siphon_arrival(pool); siphon_landing_story(); siphon_advisor(pool); siphon_refusals(pool); siphon_generic_capture(pool);
+        siphon_viewer_admission(pool); siphon_arrival(pool); siphon_percentage_out_of_range(); siphon_neutralized(pool); siphon_replaced(pool); siphon_history(pool); siphon_landing_story(); siphon_advisor(pool); siphon_activation(pool); siphon_refusals(pool); siphon_generic_capture(pool); siphon_capture_marks();
         siphon_sibling_refusal(pool); siphon_authored_respawn(pool);
         siphon_workers_and_validation();
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

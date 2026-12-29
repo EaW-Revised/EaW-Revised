@@ -220,6 +220,10 @@ func _close_preview() -> void:
         self.assertEqual(backdrop["scale"], 1)
         self.assertFalse(backdrop["show_name"])
         self.assertEqual(backdrop["drawn"], "model", data["models"])
+        # WGP-02c: the backdrop's model takes the same fixed quarter turn as a planet's; only the scale differs.
+        planet = next(row for row in data["planets"] if row["layer"] == "world" and row.get("model_x_axis"))
+        for behind, front in zip(backdrop["model_x_axis"], planet["model_x_axis"]):
+            self.assertAlmostEqual(behind / backdrop["scale"], front / planet["scale"], delta=1e-4)
         self.assertGreater(data["animation_time"], 0)
         self.assertGreater(sum(planet["show_name"] for planet in data["planets"]), 10)
         from space_map_test_support import decode_png

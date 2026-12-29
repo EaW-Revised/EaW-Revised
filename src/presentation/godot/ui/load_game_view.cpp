@@ -125,7 +125,8 @@ bool EawrLoadGameScreen::open(Node& parent, const LoadGameContext& context) {
     sync();
     if (context_.saves && !model_.visible().empty()) context_.saves->prioritize(model_.visible().front().file_name);
     // A directory that could not be listed is told to the player, as the in-game dialog does.
-    if (!model_.saved_games_problem().empty()) static_cast<void>(show_notice(model_.saved_games_problem()));
+    if (context_.resume.empty() && !model_.saved_games_problem().empty())
+        static_cast<void>(show_notice(model_.saved_games_problem()));
     return true;
 }
 
@@ -279,6 +280,7 @@ void EawrLoadGameScreen::_process(const double delta) {
     }
     place_dates();
     service_resume();
+    if (finished_) return;
     if (!review_request_ && review_result_.valid()
         && review_result_.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
         static_cast<void>(review_result_.get()); // discarded after Cancel; never restart the load
@@ -306,7 +308,11 @@ void EawrLoadGameScreen::_process(const double delta) {
         review_request_.reset();
         if (box_open()) box_->queue_free();
         box_ = nullptr; box_id_ = 0;
-        if (!result) { static_cast<void>(mod_review_.answer(false)); static_cast<void>(show_notice(result.error().message)); return; }
+        if (!result) {
+            static_cast<void>(mod_review_.answer(false));
+            refuse_load(result.error().message);
+            return;
+        }
         if (!mod_review_.complete(std::move(result).value())) return;
         if (auto admitted = mod_review_.proceed()) begin_launch(std::move(*admitted));
         else {
@@ -316,8 +322,8 @@ void EawrLoadGameScreen::_process(const double delta) {
             prompt.buttons = {{"TEXT_BUTTON_YES", 1, false}, {"TEXT_BUTTON_NO", 0, true}};
             box_ = memnew(EawrMessageBox);
             if (!box_->open(*this, context_.boxes, prompt)) {
-                failure_ = box_->failure(); memdelete(box_); box_ = nullptr;
-                static_cast<void>(mod_review_.answer(false)); return;
+                load_box_failed();
+                return;
             }
             box_id_ = static_cast<int64_t>(box_->get_instance_id());
             box_->set_scrollable_text(mod_review_.prompt());
@@ -333,8 +339,7 @@ void EawrLoadGameScreen::_process(const double delta) {
     finish_launch();
 }
 
-// FES-05: Resume Game takes the ordinary load, with its mod check and its refusals. After a refusal or a No the player is left
-// on the list (project choice: what the original shows after a failed autosave load is not known).
+// FES-05: consume the automatic selection once. The model remembers its origin through review and restore.
 void EawrLoadGameScreen::service_resume() {
     if (context_.resume.empty() || box_open()) return;
     const auto before = model_.selected();
@@ -343,11 +348,31 @@ void EawrLoadGameScreen::service_resume() {
     if (next == model::ResumeStep::waiting) return;
     context_.resume.clear();
     if (next == model::ResumeStep::load) on_load();
-    else static_cast<void>(show_notice(next == model::ResumeStep::missing ? "There is no autosave to resume." : model_.load_disabled_reason()));
+    else if (next == model::ResumeStep::refused) refuse_load(model_.load_disabled_reason());
+    else if (!model_.saved_games_problem().empty()) refuse_load(model_.saved_games_problem());
+    else refuse_load("There is no autosave to resume.");
+}
+
+void EawrLoadGameScreen::load_box_failed() {
+    failure_ = box_->failure();
+    memdelete(box_);
+    box_ = nullptr;
+    review_request_.reset();
+    static_cast<void>(mod_review_.answer(false));
+    if (model_.return_to_menu_on_refusal()) refuse_load(failure_);
+}
+
+void EawrLoadGameScreen::refuse_load(const std::string& reason) {
+    if (model_.return_to_menu_on_refusal() && context_.resume_refused) {
+        on_cancel(); // The front end pops the load screen when it closes.
+        context_.resume_refused(reason);
+    } else {
+        static_cast<void>(show_notice(reason));
+    }
 }
 
 // The launcher answers once the Loading box has been on screen: accepted closes the screen with the
-// request, refused shows the reason over the screen.
+// request, refused shows the reason where the player started the load.
 void EawrLoadGameScreen::finish_launch() {
     const model::SavedGameRequest request = *std::exchange(pending_load_, std::nullopt);
     const std::string refusal = context_.launcher ? context_.launcher(request) : std::string(model::no_restore_launcher_reason);
@@ -356,7 +381,7 @@ void EawrLoadGameScreen::finish_launch() {
     box_id_ = 0;
     if (!refusal.empty()) {
         UtilityFunctions::print("EAWR saved game load refused: ", godot_text(refusal));
-        static_cast<void>(show_notice(refusal));
+        refuse_load(refusal);
         return;
     }
     finished_ = true;
@@ -398,7 +423,8 @@ void EawrLoadGameScreen::on_load() {
             waiting.buttons = {{"TEXT_BUTTON_CANCEL", 0, true}};
             box_ = memnew(EawrMessageBox);
             if (!box_->open(*this, context_.boxes, waiting)) {
-                failure_ = box_->failure(); memdelete(box_); box_ = nullptr; review_request_.reset(); return;
+                load_box_failed();
+                return;
             }
             box_id_ = static_cast<int64_t>(box_->get_instance_id());
             box_->connect("result_chosen", callable_mp(this, &EawrLoadGameScreen::on_review_cancelled));
@@ -418,7 +444,8 @@ void EawrLoadGameScreen::begin_launch(model::SavedGameRequest request) {
     loading.caption = "TEXT_SAVELOAD_LOADING_MSG";
     box_ = memnew(EawrMessageBox);
     if (!box_->open(*this, context_.boxes, loading)) {
-        failure_ = box_->failure(); memdelete(box_); box_ = nullptr; return;
+        load_box_failed();
+        return;
     }
     box_id_ = static_cast<int64_t>(box_->get_instance_id());
     pending_load_ = std::move(request); launch_frames_ = loading_box_frames; ++loads_started_;
@@ -426,6 +453,7 @@ void EawrLoadGameScreen::begin_launch(model::SavedGameRequest request) {
 void EawrLoadGameScreen::on_mod_answer(const int64_t result) {
     box_ = nullptr; box_id_ = 0;
     if (auto request = mod_review_.answer(result == 1)) begin_launch(std::move(*request));
+    else model_.cancel_resume();
 }
 void EawrLoadGameScreen::log_review_wait() {
     const auto now = std::chrono::steady_clock::now();
@@ -446,6 +474,7 @@ void EawrLoadGameScreen::log_review_end(const char* what) {
 
 void EawrLoadGameScreen::on_review_cancelled(const int64_t) {
     log_review_end("mod check cancelled");
+    model_.cancel_resume();
     review_wait_lease_.reset();
     review_request_.reset();
     static_cast<void>(mod_review_.answer(false));

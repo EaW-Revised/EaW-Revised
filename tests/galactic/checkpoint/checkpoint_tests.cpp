@@ -1002,9 +1002,10 @@ void test_projectiles_restore_and_continue() {
     };
     const eawr::sim::InlineExecutor reference;
     auto source = factory(replay).value();
-    for (unsigned i = 0; i < 30; ++i) static_cast<void>(source.step(reference).value());
+    // The gunship's fire starts by its first scan (FC-06, at most frame 45); the first save follows it.
+    for (unsigned i = 0; i < 60; ++i) static_cast<void>(source.step(reference).value());
     expect(!source.projectiles().empty(), "checkpoint fixture contains projectiles in flight");
-    const std::array<std::uint64_t, 3> ticks{30, 100, 150};
+    const std::array<std::uint64_t, 3> ticks{60, 100, 150};
     for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
         const eawr::platform::ThreadWorkerAdapter executor(workers);
         const auto samples = checkpoint::run_restore_and_continue(

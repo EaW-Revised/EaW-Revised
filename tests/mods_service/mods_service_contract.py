@@ -205,12 +205,10 @@ class ServiceContract(unittest.TestCase):
         self.assertEqual(result["protocol"], {"major": 1, "minor": SERVICE_MINOR})
         self.assertEqual(result["capabilities"], ["chain.check", "chain.resolve", "conflicts.overview", "conflicts.page", "copy.list", "copy.read", "copy.strings", "files.page", "game.find", "gamedata.report", "hello", "loadcheck.cancel", "loadcheck.result", "loadcheck.start", "loadnotes.read", "mods.changes", "mods.discover", "mods.startup", "patch.copy", "patches.draft", "patches.list", "patches.save", "profile.delete", "profile.list", "profile.load", "profile.locks", "profile.save", "records.cancel", "records.get", "records.index", "settings.set_builtin_layer", "shutdown"])
         self.assertEqual(result["capabilities"], sorted(result["capabilities"]))
-        self.assertRegex(result["service_version"], r"^\d+\.\d+\.\d+(\.[1-9]\d{0,2})?$")  # a hotfix has a 4th part
-        # The one release version (config/release-version.json) is what the service reports.
-        self.assertEqual(result["service_version"], json.loads(
-            (pathlib.Path(__file__).resolve().parents[2] / "config" / "release-version.json").read_text(encoding="utf-8-sig"))["version"])
         # The release's own label or the project version; test_game_release_follows_the_release_label pins which.
-        self.assertIn(result["game_release"], (result["service_version"], result["engine_build"].split("+")[0]))
+        version = json.loads((pathlib.Path(__file__).resolve().parents[2] / "config" / "release-version.json").read_text(encoding="utf-8-sig"))["version"]
+        self.assertIn(result["game_release"], (version, result["engine_build"].split("+")[0]))
+        self.assertEqual(result["service_version"], result["game_release"])  # the About box shows it: never without the suffix
         self.assertRegex(result["engine_build"], r"^[A-Za-z0-9_.+-]+$")
         # The player-facing form of engine_build: "<label> (<short sha>)" plus " dirty" for a modified tree.
         self.assertRegex(result["kit_build"], r"^[A-Za-z0-9_.-]+ \([0-9a-f]{7}\)( dirty)?$|^[A-Za-z0-9_.+-]+$")
@@ -349,17 +347,18 @@ class ServiceContract(unittest.TestCase):
 
     def test_game_release_follows_the_release_label(self):
         messages, _code, _stderr = run(to_bytes([wire(hello())]))
-        version = messages[0]["result"]["service_version"]
+        version = messages[0]["result"]["service_version"].split("-")[0]
         commit = "+" + "0123456789abcdef" * 2 + "01234567+gcsync3"
         for label, release in ((version, version), (version + "c", version), (version + "-test", version),
                                (version + "-preview.2", version + "-preview.2"), (version + "-rc1", version + "-rc1"),
+                               (version + "-preview.2.kit.6", version + "-preview.2.kit.6"), (version + "-kit.6", version),
                                (version + "-preview.0", version), ("v" + version + "-preview.2", version)):
             with self.subTest(label=label):
                 messages, code, stderr = run(to_bytes([wire(hello())]), "--test-build-identity", label + commit)
                 self.assertEqual(code, 0, stderr)
                 result = messages[0]["result"]
-                self.assertEqual((result["engine_build"], result["game_release"], result["kit_build"]),
-                                 (label + commit, release, label + " (0123456)"))
+                self.assertEqual((result["engine_build"], result["game_release"], result["service_version"], result["kit_build"]),
+                                 (label + commit, release, release, label + " (0123456)"))
 
     def test_hello_accepts_unknown_members_and_omitted_params_elsewhere(self):
         greeting = hello()

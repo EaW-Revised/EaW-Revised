@@ -61,6 +61,13 @@ struct LandRevealInputs final {
 
 enum class LandCollisionGroup : std::uint8_t;
 
+// LR6-16. The swept object uses its own model, even when its ground
+// occupation comes from a proxy. All dimensions precede the type scale.
+struct LandFlightBounds final {
+    Fixed half_x{}, half_y{}, top{}, scale{};
+    bool operator==(const LandFlightBounds&) const = default;
+};
+
 // WLPA-61..66: authored geometry and selected model collision data.
 struct LandStaticObject final {
     std::string id, xml_type, proxy_type;
@@ -69,6 +76,7 @@ struct LandStaticObject final {
     // hard footprint (fog.custom_hard_x/y) is a dynamic collision body of this class.
     std::optional<LandCollisionGroup> collision_class;
     bool land_obstacle{};
+    std::optional<LandFlightBounds> flight_bounds;
     bool hq_victory_relevant{};
     bool victory_relevant{}, land_victory_relevant{};
     std::optional<Fixed> width, height, x_offset, y_offset;
@@ -148,6 +156,9 @@ inline constexpr std::size_t land_collision_class_count = 11;
 // outside the two the stock data uses keeps Standard and leaves a note (the engine has a further value that is unread).
 enum class LandFormationGrouping : std::uint8_t { standard, solo };
 
+// WLPA-06: the size class of a type that authors none. Its square reaches past every map, so no ground query admits it.
+inline constexpr std::uint32_t land_occupation_none = 0xffffffffU;
+
 struct LandLocomotionData final {
     // L2b: raw authored values; the skirmish adapter converts frame units to seconds.
     std::optional<Fixed> acceleration, deceleration, rate_of_turn, stopped_rate_of_turn;
@@ -160,6 +171,7 @@ struct LandLocomotionData final {
     std::optional<Fixed> secondary_angle, secondary_min, secondary_max, secondary_in_place;
     LandCollisionGroup collision_class{LandCollisionGroup::none}; // absent tag = None
     LandFormationGrouping formation_grouping{LandFormationGrouping::standard}; // LMF-02
+    bool reinforcements_move{true}; // LR5-14: Should_Reinforcements_Move; false stands on its unload spot at once
     bool walk_transition{}, has_pre_turn_animation{};
     // LR13-17 (#6115): `Movement_Animation_Speed` as authored, and the MOVESTART clip (`<model>_movestart_00.ala`, the
     // first variant) of a Walk_Transition type: the loader looked (`start_clip_read`); `start_clip_frames` is zero when the
@@ -182,7 +194,7 @@ struct LandLocomotionData final {
     // LR13-12: authored sampling spans, converted to world units by the land binding.
     std::optional<Fixed> overall_length, overall_width;
     bool clearance_from_water{}; // LR13-12/13: bound walk class admits Water
-    std::uint32_t occupation_width{}; // WLPA-06: authored square in cells, zero when absent
+    std::uint32_t occupation_width{}; // WLPA-06: cells per side of the size class, or land_occupation_none; zero asks by radius
     // #10877: a flying locomotor's Min_Speed in world units per logical frame, its speed while it loiters.
     std::optional<Fixed> loiter_speed;
     // LR6-18: its authored Strafe_Distance, the reach of an attack run.
@@ -235,7 +247,7 @@ struct LandCompany final {
     // from the container, never from its members; class None means the team has no body.
     LandCollisionGroup team_collision_class{LandCollisionGroup::none};
     std::optional<Fixed> team_max_jiggle;
-    std::uint32_t container_occupation_width{};
+    std::uint32_t container_occupation_width{}; // WLPA-06: the container's own; a generic team's members' (LC-83)
     std::optional<Fixed> formation_spacing; // first member spacing for landing; team spacing stays separate
     std::vector<LandLocomotionData> locomotion; // member order; separate from live member identity
     // LC-48/50: Population_Value of the company object (the tactical population its reinforcement charges); absent = 0.
@@ -254,12 +266,14 @@ struct LandCompany final {
         std::uint32_t frames{};
         Fixed minimum{}, maximum{};
         std::vector<std::string> targets;
+        sim::tactical::AbilityLook look{};
         bool operator==(const Hack&) const = default;
     };
     std::optional<Hack> hack;
     std::vector<Ability> abilities, team_abilities;
     std::vector<sim::tactical::SpecialAbilityProfile> team_special_abilities;
     std::vector<std::string> team_categories{}; // WLAB-03: the container's own CategoryMask
+    std::vector<TagSource> economy_sources{};
     bool operator==(const LandCompany&) const = default;
 };
 

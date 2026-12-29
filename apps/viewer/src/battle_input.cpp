@@ -7,6 +7,7 @@
 #include "hud_trace.hpp"
 #include "menu_timeline.hpp"
 #include "settings_store.hpp"
+#include "unit_pick_mesh.hpp"
 #include "eawr/presentation/ui/selection_config.hpp"
 #include "eawr/net/match_chat_hub.hpp"
 
@@ -287,6 +288,7 @@ void BattleInput::collect_pick_units(const LiveSessionView& live, const BattleSc
             && pick_shape->second.community_property && live.is_ally_of_local(visible.owner)));
         // WSU-16: community property is selectable by an ally without changing ownership.
         if (const auto* instance = live.snapshot_index().instance(visible.entity)) {
+            unit.unloading = instance->unloading;
             if (const auto* profile = live.economy().pads.point(instance->type_id)) {
                 unit.own = unit.own || (!unit.neutral && profile->community_property && live.is_ally_of_local(visible.owner));
             }
@@ -351,28 +353,13 @@ void BattleInput::refresh(LiveSessionView& live, const BattleScene& population, 
             if (!selection.keeps(type)) continue;
             // The unit tables hold a shape once for every variant that uses it, so its address names it.
             std::vector<std::pair<const void*, const void*>> key;
-            std::size_t count = 0;
-            for (const units::CollisionMesh& mesh : type.collision_meshes) {
+            for (const units::CollisionMesh& mesh : type.collision_meshes)
                 key.emplace_back(mesh.triangles.vertices().data(), mesh.triangles.indices().data());
-                count += mesh.triangles.size();
-            }
             auto& pick_mesh = pick_meshes[std::move(key)];
             if (!pick_mesh) {
-                std::vector<std::array<ui::Vec3f, 3>> triangles;
-                triangles.reserve(count);
                 // OR-20: include attached hardpoint meshes in the unit pick; only a reticle names
                 // a hardpoint in the order. Mesh contacts always identify the owning unit.
-                for (const units::CollisionMesh& mesh : type.collision_meshes) {
-                    for (const auto triangle : mesh.triangles) {
-                        std::array<ui::Vec3f, 3> corners{};
-                        for (std::size_t corner = 0; corner < 3; ++corner) {
-                            corners[corner] = {to_float(triangle[corner].x), to_float(triangle[corner].y),
-                                               to_float(triangle[corner].z)};
-                        }
-                        triangles.push_back(corners);
-                    }
-                }
-                pick_mesh = std::make_shared<ui::PickMesh>(ui::make_pick_mesh(std::move(triangles)));
+                pick_mesh = std::make_shared<ui::PickMesh>(viewer::unit_pick_mesh(type.collision_meshes));
             }
             PickShape shape;
             shape.mesh = pick_mesh;
@@ -940,8 +927,37 @@ std::optional<sim::math::Vec3> BattleInput::ability_point(
     const auto& frame = live.battle_frame();
     if (!frame.latest) return std::nullopt;
     const auto name = ui::ability_name(ability_target_->ability);
-    if (name == "PROXIMITY_MINES" || name == "RADIOACTIVE_CONTAMINATE") return point; // The simulation checks each holder's authored range.
+    if (name == "RADIOACTIVE_CONTAMINATE") return point; // The simulation checks each holder's authored range.
     const auto instances = frame.latest->instances();
+    if (name == "PROXIMITY_MINES") {
+        // WLAB-70: a click counts within the Effective_Radius of a squad that lays mines. The squad then walks into range by itself.
+        const auto* tables = live.tables();
+        bool limited = false;
+        if (tables != nullptr) for (const auto entity : ability_target_->units) {
+            const auto squad = live.squadron_of().find(entity);
+            const auto* source = live.snapshot_index().instance(squad != live.squadron_of().end() ? squad->second : entity);
+            const auto* own = live.snapshot_index().instance(entity);
+            if (source == nullptr || own == nullptr) continue;
+            const units::Ability* row = nullptr;
+            const auto find = [&](const std::vector<units::Ability>& rows) {
+                if (row != nullptr) return;
+                const auto found = std::find_if(rows.begin(), rows.end(), [&](const auto& entry) { return entry.type == name; });
+                if (found != rows.end()) row = &*found;
+            };
+            // The team container's row, then the company's, then the single unit's.
+            for (const auto& company : tables->land_companies) if (battle::type_id(company.id) == source->type_id) {
+                find(company.team_abilities);
+                find(company.abilities);
+            }
+            for (const auto& type : tables->units) if (battle::type_id(type.id) == own->type_id) find(type.abilities);
+            const auto reach = row != nullptr ? row->effective_radius.value_or(sim::math::Fixed{}) : sim::math::Fixed{};
+            if (reach.raw() <= 0) continue;
+            const sim::math::Vec3 position{source->fixed_transform.rows[0][3], source->fixed_transform.rows[1][3], {}};
+            if (sim::tactical::within_range(position, point, reach, sim::tactical::RangeMetric::planar)) return point;
+            limited = true;
+        }
+        return limited ? std::nullopt : std::optional{point};
+    }
     const auto kind = sim::tactical::ability_kind(ui::ability_name(ability_target_->ability));
     if (live.options().land && ability_target_->ability == ui::ability_index("JET_PACK")) return point; // WLAB-16
     if (kind == sim::tactical::AbilityKind::fow_reveal_ping) return point; // WFP-02: no range or fog admission gate

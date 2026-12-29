@@ -16,7 +16,9 @@
 #include "host.hpp"
 #include "galactic_ai_selector_runtime.hpp"
 #include "eawr/script/foc/galactic_ai.hpp"
+#include "eawr/script/foc/galactic_ai_state.hpp" // include-guard: keep
 
+#include <mutex>
 #include <shared_mutex>
 #include <algorithm>
 #include <atomic>
@@ -355,7 +357,7 @@ struct TeamDef {
     std::int32_t max_count{};
     std::int32_t percentage{};
     bool percentage_based{};
-    std::vector<tactical::TypeId> types; // possible types: named list = authored order, deduped; category list = type-table order
+    std::vector<tactical::TypeId> types; // possible types: named list = authored order, each once unless build_plan keeps repeats; category list = type-table order
 };
 
 struct TaskForceDef {
@@ -413,13 +415,19 @@ struct PotentialPlan {
     std::vector<sim::EntityId> producers;
     std::vector<std::uint64_t> pool_tokens;
     Real cost{};
-    std::vector<std::size_t> taskforce_of_unit; // the TaskForce each unit joins
+    std::vector<std::size_t> taskforce_of_unit; // the TaskForce each unit joins; galactic before attach_plan: the recorded one (WGA-60)
     std::vector<std::size_t> team_of_unit; // its authored team within that TaskForce
     std::vector<Contrast> target_contrast;     // PL-31: the target's contrast list
     std::vector<Contrast> current_contrast;    // what the selected units leave of it
     Real threshold{};
     std::vector<std::size_t> contrast_indices; // GS-22: retained allocation categories, 0 is total force
     bool target_contrast_disabled{}; // WGA-341: GC Produce_Force without staging
+    // PL-40, galactic: the team places the selection filled, in the order they were filled. A place filled by a unit that a ship
+    // brings names the ship. A unit that fills none belongs to no TaskForce. No value: the selection keeps no places (tactical).
+    // Not saved: a goal without a plan is always selected again before it attaches, in the same service call. attach_plan writes
+    // the first TaskForce that takes a unit into taskforce_of_unit and team_of_unit.
+    struct Place { std::size_t taskforce{}, team{}, unit{}; };
+    std::optional<std::vector<Place>> places;
 };
 // SAE-05: one activation gate; SAE-09's tactical activation estimate is zero.
 [[nodiscard]] inline Real production_time_limit(const GoalType& goal, const std::optional<Real> linear,
@@ -444,9 +452,28 @@ struct Goal {
     std::optional<PotentialPlan> potential;
     std::uint64_t plan{};          // running plan ID, 0 when none
     bool exclusions_registered{}; // WGA-57: exactly once per active/executing goal
+    // WGA-524: the frame the goal was proposed and the production estimate its plan was accepted with. Campaign record only.
+    std::uint64_t proposal_frame{};
+    Real time_estimate{};
 };
 
 // ---- Execution (EX) -------------------------------------------------------------------------
+
+// WGA-341: a ship of a galactic plan that stands in several TaskForces. Each of them makes a task for it; the plan holds one ship and
+// one price. The TaskForces' entries and the tasks made of them carry this in their saved, in the galaxy otherwise unused, pool
+// token: 0 for every other entry and an odd number for a ship to buy. A task that looks for a ship that is there carries `chances`,
+// whether the ship is shared or not: how many ships of its type the plan held when the task was made, less those that another task of
+// the plan got since. A lost ship does not change it. At zero the task buys a ship of its own and carries `lost`.
+struct SharedShip {
+    static constexpr std::uint64_t lost = ~std::uint64_t{}; // odd, and no unit's number
+    static constexpr std::uint64_t counted = std::uint64_t{1} << 63;
+    [[nodiscard]] static std::uint64_t chances(std::uint64_t ships) noexcept { return counted + 2 * ships; }
+    [[nodiscard]] static bool has_chances(std::uint64_t token) noexcept { return token >= counted && !to_buy(token); }
+    [[nodiscard]] static std::uint64_t bought(std::size_t unit) noexcept { return 2 * static_cast<std::uint64_t>(unit) + 1; }
+    [[nodiscard]] static bool to_buy(std::uint64_t token) noexcept { return token % 2 != 0; }
+    // Only from a save made before `chances`: how many looks of the plan for the type there are beyond its ships.
+    [[nodiscard]] static std::uint64_t extra_looks(std::uint64_t token) noexcept { return to_buy(token) || has_chances(token) ? 0 : token / 2; }
+};
 
 struct BuildTask {
     std::uint64_t taskforce{};
@@ -458,7 +485,7 @@ struct BuildTask {
     std::uint64_t completion{};
     std::uint64_t issued{};
     sim::EntityId child_floor{};
-    std::uint64_t pool_token{};
+    std::uint64_t pool_token{};            // tactical: the purchase; galactic: SharedShip
     bool pad_build{};
     bool direct_pad{};
     bool prepaid{};
@@ -476,6 +503,12 @@ struct BuildTask {
     std::uint64_t galactic_assembly_request{};
     Real galactic_stage_seconds{}, galactic_stage_remaining{};
     std::uint64_t galactic_stage_tick{};
+    // WGA-521..524: an ordinary galactic purchase waits as a request until a planet queue starts it. The planet that named it best
+    // and that score (0: none), the frame its place in that planet's queue ends (0: not in a queue), its position among the
+    // waiting requests, and the last frame the queue turns were taken up to. Absent from the tactical native archive.
+    sim::galactic::PlanetId request_planet{};
+    Real request_score{};
+    std::uint64_t request_until{}, request_order{}, request_frame{};
 };
 
 // WGA-497..502: a proposal-search request, not a persistent modifier.
@@ -519,9 +552,9 @@ struct Block {
     std::uint64_t waiting_on{}; // SAE-11: another Lua handle for the same live operation
     std::uint64_t galactic_request{};
     sim::EntityId galactic_actor{}; // retained result wrapper, independent of completion
-    // EX-31 (#3087): -1, or the destination owner when an attack on a non-hostile object refused
-    // every mover; such a block waits until the TaskForce empties, the destination dies or its new
-    // owner is no enemy.
+    // EX-31 (#3087), EX-33: -1, or the destination owner when an attack (or a space attack-move) on
+    // a non-hostile object refused every mover; such a block waits until the TaskForce empties, the
+    // destination dies or its new owner is no enemy.
     std::int64_t held_owner{-1};
     std::optional<DesireRequest> desire_request;
 };
@@ -660,6 +693,18 @@ struct PadReservation {
     bool consumed{};
     std::uint64_t issued{};
 };
+// WBP-48: one structure a plan still has to build with one pad it still holds. The type keeps the TaskForce it was selected for
+// (its place among the plan's TaskForces); the pad belongs to none.
+struct PadPair {
+    static constexpr std::size_t any_force = static_cast<std::size_t>(-1);
+    sim::EntityId pad{};
+    tactical::TypeId type{};
+    std::size_t force{any_force};
+    [[nodiscard]] bool of(const TaskForce& taskforce) const noexcept { return force == any_force || force == taskforce.definition; }
+};
+// Takes the first `type` and the pad out, each for itself, and pairs the rest anew: the first type with the first pad, the second
+// with the second. False, and no change, when either is not there.
+[[nodiscard]] bool take_pad_pair(std::vector<PadPair>& pairs, tactical::TypeId type, sim::EntityId pad);
 
 // ---- Player effects (S-T3b, GFS-A24) --------------------------------------------------------
 //
@@ -685,7 +730,7 @@ enum class RuntimeTable : std::uint8_t { plans, taskforces, blocks, instances };
 // resolves to a foreign row). Sequential turns apply it in place; S-T4 stages it for the commit, in
 // ascending acting-player order, onto the row as it is then.
 struct CrossOwnerOp {
-    enum class Kind : std::uint8_t { taskforce_join, taskforce_pool, taskforce_consume, plan_release_pad, block_finish };
+    enum class Kind : std::uint8_t { taskforce_join, taskforce_pool, plan_release_pad, block_finish };
     Kind kind{};
     std::uint64_t id{};      // the foreign row's identity: TaskForce, plan or block
     std::uint64_t first{};   // join: unit; pool: type; consume: type; release: pad
@@ -774,6 +819,31 @@ struct PlayerEffects {
     }
 };
 
+// #13232, our own rule: a unit selection that the hang guard stopped, with everything it read that can change during a game. The
+// plan, the type rows and the contrast tables cannot. Only a selection whose choosing drew nothing from the random stream is kept,
+// so the same reads always give the same refusal: the answer is the one a new run would give, whether it is remembered or not.
+struct GalacticStoppedSelection {
+    using Key = std::tuple<std::size_t, std::size_t, std::uint64_t>; // plan, goal function, target
+    static constexpr std::size_t remembered = 8; // per player, so that a long game does not collect copies of inputs
+    struct Unit { // a free unit the plan may take, in the order it is offered
+        sim::EntityId object{};
+        Real health{};
+        bool held{}; // another goal's claim lowers its score
+        bool operator==(const Unit&) const = default;
+    };
+    struct Reads {
+        Real cash{}, income{}, time_limit{}, threshold{};
+        std::vector<Real> target_forces; // the scaled target contrast: recent failures and the difficulty are in it
+        std::vector<Unit> units;
+        std::vector<Real> survival;       // learned survival per proposal
+        std::vector<std::size_t> starts;  // the drawn team start per proposal
+        bool operator==(const Reads&) const = default;
+    };
+    GalacticSelectionInput input; // a copy: a provider may change its own
+    Reads reads;
+    std::vector<Contrast> current_contrast; // what the stopped selection left in the potential plan
+};
+
 // #3944: why a galactic goal or budget evaluation produced nothing (observer counters only).
 enum class GalacticRefusal : std::uint8_t { unavailable, blocked, desire, no_plan, units, time, funds, budget };
 struct PlayerAi {
@@ -799,6 +869,9 @@ struct PlayerAi {
     // frames, under the staggered schedule.
     std::int64_t phase{};
     bool admission_pending{}; // fixture controller: refresh budget on its first admitted service
+    // PE-06: the enemy a tactical player's evaluations read, chosen once on its AI's first service.
+    std::optional<tactical::PlayerId> enemy;
+    bool enemy_chosen{};
     // Goal system (GS-02 to GS-05).
     std::int64_t sleep_frames{};
     std::int64_t per_frame{1};
@@ -834,6 +907,12 @@ struct PlayerAi {
     std::uint64_t next_target_local{1}, next_taskforce_local{1}, next_plan_local{1}, next_instance_local{};
     // S-T3b: this player's uncommitted writes to engine-wide state. Empty outside a player loop; never saved.
     PlayerEffects effects;
+    // #13232: the player's stopped selections by (plan, goal function, target), oldest first, at most
+    // GalacticStoppedSelection::remembered of them: a new one beyond that drops the oldest. When something it reads has changed, a
+    // row is dropped before its selection runs again, so a second stop of the same key enters as the newest. Only this player's own
+    // turn writes here, so the order is its own order of decisions. Never saved or hashed: without a row the selection runs again
+    // and is stopped with the same answer and the same random stream.
+    std::vector<std::pair<GalacticStoppedSelection::Key, std::shared_ptr<const GalacticStoppedSelection>>> stopped_selections;
     // Observer counters (#3944), player-local: (refusal, goal function index or budget category) -> count. Written
     // only while gc_profile::enabled; never saved, hashed or read by a decision.
     std::map<std::pair<GalacticRefusal, std::uint64_t>, std::uint64_t> refusals;
@@ -948,6 +1027,12 @@ public:
     [[nodiscard]] core::Result<void> apply_galactic_policy(tactical::PlayerId, const galactic_ai::TemplatePolicy&);
     // #6917 (the control-switch reward): whether the galactic players exist yet (the first barrier creates them from the selection).
     [[nodiscard]] bool galactic_players_ready() const noexcept { return initialized_; }
+    // PE-06: the enemy choice the battle keeps for this player, an empty one too: a computer player's own (also while a human holds
+    // its side), or that of a human seat with an AI player type. Null before the choice is made.
+    [[nodiscard]] const std::optional<tactical::PlayerId>* kept_enemy(tactical::PlayerId player) const;
+    // SOS-48: the equation for a player with an AI player type that a human plays. Computed when a script asks; the player's kept
+    // enemy choice is all the engine holds for it. No value before that choice is made.
+    [[nodiscard]] std::optional<Real> evaluate_profile(std::string_view equation, tactical::PlayerId player, const Target* target) const;
     // Replaces one galactic player's AI with a fresh instance of `type` at the given difficulty level, as a new controller would
     // start: the running plans are abandoned (task forces, reservations, claims and refunds released, their scripts removed), the
     // goals, learning tables and template policy start empty, the goal functions and difficulty come from the new type, and the
@@ -975,6 +1060,7 @@ public:
     [[nodiscard]] GalacticFreestoreActorFacts galactic_freestore_selection_batch(
         tactical::PlayerId, sim::galactic::PlanetId target, const PlanDef&) const;
     void set_galactic_build_observer(GalacticBuildObserver observer) { galactic_build_observer_ = std::move(observer); }
+    void set_galactic_build_sites(GalacticBuildSiteReader reader) { galactic_build_sites_ = std::move(reader); }
     // Allocation is separate from force selection, funding and plan execution.
     // Positive authored desire chooses a template-enabled plan with the shared
     // synchronized weighted draw, then retains an unselected potential plan.
@@ -1126,6 +1212,16 @@ public:
     [[nodiscard]] const TaskForce* taskforce(std::uint64_t id) const;
     [[nodiscard]] const Plan* plan_of_instance(std::uint64_t instance) const;
     [[nodiscard]] const Plan* plan(std::uint64_t id) const;
+    // WBP-48: the plan's unused types, in the order they were selected, paired with its unused pads in the plan's order. What a
+    // Build_All order has taken is not among them, also while that order waits for the next execution service.
+    [[nodiscard]] std::vector<PadPair> pad_pairs(const Plan& plan) const;
+    // EX-14, WBP-48: whether the plan selected a pad build for this TaskForce. Its type stays on the TaskForce's list after the order,
+    // whatever becomes of the pad and the structure.
+    [[nodiscard]] bool selected_for_pad(const TaskForce& taskforce) const;
+    // WBP-48: the pad is still allied, takes a construction now and does not cool down.
+    [[nodiscard]] bool pad_takes_construction(tactical::PlayerId player, sim::EntityId pad) const;
+    // WBP-48: whether the plan holds this pad and no order for it has been carried out yet.
+    [[nodiscard]] bool pad_order_waits(const Plan& plan, sim::EntityId pad) const;
     // PL-47: the authored name of the goal type the plan serves; empty when the plan or its goal is gone.
     [[nodiscard]] std::string goal_type_name(std::uint64_t plan_id) const;
     [[nodiscard]] const Block* block(std::uint64_t id) const;
@@ -1151,6 +1247,8 @@ public:
     // Empty unless gc_profile::enabled; never read by a decision, saved or hashed.
     [[nodiscard]] std::map<std::pair<tactical::PlayerId, std::string>, std::uint64_t> galactic_refusals() const;
     [[nodiscard]] std::uint64_t costs_dropped() const noexcept { return costs_dropped_; }
+    // Observer output only: the plans whose unit selection the hang guard ended (GalacticSelectionHangGuard), each once per session.
+    [[nodiscard]] std::set<std::string> take_endless_selections() { return endless_selections_.take(); }
     [[nodiscard]] std::int64_t frame() const noexcept { return frame_; }
     [[nodiscard]] const AiData& data() const noexcept { return data_; }
     [[nodiscard]] const std::vector<PlanDef>& plans() const noexcept { return plans_; }
@@ -1162,7 +1260,9 @@ public:
     [[nodiscard]] std::optional<authoritative::Value> global_value(const std::string& name) const;
     [[nodiscard]] static authoritative::Value global_value_of(const GlobalScalar&);
     [[nodiscard]] std::optional<GlobalScalar> visible_global(const std::string& name) const; // what global_value() answers, as kept
-    void commit_global_values(authoritative::ServiceReport&);
+    // Tests can exercise aggregate admission with a smaller retained-byte budget.
+    void commit_global_values(authoritative::ServiceReport&,
+        std::size_t retained_limit = galactic_ai::global_value_max_retained_bytes);
     // WGA-525: a GlobalValue.Set of an evaluator script that a galactic player's own decision asks joins that player's staged
     // effects. False (nothing kept) for any other caller and for a value the registry cannot hold.
     [[nodiscard]] bool stage_evaluator_global(const authoritative::ScriptCommand&) const;
@@ -1379,6 +1479,8 @@ private:
     // Stacked pad claims: the committed claim under the staged ones of earlier turns and the own turn.
     [[nodiscard]] const PadReservation* pad_claim(sim::EntityId pad) const;
     void set_pad_claim(sim::EntityId pad, const PadReservation& claim);
+    // WBP-48: takes an order's type and pad out of the plan's pairs and writes the result into the claims.
+    bool take_pad_claim(const Plan& plan, tactical::TypeId type, sim::EntityId pad);
     void release_pad_claim(sim::EntityId pad);
     void release_pad_claims(tactical::PlayerId player, std::uint64_t goal);
     [[nodiscard]] math::Fixed stacked_credits(tactical::PlayerId player) const;
@@ -1430,6 +1532,8 @@ private:
     [[nodiscard]] std::optional<Real> run_equation(const Equation& equation, const Context& context) const;
     // Goal system.
     void initialize_goals(PlayerAi& player);
+    void choose_enemy(PlayerAi& player);
+    [[nodiscard]] std::optional<tactical::PlayerId> first_enemy(tactical::PlayerId player) const;
     [[nodiscard]] std::int64_t proposal_budget(std::int64_t count) const;
     void service_goals(PlayerAi& player);
     // #957: the schedule's counters, and the plans waiting for their attach budget.
@@ -1443,6 +1547,7 @@ private:
     [[nodiscard]] bool applies(const PlayerAi& player, const GoalType& goal, const Target* target) const;
     [[nodiscard]] bool like(const PlayerAi& player, const Goal& a, const Goal& b) const;
     [[nodiscard]] bool galactic_culled(const PlayerAi& player, std::size_t function_index, const Target* target) const;
+    [[nodiscard]] bool start_unrevealed(const PlayerAi& player) const;
     [[nodiscard]] bool plan_goal(PlayerAi& player, Goal& goal);
     // `initial`: the selection a goal's proposal makes (PL-21: it also offers units other goals hold).
     [[nodiscard]] bool select_units(PlayerAi& player, const Goal& goal, PotentialPlan& potential, bool initial = false);
@@ -1453,7 +1558,17 @@ private:
     [[nodiscard]] galactic_goals::ProductionEstimate galactic_estimate(const PlayerAi&, const Goal&, const PotentialPlan&, bool linear) const;
     [[nodiscard]] sim::galactic::funding::GoalRequest galactic_funding_request(const PlayerAi&, const Goal&) const;
     [[nodiscard]] bool galactic_fundable(const PlayerAi&, const Goal&, bool activation) const;
+    // WGA-21: whether the money left covers a waiting goal with the plan it holds, without a new unit selection.
+    [[nodiscard]] bool galactic_budgetable(const PlayerAi&, const Goal&) const;
     void service_galactic_execution(PlayerAi&);
+    // WGA-521..524: takes the turns of the player's planet build queues since the last call and starts the purchases they choose.
+    // Returns the indices of the tasks that still wait for a planet.
+    [[nodiscard]] std::set<std::size_t> service_galactic_build_queues(PlayerAi&);
+    [[nodiscard]] bool start_galactic_build(PlayerAi&, BuildTask&, const Plan&, sim::EntityId producer);
+    void give_extra_price(PlayerAi&, BuildTask&, const Plan&);
+    // WGA-341: the ships of one type that a plan reserved: still there for a request, lost before a request got them, or given to one.
+    struct GalacticPlanShips { std::uint64_t present{}, gone{}, given{}; };
+    [[nodiscard]] GalacticPlanShips galactic_plan_ships(const PlayerAi&, const Plan&, tactical::TypeId) const;
     void service_galactic_assembly(PlayerAi&);
     void begin_galactic_maintenance(PlayerAi&);
     void salvage_galactic_goal(PlayerAi&, std::uint64_t goal);
@@ -1491,7 +1606,10 @@ private:
     void release_goals(PlayerAi& player, authoritative::ScriptScheduler& scripts);
     // #10602: a human took the faction back from this AI: what the AI was running for it is released.
     void release_taken_controller(PlayerAi& player, authoritative::ScriptScheduler& scripts);
-    void service_execution(PlayerAi& player, bool direct_pad_only = false);
+    // WBP-48: the structure `type` when a computer player may order it on this pad although the pad's menu does not offer it.
+    [[nodiscard]] const tactical::ConstructionProfile* unlisted_structure(tactical::PlayerId player, sim::EntityId pad,
+        tactical::TypeId type) const;
+    void service_execution(PlayerAi& player, bool pads_only = false);
     void service_reinforcements(PlayerAi& player);
     void service_blocks();
     void service_taskforce_events();
@@ -1515,6 +1633,8 @@ private:
     void remove_member(TaskForce& taskforce, sim::EntityId unit);
     [[nodiscard]] bool nothing_left(const TaskForce& taskforce);
     void signal_no_units(const TaskForce& taskforce);
+    // WGA-351: a galactic task that just failed tells its TaskForce with its type, and also when nothing is left. Call it after `failed` is set.
+    void signal_production_failed(const PlayerAi&, const BuildTask&);
     void fail_galactic_assembly_members(const TaskForce&, std::optional<sim::EntityId>);
     void return_galactic_actor(const TaskForce&, sim::EntityId);
     [[nodiscard]] bool defines_function(std::uint64_t instance, const std::string& name) const;
@@ -1608,6 +1728,7 @@ private:
     GalacticStageObjectReader galactic_stage_garrison_, galactic_stage_combat_skip_;
     GalacticStageSpeed galactic_stage_speed_;
     GalacticBuildObserver galactic_build_observer_;
+    GalacticBuildSiteReader galactic_build_sites_;
     std::map<sim::EntityId, PadReservation> pad_reservations_;
     AiData data_;
     std::vector<PlanDef> plans_;
@@ -1615,6 +1736,9 @@ private:
     mutable std::string native_configuration_; // immutable closure, computed once
     ThreatGrid grid_;
     std::vector<PlayerAi> players_;
+    // PE-06: the enemy of each human seat with an AI player type and no engine player, chosen with the computer players' at the
+    // battle's start. Saved only when there is such a seat.
+    std::map<tactical::PlayerId, std::optional<tactical::PlayerId>> seat_enemies_;
     bool decision_reads_frozen_{};
     std::map<tactical::PlayerId, std::shared_ptr<const PlayerAi>> decision_players_;
     // Incrementally published by serial mutations; adapters and bindings only read it. Never encoded.
@@ -1717,6 +1841,20 @@ private:
     std::vector<TickCost> costs_;
     std::uint64_t records_dropped_{};
     std::uint64_t costs_dropped_{};
+    // Written by a player's turn, taken on the serial side. Never read by a decision, saved or hashed.
+    struct EndlessSelections {
+        std::size_t limit{GalacticSelectionHangGuard::default_limit}; // only a test lowers it
+        std::mutex mutex;
+        std::set<std::string> seen, pending;
+        void note(const std::string& plan) {
+            const std::scoped_lock lock(mutex);
+            if (seen.insert(plan).second) pending.insert(plan);
+        }
+        [[nodiscard]] std::set<std::string> take() {
+            const std::scoped_lock lock(mutex);
+            return std::exchange(pending, {});
+        }
+    } endless_selections_;
     // #957: counters of the barrier step in progress and the plans waiting to be attached.
     TickCost work_{};
     std::vector<PendingAttach> pending_attach_;
@@ -1745,7 +1883,10 @@ private:
 // what the host leaves out.
 // `drop_unresolved_rows`: a roster row whose names all resolve to no type is removed at parse time, as the debug build does
 // (RGC-62); the tactical host loads only part of the type set, so it keeps such rows.
+// `keep_repeats`: a type that a named list writes twice stays twice, as the galactic draw of a team start counts it (WGA-60). The
+// tactical selection takes each type once.
 [[nodiscard]] core::Result<PlanDef> build_plan(const Host& host, std::string name, std::string module,
-    const authoritative::ValueList& globals, std::vector<std::string>& notes, bool drop_unresolved_rows = false);
+    const authoritative::ValueList& globals, std::vector<std::string>& notes, bool drop_unresolved_rows = false,
+    bool keep_repeats = false);
 
 } // namespace eawr::script::foc::ai

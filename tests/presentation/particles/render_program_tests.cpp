@@ -76,6 +76,26 @@ void test_particle_program_cache() {
     const auto* pill = cache.get(beam, false, create);
     expect(ordinary && pill && pill != ordinary && pill->program.find("round(textureQueryLod") != std::string::npos
         && ordinary->program.find("textureQueryLod") == std::string::npos, "beam sampling has its own additive program");
+    // BP-75: the haze round a planet takes the planet's depth band. The factor goes on the clip position, never on DEPTH.
+    for (const auto blend : {particles::Blend::additive, particles::Blend::alpha, particles::Blend::modulate, particles::Blend::opaque,
+            particles::Blend::heat_distortion, particles::Blend::bump_alpha}) {
+        for (const bool fog : {false, true}) {
+            particles::EmitterRenderPlan haze;
+            haze.blend = blend;
+            const auto own = [&] { return particle_program_source(haze, fog, 0.01F); };
+            const auto* real = cache.get(haze, fog, own);
+            haze.depth_scale = 1.0e-12F;
+            const auto* banded = cache.get(haze, fog, own);
+            expect(real && banded && banded != real && count(real->program, "POSITION") == 0
+                && count(banded->program, "POSITION.z *= 1.0e-12;") == 1 && count(banded->program, "void vertex()") == 1
+                && count(banded->program, "DEPTH =") == 0, "an effect of the background has a program of its own that scales the depth");
+        }
+    }
+    particles::SystemDefinition haze_system;
+    haze_system.emitters.push_back(drawable_emitter());
+    expect(particles::plan_system(haze_system).front().depth_scale == 1.0F, "an effect keeps its real depth");
+    haze_system.depth_scale = 1.0e-12F;
+    expect(particles::plan_system(haze_system).front().depth_scale == 1.0e-12F, "unless its owner says otherwise");
     particles::EmitterRenderPlan bump;
     bump.blend = particles::Blend::bump_alpha;
     const auto bump_source = particle_program_source(bump, false, 0.01F);

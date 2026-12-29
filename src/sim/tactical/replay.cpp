@@ -183,12 +183,11 @@ core::Result<void> validate_command_provenance(const PlayerCommand& command, con
     if (setup.domain == BattleDomain::land && command.debug && std::holds_alternative<DamagePayload>(command.payload)
         && !local_land_console_permitted(setup, command.key.player_id))
         return fail<void>(diagnostic_codes::invalid_command, "land kill requires a local debug skirmish", {});
-    // The bridge records object rewards with the existing engine tail even without controllers.
+    // The bridge records AI refunds (WAS-26) and object rewards with the engine tail in every land battle, with or without
+    // controllers. The AI reserves in each mode, so a refund refused in one of them would lose its credits.
     // Shape validation still requires a positive capped grant, a commandable player and no units.
     if (setup.domain == BattleDomain::land && std::holds_alternative<CreditGrantPayload>(command.payload)
-        && !command.debug && command.origin == CommandOrigin::engine && command.issuing_seat.value == 0
-        && !setup.campaign && !setup.controllers && !setup.departure_policy && !setup.story && !setup.native_scene
-        && !setup.attract_pool && !(setup.skirmish && setup.skirmish->campaign_origin))
+        && !command.debug && command.origin == CommandOrigin::engine && command.issuing_seat.value == 0)
         return core::Result<void>::success();
     // Land has no ordinary credit order. Apply the same restriction at submission and replay load.
     if (setup.domain == BattleDomain::land && (std::holds_alternative<CreditGrantPayload>(command.payload)

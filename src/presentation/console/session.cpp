@@ -1,4 +1,5 @@
 #include "eawr/presentation/console/session.hpp"
+#include "movement_internal.hpp"
 
 #include <algorithm>
 #include <cctype>
@@ -145,6 +146,7 @@ std::vector<Name> candidate_names(const std::vector<std::string>& before, const 
     case ArgumentType::type:
     case ArgumentType::event: return host.names().names(spec.type);
     case ArgumentType::text:
+        if (command->name == "movement") return movement::choices(index == 0 ? "" : lower_copy(before[1]));
         if (command->name == "help") return command_names(host);
         if (command->name == "list" && index == 0) {
             std::vector<Name> names{{"commands", {}, 0}};
@@ -340,6 +342,7 @@ void Session::execute(const std::string_view raw_line, ConsoleHost& host) {
             const CheatStatus status = host.cheats();
             emit(host, status.used ? Level::warning : Level::info,
                  host.text(status.used ? "TEXT_EAWR_CONSOLE_CHEATS_USED"
+                           : status.permitted && host.multiplayer() ? "TEXT_EAWR_CONSOLE_CHEATS_HOST_ALLOWED" // DC-7 #8374
                            : status.permitted ? "TEXT_EAWR_CONSOLE_CHEATS_PERMITTED" : "TEXT_EAWR_CONSOLE_CHEATS_OFF"));
         }
     }
@@ -431,6 +434,7 @@ std::vector<std::string> parse_history(const std::string_view text, const std::s
         if (!line.empty() && line.back() == '\r') line.pop_back();
         if (line.empty() || line.size() > history_line_limit) continue;
         if (std::any_of(line.begin(), line.end(), [](const char c) { return static_cast<unsigned char>(c) < 32; })) continue;
+        if (!lines.empty() && lines.back() == line) continue; // #13446: before the limit, so repeats take no place
         lines.push_back(std::move(line));
     }
     if (lines.size() > limit) lines.erase(lines.begin(), lines.end() - static_cast<std::ptrdiff_t>(limit));

@@ -3,7 +3,6 @@
 #include "eawr/data/retail_values.hpp"
 #include "eawr/data/tag_trace.hpp"
 #include "eawr/sim/math/geometry.hpp"
-#include "eawr/units/note_source.hpp"
 
 #include <algorithm>
 #include <array>
@@ -300,12 +299,12 @@ void Loader::load_unit(const std::string& id, const UnitKind hint) {
         record_layers(*object);
         unit.id = object->effective->object_id;
         unit.source = authored_source(*object);
-        {
-            const data::tag_trace::Unrecorded lookup_only; // naming a value's file is not using the value (docs/tag-coverage.md)
-            for (const auto tag : economy_tags)
-                if (const auto value = object->effective->single(tag))
-                    unit.economy_sources.push_back({std::string(tag), authored_source(value->value.source)});
-        }
+        object->record_sources(unit.economy_sources, {
+            "Capture_Point_Radius", "Capture_Point_Transition_Time_Seconds", "Minimum_Time_Before_Pad_Can_Build_Again",
+            "Tactical_Build_Attachment_Bone_Name", "Tactical_Build_Time_Seconds", "Tactical_Respawn_Time_In_Secs",
+            "Tactical_Build_Cost_Multiplayer", "Tactical_Build_Cost_Campaign", "Override_Bounty_SP", "Override_Bounty_MP",
+            "Reinforcement_Prevention_Radius", "Layer_Z_Adjust", "Tactical_Health", "HardPoints", "Max_Speed",
+            "Shield_Points", "Shield_Refresh_Rate", "Energy_Capacity", "Energy_Refresh_Rate", "Armor_Type", "Shield_Armor_Type"});
         if (const auto flags = input_.catalog->member_flags(unit.id)) {
             unit.squadron_member = flags.value().squadron_member;
             unit.ground_company_member = flags.value().ground_company_member;
@@ -359,6 +358,7 @@ void Loader::load_unit(const std::string& id, const UnitKind hint) {
         unit.unit_ai = has_behavior(*object, "UNIT_AI"); // WTA-29
         unit.targeting = has_behavior(*object, "TARGETING"); // EX-31
         unit.consume_after_special_fire = has_behavior(*object, "DUMMY_DESTROY_AFTER_SPECIAL_WEAPON_FIRED");
+        unit.consume_after_bombard = has_behavior(*object, "DUMMY_DESTROY_AFTER_PLANETARY_BOMBARD");
         // WAD-38: the target marker is content, without a hull or locomotor.
         // Its collision model remains an ordinary projectile recipient.
         if (iequals(unit.id, "Dummy_Barrage_Target") && has_behavior(*object, "MARKER")) {
@@ -481,6 +481,7 @@ void Loader::load_unit(const std::string& id, const UnitKind hint) {
         // SOS-01/19: a squadron creates a runtime team container. Its object
         // attachment comes from that resolved container, not the purchase type.
         if (unit.kind != UnitKind::squadron) unit.lua_script = object->text("Lua_Script");
+        unit.script_on_type = flag(*object, "Execute_Script_On_Type", false).value_or(false);
         if (!placement_index_) object->note_duplicates(report_);
         tables_.units.push_back(std::move(unit));
     }
@@ -619,8 +620,11 @@ SpaceFootprint Loader::read_footprint(Object& object, const Frames* model) {
         footprint.space_obstacle = has_space_obstacle(object);
         footprint.custom_hard_x = object.fixed("Custom_Hard_XExtent", report_, false);
         footprint.custom_hard_y = object.fixed("Custom_Hard_YExtent", report_, false);
+        footprint.custom_hard_x_deployed = object.fixed("Custom_Hard_XExtent_Deployed", report_, false);
+        footprint.custom_hard_y_deployed = object.fixed("Custom_Hard_YExtent_Deployed", report_, false);
         footprint.custom_soft_radius = object.fixed("Custom_Soft_Footprint_Radius", report_, false);
         footprint.obstacle_radius = object.fixed("Space_Obstacle_Radius", report_, false);
+        footprint.special_submit = flag(object, "Use_Special_Submit_Rules", false).value_or(false);
         auto& hazard = footprint.hazard;
         hazard.behavior = tokens(object.text("Behavior"));
         hazard.space_behavior = tokens(object.text("SpaceBehavior"));

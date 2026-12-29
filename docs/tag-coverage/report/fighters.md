@@ -4,17 +4,17 @@
 
 | Status | Pairs |
 |---|---:|
-| applied | 20 |
+| applied | 23 |
 | &nbsp;&nbsp;applied: consumer found for the same tag elsewhere, not reviewed | 1 |
 | partial | 126 |
-| todo | 518 |
+| todo | 515 |
 | &nbsp;&nbsp;todo: checked and missing | 22 |
-| &nbsp;&nbsp;todo: not checked yet | 496 |
+| &nbsp;&nbsp;todo: not checked yet | 493 |
 | presentation-later | 2 |
-| foc-ignores | 18 |
+| foc-ignores | 21 |
 | deferred | 4 |
 | by-design | 0 |
-| land-or-galactic | 13 |
+| land-or-galactic | 10 |
 | multiplayer | 0 |
 | **Total** | **701** |
 
@@ -169,9 +169,9 @@ and are plain numbers. Code locations are repository paths without identifier an
 | SFXEvent_Bombing_Run_Begin_Crosstalk | land-or-galactic | application not recorded | — | — | — | Land support/landing-zone presentation; shared faction loading does not make this a space input.; TCFA-01; basis: reviewed |
 | SFXEvent_Bombing_Run_Cancelled | land-or-galactic | application not recorded | — | — | — | Land support/landing-zone presentation; shared faction loading does not make this a space input.; TCFA-01; basis: reviewed |
 | SFXEvent_Bombing_Run_Enemy_Available | todo | application not recorded | — | 651 | — | family: fighters-spawn; no loader or consumer.; basis: reviewed |
-| SFXEvent_HUD_Landing_Zone_Captured | land-or-galactic | application not recorded | — | — | — | Land support/landing-zone presentation; shared faction loading does not make this a space input.; TCFA-01; basis: reviewed |
-| SFXEvent_HUD_Landing_Zone_Lost | land-or-galactic | application not recorded | — | — | — | Land support/landing-zone presentation; shared faction loading does not make this a space input.; TCFA-01; basis: reviewed |
-| SFXEvent_HUD_Last_Landing_Zone_Lost | land-or-galactic | application not recorded | — | — | — | Land support/landing-zone presentation; shared faction loading does not make this a space input.; TCFA-01; basis: reviewed |
+| SFXEvent_HUD_Landing_Zone_Captured | foc-ignores | application not recorded | — | — | — | Parsed and never played by the original; the capture line comes from SFXEvent_Tactical_Gain_Friendly_Control (WHZ-48). Ours reads the tag only to find the faction's advisor voice.; SND-DEAD1; basis: reviewed |
+| SFXEvent_HUD_Landing_Zone_Lost | foc-ignores | application not recorded | — | — | — | Parsed and never played. The line itself is heard: the faction's SFXEvent_Tactical_Lose_Friendly_Control rows name the same events (WHZ-48).; SND-DEAD1; basis: reviewed |
+| SFXEvent_HUD_Last_Landing_Zone_Lost | foc-ignores | application not recorded | — | — | — | Parsed and never played. The line itself is heard: the faction's SFXEvent_Tactical_Lose_Friendly_Control rows name the same events (WHZ-48).; SND-DEAD1; basis: reviewed |
 | Squadron_Icon_Name | presentation-later | application not recorded | — | — | — | Faction icon presentation is missing; Fighter_Icon_Name has a verified galactic UI consumer, Squadron_Icon_Name exact reader remains unverified.; TCFA-02; basis: reviewed |
 
 ## FlagshipUnit
@@ -334,7 +334,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Num_Garrison_Slots | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | Reserve_Spawned_Units_Tech_0 | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | Respawn_Whole_Team_When_Killed | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
-| Should_Reinforcements_Move | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
+| Should_Reinforcements_Move | applied | lone units of a land company (src/units/unit_tables_land.cpp) | LC-51 | — | src/units/unit_tables_land.cpp | Off: the unit stands on its unload spot at once instead of walking there from the transport. A squad always walks, as in the original.; basis: reviewed |
 | Spawn_Garrison_On_Load | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | Spawn_Planet | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | Spawned_Squadron_Delay_Seconds | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
@@ -487,7 +487,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Garrison_Value | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | Num_Garrison_Guns | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | Num_Garrison_Slots | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
-| Should_Reinforcements_Move | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
+| Should_Reinforcements_Move | applied | lone units of a land company (src/units/unit_tables_land.cpp) | LC-51 | — | src/units/unit_tables_land.cpp | Off: the unit stands on its unload spot at once instead of walking there from the transport. A squad always walks, as in the original.; basis: reviewed |
 | Spawned_Squadron_Delay_Seconds | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | Spawned_Squadron_Location_Flyout_Distances | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | Starting_Spawned_Units_Tech_0 | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
@@ -1044,7 +1044,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Reinforcement_Prevention_Radius | partial | live physical space entity prevention circles (src/sim/tactical/session_economy.cpp); positive radii on loaded physical space types (src/skirmish/economy.cpp); resolved loaded space production metadata (src/units/unit_tables_profiles.cpp); missing: land consumers, logical squadron or container root positions, map-only or other objects outside the loaded physical space closure | WR-22; WR-22; SG-CLS-01, WR-22 | 654 | src/sim/tactical/session_economy.cpp; src/skirmish/economy.cpp; src/units/unit_tables_profiles.cpp | Source audit: the shared decoder and space prevention profile adapter have no XML element-label gate. WR-22 consumes the positive radius at a live physical entity position; this qualifies neither arbitrary map-only objects nor virtual squadron/container root positions.; basis: reviewed |
 | Reserve_Spawned_Units_Tech_0 | partial | enabled live physical space hangars, including empty-tier retry after tech changes (src/sim/tactical/session_step_fighters.cpp); ordinary skirmish owner-tech starting and independent reserve tiers (src/units/unit_motion.cpp); resolved loaded physical space SPAWN_SQUADRON types (src/units/unit_tables_profiles.cpp); missing: land consumers outside this space audit, map-only and logical types outside the loaded physical space hangar closure, same-frame owner-tech publication versus first or retried hangar setup (frame-service programme) | FL-13, FL-20, WSL-11; FL-20, WSL-11, WSL-12; FL-20, SG-CLS-01, WSL-11 | 651 | src/sim/tactical/session_step_fighters.cpp; src/units/unit_motion.cpp; src/units/unit_tables_profiles.cpp | FL-20 source audit: the shared physical SPAWN_SQUADRON loader and skirmish tier adapter have no element-label gate. Starting and reserve lists select their first nonempty owner-tech tiers independently (WSL-11); negative reserves remain unlimited. Empty-tier retry is already implemented and tested (&#35;6306 closed); same-frame publication remains separate. FL-13 retains marker-station authored-garrison suppression. Existing campaign consumers, where listed, are retained.; basis: reviewed |
 | Respawn_Whole_Team_When_Killed | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Should_Reinforcements_Move | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
+| Should_Reinforcements_Move | applied | lone units of a land company (src/units/unit_tables_land.cpp) | LC-51 | — | src/units/unit_tables_land.cpp | Off: the unit stands on its unload spot at once instead of walking there from the transport. A squad always walks, as in the original.; basis: reviewed |
 | Spawn_Garrison_On_Load | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Spawn_Indigenous_Units_Chance | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Spawn_Indigenous_Units_In_Packs | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |

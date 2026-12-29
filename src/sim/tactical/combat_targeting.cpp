@@ -171,8 +171,10 @@ template <typename Extents>
 
 } // namespace
 
-std::pair<math::Fixed, math::Fixed> targeting_extents(const TargetFootprint& footprint) noexcept {
-    return {footprint.bow_extent.value_or(footprint.x_extent), footprint.beam_extent.value_or(footprint.y_extent)};
+std::pair<math::Fixed, math::Fixed> targeting_extents(const TargetFootprint& footprint, const bool deployed) noexcept {
+    const auto bow = footprint.bow_extent.value_or(footprint.x_extent), beam = footprint.beam_extent.value_or(footprint.y_extent);
+    if (!deployed) return {bow, beam};
+    return {footprint.deployed_bow_extent.value_or(bow), footprint.deployed_beam_extent.value_or(beam)};
 }
 
 math::Fixed target_soft_radius(const MotionTable* motion, const CombatUnit& target) noexcept {
@@ -237,9 +239,11 @@ namespace {
 // AT-10: the single-axis hard extents of a target: X along bow/stern, Y across. A model box's Y half is the ship's length.
 std::pair<math::Fixed, math::Fixed> hard_half_sizes(const MotionTable* motion, const CombatUnit& target) noexcept {
     const auto* geometry = target.formation_footprint ? &*target.formation_footprint : target.footprint;
-    if (geometry != nullptr) return targeting_extents(*geometry);
-    if (const auto* footprint = motion != nullptr ? motion->footprint(target.type_id) : nullptr)
-        return {footprint->x_extent, footprint->y_extent};
+    if (geometry != nullptr) return targeting_extents(*geometry, target.deployed_extents);
+    if (const auto* footprint = motion != nullptr ? motion->footprint(target.type_id) : nullptr) {
+        const auto sizes = motion->range_extents(*footprint);
+        return {sizes.x, sizes.y};
+    }
     if (target.profile == nullptr || !target.profile->collision) return {};
     const auto& box = *target.profile->collision;
     return {math::Fixed::from_raw((box.max.y.raw() - box.min.y.raw()) / 2),
@@ -853,10 +857,7 @@ bool UnitCombat::adopt_attack_target(const EntityId target, const std::uint32_t 
         state_.attack_hardpoint = hardpoint_index;
         state_.direct = true;
         // T-10: the lock hands the target and the order's hardpoint to every weapon hardpoint.
-        if (unit_.ship) {
-            state_.handed_target = base->id;
-            state_.handed_hardpoint = hardpoint_index;
-        }
+        if (unit_.ship) hand_all(base->id, hardpoint_index);
     }
     return true;
 }

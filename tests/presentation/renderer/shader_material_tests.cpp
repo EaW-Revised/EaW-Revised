@@ -625,10 +625,12 @@ void contracts() {
             && !has(solid, "VERTEX ="), "a solid program that places like the engine leaves its vertex to the engine");
         if (solid) {
             const auto& ordinary = solid.value().material;
-            const auto sky = material::sky_program(ordinary.shared_program);
+            const auto sky = material::background_program(ordinary.shared_program);
             check(sky && sky->find("POSITION.z = CLIP_SPACE_FAR * POSITION.w;") != std::string::npos
                 && sky->find("POSITION.z") < sky->find("void fragment()"), "as a sky it still lies at the far end");
-            check(material::sky_program(sky) == sky, "a text that writes its position stays what it is");
+            check(sky && sky->find("    POSITION.z *= eawr_depth_scale;\n") != std::string::npos
+                && !has(solid, "POSITION.z *="), "and as a planet in its depth band; in the world the engine keeps the vertex");
+            check(material::background_program(sky) == sky, "a text that writes its position stays what it is");
             // The sky and an object with the same effect: neither may get the shader of the other from the shared text.
             presentation::godot_backend::detail::TranslatedShaderCache<int> shaders;
             const auto object_shader = std::make_shared<const int>(1), sky_shader = std::make_shared<const int>(2);
@@ -649,7 +651,7 @@ void contracts() {
             "a layer over it takes the engine's own formula, so that both lie on each other");
         const auto own = assemble(moved, false);
         check(own && !own.value().engine_position && has(own, "abs(PROJECTION_MATRIX[2][3]) < 0.5") && has(own, "skip_vertex_transform")
-            && material::sky_program(own.value().material.shared_program) == own.value().material.shared_program,
+            && material::background_program(own.value().material.shared_program) == own.value().material.shared_program,
             "any other position stays the program's own in every pass");
     }
     {
@@ -1500,6 +1502,9 @@ void contracts() {
     check(text.find("uniform float eawr_background = 0.0;\n") != std::string::npos
         && text.find("        if (eawr_background > 1.5) POSITION.z = CLIP_SPACE_FAR * POSITION.w;\n") != std::string::npos,
         "the one prepared program can also draw a sky, at the far end of the scene");
+    const auto far_end = text.find("        if (eawr_background > 1.5)"), scaled = text.find("        POSITION.z *= eawr_depth_scale;\n    }\n");
+    check(text.find("uniform float eawr_depth_scale = 1.0;\n") != std::string::npos && scaled != std::string::npos && far_end < scaled,
+        "and a planet, whose depth is multiplied last (BP-75), but not in the shadow pass");
 }
 } // namespace
 int main() { check_camera_columns(); contracts(); return checks.finish(); }

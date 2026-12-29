@@ -4,14 +4,18 @@
 #include "eawr/campaign/setup_plan.hpp"
 #include "eawr/data/galactic/galactic_data.hpp"
 
+#include <cstddef>
 #include <cstdint>
+#include <map>
 #include <optional>
+#include <set>
 #include <span>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace eawr::campaign {
+struct GalacticScriptOrder; // galactic_world_immediate_host.hpp
 
 // #683 part 2: the stock plot rewards that change the galaxy, applied to a fresh or restored owner.
 //   SPAWN_HERO, UNIQUE_UNIT   WST-40  units created for the owning player at the resolved planet
@@ -51,12 +55,42 @@ struct ScriptedInvasionOrder {
 [[nodiscard]] std::optional<ScriptedInvasionOrder> answered_scripted_invasion(std::span<const sim::galactic::NativeEffect> effects);
 // A replay's script ordered this landing again: its operation 8 entry of the completed frontier is passed, when there is one.
 void pass_repeated_invasion(sim::galactic::GalacticSession&, sim::galactic::PlanetId, std::span<const sim::EntityId> transports);
+// A replay's script made this technology call again (SET_TECH_LEVEL, LOCK_TECH or UNLOCK_TECH): the next such entry of its player at the
+// completed frontier is passed, when there is one. The level and the type are not compared: a script of a replay reads the state its
+// own call has changed already, so it can ask for another one. A call that the live game declined after it was made wrote no entry, so it
+// passes none (#13070, #13477).
+void pass_repeated_script_technology(sim::galactic::GalacticSession&, const sim::galactic::GalacticSession::ScriptTechnologyCall&);
+// The story of a replay reached this SET_TECH_LEVEL, SET_MAX_TECH_LEVEL, LOCK_UNIT or BUILDABLE_UNIT reward again: the entry it wrote is
+// passed. A declined reward wrote none and passes none. The rewards come in the order in which they wrote, so each is compared, with all it
+// names, with one entry only: the next one of its kind (level or type lock) and player that was not passed; when they differ the cursor
+// stays. That entry cannot be a later reward's equal one: a level past the supported one and an unknown type are always declined, and a
+// maximum below the current level is taken only once another level entry of that player has lowered the level. The names are the session's
+// story identities.
+void pass_repeated_technology_reward(sim::galactic::GalacticSession&, const sim::galactic::story::Triggered& reward,
+    const std::map<sim::galactic::PlayerId, std::string>& factions, const std::map<sim::galactic::TypeId, std::string>& types);
 // The journal room the live game had when the script service that a replay is repeating now began, so that a replay refuses what the
 // live game refused. The replay applied the frontier's entries before its scripts; those written after that point do not count. The
-// story writes its entries (landings, rewards, technology and production locks) after the scripts asked, so they count from the last
-// landing a script has ordered again. A resident script runs after the step's story: only its own next landing and what follows do
-// not count, with the technology writes right before that landing, which the same commit makes first.
-[[nodiscard]] std::size_t repeated_journal_room(const sim::galactic::GalacticSession&);
+// story writes its entries (landings, rewards, technology and production locks) after the scripts asked, so they do not count from the
+// last one on that was passed. A resident script runs after the step's story, whose own technology entries are passed by then: its
+// next landing or technology write and what follows do not count. A technology or type-lock entry that no script call writes stood there
+// before a resident script's service began, so it and what precedes it count (#13070). `after`: the sequence of the last entry that a
+// script call has repeated; it and all before it count.
+[[nodiscard]] std::size_t repeated_journal_room(const sim::galactic::GalacticSession&, std::uint64_t after = 0);
+// #13070: the entry that this order of a script service wrote in the live game, by sequence: the next one with its player and kind, or with its
+// planet and transports. A service commits its technology writes in call order and then its landings, and both after its world
+// calls: so the entry comes after `after` (as above), and it is none of `orders`, the entries of the service's earlier orders.
+[[nodiscard]] std::optional<std::uint64_t> repeated_order_entry(const sim::galactic::GalacticSession&, const GalacticScriptOrder&,
+    std::uint64_t after, const std::set<std::uint64_t>& orders);
+// The room that such a service found for an order without an entry. Of a resident script's service, what stands before its first
+// landing and is none of `orders` was there or is a world call's. Any other service has the room above.
+[[nodiscard]] std::size_t repeated_order_room(const sim::galactic::GalacticSession&, std::uint64_t after, const std::set<std::uint64_t>& orders);
+// The sequence of the last technology or type-lock entry of that kind before a resident script's next landing: its service found it and all
+// before it in the world, for its reads too (#13295). 0 for another service, or without such an entry.
+[[nodiscard]] std::uint64_t entries_before_resident(const sim::galactic::GalacticSession&);
+// A technology call that the live game takes and whose write it then declines, so that it has no entry: a level past the highest supported one,
+// a faction without an active player or account, a type that the reward provider or the production registry does not know. The rule bound
+// to the galaxy says so, which is the live write's own check (#13477); without a provider, the galaxy's part of it for a level.
+[[nodiscard]] bool writes_no_entry(const sim::galactic::GalacticSession&, const GalacticScriptOrder&);
 
 // WST-20: a reward that told the story something is followed in the journal by one entry that names it (its trigger's sequence)
 // and says how many of the entries before it are its own. `effects` is the effect a replay is repeating and those after it: the

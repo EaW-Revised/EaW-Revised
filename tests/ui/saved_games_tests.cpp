@@ -8,6 +8,7 @@
 #include "../../apps/viewer/src/checkpoint_lobby_model.hpp"
 
 #include "eawr/checkpoint/checkpoint.hpp"
+#include "eawr/core/work_counters.hpp"
 #include "eawr/mods/display_names.hpp"
 #include "eawr/platform/saved_games.hpp"
 #include "../../src/platform/galactic/live_save_transport.hpp"
@@ -25,6 +26,7 @@
 #include <future>
 #include <iostream>
 #include <iterator>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <regex>
@@ -327,7 +329,7 @@ void campaign_admission() {
     std::size_t admissions = 0;
     bool worker_admission = false;
     auto listing = std::async(std::launch::async, [&] {
-        return eawr::viewer::checked_saved_game_listing(*source, [&](std::span<const std::uint8_t>) {
+        return eawr::viewer::checked_saved_game_listing(*source, [&](const cp::Checkpoint&) {
             ++admissions; worker_admission = std::this_thread::get_id() != ui_thread;
             return std::string("checkpoint: saved_campaign_or_control_unavailable");
         });
@@ -362,6 +364,58 @@ void campaign_admission() {
     for (int index = 0; index < 100; ++index)
         write_file(root / ("A Multiplayer " + std::to_string(index) + ".eawrsave"), bytes.value());
     expect(store->list().entries.empty(), "the 100-slot scan limit precedes multiplayer filtering");
+    fs::remove_all(root);
+}
+
+// #9041: the multiplayer save list's worker reads the admission and the mods of a save from one parse of its file.
+void checked_listing_parses_once() {
+    namespace mods = eawr::mods;
+    namespace work = eawr::core::work;
+    const fs::path root = fs::temp_directory_path() / "eawr-checked-listing-parses";
+    fs::remove_all(root);
+    const mods::ModDescription recorded{true, {{mods::DescriptionKeyKind::workshop, "workshop:1", "Alpha", "1", std::array<std::uint8_t, 32>{}}}};
+    const auto save = [&](const char* name, const bool with_mods) {
+        cp::Checkpoint value;
+        value.header.flags = cp::flag_galaxy;
+        if (with_mods) value.sections.push_back({static_cast<std::uint16_t>(cp::SectionId::mod_list), 1, true, *mods::encode_description(recorded)});
+        value.sections.push_back(eawr::platform::save_detail::encode_campaign({"Campaign", "Set", "Faction", "Hard", 7, true}));
+        const auto bytes = cp::write_checkpoint(value);
+        expect(bytes.has_value(), "the multiplayer fixture writes");
+        if (bytes) write_file(root / (std::string(name) + ".eawrsave"), bytes.value());
+    };
+    save("Modded", true);
+    save("Refused", true);
+    save("Unrecorded", false);
+    write_file(root / "Damaged.eawrsave", {'n', 'o', 'p', 'e'});
+    const auto source = std::make_shared<eawr::viewer::DirectorySavedGameStore>(root, fixed_clock(), eawr::viewer::SavedGameFilter::multiplayer);
+    const auto before_list = work::Snapshot::take();
+    expect(source->list().entries.size() == 4, "the plain list shows every multiplayer save");
+    const auto list_parses = work::Snapshot::take().since(before_list, work::Kind::checkpoint_parse);
+
+    std::map<std::string, std::optional<mods::ModDescription>> details;
+    std::string observed;
+    const auto before = work::Snapshot::take();
+    auto listing = eawr::viewer::checked_saved_game_listing(*source, [&](const cp::Checkpoint& saved) {
+        const auto campaign = eawr::platform::save_detail::decode_campaign(saved);
+        expect(campaign && campaign.value() && campaign.value()->multiplayer, "admission gets the parsed save");
+        return observed == "Refused" ? std::string("refused by the room") : std::string{};
+    }, [&](const std::string_view name, const cp::Checkpoint& saved) {
+        observed = name;
+        details.emplace(name, eawr::viewer::saved_game_mod_description(saved));
+    });
+    const auto parses = work::Snapshot::take().since(before, work::Kind::checkpoint_parse);
+    expect(parses == list_parses + 3, "admission and mod list share one parse of each playable save, got "
+        + std::to_string(parses - list_parses) + " for 3 saves");
+    for (const auto& row : listing.entries) {
+        expect(row.playable == (row.file_name == "Modded" || row.file_name == "Unrecorded"), "only admitted saves are playable: " + row.file_name);
+        if (row.file_name == "Refused") expect(row.problem == "refused by the room", "a refused save keeps its reason");
+    }
+    const eawr::viewer::SnapshotSavedGameStore snapshot(source, std::move(listing), std::move(details));
+    for (const auto* name : {"Modded", "Refused"})
+        expect(snapshot.details(name, recorded) == "Mods:\n- Alpha (installed)\nMatches mounted mods", "the parsed save gives its mod rows");
+    expect(snapshot.details("Unrecorded", recorded) == eawr::viewer::saved_game_mod_details(std::nullopt, recorded),
+        "a save without a mod list keeps its text");
+    expect(snapshot.details("Damaged", recorded) == "Mods: unavailable (the save file could not be read)", "a damaged save keeps its text");
     fs::remove_all(root);
 }
 
@@ -1920,6 +1974,7 @@ int main(int argc, char** argv) {
     unicode_directory();
     save_is_flushed();
     campaign_admission();
+    checked_listing_parses_once();
     checkpoint_screen_models();
     checkpoint_bindings_follow_the_room();
     checkpoint_seating_never_refuses();

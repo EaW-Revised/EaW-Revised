@@ -2,6 +2,7 @@
 #include "eawr/data/ui/text_database.hpp"
 #include "eawr/presentation/console/keys.hpp"
 #include "eawr/presentation/console/session.hpp"
+#include "eawr/presentation/ui/cheat_notice.hpp"
 #include "eawr/presentation/ui/input_routing.hpp"
 #include "../../apps/viewer/src/console_layout.hpp"
 
@@ -220,6 +221,8 @@ void test_history_file() {
     check(parse_history("a\r\n\n\x01" "bad\nb\n", 10) == std::vector<std::string>({"a", "b"}), "blank and control lines are dropped");
     check(parse_history(std::string(600, 'x') + "\nok\n", 10) == std::vector<std::string>({"ok"}), "an overlong line is dropped");
     check(parse_history("a\nb\nc\n", 2) == std::vector<std::string>({"b", "c"}), "the limit keeps the newest");
+    check(parse_history("a\nb\nb\r\nb\na\n", 10) == std::vector<std::string>({"a", "b", "a"}), "consecutive repeats in an old file load once");
+    check(parse_history("a\nb\nb\nb\n", 2) == std::vector<std::string>({"a", "b"}), "repeats take no place under the limit");
 }
 
 KeyPress press(const Key key, const bool pressed = true, const bool echo = false) {
@@ -329,7 +332,6 @@ void test_text_keys_exist() {
     host.mp = true;
     session.execute("help", host);
     for (const auto& command : core_commands()) host.asked.insert(command.help_key);
-    host.asked.insert("TEXT_EAWR_DEVELOPER_CONSOLE");
     host.asked.insert("TEXT_EAWR_CONSOLE_KEY");
     for (const auto& key : host.asked) check(lookup.contains(key), (std::string("built-in English text exists: ") + key).c_str());
 }
@@ -343,6 +345,34 @@ void test_multiplayer_refusal_names_the_switch() {
     check(refusal.find("unless the host allows cheats") != std::string::npos, "the refusal gives the reason");
     check(refusal.find("Advanced") != std::string::npos && refusal.find(row) != std::string::npos, "the refusal names the button and the switch");
     check(refusal.find("loaded game") != std::string::npos, "the refusal says a loaded game keeps its setting");
+}
+
+// DC-7 #8374: what a game tells its players about cheats: the map and battle label, the results lines and the console's answer.
+void test_cheat_notice() {
+    using ui::CheatNotice;
+    check(ui::cheat_notice(true, true, false) == CheatNotice::allowed, "a multiplayer game whose host allowed cheats says so from its start");
+    check(ui::cheat_notice(true, true, true) == CheatNotice::used, "and says they were used once one was");
+    check(ui::cheat_notice(true, false, false) == CheatNotice::none, "a multiplayer game with the switch off says nothing");
+    check(ui::cheat_notice(false, true, false) == CheatNotice::none, "single player says nothing until a cheat is used");
+    check(ui::cheat_notice(false, true, true) == CheatNotice::used, "a used cheat is said in single player too");
+    check(ui::cheat_label(CheatNotice::none).key.empty() && ui::cheat_battle_result(CheatNotice::none).key.empty()
+        && ui::cheat_campaign_result(CheatNotice::none).key.empty(), "a clean game has no label and no result line");
+    check(ui::cheat_label(CheatNotice::allowed).fallback == "Cheats allowed", "the label of a game with the switch on");
+    check(ui::cheat_label(CheatNotice::used).fallback == "CHEATS", "the label once a cheat was used");
+    eawr::data::ui::TextDatabase empty;
+    eawr::data::ui::TextLookup lookup(empty);
+    for (const auto notice : {CheatNotice::allowed, CheatNotice::used})
+        for (const auto text : {ui::cheat_label(notice), ui::cheat_battle_result(notice), ui::cheat_campaign_result(notice)})
+            check(eawr::data::ui::to_utf8(lookup.text(text.key)) == text.fallback, "every cheat text is in the built-in table");
+
+    Host host;
+    host.mp = true; host.cheat_host = true; host.status = {true, false};
+    Session session;
+    session.execute("cheats", host);
+    check(has(session, "TEXT_EAWR_CONSOLE_CHEATS_HOST_ALLOWED") && !has(session, "TEXT_EAWR_CONSOLE_CHEATS_PERMITTED"),
+        "cheats: a multiplayer game with the switch on is marked before any cheat");
+    check(eawr::data::ui::to_utf8(lookup.text("TEXT_EAWR_CONSOLE_CHEATS_HOST_ALLOWED")).find("marked as cheated") != std::string::npos,
+        "the console says the game is marked");
 }
 
 } // namespace
@@ -373,5 +403,6 @@ int main() {
     test_escape_gate();
     test_text_keys_exist();
     test_multiplayer_refusal_names_the_switch();
+    test_cheat_notice();
     return 0;
 }

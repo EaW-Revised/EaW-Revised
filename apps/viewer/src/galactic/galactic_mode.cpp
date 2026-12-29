@@ -42,6 +42,7 @@
 #include "galaxy_asset_ahead.hpp"
 #include "ui/input_routing.hpp"
 #include "settings_store.hpp"
+#include "../viewer_log_path.hpp"
 
 #include "eawr/campaign/setup_plan.hpp"
 #include "eawr/core/build_identity.hpp"
@@ -124,13 +125,13 @@ static bool fixed_solo_run(const GalacticMode::Options& options) {
 
 SoloRequest GalacticMode::solo_request(const Options& options, std::shared_ptr<const BattleContent> content) {
     SoloRequest request;
+    request.space_fleet_grouping = local_fleet_grouping();
     request.content = std::move(content);
     request.campaign = options.campaign;
     request.difficulty_level = options.difficulty_level;
     request.economy = options.custom_economy;
     request.seat = options.seat;
     request.coop_preview = options.coop_preview;
-    request.debug_spawn_types = !ActiveSettings::get() || ActiveSettings::get()->gameplay.developer_console;
     request.native_ai = options.native_ai;
     request.all_ai = options.all_ai_capture;
     request.fixed_run = fixed_solo_run(options);
@@ -265,8 +266,8 @@ bool GalacticMode::State::build_view() {
             }
             snapshot = content->snapshot;
             campaign::CampaignSetupOptions setup_options;
-            // A local game binds the campaign's other types to its space battles (the console's spawn) only with the console on.
-            setup_options.debug_spawn_types = !ActiveSettings::get() || ActiveSettings::get()->gameplay.developer_console;
+            setup_options.space_fleet_grouping = restore_grouping.value_or(local_fleet_grouping());
+            setup_options.debug_spawn_types = true; // the console's spawn can name every type of the campaign
             // Win 9: the preparation the selection screen ran for exactly this request, with the seed it drew.
             std::optional<SoloPrepared> ahead;
             if (!options.lan_start && !options.restore_save && !synthetic && options.setup_content
@@ -535,7 +536,7 @@ bool GalacticMode::State::start_game(platform::LiveGameSession::Options live_opt
 
 bool GalacticMode::State::attach_game(const platform::LiveGameFrame* initial) {
     reset_story_gui(); // a new owner's presentation feed starts at cursor zero
-    if (story_text) story_text->reset(); if (story_summary) story_summary->reset(); tour.reset(); story_hud.reset(); story_hud_cursor = 0; tutorial_arrows.arrows.clear(); tutorial_planet_points.clear(); story_hud_ticks = 0; story_hud_reported.clear(); // a new session starts with no story lock or flash
+    if (story_text) story_text->reset(); if (story_summary) story_summary->reset(); tour.reset(); story_hud.reset(); map_input.combine_off_for.reset(); map_input.gates.selection_locked = false; destruction_hud.forced.clear(); story_feed.reset(); tutorial_arrows.arrows.clear(); tutorial_planet_points.clear(); story_hud_ticks = 0; story_hud_reported.clear(); // a new session starts with no story lock or flash
     campaign_root.reset();
     owner_lifetime = game->lifetime();
     add_story_controls(nullptr); // #5857: controls the loaded plots listen to, known only now that the session exists
@@ -702,6 +703,7 @@ void GalacticMode::State::apply_options_faction_colours() {
 }
 
 void GalacticMode::State::submit_strategic_speed(const sim::math::Fixed factor) {
+    if (battle_load_holds_orders()) return; // #12690
     // #5355: a second press before the agreed snapshot answers would spend the shared speed budget twice.
     if (options.lan_match && !speed_guard.begin(strategic_speed_now().raw(), factor.raw(), options.lan_match->view().completed_tick))
         return;
@@ -819,7 +821,7 @@ void GalacticMode::State::request_pause(const bool value) {
     // #7798: a pending battle prompt keeps the galaxy frozen until the player decides; no key, button or banner resumes it.
     // A LAN match takes the same gate: a refused resume must not reserve the pause guard, which only a published state or a rejection event clears.
     if (!galactic_view::pause_request_admitted(value, battle_dialog && battle_dialog->visible())) return;
-    if (!game) return;
+    if (!game || battle_load_holds_orders()) return; // #12690
     // The latch is released by the agreed state, a refusal of this seat or one answer window of session ticks (#7973).
     const auto press_tick = game->frame(sim::SeatId{galaxy->local.seat}).session_tick;
     const bool sent = pause_guard.begin(paused, value, press_tick);
@@ -839,6 +841,12 @@ void GalacticMode::State::submit_gui_click(const std::string& component) {
     if (!game || component.empty() || component.size() > sim::galactic::max_gui_component_name) return;
     game->submit(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat}, sim::galactic::GuiClick{component}, {}});
     ++submitted_orders;
+}
+
+void GalacticMode::State::raise_story_generic(const std::string_view token) {
+    if (!game || !galaxy || loading || tactical || !map_input.gates.galactic || map_input.gates.tutorial_locked
+        || story_hud.controls_locked() || !game->story_listens_for_click(token)) return;
+    submit_gui_click(std::string(token));
 }
 
 // WST-108..110: the story's speech lines play in the speech queue, and each one that finishes or cannot start goes back to the
@@ -916,7 +924,7 @@ void GalacticMode::State::service_story_speech() {
         ++submitted_orders;
     };
     if (!audio) {
-        if (!speech || paused) return; // a story line never finishes during a pause (WST-109)
+        if (!speech || speech_paused()) return; // a story line does not finish while the speech is held (WST-109)
         for (const auto& line : speech->lines)
             if (line.line > story_speech_reported) { story_speech_reported = line.line; report(line.line); }
         return;
@@ -968,6 +976,7 @@ bool GalacticMode::State::refresh_game(const bool hud_follows, const platform::L
     if (!initial && !pending_battle_planet) if (const auto land = game->pending_land_mission(); land && land->invader == galaxy->local.player)
         pending_battle_planet = land->planet;
     published_system_hold = bool(frame.pending_conflict) || frame.summary_hold != 0 || bool(frame.battle);
+    published_story_pause = frame.story_pause_levels;
     if (stayout_hint && stayout_hint->is_visible() && godot::Time::get_singleton()->get_ticks_msec() >= stayout_hint_until_msec) stayout_hint->hide();
     // #9283: a seat with no battle side (it stayed out) keeps the galaxy's independent orders while the child runs.
     stayout_orders_open = false; stayout_conflict.reset();
@@ -1232,7 +1241,7 @@ const galactic_view::PlanetView* GalacticMode::State::picked_planet(const float 
 }
 
 bool GalacticMode::State::merge_home_fleets(const std::uint32_t planet) {
-    if (!game || !galaxy || tactical || !displayed_snapshot) return false;
+    if (!game || !galaxy || tactical || !displayed_snapshot || battle_load_holds_orders()) return false;
     auto orders = galactic_view::home_fleet_merges(*displayed_snapshot, galaxy->local.player, planet);
     for (auto& order : orders) game->submit(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat}, std::move(order), {}});
     return !orders.empty();
@@ -1610,7 +1619,7 @@ bool GalacticMode::ready(Node3D& host) {
         state.completed = true;
         state.overlay.release();
         static_cast<void>(state.write_report());
-        UtilityFunctions::printerr(String::utf8(("EAWR galactic mode: " + state.failure).c_str()));
+        UtilityFunctions::printerr(viewer_log_text("EAWR galactic mode: " + state.failure));
         return false;
     };
     // Both ordinary galaxies and synthetic handoffs start a galaxy session.
@@ -2149,7 +2158,7 @@ static bool pointer_confine_allowed(const GalacticMode::State& state, const bool
         || (state.save_controls && state.save_controls->visible())) return false;
     if (state.tactical) return !(state.loading && state.loading->shown())
         && state.tactical->pointer_confine_allowed(allow_movie);
-    if (state.loading) return false;
+    if (state.loading || state.battle_load_closes_input()) return false;
     if (!state.galaxy || !state.map_input.gates.world_allowed() || state.map_input.gates.tutorial_locked
         || state.camera_modal_open()) return false;
     return true;
@@ -2180,6 +2189,15 @@ std::optional<int> GalacticMode::process(const double delta) {
         }
     } frame_diag_exit{FrameDiag::instance(), state};
     frame_diag_exit.diag.begin_frame();
+    // #12690: read from the publication every frame, so a load that failed or ended opens the map again by itself.
+    const bool load_closed = state.battle_load_holds_orders();
+    const bool load_closing = load_closed && !state.battle_load_closed;
+    state.battle_load_closed = load_closed;
+    if (load_closing) { // Whatever is held or focused lets go; nothing new gets in. A text box (the match chat) keeps its focus.
+        cancel_input();
+        if (auto* viewport = state.host ? state.host->get_viewport() : nullptr; viewport && !input_focus(*viewport).text_focus)
+            viewport->gui_release_focus();
+    }
     auto* display = DisplayServer::get_singleton();
     auto* input = Input::get_singleton();
     if (state.tactical) {
@@ -2473,6 +2491,22 @@ std::optional<int> GalacticMode::process(const double delta) {
                 if (const auto type = audio::galactic_hero_respawn_type(*published.feedback, state.galaxy->local.player))
                     if (const auto name = state.production_names.find(*type); name != state.production_names.end())
                         state.audio->hero_respawned(name->second);
+            // WGCH-134: a neutralization's own type sounds, each for the one player its notice names. WGCH-128/207: a siphon's and a
+            // direct corruption's activation, for every human player. A 3D event plays at the planet, those two only for a listener who sees the bearer there.
+            if (state.audio && state.audio_catalog && published.feedback)
+                if (const auto sound = audio::galactic_type_sound(*published.feedback, state.galaxy->local.player)) {
+                    const auto name = state.production_names.find(sound->type);
+                    const auto planet = std::find_if(state.galaxy->planets.begin(), state.galaxy->planets.end(),
+                        [&](const auto& row) { return row.id == published.feedback->planet; });
+                    const sim::galactic::GalacticAbilityProfile* profile = nullptr;
+                    if (state.galaxy_setup.ability_host)
+                        for (const auto& row : state.galaxy_setup.ability_host->profiles) if (row.type == sound->type) { profile = &row; break; }
+                    const bool seen = !sound->bearer_owner || (audio_snapshot && galactic_view::unit_seen_at(*audio_snapshot,
+                        state.galaxy->local.player, sound->bearer_owner, sound->type, published.feedback->planet));
+                    if (name != state.production_names.end() && planet != state.galaxy->planets.end())
+                        state.audio->ability_sound(galactic_view::load_type_sound(*state.audio_catalog, *sound, name->second, profile),
+                            {planet->position.x, planet->position.y, planet->position.z}, seen);
+                }
             if (state.audio) {
                 const auto cue_player = audio::galactic_cue_player(published.feedback, state.galaxy->local.player);
                 const auto* actor = cue_player != state.galaxy->local.player && state.content
@@ -2808,6 +2842,11 @@ void GalacticMode::observe_pointer(const Ref<InputEvent>& event) {
         return;
     }
     if (const auto* mouse = Object::cast_to<InputEventMouse>(event.ptr())) state_->world_pointer = mouse->get_position();
+    // WST-140: a left or right press, wherever it lands, reaches the plots before any control takes it.
+    if (const auto* press = Object::cast_to<InputEventMouseButton>(event.ptr()); press && press->is_pressed()
+        && !press->is_double_click()
+        && (press->get_button_index() == MOUSE_BUTTON_LEFT || press->get_button_index() == MOUSE_BUTTON_RIGHT))
+        state_->raise_story_generic(sim::galactic::story::click_generic);
     if (!state_->planet_search || state_->loading || input_focus(*state_->host->get_viewport()).modal_open) return;
     state_->planet_search->observe_pointer(event);
 }
@@ -3233,6 +3272,22 @@ void GalacticMode::focus(const bool focused) {
     else if (state_->tactical) state_->tactical->focus(true);
 }
 
+bool GalacticMode::State::battle_load_holds_orders() const {
+    if (!game || !galaxy || tactical || !failure.empty()) return false;
+    const auto frame = game->frame(sim::SeatId{galaxy->local.seat});
+    return galactic_view::battle_load_closes_galaxy(frame, sim::SeatId{galaxy->local.seat},
+        spectator_on_map && frame.conflict && watch_conflict == frame.conflict->id, failed_presentation_conflict);
+}
+
+bool GalacticMode::battle_load_takes(const Ref<InputEvent>& event) const {
+    if (!state_->battle_load_closes_input()) return false;
+    const auto* mouse = Object::cast_to<InputEventMouse>(event.ptr());
+    const auto* button = Object::cast_to<InputEventMouseButton>(event.ptr());
+    const galactic_view::BattleLoadGate gate{true, state_->loading != nullptr,
+        (state_->save_controls && state_->save_controls->visible()) || (mouse && state_->lan_dialog_at(mouse->get_position()))};
+    return gate.takes(button && !button->is_pressed());
+}
+
 bool GalacticMode::story_lock_drops(const Ref<InputEvent>& event) const {
     const auto* button = Object::cast_to<InputEventMouseButton>(event.ptr());
     if (!button || !state_->story_hud.controls_locked()) return false;
@@ -3273,6 +3328,7 @@ void GalacticMode::State::drop_pointer_holds() {
 }
 
 void GalacticMode::input_gates(galactic_view::InputGates gates) {
+    gates.selection_locked = gates.selection_locked || state_->story_hud.planet_selection_locked(); // WST-147
     state_->map_input.gates = gates;
     if (gates.tutorial_locked || !gates.world_allowed()) cancel_input();
 }
@@ -3419,13 +3475,13 @@ struct GalaxyConsoleLink final : presentation::console::GalaxyLink {
         return true;
     }
     bool submit(std::vector<sim::galactic::CommandPayload> commands) override {
-        if (!state_.game || !state_.galaxy) return false;
+        if (!state_.game || !state_.galaxy || state_.battle_load_holds_orders()) return false;
         for (auto& payload : commands)
             state_.game->submit(platform::LiveGameOrder{sim::SeatId{state_.galaxy->local.seat}, std::move(payload), {}});
         return true;
     }
     bool set_speed(const sim::math::Fixed factor) override {
-        if (!state_.game || !state_.galaxy) return false;
+        if (!state_.game || !state_.galaxy || state_.battle_load_holds_orders()) return false;
         state_.submit_strategic_speed(factor);
         return true;
     }
@@ -3520,6 +3576,7 @@ bool GalacticMode::State::resolve_restore_save() {
     difficulty = identity.difficulty;
     restore_campaign = identity;
     restore_seed = slot.value().seed;
+    restore_grouping = slot.value().space_fleet_grouping;
     return true;
 }
 

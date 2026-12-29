@@ -29,10 +29,13 @@ using Adapter = std::function<std::string(std::string_view)>;
 // and computes P7's canonical key, including the complete source closure.
 using Identity = std::function<std::optional<shader_cache::Identity>(const Input&)>;
 [[nodiscard]] std::optional<shader_cache::Key> activation_key(const Input& input, shader_cache::Identity identity, Diagnostic* refusal = nullptr);
-// SAC-23: remembers an effect that a start did not get through. Either member may be empty.
+// SAC-23: remembers an effect that ended a start at the graphics driver. Either member may be empty.
 struct Guard {
     std::function<bool(const Input&)> failed_before; // asked once the input's bytes are hashed; true refuses it
-    std::function<std::shared_ptr<void>(const Input&)> running; // held while the translator or the renderer works on the input
+    std::function<std::shared_ptr<void>(const Input&)> running; // held from the admission of a program to its confirmation, never while the translator works
+    // SAC-42: when several are begun at the same time, held instead of `running` from the first admission until every begun one is
+    // confirmed: a start that ends in between cannot tell which effect it was.
+    std::function<std::shared_ptr<void>()> together;
 };
 [[nodiscard]] Operations guarded_operations(Operations operations, const Guard& guard);
 // Inventory uses effective FXO winners and mod source-only FX, independently of

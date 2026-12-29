@@ -1,6 +1,7 @@
 #include "legacy_family_support.hpp"
 #include "../../../apps/viewer/src/ability_shells.hpp"
 #include "legacy/battle_filters.hpp"
+#include "depth_band_source.hpp"
 #include "fade_order.hpp"
 
 #include <algorithm>
@@ -283,6 +284,23 @@ void registry_contracts() {
         check(family.fog_of_war_at_place == (program == "Tree.fx"),
             std::string("registry row ") + std::string(program) + " darkens as a whole only for Tree (FOW-06)");
     }
+    // BP-75: a planet, a nebula or a sky can use any of our shaders, so each takes the factor, at the end of its vertex stage.
+    namespace depth_band = eawr::presentation::godot_backend::depth_band_source;
+    const std::string scaled = "    POSITION.z *= 1.0e-12;\n}";
+    for (const legacy::Family& family : registry) {
+        for (const auto pass : {RenderPass::opaque, RenderPass::transparent}) {
+            const std::string_view source = family.shader(pass);
+            if (source.empty()) continue;
+            const auto banded = depth_band::banded(source, 1.0e-12F);
+            check(banded && banded->find(scaled) != std::string::npos && banded->find("DEPTH = ") == source.find("DEPTH = "),
+                std::string(family.program) + " takes the depth band in its vertex stage and leaves DEPTH alone");
+        }
+    }
+    check(depth_band::banded("shader_type spatial;\nvoid fragment() {}\n", 1.0e-24F).value_or("").find("void vertex() {\n    POSITION = ")
+            != std::string::npos, "a source without a vertex stage gets one");
+    check(!depth_band::banded("render_mode skip_vertex_transform;", 0.5F) && !depth_band::banded("void vertex() { return; }", 0.5F)
+            && !depth_band::banded("void vertex() { POSITION = vec4(0.0); }", 0.5F) && !depth_band::banded("", 1.0F)
+            && !depth_band::banded("", 0.0F), "a source that places its vertices itself is refused");
     for (std::size_t left = 0; left < registry.size(); ++left) {
         for (const auto& [program, technique] : original_selectors) {
             check(registry[left].program != program || registry[left].technique != technique,

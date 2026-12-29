@@ -10,6 +10,7 @@
 #include "eawr/presentation/proxy_reservation.hpp"
 #include "eawr/presentation/animation/animation.hpp"
 #include "eawr/presentation/fog/fog.hpp"
+#include "eawr/presentation/lighting/caster_reach.hpp"
 #include "eawr/presentation/lighting/distance_fog.hpp"
 #include "eawr/presentation/lighting/scene_bloom.hpp"
 
@@ -130,10 +131,14 @@ public:
     ~GodotRenderer() override;
 
     // Activation/main thread only. Uses the normal material compiler and
-    // reflected admission, then draws a private offscreen surface and waits
-    // for the render thread before returning a retained immutable shader pin.
-    [[nodiscard]] core::Result<std::shared_ptr<const shader_activation::Artifact>> prewarm_shader_material(
+    // reflected admission and returns a retained immutable shader pin with a
+    // private offscreen surface. The next drawn frame hands the engine's
+    // pipelines of that surface to its worker threads; nothing waits for them.
+    [[nodiscard]] core::Result<std::shared_ptr<const shader_activation::Artifact>> begin_shader_prewarm(
         const MaterialDescription& material);
+    // Draws the surface of one begun pin alone, waits for the render thread and
+    // releases the surface. Without success the program must not be used.
+    [[nodiscard]] core::Result<void> finish_shader_prewarm(const shader_activation::Artifact& begun);
     // After uploads and lighting are ready. Each optional step uses the current
     // renderer and must run within the load job that owns it.
     using BattleAA = std::pair<int, int> (*)(godot::Viewport&); // MSAA mode and screen-space AA mode
@@ -157,6 +162,9 @@ public:
     void set_shader_generation(std::shared_ptr<const shader_activation::Generation> generation,
         ShaderTextureResolver textures, ShaderAdmission admission = {});
     [[nodiscard]] bool admitted_shader(std::string_view shader) const;
+    // Load planning only. Visit the file samplers of admitted variants in selection order.
+    void visit_shader_samplers(std::string_view shader,
+        const std::function<void(std::string_view parameter, std::string_view default_name)>& visit) const;
     [[nodiscard]] bool usable_shader(const assets::Submesh& surface, ComposeTextureCache* compose = nullptr);
     // Why usable_shader is false for a surface: the translator's refusal text, empty when the effect is simply not admitted.
     // `technique` receives the name of the technique the surface is drawn with, empty when it is refused or not admitted.
@@ -164,13 +172,13 @@ public:
     // Loading-only native attempt, before a caller prepares legacy-only
     // texture dependencies. False leaves the existing adapter path available.
     // `scene`: the background of a space map (sky, stars, planets) is a scene of its own in the original, with the sun and the
-    // ambient colour as its only lights and no distance fog; a sky also lies behind everything. The caller clears the depth of a
-    // planet after it; that works for solid surfaces only, so a planet that is blended and yet writes depth is not translated.
+    // ambient colour as its only lights and no distance fog; a sky also lies behind everything. `depth_scale` is
+    // that of MaterialDescription. A planet that is blended and yet writes depth is not translated.
     // The result says how the caller orders the material, and is empty when the surface is not translated.
     enum class ShaderScene : std::uint8_t { world, background, planet, sky };
     struct TranslatedPass final { RenderPass pass{RenderPass::opaque}; bool writes_depth{}; };
     [[nodiscard]] core::Result<std::optional<TranslatedPass>> upload_shader_material(sim::AssetId asset, const assets::Model& model,
-        ShaderScene scene = ShaderScene::world);
+        ShaderScene scene = ShaderScene::world, float depth_scale = 1.0F);
     [[nodiscard]] bool shader_translation_enabled() const;
     [[nodiscard]] bool translated_asset(sim::AssetId asset) const;
     // The BendScale an uploaded grass material draws with: of its mesh, else of its effect, else 1 (G-10).
@@ -496,6 +504,9 @@ public:
     // colour; no allocation per frame once a colour has been seen.
     void set_occlusion_silhouette(sim::EntityId entity_id, const std::array<std::uint8_t, 3>& rgb, std::uint8_t alpha);
     void clear_occlusion_silhouette(sim::EntityId entity_id);
+    // OS-08: whether the silhouette that is set is drawn now. Setting one shows it; a held one keeps its material and still
+    // stops the silhouettes of the units behind it.
+    void show_occlusion_silhouette(sim::EntityId entity_id, bool shown);
     // Test and report seam: the colour currently set (rgba, alpha in the low byte), and how many silhouette materials exist.
     [[nodiscard]] std::optional<std::uint32_t> occlusion_silhouette_of(sim::EntityId entity_id) const;
     [[nodiscard]] std::size_t occlusion_silhouette_material_count() const;
@@ -627,6 +638,8 @@ public:
         std::optional<float> shadow_blur;
         // Independent ambient RGB, before spherical fill contributions (CEM-12).
         std::array<float, 3> ambient{0.08F, 0.08F, 0.10F};
+        // DEV-64: a shadow mesh far towards the light from all ground in view is left out. Without this every one casts.
+        std::optional<lighting::caster_reach::Reach> caster_reach;
     };
     void set_lighting(const LightingState& lighting);
     // Environment-only input for families that read independent ambient.
@@ -707,6 +720,31 @@ public:
     // asset ID, not to one upload: it survives release, so a release-then-
     // upload replacement keeps it until set_casts_shadows(asset_id, true).
     void set_casts_shadows(sim::AssetId asset_id, bool casts);
+    // Instances of `asset_id` created afterwards are drawn into the shadow map and nowhere else (the shadow mesh of a tree). The
+    // flag stays like that of set_casts_shadows, which does not apply to such an asset.
+    void set_shadow_only(sim::AssetId asset_id, bool shadow_only);
+    // The live pieces whose bone the file turns towards the light (T-10), how many stand turned, how many of them a shared batch
+    // draws, and how often one was turned since the start: once when it is made or moved, and once for each new light.
+    struct LightAxisStats final {
+        std::size_t pieces{};
+        std::size_t turned{};
+        std::size_t grouped{};
+        std::uint64_t turns{};
+    };
+    [[nodiscard]] LightAxisStats light_axis_stats() const;
+    // DEV-64: the live shadow meshes the limit applies to, how many of them it leaves out in the present view, the limit itself
+    // (along the light) and how often it left one out or took one back.
+    struct CasterReachStats final {
+        std::size_t pieces{};
+        std::size_t left_out{};
+        std::optional<double> limit;
+        std::uint64_t switches{};
+    };
+    [[nodiscard]] CasterReachStats caster_reach_stats() const;
+    [[nodiscard]] bool caster_left_out(sim::EntityId entity_id) const;
+    // The sphere (centre, radius) around the whole object that a shadow mesh belongs to, in the object's own space and render axes.
+    // The limit of DEV-64 then goes by it instead of by the shadow mesh alone. It holds while the entity is absent.
+    void set_object_sphere(sim::EntityId entity_id, const std::array<float, 4>& sphere);
     // Registered legacy materials compiled in the shadow-receiving variant,
     // and those whose adapter source had no `unshaded` render mode to
     // replace. Both are live counts: a failed upload is not counted and a

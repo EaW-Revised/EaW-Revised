@@ -16,10 +16,12 @@
 #include "eawr/sim/tactical/content.hpp"
 #include "eawr/sim/tactical/durability.hpp"
 #include "eawr/sim/tactical/fog_cells.hpp"
+#include "eawr/sim/tactical/land_duel.hpp"
 #include "eawr/sim/tactical/motion.hpp"
 #include "eawr/sim/tactical/land_movement.hpp"
 #include "eawr/sim/tactical/replay.hpp"
 #include "eawr/sim/tactical/land_garrison_pointer.hpp"
+#include "eawr/sim/tactical/land_notices.hpp"
 #include "eawr/sim/tactical/snapshot.hpp"
 #include "eawr/sim/tactical/damage.hpp"
 #include "eawr/sim/tactical/types.hpp"
@@ -153,6 +155,8 @@ struct LiveLandMemberMotion {
     std::uint32_t pivot_elapsed{};
     std::optional<sim::tactical::LandDuelPose> duel{};
     bool recovering{}, recovery_started{};
+    sim::math::Fixed deployment_frame{}; // LDA-03. Automatic switches retain the fractional clip cursor.
+    bool flight_path_started{};
 };
 // LC-51, LR5-05..18. Owner status, never a render instance. Waiting is hidden.
 // The session-wide sequence would disclose other players' arrivals. Leave it and
@@ -177,6 +181,7 @@ struct LiveLandMotion {
     std::vector<LiveLandMemberMotion> members;
     std::vector<LiveLandLanding> landings;
     std::vector<sim::tactical::LandTroopDrop> troop_drops;
+    std::vector<sim::tactical::LandBeamView> casts; // WLAB-42/67/68: one row per caster that plays a casting clip
     // Replace the entire sample. A missed tick or an unresolved model has no substitute.
     void bind_landings(std::uint64_t presented, sim::tactical::PlayerId player,
         const sim::tactical::LandSessionContent& content, std::vector<LiveLandTransport>& output) const;
@@ -251,6 +256,8 @@ struct LiveTickEvents {
     std::vector<sim::tactical::DamageChange> damage_changes{};
     // BA-65: only this completed tick's losses, before snapshot history eviction.
     std::vector<sim::tactical::BattleLoss> unit_losses{};
+    std::vector<sim::tactical::LandNotice> land_notices{}; // BA-L-04
+    std::vector<sim::tactical::LandDuelWin> duel_wins{}; // LDU-04
 };
 
 // What events_after() hands back: the ticks with presented events in (after, through], oldest
@@ -298,7 +305,9 @@ public:
     void record(const sim::tactical::TacticalSnapshot& snapshot,
         std::span<const sim::tactical::AsteroidImpact> asteroid_impacts = {},
         std::span<const sim::tactical::TypeId> base_types = {},
-        std::span<const sim::tactical::DamageChange> damage_changes = {});
+        std::span<const sim::tactical::DamageChange> damage_changes = {},
+        std::span<const sim::tactical::LandNotice> land_notices = {},
+        std::span<const sim::tactical::LandDuelWin> duel_wins = {});
     // The kept ticks in (after, through], and the newest dropped tick in that range, if any.
     [[nodiscard]] LiveEvents after(std::uint64_t after, std::uint64_t through) const;
     [[nodiscard]] std::size_t bytes() const noexcept { return bytes_; }
@@ -343,6 +352,9 @@ struct LiveStepContext {
     std::function<void()> rebase_pacing{};
     // DC-7 #8374: the debug commands the battle executed from an ordinal on (the per-cheat announcement reads them).
     std::function<std::vector<sim::tactical::DebugUseRecord>(std::uint64_t)> debug_uses{};
+    // Only populated when a driver requests the completed tick's bytes under phase tracing.
+    struct EncodingCost { std::size_t bytes{}; double ms{}; };
+    std::optional<EncodingCost> check_encoding{};
 };
 using LiveStepDriver = std::function<core::Result<bool>(
     LiveStepContext&, std::span<const sim::tactical::PlayerCommand>, std::uint64_t now_ms)>;

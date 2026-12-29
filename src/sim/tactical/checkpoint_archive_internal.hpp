@@ -31,6 +31,7 @@ template <class T> struct Fields;
 class Writer {
 public:
     static constexpr bool reading = false;
+    bool space_fleet_grouping = false;
     bool fire_range_bonuses = false;
     bool script_invulnerable = false; // TL-03: domains 19 and 20
     bool hold_fire = false; // Prevent_All_Fire: child-state versions 45 and up
@@ -47,8 +48,11 @@ public:
     bool departures = false; // TL-22: +4096 on the domain, the state then carries the units flying out
     bool held_positions = false; // EX-63: +8192 on the domain, each carried object then carries its optional held position
     bool reveal_switches = false; // TL-29: +65536 on the domain, each unit's script flags then carry its reveal disable counter
+    bool arrival_holds = false; // TL-16: +262144 on the domain, each arrival then carries its hold
     bool fire_handoffs = false; // T-10: +16384 on the domain, each combat state then carries its weapon handoff and formation flag
     bool sensor_jams = false; // FC-78: +131072 on the domain, the state then carries the jamming stamps
+    bool ordered_handoffs = false; // A-02: +524288 on the domain, each combat state then carries its attack order's hardpoint handoff
+    bool turret_power_ups = false; // FC-61: +2097152 on the domain, each ordinary turret then carries its power-up wait
     std::vector<std::uint8_t> bytes;
     template <class... T> void operator()(const T&... values) { (value(values), ...); }
     template <std::integral T> void value(T input) {
@@ -87,6 +91,7 @@ public:
 class Reader {
 public:
     static constexpr bool reading = true;
+    bool space_fleet_grouping = false;
     bool fire_range_bonuses = false;
     bool script_invulnerable = false; // TL-03: domains 19 and 20
     bool hold_fire = false; // Prevent_All_Fire: child-state versions 45 and up
@@ -103,8 +108,11 @@ public:
     bool departures = false; // TL-22: +4096 on the domain, the state then carries the units flying out
     bool held_positions = false; // EX-63: +8192 on the domain, each carried object then carries its optional held position
     bool reveal_switches = false; // TL-29: +65536 on the domain, each unit's script flags then carry its reveal disable counter
+    bool arrival_holds = false; // TL-16: +262144 on the domain, each arrival then carries its hold
     bool fire_handoffs = false; // T-10: +16384 on the domain, each combat state then carries its weapon handoff and formation flag
     bool sensor_jams = false; // FC-78: +131072 on the domain, the state then carries the jamming stamps
+    bool ordered_handoffs = false; // A-02: +524288 on the domain, each combat state then carries its attack order's hardpoint handoff
+    bool turret_power_ups = false; // FC-61: +2097152 on the domain, each ordinary turret then carries its power-up wait
     explicit Reader(std::span<const std::uint8_t> bytes) : bytes_(bytes) { if (bytes.size() > byte_limit) throw Invalid("state exceeds byte budget"); }
     template <class... T> void operator()(T&... values) { (value(values), ...); }
     [[nodiscard]] std::size_t remaining() const { return bytes_.size() - cursor_; }

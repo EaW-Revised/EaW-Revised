@@ -4,6 +4,7 @@
 #include "shader_activation_owner.hpp"
 #include "viewer_path.hpp"
 #include "viewer_profile_arguments.hpp"
+#include "viewer_log_path.hpp"
 #include "eawr/assets/asset_name_resolver.hpp"
 #include "eawr/assets/asset_names.hpp"
 #include "eawr/assets/assets.hpp"
@@ -609,7 +610,7 @@ bool ShaderProbeMode::ready(Node3D& host) {
         return false;
     }
     if (!state.run(host)) {
-        UtilityFunctions::printerr(String::utf8(("EAWR shader probe: " + state.failure).c_str()));
+        UtilityFunctions::printerr(viewer_log_text("EAWR shader probe: " + state.failure));
         state.exit_code = 2;
         static_cast<void>(state.write("{\"mode\":\"shader_probe\",\"failed\":" + core::json_quote(state.failure) + "}\n"));
         return false;

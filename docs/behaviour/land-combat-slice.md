@@ -50,7 +50,7 @@ the existing body gun usable without a readiness gate. Turret diagnostics
 do not remove a building's obstacle geometry.
 
 A shot without an aimed hardpoint goes for one of the target's `Target_Bones`, drawn per shot (WWP-50), at the bone's
-bind position. Without such bones it goes for the target's position plus `Ranged_Target_Z_Adjust`. In stock land data only
+bind position. Without such bones it goes for the target's position plus `Ranged_Target_Z_Adjust`, 6 when the type omits it. In stock land data only
 the AT-AT and Veers' AT-AT name bones, all three inside the body and head, 72 to 80 above the ground. The AT-AT's height
 adjustment of 50 lies between its legs, below the body that begins at 66: until the land loader read the bones, shots at
 it passed underneath.
@@ -79,8 +79,10 @@ original reads the remaining shield share, empties the shield through the same
 setter as damage, then deals the damage. So the flare starts the depletion
 effect (DG-08): the shield is held at `Depleted_Shield_Regen_Cap` for
 `Depleted_Shield_Disable_Time`, then gains `Shield_Refresh_Rate` again. A flare
-during the effect empties the shield but does not restart the effect. Source:
-debug build; no recording of a flare exists.
+during the effect empties the shield but does not restart the effect. A shield
+that was already emptied during the charge is set to zero as well: the flare
+then deals no damage, and the effect starts again if it had ended. Source:
+debug build. What it shows is WLAB-86.
 
 A recording of the original on Naboo (2026-12-25, twelve stock types) agrees:
 every gain is the authored `Shield_Refresh_Rate` on one fixed 90-frame schedule,
@@ -152,8 +154,49 @@ it kept the rear bearing. Both trials had zero travel. The simulation uses
 the first shot time saved for the Barrage (WLAB-35) to distinguish the stop
 that plants the gun from a subsequent Stop order.
 
+Cancelling the ability before the first shot releases the point without
+starting the countdown. In the original on Naboo, cancellation one frame
+after a rear mark prevented the pivot. At five or 21 frames the walker
+finished turning to the mark. In both cases it could then turn to a new
+tank behind it, unless given Stop first. The simulation keeps the facing
+order and finishes only a pivot that has started. During a walking
+redirect the simulation drops the pending turn on cancellation until
+the first pivot clip opens, including the frame when the foot plants.
+Cancellation during the coast remains unverified in the original.
+Stop late in the opening pivot can still let the original fire at the point.
+
 Not matched: an AT-AT that found a target 70 behind it, inside its minimum range
 of 90, walked out by itself (70 to 120). Here only an ordered target does that.
+
+**Guns without a turret (LC-31).** A vehicle or hero without the `TURRET`
+behaviour aims with its whole body: the MZ-8, the TIE Crawler, the swamp
+speeders, the droideka. In the debug build's targeting service such a body,
+once it stands, turns to any target it holds in reach. The turn is
+`Max_Rate_Of_Turn` a frame, without a path or a leg clip. It needs no order and
+no earlier move, and neither Stop nor `Should_Cause_Limited_Turrets_To_Turn`
+prevents it. The gun may fire in the frame that leaves at most half a frame's
+turn; the body then snaps onto the target. A type whose model has an `ATTACK`
+clip does not fire on the move. Any other type does, inside its arc.
+
+The turn reads the published poses and keeps no state, so nothing is saved for
+it. Only a gun with authored or default extents takes part. Squads aim through
+their team and are not covered.
+
+A swamp speeder has two headings (`UseSecondaryFacing`, WLPA-102). The debug
+build turns and tests the body's own heading, at the full `Max_Rate_Of_Turn`,
+and the gun's arc lies around that heading. A half turn takes ten frames at the
+stock 18 degrees a frame. The visible hull trails and the gun does not wait for
+it. Unverified: how fast that hull follows here. It turns at its rate for a turn
+on the spot, and finishes the turn when the target is gone.
+
+A lone body whose walk was dropped keeps its heading. It used to go on turning
+towards the point its path had reached, away from a new target.
+
+**Delayed shots (WWP-54).** `Projectile_Appearance_Delay_Frames` of a land body
+lists one delay per muzzle bone ("2,1" on the AT-AT, 30 on the MZ-8). The shot
+is created with the `ATTACK` clip and stays hidden at its muzzle until the
+delay ends, so the MZ-8 charges for a second before its bolt flies. The body's
+own `SFXEvent_Fire` still plays at once.
 
 ### Land weapon mounts
 
@@ -323,7 +366,8 @@ The following choices remain unqualified retail questions. Their named constants
   A packed launcher deploys once it stands still with a player's attack order on a target it sees (debug build, the
   targeting service). A script's order does not count as one: an MPTL (500) ordered by script from 400 and from 700
   drove into the target without deploying. Unverified: where a launcher ordered by a click from beyond its
-  range stops, the slot fraction, the re-plan cadence and whether a deployed launcher packs up to follow.
+  range stops, the slot fraction and the re-plan cadence. A deployed launcher packs up for an attack order beyond its
+  reach, and stays when its target leaves (WLAB-90).
   Reach is one answer for the whole squad, as in the original (debug build, the targeting reach test and the weapon
   service; its melee attackers, which measure to the nearest member, are not modelled). It runs from the attacking
   squad's own position, or a lone vehicle's body. To a target squad that moves in formation it ends at that squad's own

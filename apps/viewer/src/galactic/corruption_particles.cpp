@@ -85,7 +85,7 @@ bool CorruptionParticles::service(const viewer::galactic::CorruptionVisuals& vis
             attachment.fact.scale.value_or(1), attachment.fact.energy.value_or(1));
         if (!dynamic) { failure = core::format_diagnostic(dynamic.error()); return false; }
         const auto advanced = registry_->advance(found->second.handle,
-            static_cast<float>(std::max(0.0, elapsed)), particle_camera);
+            viewer::galactic::step_seconds(elapsed), particle_camera);
         if (!advanced) { failure = core::format_diagnostic(advanced.error()); return false; }
         for (const auto& emitter : advanced.value().emitters) particle_count_ += emitter.particles;
     }
@@ -141,7 +141,7 @@ bool CorruptionParticles::service_effects(std::span<const viewer::galactic::Gala
             if (detached.value() == particles::EffectDetachState::released) { it = one_shots_.erase(it); continue; }
             effect.draining = true;
         }
-        const auto advanced = registry_->advance(effect.handle, static_cast<float>(std::max(0.0, elapsed)), particle_camera);
+        const auto advanced = registry_->advance(effect.handle, viewer::galactic::step_seconds(elapsed), particle_camera);
         if (!advanced) { failure = core::format_diagnostic(advanced.error()); return false; }
         for (const auto& emitter : advanced.value().emitters) particle_count_ += emitter.particles;
         if (advanced.value().finished || registry_->exhausted(effect.handle)) {
@@ -200,7 +200,7 @@ bool CorruptionParticles::service_model_particles(const std::span<const Galactic
         }
         auto posed = registry_->set_frame(live->second.handle, item.frame);
         if (!posed) { failure = core::format_diagnostic(posed.error()); return false; }
-        auto advanced = registry_->advance(live->second.handle, static_cast<float>(std::max(0.0, elapsed)), particle_camera);
+        auto advanced = registry_->advance(live->second.handle, viewer::galactic::step_seconds(elapsed), particle_camera);
         if (!advanced) { failure = core::format_diagnostic(advanced.error()); return false; }
         for (const auto& emitter : advanced.value().emitters) model_particle_count_ += emitter.particles;
     }
@@ -255,7 +255,7 @@ bool CorruptionParticles::service_lines(const viewer::galactic::CorruptionVisual
         const auto volume = registry_->set_pinched_cylinder(line.handle, style.radius, geometry->height,
             line.growth.service(logical_frame, style.grow_seconds));
         if (!volume) { failure = core::format_diagnostic(volume.error()); return false; }
-        const auto advanced = registry_->advance(line.handle, static_cast<float>(std::max(0.0, elapsed)), particle_camera);
+        const auto advanced = registry_->advance(line.handle, viewer::galactic::step_seconds(elapsed), particle_camera);
         if (!advanced) { failure = core::format_diagnostic(advanced.error()); return false; }
         for (const auto& emitter : advanced.value().emitters) particle_count_ += emitter.particles;
     }

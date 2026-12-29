@@ -33,6 +33,7 @@
 #include "no_fog_option.hpp"
 #include "render_thread_notice.hpp"
 #include "viewer_light_scale.hpp"
+#include "viewer_log_path.hpp"
 
 #include <godot_cpp/classes/project_settings.hpp>
 
@@ -85,7 +86,7 @@ bool MapMode::State::fail_ready(std::string message) {
         if (state.battle_audio) state.battle_audio->cancel_loading();
         // #1923: a battle that cannot start never leaves its loading screen over the window.
         if (state.loading) state.loading->dismiss();
-        UtilityFunctions::printerr(String::utf8(state.failure.c_str()));
+        UtilityFunctions::printerr(viewer_log_text(state.failure));
         state.release_particles();
         static_cast<void>(state.write_report());
         return false;
@@ -520,6 +521,9 @@ bool MapMode::State::configure_ready_options(std::string& lighting_argument, std
         const TexturePrefetchChoice prefetch = choose_texture_prefetch(separate, prefetch_args);
         state.live_options.texture_prefetch = prefetch.enabled;
         state.live_options.texture_prefetch_readers = prefetch.readers;
+        const ShipBuildsChoice builds = choose_ship_builds(prefetch_args);
+        state.live_options.share_ship_builds = builds.share;
+        state.live_options.compose_digest = builds.digest;
         state.live_options.ship_models_ahead = choose_ship_models_ahead(separate, state.options.attract.has_value(), prefetch_args);
     }
     if (state.options.attract || state.options.setup) {
@@ -560,6 +564,7 @@ bool MapMode::State::configure_ready_options(std::string& lighting_argument, std
         if (found == state.live_options.observer_names.end()) state.live_options.observer_names.push_back(identity);
     }
     state.live_options.observer_multiplayer = state.options.observer_multiplayer;
+    state.live_options.movement_host = state.options.movement_host;
     state.live_options.story_faction_names = state.options.story_faction_names;
     if (state.options.controller_seat.value != 0) state.live_options.controller_seat = state.options.controller_seat;
     if (!state.options.controller_names.empty()) state.live_options.controller_names = state.options.controller_names;
@@ -1514,7 +1519,7 @@ struct MapMode::State::ReadyLoad final {
             if (const auto plane = terrain::water_plane(map)) ground_effects.push_back(land_look::water_effect(plane->family));
             install_fog_curves(*state.renderer, *state.filesystem, ground_effects);
             state.renderer->set_texture_loader([filesystem = state.filesystem](const assets::Source& source) -> std::optional<assets::Texture> {
-                auto loaded = assets::load_texture(*filesystem, source.logical_path);
+                auto loaded = reload_land_texture(*filesystem, source);
                 if (!loaded) return std::nullopt;
                 return std::move(loaded.value());
             });
@@ -1644,7 +1649,7 @@ struct MapMode::State::ReadyLoad final {
             // The header's approximate water plane and every authored terrain track.
             if (auto water = land_look::compose_water(*state.renderer, map, mesh, water_lookup_texture,
                     next_asset, next_entity, instances, state.policy != lighting::Policy::off,
-                    state.water_capture_time, state.options.interactive,
+                    state.water_capture_time,
                     state.fog.has_value(), context.land_fog_rgb,
                     state.cloud_readers ? &*state.cloud_readers : nullptr, state.water_look,
                     state.environment_record < map.environments.size()
@@ -1732,6 +1737,7 @@ struct MapMode::State::ReadyLoad final {
             const assets::Vec3f minimum = terrain::asset_to_render(mesh.bounds_min);
             const assets::Vec3f maximum = terrain::asset_to_render(mesh.bounds_max);
             if (!state.configure_ready_camera(host, map, mesh, minimum, maximum)) return false;
+            if (state.shadows && state.live_options.fixture.empty()) state.shadow_ground = terrain::ground_heights(map);
             if (!state.prepare_ready_particles(host, map)) return false;
             if (!state.live_options.fixture.empty() && !state.ready_land_live(host, map, instances, next_asset, next_entity,
                     context.incremental ? &context.enqueue : nullptr)) return false;
@@ -1777,6 +1783,14 @@ struct MapMode::State::ReadyLoad final {
                     ? farthest * 1.1F : shadow_settings(active_render_profile(), false).max_distance;
                 state.configured_lighting.shadow_max_distance = shadow_reach;
                 state.other_lighting.shadow_max_distance = shadow_reach;
+                // The overview shows the whole map and keeps every shadow.
+                if (state.configured_lighting.shadow_layout != GodotRenderer::ShadowLayout::orthogonal) {
+                    state.caster_ground = lighting::caster_reach::Ground{
+                        .low = {std::min(minimum.x, maximum.x), std::min(minimum.y, maximum.y), std::min(minimum.z, maximum.z)},
+                        .high = {std::max(minimum.x, maximum.x), std::max(minimum.y, maximum.y), std::max(minimum.z, maximum.z)}};
+                    state.configured_lighting.caster_reach = lighting::caster_reach::Reach{.ground = *state.caster_ground};
+                    state.other_lighting.caster_reach = state.configured_lighting.caster_reach;
+                }
                 state.renderer->set_lighting(state.configured_lighting);
             }
 

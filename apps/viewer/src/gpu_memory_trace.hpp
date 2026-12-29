@@ -3,6 +3,7 @@
 #include "eawr/presentation/godot/renderer.hpp"
 #include "viewer_path.hpp"
 #include "startup_trace.hpp"
+#include "viewer_log_path.hpp"
 
 #include <array>
 #include <chrono>
@@ -120,7 +121,7 @@ private:
                 + "/logs/gpu-memory-" + std::to_string(os->get_process_id()) + ".jsonl";
         }
         log_path_ = ViewerPath(log_path_text_).native();
-        godot::UtilityFunctions::print(godot::String::utf8(("EAWR GPU memory journal: " + log_path_text_).c_str()));
+        godot::UtilityFunctions::print("EAWR GPU memory journal: ", viewer_log_path(log_path_text_));
         try {
             log_writer_ = std::thread([this] { journal_loop(); });
         } catch (const std::system_error&) {

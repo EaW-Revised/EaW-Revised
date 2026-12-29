@@ -40,6 +40,9 @@ struct GalacticAiRuntimeSetup {
     // RGC-196: the game mode is a multiplayer one; the story scripts' Free_Random then uses the synchronised stream.
     bool multiplayer{};
     bool story_only{}; // Retain the story/global-value owner without creating any AI controller.
+    // WGA-80: no AI controller runs and the campaign assigns a human an AI player type, so that human's perception is served alone
+    // (Runtime::publish_human_perception). Derived from the campaign's data; not part of the content identity.
+    bool human_perception{};
     std::string content_identity;
     // The digests (first 8 hex) of the groups content_identity is made of, for naming a mismatch; not part of any identity.
     std::string content_identity_detail;
@@ -111,6 +114,10 @@ void bind_galactic_ai_actor_changes(script::foc::galactic_ai::NativeActions&,
 // faction acquires none (Neutral, or an ambient faction the campaign assigns nothing) runs no native AI. A seat the
 // selection would refuse (missing campaign, faction or playable Basic_AI) counts, so that refusal is still reported.
 [[nodiscard]] bool galactic_ai_selects_any_player(const data::galactic::GalacticData&, const CampaignSetupPlan&);
+// WGA-80: whether the campaign assigns an active human seat's faction an AI player type that `defined` holds (WGS-136). The computer
+// decides nothing for that seat; only its perception can be asked.
+[[nodiscard]] bool galactic_ai_assigns_any_human(const data::galactic::GalacticData&, const CampaignSetupPlan&,
+    const script::foc::ai::AiData& defined);
 // Co-op on single-player rules (D5): with exactly one human seat, every peer agrees on that seat's faction as "local".
 // Multiplayer rules, or any other human count, give no shared local player.
 [[nodiscard]] std::optional<sim::galactic::PlayerId> shared_story_local_player(const CampaignSetupPlan&);
@@ -134,6 +141,9 @@ struct GalacticAiDefinitions {
 // identity) and a recording tag trace load afresh each time. A refusal is not kept.
 [[nodiscard]] core::Result<std::shared_ptr<const GalacticAiDefinitions>> shared_galactic_ai_definitions(const vfs::Vfs&,
     const data::Catalog&);
+// The same over the mounted definitions. They are loaded only when a human's faction has an assigned type at all.
+[[nodiscard]] core::Result<bool> campaign_serves_human_perception(const vfs::Vfs&, const data::Catalog&,
+    const data::galactic::GalacticData&, const CampaignSetupPlan&);
 [[nodiscard]] core::Result<std::shared_ptr<const GalacticAiRuntimeSetup>> prepare_stock_galactic_ai_runtime(
     const vfs::Vfs&, const data::Catalog&, const data::galactic::GalacticData&, const units::GalacticTypeTable&,
     const CampaignSetupPlan&, std::vector<script::foc::galactic_ai::PlayerSelection>,

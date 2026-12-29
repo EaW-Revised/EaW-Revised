@@ -32,6 +32,8 @@ class MessageTransport;
 // SHA-256 hex bytes, u8 match-end flag. Kind 33 = LE u64 first/last tick,
 // then contiguous pairs of 64-byte state/input digests. The combined digest
 // hashes "eawr-net-desync-v1" followed by LE u64 tick + both digests per row.
+// Kind 33 follows the sender's own kind 32, with one exception: a peer that played past an announced match end sends the
+// rows of its open window without a vote, and the peer that ended answers with its own (see early_ends_).
 inline constexpr std::uint8_t desync_combined_kind = 32;
 inline constexpr std::uint8_t desync_rows_kind = 33;
 // Kind 34 = incident evidence, sent once per peer after a diagnosed disagreement when
@@ -142,7 +144,13 @@ public:
         std::span<const PeerIndex> inactive) override;
     std::optional<std::uint64_t> reconnect_floor_;
     [[nodiscard]] std::vector<PeerIndex> waiting_for_peers() const override;
+    [[nodiscard]] core::Result<void> settle_match_ends(std::span<const PeerIndex> lost = {}) override;
     [[nodiscard]] std::vector<PeerIndex> false_match_ends() const override;
+    [[nodiscard]] bool unproven_match_end(PeerIndex peer) const override {
+        const auto end = early_ends_.find(peer);
+        return end != early_ends_.end() && active_peers_[peer] && contradicts(end->second) && !early_end_rows_.contains(peer);
+    }
+    [[nodiscard]] std::uint64_t peers_ahead() const override;
     [[nodiscard]] core::Result<void> receive(std::uint32_t from, std::span<const std::uint8_t> frame);
     [[nodiscard]] core::Result<void> receive(const Received& received) override { return receive(received.from, received.frame); }
     [[nodiscard]] bool may_step() const noexcept override { return can_step(); }
@@ -160,11 +168,15 @@ public:
     // of waiting_for_peers(): a closed link must not turn a diagnosed desync into a connection-loss error.
     [[nodiscard]] bool waiting_for_evidence() const noexcept {
         if (!options_.share_evidence || !report_ || report_->diagnostic_only || failed_) return false;
-        for (PeerIndex peer = 0; peer < active_peers_.size(); ++peer)
-            if (peer != transport_.self() && active_peers_[peer] && !evidence_received_.contains(peer)) return true;
+        for (PeerIndex peer = 0; peer < active_peers_.size(); ++peer) {
+            if (peer == transport_.self() || !counted(peer) || evidence_received_.contains(peer)) continue;
+            // Two different match ends are settled between the two sides: a third peer that agrees with us has nothing to add.
+            if (ends_frozen_ && !early_end_rows_.contains(peer)) continue;
+            return true;
+        }
         return false;
     }
-    [[nodiscard]] bool waiting() const noexcept { return waiting_ || (inflight_ && completed_ >= deadline_); }
+    [[nodiscard]] bool waiting() const noexcept { return waiting_ || disputing_ || (inflight_ && completed_ >= deadline_); }
     [[nodiscard]] bool setup_agreed() const noexcept { return setup_agreed_; }
     // #11593: the completed tick at which every peer stops while `peer` sends no further hash. A diagnosed freeze is not included.
     [[nodiscard]] std::uint64_t hold_tick_without(PeerIndex peer) const noexcept;
@@ -225,9 +237,16 @@ private:
     std::map<std::uint32_t, Summary> future_summaries_;
     std::map<std::uint32_t, std::vector<Row>> future_rows_;
     // A normal victory ends the match at a tick no peer knows in advance. A peer that gets there first announces its end
-    // before this one can check it, so that vote waits here, one per sender, until this peer ends too.
+    // before this one can check it, so that vote waits here, one per sender, until this peer ends too. A vote of a peer whose
+    // match ends at another tick than ours stays here (#12827): the two sides then exchange the rows of that window. Different
+    // rows are a desync; equal rows, or rows that do not match the vote, prove a false statement.
     std::map<std::uint32_t, Summary> early_ends_;
     std::map<std::uint32_t, std::vector<Row>> early_end_rows_;
+    std::set<PeerIndex> answered_ends_; // these peers have our rows of the disputed window
+    std::set<PeerIndex> false_ends_;    // these peers made a false statement; nothing of theirs counts any more
+    std::set<PeerIndex> lost_voters_;   // settle_match_ends(): not waited for
+    std::optional<Summary> pending_end_summary_; // our end, already announced while an older window is still compared
+    bool disputing_{}, ends_frozen_{};
     std::optional<DesyncReport> report_;
     std::optional<DesyncReport> recovered_report_;
     std::vector<bool> active_peers_;
@@ -238,7 +257,7 @@ private:
     // Incident evidence: the remote peers' authenticated differing input batches and who has sent theirs.
     std::map<std::uint32_t, std::map<std::uint64_t, std::vector<std::uint8_t>>> remote_inputs_;
     std::set<std::uint32_t> evidence_received_;
-    bool evidence_sent_{};
+    std::set<std::uint32_t> evidence_sent_;
     // What this peer could not ship, and the first few evidence messages per peer that came without their rows.
     std::string evidence_notes_;
     std::map<std::uint32_t, std::uint64_t> stale_evidence_; // per peer, how many came without their rows
@@ -247,14 +266,27 @@ private:
     [[nodiscard]] core::Result<void> exchange(bool end, std::vector<std::uint8_t> encoding);
     [[nodiscard]] core::Result<void> evaluate();
     [[nodiscard]] core::Result<void> evaluate_inflight();
-    [[nodiscard]] core::Result<void> broadcast(std::span<const std::uint8_t> frame);
+    [[nodiscard]] core::Result<void> broadcast(std::span<const std::uint8_t> frame, const std::set<PeerIndex>& except = {});
+    [[nodiscard]] core::Result<void> receive_checked(std::uint32_t from, std::span<const std::uint8_t> frame, bool& well_formed);
+    [[nodiscard]] core::Result<void> send_to(PeerIndex peer, std::span<const std::uint8_t> frame);
+    [[nodiscard]] core::Result<void> send_rows(PeerIndex peer, const std::vector<Row>& rows);
+    [[nodiscard]] bool counted(PeerIndex peer) const { return active_peers_[peer] && !false_ends_.contains(peer); }
+    [[nodiscard]] bool voter(PeerIndex peer) const { return counted(peer) && !lost_voters_.contains(peer); }
+    // Our rows of the open or sealed window that starts here, and the last tick at which we sealed it (if we did).
+    [[nodiscard]] const std::vector<Row>* rows_of(std::uint64_t first) const;
+    [[nodiscard]] const Summary* sealed(std::uint64_t first) const;
+    [[nodiscard]] bool contradicts(const Summary& end) const;
+    [[nodiscard]] core::Result<void> compare_ends(bool answer);
+    void distrust(PeerIndex peer);
     [[nodiscard]] core::Result<void> fail(std::string message);
     [[nodiscard]] std::size_t active_remote_count() const noexcept;
     void keep_encoding(std::uint64_t tick, std::vector<std::uint8_t> bytes);
-    void diagnose(const std::vector<Row>& rows, const std::map<std::uint32_t, std::vector<Row>>& remote, bool active = true);
+    void diagnose(const std::vector<Row>& rows, const std::map<std::uint32_t, std::vector<Row>>& remote, bool active = true,
+        bool ship_evidence = true);
     [[nodiscard]] core::Result<void> evaluate_previous();
     void build_bundle();
-    void send_evidence(const std::vector<Row>& rows, const std::map<std::uint32_t, std::vector<Row>>& remotes);
+    void send_evidence(const std::vector<Row>& rows, const std::map<std::uint32_t, std::vector<Row>>& remotes,
+        std::optional<PeerIndex> only = {});
     [[nodiscard]] core::Result<void> receive_evidence(std::uint32_t from, std::span<const std::uint8_t> frame);
 };
 

@@ -284,9 +284,24 @@ void resolve_transform(Placement& placement, const assets::Placement& source) {
     placement.transform = transform;
 }
 
+} // namespace
+
+std::optional<Transform> transform_at(const Placement& placement, const assets::Placement& source) {
+    Placement at;
+    at.scale_raw = placement.scale_raw;
+    resolve_transform(at, source);
+    return at.transform;
+}
+
+namespace {
 // The file a declared model name resolves to (the build and the read-ahead hint ask the same question).
 std::string model_file(const AssetAccess& access, const std::string_view declared) {
     return probe(access, "data/art/models/", declared, model_suffixes);
+}
+
+[[nodiscard]] bool space_marker(const data::EffectiveObject& object) {
+    const auto list = object.single("SpaceBehavior");
+    return list && has_behavior(list->value.raw_text, "MARKER");
 }
 
 void resolve_object(Placement& placement, const assets::Placement& source,
@@ -339,8 +354,10 @@ void resolve_object(Placement& placement, const assets::Placement& source,
         }
     }
 
-    // UDE-05: a map marker gets no model at all in the game, so it has neither surfaces nor effects. It keeps its place and scale.
-    placement.marker = kind == assets::MapKind::land && has_land_behavior("MARKER");
+    // UDE-05, #13635: a marker keeps its place and scale. The space barrage target names a
+    // model for projectile collision, but neither its geometry nor its effects belong in the scene.
+    placement.marker = (kind == assets::MapKind::land && has_land_behavior("MARKER"))
+        || (kind == assets::MapKind::space && space_marker(object));
     if (placement.marker) return;
 
     // Model selection mirrors the loader's documented rule: the kind-specific
@@ -430,6 +447,7 @@ std::string placement_model_path(const data::Catalog& catalog, const AssetAccess
     auto effective = catalog.resolve(object_id, data::Category::game_object);
     if (!effective) return {};
     const data::EffectiveObject& object = effective.value();
+    if (kind == assets::MapKind::space && space_marker(object)) return {};
     // The same selection as the placement build above: the kind-specific tag wins where declared, otherwise Model_Name.
     std::optional<DeclaredValue> model;
     if (kind == assets::MapKind::land) model = declared(object, "Land_Model_Name");

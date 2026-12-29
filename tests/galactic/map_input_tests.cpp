@@ -534,7 +534,8 @@ void typed_ability_intents_preserve_capabilities() {
     intent.planet = 3; assert(!input.command(intent, planets)); intent.planet = 1;
     auto undiscovered = planets; undiscovered.front().discovered = false;
     assert(!input.command(intent, undiscovered));
-    input.gates.selection_locked = true; assert(!input.command(intent, planets)); input.gates.selection_locked = false;
+    // WST-147: the planet-selection lock holds selection only; an ability drop still goes.
+    input.gates.selection_locked = true; assert(input.command(intent, planets)); input.gates.selection_locked = false;
     input.gates.action_menu = true; assert(!input.command(intent, planets)); input.gates.action_menu = false;
     input.gates.hud_enabled = false; assert(!input.command(intent, planets)); input.gates.hud_enabled = true;
     input.gates.tutorial_locked = true; assert(!input.command(intent, planets)); input.gates.tutorial_locked = false;
@@ -1090,6 +1091,45 @@ void published_discovery_is_player_specific() {
     assert(observer_discovery(*snapshot, 2, 101) == std::optional(true));
     assert(observer_discovery(*snapshot, 1, 999) == std::optional(false));
     assert(observer_discovery(*snapshot, 99, 101) == std::optional(false));
+}
+// WGCH-207 (#13120): who sees a unit at a planet, for the 3D sound of a bearer that is used up already.
+void unit_sight_follows_the_orbit_marker_rule() {
+    namespace gc = eawr::sim::galactic;
+    // Player 1 listens; player 2 owns the unit of type 1.
+    const auto seen = [](const bool discovered, const bool presence, const gc::PlayerId listener, const bool stealth = false, const bool allied = false) {
+        auto setup = synthetic_live_setup();
+        gc::ObserverSetup observer; observer.human_observers = {1, 2};
+        observer.types.push_back({1, stealth, false, false});
+        for (const auto& player : setup.players) {
+            gc::ObserverPlayer row; row.player = player.player_id;
+            if (allied && row.player == 1) row.allies = {2};
+            observer.players.push_back(row);
+        }
+        for (const auto& planet : setup.planets) {
+            gc::ObserverPlanet row; row.planet = planet.id;
+            row.allegiance = row.target_owner = row.current_owner = row.current_controller = planet.owner;
+            observer.planets.push_back(row);
+        }
+        for (const auto& player : setup.players) for (const auto& planet : setup.planets) {
+            gc::ObserverRecord row; row.player = player.player_id; row.planet = planet.id; row.discovered = discovered;
+            if (presence) row.mask = gc::bit(gc::Intelligence::fleet_presence);
+            observer.records.push_back(row);
+        }
+        setup.observer = std::move(observer);
+        const auto session = gc::GalacticSession::create(setup);
+        assert(session);
+        const auto snapshot = session.value().snapshot();
+        assert(!unit_seen_at(*snapshot, listener, 2, 1, 999) && !unit_seen_at(*snapshot, 99, 2, 1, 101)); // unknown planet or listener
+        if (!allied && listener == 1) assert(!unit_seen_at(*snapshot, listener, 2, 77, 101)); // unknown type
+        return unit_seen_at(*snapshot, listener, 2, 1, 101);
+    };
+    assert(seen(true, true, 1));
+    assert(!seen(false, true, 1)); // undiscovered
+    assert(!seen(true, false, 1)); // fleet presence unknown
+    assert(!seen(true, true, 1, true)); // stealth
+    assert(seen(true, false, 1, true, true)); // an ally sees it all the same
+    assert(seen(true, false, 2, true)); // its owner too,
+    assert(!seen(false, true, 2)); // but not at a planet the owner has not discovered
 }
 // WGUI-05/60/62: the per-planet alternate and the per-surface draw decision.
 void galactic_upload_selects_lod_and_preserves_alternates() {
@@ -1818,6 +1858,7 @@ int main() {
     rectangle_and_widget_drop_order(); wheel_radar_and_typed_commands();
     inward_refocus_immediately_focuses();
     published_discovery_is_player_specific();
+    unit_sight_follows_the_orbit_marker_rule();
     galactic_upload_selects_lod_and_preserves_alternates();
     undiscovered_planets_show_only_the_grid_shell();
     shell_decisions_follow_models_and_discovery();

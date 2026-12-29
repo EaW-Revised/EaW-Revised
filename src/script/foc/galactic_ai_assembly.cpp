@@ -33,13 +33,24 @@ void Engine::service_galactic_assembly(PlayerAi& player) {
         mark_native_state_changed();
         mark_galactic_tasks_changed();
     };
-    const auto fail = [&](BuildTask& task) {
+    // WGA-351: every task that fails tells its TaskForce, the rest of a failed group included (project rule: the group fails as one).
+    // `tell` is false for a dropped goal and for a joined unit that was lost: the TaskForce hears Unit_Destroyed for that one.
+    const auto fail = [&](BuildTask& task, bool tell = true) {
         if (task.galactic_assembly_request) {
             required(actions->retire_movement(task.galactic_assembly_request));
             task.galactic_assembly_request = 0;
         }
         change(task, Phase::failed);
+        if (tell) signal_production_failed(player, task);
     };
+    // WGA-351: a unit destroyed before it joined, or a built one whose fleet retreated: nothing else moves it before its departure.
+    if (actions) for (auto& task : player.tasks) {
+        if (task.joined || (task.galactic_assembly != Phase::waiting && task.galactic_assembly != Phase::countdown)) continue;
+        const auto* force = taskforce(task.taskforce); const auto* running = force ? plan(force->plan) : nullptr;
+        if (!running || !galactic_goal(player.player, running->goal)) continue;
+        const auto location = actions->assembly_location(player.player, task.object);
+        if (!location || (task.source == 2 && location->transit)) fail(task);
+    }
     // WGA-485 / GFC-A11: this is work inside the admitted execution turn.
     // Readiness precedes launch/separation and the countdown belongs to a
     // TaskForce, not a planet, type, player-global timer or arrival deadline.
@@ -97,7 +108,7 @@ void Engine::service_galactic_assembly(PlayerAi& player) {
         if (task.finished) continue;
         const auto* force = taskforce(task.taskforce);
         const auto* running = force ? plan(force->plan) : nullptr;
-        if (!running || !galactic_goal(player.player, running->goal)) { fail(task); continue; }
+        if (!running || !galactic_goal(player.player, running->goal)) { fail(task, false); continue; }
         if (task.galactic_assembly == Phase::waiting) continue;
         if (task.galactic_assembly == Phase::countdown) {
             if (task.galactic_stage_tick == now) continue;
@@ -121,7 +132,7 @@ void Engine::service_galactic_assembly(PlayerAi& player) {
         }
         if (task.galactic_assembly == Phase::assigned && task.state_entered < now) {
             const auto location = actions->assembly_location(player.player, task.object);
-            if (!location || location->transit || !location->fleet) { change(task, Phase::failed); continue; }
+            if (!location || location->transit || !location->fleet) { fail(task, location.has_value()); continue; }
             if (location->planet == task.staging) { change(task, Phase::staged); continue; }
             const auto snapshot = actions->snapshot();
             const auto stealth = galactic_stage_combat_skip_
@@ -134,7 +145,7 @@ void Engine::service_galactic_assembly(PlayerAi& player) {
             move.reach = stealth ? galactic_ai::MovementReach::any : task.synchronized_staging
                 ? galactic_ai::MovementReach::enemy_undefended : galactic_ai::MovementReach::friendly_only;
             const auto admitted = required(actions->admit(move));
-            if (!admitted.admitted || !admitted.request) { change(task, Phase::failed); continue; }
+            if (!admitted.admitted || !admitted.request) { fail(task); continue; }
             task.galactic_assembly_request = admitted.request;
             change(task, Phase::moving);
         } else if (task.galactic_assembly == Phase::moving) {
@@ -144,14 +155,16 @@ void Engine::service_galactic_assembly(PlayerAi& player) {
                 // A conflict return can leave this block with no resumable hop.
                 // In-flight hops and live conflict waits stay pending.
                 if (!moved.advance_requested && !moved.conflict_location
-                    && (!location || !location->transit)) fail(task);
+                    && (!location || !location->transit)) fail(task, location.has_value());
                 continue;
             }
             required(actions->retire_movement(task.galactic_assembly_request));
             task.galactic_assembly_request = 0;
             const auto location = actions->assembly_location(player.player, task.object);
             if (!location || location->transit || location->planet != task.staging) {
-                change(task, task.synchronized_staging ? Phase::complete : Phase::failed); continue;
+                if (task.synchronized_staging) change(task, Phase::complete);
+                else fail(task, location.has_value());
+                continue;
             }
             // Retail arrival can land a transport before the later coordinated
             // all-task wait launches it again for final orbital formation.
@@ -182,10 +195,12 @@ void Engine::service_galactic_assembly(PlayerAi& player) {
         });
         if (!staged && !orbital) continue;
         bool ready = true;
-        for (const auto* task : tasks) {
+        for (auto* task : tasks) {
             const auto member = task->object;
             const auto location = actions->assembly_location(player.player, member);
-            if (!location || location->transit || location->planet != tasks.front()->staging) { ready = false; break; }
+            if (!location || location->transit || location->planet != tasks.front()->staging) {
+                fail(*task, location.has_value()); ready = false; break;
+            }
             if (staged && location->landed) {
                 const auto launched = required(actions->prepare_assembly_actor(player.player, member, false));
                 if (!launched.admitted) { ready = false; break; }

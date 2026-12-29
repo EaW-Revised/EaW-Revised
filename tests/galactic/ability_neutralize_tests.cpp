@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <string>
 #include <vector>
 #include "../support/result.hpp"
@@ -294,6 +295,459 @@ void cases(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& h
         expect(refusal(game) == gc::GalacticRejectReason::insufficient_credits, "an unaffordable price refuses as insufficient credits");
     }
 }
+// WGCH-20/63/94/105: the planet's active credit siphon is a target of its own. Its source left when it was deployed, so its type
+// is on no planet; only the siphon's copied types name it. 3000 is the source, 4000 the transport it came in.
+constexpr gc::TypeId envoy = 3000, envoy_company = 4000;
+gc::GalacticSetup siphoned(const bool hostile_present = false) {
+    auto config = setup(hostile_present);
+    config.economy_corruption->planets[0].siphon = {true, 1, take(Fixed::from_ratio(1, 2)), 1000000, envoy, envoy_company};
+    config.ability_host->neutralization_targets.push_back({envoy, f(80), true, true});
+    config.ability_host->generic_hero_types = {envoy};
+    config.ability_host->profiles[0].ground_activated = {gc::AbilityKind::hero_neutralization};
+    return config;
+}
+// A source whose type authors one hero mark, both or none, as the planet's siphon or as a hero on the map. Price 80 without any curve.
+struct Marks { bool named{}, generic{}; };
+gc::GalacticSetup marked(const bool on_map, const Marks marks) {
+    auto config = siphoned(on_map);
+    config.census->types.push_back({envoy, f(1), 0});
+    config.fleet_control->types.push_back({envoy, false, true, false}); config.control->types.push_back({envoy, 0, false, false});
+    if (on_map) {
+        config.economy_corruption->planets[0].siphon = {};
+        config.fleets[0].members[0].type = envoy;
+        for (auto& row : config.census->objects) if (row.id == victim(config)) row.original_type = row.current_type = envoy;
+    }
+    gc::GalacticAbilityProfile source; source.type = envoy; source.has_market = false; source.lifecycle_only = true; source.named = marks.named;
+    config.ability_host->profiles.push_back(source);
+    config.ability_host->generic_hero_types.clear();
+    if (marks.generic) config.ability_host->generic_hero_types.push_back(envoy);
+    auto& hunter = *config.ability_host->profiles[0].neutralize;
+    hunter.base_curve.clear(); hunter.history_curve.clear(); hunter.corruption_curve.clear();
+    hunter.minor_modifier = f(2); hunter.major_modifier = f(3);
+    return config;
+}
+bool siphon_active(const eawr::campaign::GameSession& game) {
+    return game.galaxy().snapshot()->economy_corruption()->planets[0].siphon.active;
+}
+void siphon_target(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
+    const auto drop = [&](const gc::GalacticSetup& config) {
+        auto game = take(eawr::campaign::GameSession::create(config));
+        order(game, 1, gc::DeployGroundAbility{neutralizer(config), config.planets[0].id});
+        hashes.push_back(take(game.step(pool)).state_hash.get());
+        return game;
+    };
+    {   // The siphon is the only target of the planet: the drop opens the menu, and the choice ends the siphon.
+        const auto config = siphoned(); auto game = drop(config);
+        const auto& menus = game.galaxy().ability_state()->preparations;
+        expect(menus.size() == 1 && menus[0].open && menus[0].target_choices.size() == 1, "a planet whose only target is a siphon opens the menu");
+        const auto prepared = gc::prepared_ability(menus.at(0), 0);
+        // Generic source: 80 x minor 1 = 80; + 80 x 1/2 (ground base level 1, recipient controls the planet); - 80 x 1/4 (corrupted).
+        expect(!prepared.target && prepared.company == envoy_company && prepared.valid && prepared.price == f(100),
+            "the siphon is offered by its company with the WGCH-22 price of its source type");
+        expect(prepared.absence >= f(120) && prepared.absence <= f(150) && prepared.target_absence >= f(240)
+            && prepared.target_absence <= f(300), "a siphon option samples both absences like any other");
+        const auto payload = gc::encode_payload(gc::ExecutePreparedAbility{prepared});
+        expect(gc::decode_payload(gc::CommandLayer::galactic, gc::galactic_opcodes::special_execute, payload)
+            == gc::CommandPayload{gc::ExecutePreparedAbility{prepared}}, "a command without a victim identity survives the wire");
+        const auto identities = cp::game_identities(config); const auto saved = take(cp::save_game_checkpoint(game, identities));
+        auto loaded = take(cp::load_game_checkpoint(saved, identities, {}, pool));
+        expect(take(cp::save_game_checkpoint(loaded.session, identities)) == saved, "a save keeps the siphon's source types and the open menu");
+        game = std::move(loaded.session);
+        order(game, 2, gc::ExecutePreparedAbility{prepared}); hashes.push_back(take(game.step(pool)).state_hash.get());
+        expect(!siphon_active(game) && credits(game) == f(900), "neutralizing the siphon ends it for the prepared price");
+        expect(!present(game, neutralizer(config)) && present(game, victim(config)) && game.return_state().heroes.size() == 1,
+            "only the hunter leaves; nothing is scheduled for the siphon's source");
+        const auto* state = game.galaxy().ability_state();
+        expect(state->neutralization_history.size() == 1 && state->neutralization_history[0].company == envoy_company
+            && state->neutralization_history[0].attacker == 2 && state->neutralization_history[0].count == 1, "history counts the siphon's company");
+        expect(state->results.size() == 1 && state->results[0].outcome == gc::AbilityOutcome::purchased, "a neutralized siphon settles as a purchase");
+    }
+    {   // Next to a hero the siphon is the last row.
+        const auto config = siphoned(true); auto game = drop(config);
+        const auto& menus = game.galaxy().ability_state()->preparations;
+        expect(menus.size() == 1 && menus[0].target_choices.size() == 2 && menus[0].target_choices[0].target == victim(config)
+            && !menus[0].target_choices[1].target, "a hero is listed before the siphon");
+    }
+    {   // Permissions: a hunter that is no named hero asks the minor flag of the source type (WGCH-52).
+        auto config = siphoned(); config.ability_host->profiles[0].named = false;
+        config.ability_host->neutralization_targets.back().minor_allowed = false;
+        auto game = drop(config);
+        const auto& menus = game.galaxy().ability_state()->preparations;
+        expect(menus.size() == 1 && menus[0].target_choices.size() == 1 && !menus[0].target_choices[0].valid,
+            "a siphon the hunter may not neutralize stays listed and disabled");
+        auto minor = siphoned(); minor.ability_host->profiles[0].named = false;
+        minor.ability_host->neutralization_targets.back().major_allowed = false;
+        auto hunted = drop(minor);
+        const auto& open = hunted.galaxy().ability_state()->preparations;
+        expect(open.size() == 1 && open[0].target_choices.size() == 1 && open[0].target_choices[0].valid, "a generic hunter reads only the minor flag");
+        order(hunted, 2, gc::ExecutePreparedAbility{gc::prepared_ability(open.at(0), 0)}); hashes.push_back(take(hunted.step(pool)).state_hash.get());
+        expect(!siphon_active(hunted) && credits(hunted) == f(900), "a generic hunter ends the siphon");
+    }
+    const auto refused = [&](const char* why, gc::GalacticRejectReason reason, auto&& adjust) {
+        auto config = siphoned(); adjust(config); auto game = drop(config);
+        expect(game.galaxy().ability_state()->preparations.empty() && refusal(game) == reason, why);
+    };
+    using Reason = gc::GalacticRejectReason;
+    refused("no siphon, no hero", Reason::neutralize_no_hero, [](auto& c) { c.economy_corruption->planets[0].siphon.active = false; });
+    refused("the hunter's own siphon is no target", Reason::neutralize_no_hero, [](auto& c) { c.economy_corruption->planets[0].siphon.recipient = 2; });
+    refused("an ally's siphon is no target", Reason::neutralize_allied_hero, [](auto& c) {
+        for (auto& row : c.control->relations) if (row.player != row.other && row.player != 3 && row.other != 3) row.allied = true; });
+    refused("a siphon without a recorded source is not targetable", Reason::neutralize_not_targetable, [](auto& c) {
+        c.economy_corruption->planets[0].siphon.source_type = c.economy_corruption->planets[0].siphon.company_type = 0; });
+    // A siphon needs no positive cost (WGCH-20/22): the row costs the floor of 1 credit and still asks the permissions. A loaded source
+    // type without a cost, or with 0, has a row with the cost 0; without any row it has no permission.
+    for (const bool named_hunter : {true, false}) for (const int source : {0, 1, 2}) { // permitted, denied, no row
+        auto config = siphoned(); config.ability_host->profiles[0].named = named_hunter;
+        auto& targets = config.ability_host->neutralization_targets;
+        if (source == 2) targets.pop_back();
+        else targets.back() = {envoy, {}, named_hunter ? source == 0 : true, named_hunter ? true : source == 0}; // the other flag never matters
+        const auto draws = config.economy_corruption->random_draws;
+        auto game = drop(config);
+        const auto& menus = game.galaxy().ability_state()->preparations;
+        const bool listed = menus.size() == 1 && menus[0].target_choices.size() == 1;
+        expect(listed, "a hostile siphon is listed without a price");
+        if (!listed) continue;
+        const auto prepared = gc::prepared_ability(menus[0], 0);
+        expect(!prepared.target && prepared.price == f(1) && prepared.valid == (source == 0), "for 1 credit, disabled without the matching permission");
+        expect(game.galaxy().snapshot()->economy_corruption()->random_draws == draws + 2, "an unpriced siphon draws both absences, denied or not");
+        order(game, 2, gc::ExecutePreparedAbility{prepared}); hashes.push_back(take(game.step(pool)).state_hash.get());
+        if (source == 0) expect(!siphon_active(game) && credits(game) == f(999) && !present(game, neutralizer(config)), "the siphon ends for 1 credit");
+        else expect(siphon_active(game) && credits(game) == f(1000) && present(game, neutralizer(config))
+            && refusal(game) == Reason::neutralize_not_targetable, "a disabled siphon row cannot be bought");
+    }
+    {   // The cost 0 belongs to the siphon alone: the same type on the map is no target.
+        auto config = siphoned(true); config.ability_host->neutralization_targets.front().cost = {};
+        auto game = drop(config);
+        const auto& menus = game.galaxy().ability_state()->preparations;
+        expect(menus.size() == 1 && menus[0].target_choices.size() == 1 && !menus[0].target_choices[0].target, "a hero without a price is not listed beside the siphon");
+    }
+    {   // #13400: the surcharge for earlier neutralizations is for a living named hero only (WGCH-22). A factor that is too large for this
+        // price is never worked out for a siphon, so its row stays: 1000000, + 1/2 for the base, - 1/4 for the corruption.
+        auto config = siphoned();
+        config.ability_host->neutralization_targets.back().cost = f(1000000);
+        config.ability_host->profiles[0].neutralize->history_curve = {{f(0), f(1000000)}, {f(1000), f(1000000)}};
+        config.player_economy->players[1].credits = config.player_economy->players[1].credit_cap = f(2000000);
+        auto game = drop(config);
+        const auto& menus = game.galaxy().ability_state()->preparations;
+        const bool listed = menus.size() == 1 && menus[0].target_choices.size() == 1;
+        expect(listed, "an unused surcharge that is too large keeps the siphon listed");
+        if (listed) {
+            const auto prepared = gc::prepared_ability(menus[0], 0);
+            expect(!prepared.target && prepared.valid && prepared.price == f(1250000), "the siphon's price has no surcharge");
+            order(game, 2, gc::ExecutePreparedAbility{prepared}); hashes.push_back(take(game.step(pool)).state_hash.get());
+            expect(!siphon_active(game) && credits(game) == f(750000), "the siphon with the extreme values is neutralized");
+        }
+    }
+    {   // Too little money refuses before payment.
+        auto config = siphoned(); config.player_economy->players[1].credits = f(10);
+        auto game = drop(config);
+        order(game, 2, gc::ExecutePreparedAbility{gc::prepared_ability(game.galaxy().ability_state()->preparations.at(0), 0)});
+        hashes.push_back(take(game.step(pool)).state_hash.get());
+        expect(refusal(game) == Reason::insufficient_credits && siphon_active(game) && credits(game) == f(10) && present(game, neutralizer(config)),
+            "a siphon the player cannot pay stays");
+    }
+    {   // WGCH-52: the hunter's current type chooses the permission. This one was built as the generic type 5000 and is the named 1000 now.
+        auto config = siphoned(true);
+        const auto hunter = neutralizer(config);
+        config.census->types.push_back({5000, f(1), 0});
+        config.fleet_control->types.push_back({5000, false, true, false}); config.control->types.push_back({5000, 0, false, false});
+        config.fleets[1].members[0].type = 5000;
+        for (auto& row : config.census->objects) if (row.id == hunter) row.original_type = 5000;
+        gc::GalacticAbilityProfile generic; generic.type = 5000; generic.has_market = false; generic.lifecycle_only = true;
+        config.ability_host->profiles.push_back(generic);
+        for (auto& row : config.ability_host->neutralization_targets) row.minor_allowed = false;
+        auto game = drop(config);
+        const auto& menus = game.galaxy().ability_state()->preparations;
+        expect(menus.size() == 1 && menus[0].target_choices.size() == 2 && menus[0].target_choices[0].target == victim(config)
+            && menus[0].target_choices[0].valid && menus[0].target_choices[1].valid, "a hunter that is named now uses the major permission of a hero and of a siphon");
+        if (menus.size() != 1 || menus[0].target_choices.size() != 2) return;
+        order(game, 2, gc::ExecutePreparedAbility{gc::prepared_ability(menus[0], 1)}); hashes.push_back(take(game.step(pool)).state_hash.get());
+        expect(!siphon_active(game) && credits(game) == f(900), "and its choice is carried out");
+    }
+    {   // Two hunters with an open menu: the second finds no siphon, pays nothing and stays (WGCH-63).
+        constexpr eawr::sim::EntityId second = 60001;
+        auto config = siphoned(); config.fleets[1].members.push_back({second, 1000});
+        config.census->objects.push_back(ability_fixture::census_actor(second, 1000, 2, config.planets[0].id, config.fleets[1].id));
+        std::sort(config.census->objects.begin(), config.census->objects.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+        auto game = take(eawr::campaign::GameSession::create(config));
+        std::uint64_t sequence = 0;
+        std::vector<gc::PreparedAbility> choices;
+        for (const auto hunter : {neutralizer(config), second}) {
+            order(game, ++sequence, gc::PrepareGalacticAbility{hunter, config.planets[0].id, gc::AbilityKind::hero_neutralization});
+            hashes.push_back(take(game.step(pool)).state_hash.get());
+            for (const auto& menu : game.galaxy().ability_state()->preparations) if (menu.actor == hunter) choices.push_back(gc::prepared_ability(menu, 0));
+        }
+        expect(choices.size() == 2, "both hunters have a menu");
+        for (const auto& choice : choices) {
+            order(game, ++sequence, gc::ExecutePreparedAbility{choice});
+            hashes.push_back(take(game.step(pool)).state_hash.get());
+        }
+        expect(refusal(game) == Reason::neutralize_no_hero && credits(game) == f(900) && present(game, second) && !siphon_active(game),
+            "a siphon that is gone refuses before payment");
+    }
+    {   // A computer player's hunter chooses the siphon by itself, and a computer player's siphon is a target like any other.
+        auto config = siphoned();
+        for (auto& row : config.economy_corruption->players) row.human = false;
+        auto game = drop(config);
+        expect(!siphon_active(game) && credits(game) == f(900) && !present(game, neutralizer(config)), "a computer player's hunter ends the siphon");
+        auto owner = siphoned();
+        for (auto& row : owner.economy_corruption->players) if (row.player == 1) row.human = false;
+        expect(drop(owner).galaxy().ability_state()->preparations.size() == 1, "a computer player's siphon opens the human's menu");
+    }
+    {   // A planet that captures generic hunters keeps the siphon (WGCH-25).
+        auto config = siphoned(); config.ability_host->profiles[0].named = false; config.ability_host->generic_hero_types = {1000, envoy};
+        for (auto& row : config.ability_host->theft_planets) row.auto_capture_minor = true;
+        auto game = drop(config);
+        order(game, 2, gc::ExecutePreparedAbility{gc::prepared_ability(game.galaxy().ability_state()->preparations.at(0), 0)});
+        hashes.push_back(take(game.step(pool)).state_hash.get());
+        expect(siphon_active(game) && credits(game) == f(1000) && !present(game, neutralizer(config)), "a captured hunter ends no siphon and pays nothing");
+    }
+    {   // What the local player's menu shows.
+        auto config = siphoned(); ability_fixture::add_observer(config, 2, {1000});
+        auto game = drop(config);
+        const auto snapshot = game.galaxy().snapshot();
+        const auto* menus = snapshot->hero_action_menus();
+        const bool offered = menus && menus->neutralization && menus->neutralization->size() == 1;
+        expect(offered, "the published menu has the siphon's row");
+        if (offered) {
+            const auto& row = menus->neutralization->front();
+            expect(row.prepared.siphon && row.source_type == envoy && !row.named && row.affordable && row.prepared.valid && row.live_prepared
+                && *row.live_prepared == gc::prepared_ability(game.galaxy().ability_state()->preparations.at(0), 0),
+                "the row names the siphon's source type and carries the choice to submit");
+        }
+    }
+    {   // Both owners read the result line. Two human observers leave no reference human, as in multiplayer.
+        auto config = siphoned(); ability_fixture::add_observer(config, 2, {1000});
+        config.observer->human_observers = {1, 2}; config.observer->solo_reference_human = 0;
+        auto game = drop(config);
+        std::vector<gc::GalacticFeedbackNotice> notices;
+        game.set_feedback_notice_handler([&](const auto& notice) {
+            if (notice.kind == gc::GalacticFeedbackNotice::Kind::advisor_line) notices.push_back(notice); });
+        order(game, 2, gc::ExecutePreparedAbility{gc::prepared_ability(game.galaxy().ability_state()->preparations.at(0), 0)});
+        hashes.push_back(take(game.step(pool)).state_hash.get());
+        using Advisor = gc::GalacticFeedbackNotice::Advisor;
+        expect(notices.size() == 2 && notices[0].player == 2 && notices[0].advisor == Advisor::neutralize_attacker && notices[0].target_type == envoy
+            && notices[1].player == 1 && notices[1].advisor == Advisor::neutralize_victim && notices[1].target_type == envoy,
+            "both owners read which siphon source was neutralized");
+    }
+}
+// #13400 (WGCH-22/52): the target's two hero marks are checked separately. With neither, the hunter needs no capability and no class
+// factor counts; the source's permission and the floor still do. With both it has the named factor and needs both capabilities.
+void target_marks(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
+    const auto drop = [&](const gc::GalacticSetup& config) {
+        auto game = take(eawr::campaign::GameSession::create(config));
+        order(game, 1, gc::DeployGroundAbility{neutralizer(config), config.planets[0].id});
+        hashes.push_back(take(game.step(pool)).state_hash.get());
+        return game;
+    };
+    for (const bool on_map : {false, true}) {
+        const std::string where = on_map ? " (hero on the map)" : " (siphon)";
+        const auto gone = [&](const auto& game, const auto& config) { return on_map ? !present(game, victim(config)) : !siphon_active(game); };
+        for (const Marks marks : {Marks{false, false}, Marks{false, true}, Marks{true, false}, Marks{true, true}})
+            for (const bool minor : {false, true}) for (const bool major : {false, true}) {
+                auto config = marked(on_map, marks);
+                auto& hunter = *config.ability_host->profiles[0].neutralize; hunter.can_minor = minor; hunter.can_major = major;
+                const auto price = marks.named ? 240 : marks.generic ? 160 : 80;
+                const bool allowed = (!marks.named || major) && (!marks.generic || minor);
+                auto game = drop(config);
+                const auto& menus = game.galaxy().ability_state()->preparations;
+                const bool listed = menus.size() == 1 && menus[0].target_choices.size() == 1;
+                expect(listed, "the source is listed whatever its marks" + where);
+                if (!listed) continue;
+                const auto prepared = gc::prepared_ability(menus[0], 0);
+                expect(prepared.target == (on_map ? victim(config) : 0) && prepared.price == f(price), "the class factor follows the mark" + where);
+                expect(prepared.valid == allowed, "the capability follows the mark" + where);
+                // The order after a save and load between the menu and the choice.
+                const auto identities = cp::game_identities(config); const auto saved = take(cp::save_game_checkpoint(game, identities));
+                auto loaded = take(cp::load_game_checkpoint(saved, identities, {}, pool));
+                expect(take(cp::save_game_checkpoint(loaded.session, identities)) == saved
+                    && loaded.session.galaxy().setup().ability_host == config.ability_host, "a save keeps the generic marks and the menu" + where);
+                game = std::move(loaded.session);
+                order(game, 2, gc::ExecutePreparedAbility{prepared}); hashes.push_back(take(game.step(pool)).state_hash.get());
+                expect(gone(game, config) == allowed && credits(game) == f(allowed ? 1000 - price : 1000), "the order follows the menu" + where);
+                if (!allowed) expect(refusal(game) == gc::GalacticRejectReason::neutralize_not_targetable, "a disabled row cannot be bought" + where);
+            }
+        for (const bool permitted : {true, false}) { // the source's permission still decides, for a named hunter the major one
+            auto config = marked(on_map, {}); config.ability_host->neutralization_targets.back().major_allowed = permitted;
+            const auto game = drop(config);
+            const auto& menus = game.galaxy().ability_state()->preparations;
+            expect(menus.size() == 1 && menus[0].target_choices.size() == 1 && menus[0].target_choices[0].valid == permitted,
+                "a source without a mark still has to permit the hunter" + where);
+        }
+        {   // A computer player's hunter without either capability buys it.
+            auto config = marked(on_map, {});
+            auto& hunter = *config.ability_host->profiles[0].neutralize; hunter.can_minor = hunter.can_major = false;
+            for (auto& row : config.economy_corruption->players) if (row.player == 2) row.human = false;
+            const auto game = drop(config);
+            expect(gone(game, config) && credits(game) == f(920), "a computer player buys a source without a mark for its plain price" + where);
+        }
+    }
+    {   // The floor of 1 credit.
+        auto config = marked(false, {}); config.ability_host->neutralization_targets.back().cost = {};
+        const auto game = drop(config);
+        const auto& menus = game.galaxy().ability_state()->preparations;
+        expect(menus.size() == 1 && menus[0].target_choices.size() == 1 && menus[0].target_choices[0].price == f(1), "a source without a mark and a price costs 1 credit");
+    }
+    {   // A recording carries the marks. One with the ability set-up of an earlier build is refused by its version, not as an invalid
+        // extension. The set-up is found by its tag (17), a length that fits and the current version.
+        const auto replay = gc::GalacticReplay{marked(false, {false, true}), 5, {}};
+        const auto bytes = take(gc::write_replay(replay));
+        expect(take(gc::parse_replay(bytes)) == replay, "a recording keeps the generic marks");
+        bool named = false;
+        for (std::size_t at = 0; at + 10 <= bytes.size() && !named; ++at) {
+            if (bytes[at] != 17 || bytes[at + 1] != 0 || bytes[at + 6] != 15 || bytes[at + 7] || bytes[at + 8] || bytes[at + 9]) continue;
+            auto older = bytes; older[at + 6] = 14;
+            const auto parsed = gc::parse_replay(older);
+            named = !parsed && parsed.error().message.find("ability setup version 14 was written by an older build (this build reads 15)") != std::string::npos;
+        }
+        expect(named, "a recording with ability set-up 14 is refused as written by an older build");
+    }
+    for (const auto& list : {std::vector<gc::TypeId>{0}, std::vector<gc::TypeId>{envoy, envoy}, std::vector<gc::TypeId>{envoy, 1000}}) {
+        auto config = marked(false, {}); config.ability_host->generic_hero_types = list;
+        expect(!eawr::campaign::GameSession::create(config), "a generic-hero list that is not ascending is refused");
+    }
+}
+// #13528 (WGCH-25): the planet captures a hunter by the generic mark alone, not by the lack of a name.
+void capture_marks(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
+    for (const auto flag : {std::optional<bool>{}, std::optional<bool>{false}, std::optional<bool>{true}})
+        for (const bool named : {false, true}) for (const bool generic : {false, true}) {
+            const std::string who = std::string(named ? generic ? " (both marks" : " (named only" : generic ? " (generic only" : " (neither mark")
+                + (flag ? *flag ? ", flag set)" : ", flag unset)" : ", flag absent)");
+            auto config = setup();
+            config.ability_host->profiles[0].named = named;
+            if (generic) config.ability_host->generic_hero_types = {1000};
+            for (auto& row : config.ability_host->theft_planets) row.auto_capture_minor = flag;
+            auto game = take(eawr::campaign::GameSession::create(config));
+            const auto prepared = prepare(game, config, pool, hashes);
+            order(game, 2, gc::ExecutePreparedAbility{prepared}); hashes.push_back(take(game.step(pool)).state_hash.get());
+            const bool captured = generic && flag.value_or(false);
+            const auto& results = game.galaxy().ability_state()->results;
+            const auto balance = take(eawr::sim::math::subtract(f(1000), prepared.price));
+            expect(results.size() == 1 && results[0].outcome == (captured ? gc::AbilityOutcome::refused : gc::AbilityOutcome::purchased)
+                && !present(game, neutralizer(config)), "the hunter is captured or acts" + who);
+            expect(present(game, victim(config)) == captured && credits(game) == (captured ? f(1000) : balance),
+                "a captured hunter removes nobody and pays nothing" + who);
+        }
+}
+// #13514: a price that is too large for our numbers disables its row. A named hero, a generic one and a siphon with such a price stand
+// beside an ordinary hero: the menu opens, the ordinary one can be bought, and every absence is the one that ordinary prices draw (WGCH-93).
+void unworkable_prices(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
+    constexpr gc::TypeId named_type = 6000, generic_type = 7000;
+    constexpr eawr::sim::EntityId named_hero = 60000, generic_hero = 60001;
+    constexpr auto unpayable = std::numeric_limits<std::int64_t>::max();
+    const auto crowd = [&](const std::int64_t cost) {
+        auto config = siphoned(true);
+        for (const auto& [id, type] : {std::pair{named_hero, named_type}, std::pair{generic_hero, generic_type}}) {
+            config.census->types.push_back({type, f(1), 0});
+            config.fleet_control->types.push_back({type, false, true, false}); config.control->types.push_back({type, 0, false, false});
+            config.fleets[0].members.push_back({id, type});
+            config.census->objects.push_back(ability_fixture::census_actor(id, type, 1, config.planets[0].id, config.fleets[0].id));
+            gc::GalacticAbilityProfile source; source.type = type; source.has_market = false; source.lifecycle_only = true;
+            source.named = type == named_type;
+            config.ability_host->profiles.push_back(source);
+            config.ability_host->neutralization_targets.push_back({type, f(cost), true, true});
+        }
+        std::sort(config.census->objects.begin(), config.census->objects.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+        for (auto& row : config.ability_host->neutralization_targets) if (row.type == envoy) row.cost = f(cost);
+        config.ability_host->generic_hero_types = {envoy, generic_type};
+        return config;
+    };
+    const auto drop = [&](const gc::GalacticSetup& config) {
+        auto game = take(eawr::campaign::GameSession::create(config));
+        order(game, 1, gc::DeployGroundAbility{neutralizer(config), config.planets[0].id});
+        hashes.push_back(take(game.step(pool)).state_hash.get());
+        return game;
+    };
+    // Half as much again for the base level leaves the number range for every one of the three.
+    const auto config = crowd(400'000'000'000), usual = crowd(20);
+    auto game = drop(config); const auto control = drop(usual);
+    const auto& menus = game.galaxy().ability_state()->preparations;
+    const auto& control_menus = control.galaxy().ability_state()->preparations;
+    const bool listed = menus.size() == 1 && menus[0].target_choices.size() == 4
+        && control_menus.size() == 1 && control_menus[0].target_choices.size() == 4;
+    expect(listed, "every target stays listed, whatever its price");
+    if (!listed) return;
+    std::optional<std::uint32_t> ordinary;
+    for (std::uint32_t i = 0; i < 4; ++i) {
+        const auto& row = menus[0].target_choices[i]; const auto& other = control_menus[0].target_choices[i];
+        expect(row.target == other.target && row.absence == other.absence && row.target_absence == other.target_absence && other.valid,
+            "a row without a price takes both absence draws in its place");
+        if (row.target == victim(config)) { ordinary = i; expect(row.valid && row.price == f(50), "the ordinary hero keeps its price"); }
+        else expect(!row.valid && row.price.raw() == unpayable, "a price that cannot be worked out disables the row");
+    }
+    expect(game.galaxy().snapshot()->economy_corruption()->random_draws == control.galaxy().snapshot()->economy_corruption()->random_draws,
+        "no later draw moves");
+    if (!ordinary) { expect(false, "the ordinary hero is listed"); return; }
+    std::uint64_t sequence = 1;
+    // Not the row itself, not a row made valid by the sender, and not one of a menu that a newer one replaced.
+    const auto refuse = [&](const gc::PreparedAbility& choice, const gc::GalacticRejectReason why) {
+        order(game, ++sequence, gc::ExecutePreparedAbility{choice}); hashes.push_back(take(game.step(pool)).state_hash.get());
+        expect(refusal(game) == why && credits(game) == f(1000) && present(game, neutralizer(config)) && siphon_active(game),
+            "a row that cannot be bought changes nothing");
+    };
+    const auto before = menus[0];
+    for (std::uint32_t i = 0; i < 4; ++i) {
+        if (i == *ordinary) continue;
+        auto choice = gc::prepared_ability(before, i); refuse(choice, gc::GalacticRejectReason::neutralize_not_targetable);
+        choice.valid = true; refuse(choice, gc::GalacticRejectReason::unknown_value);
+    }
+    order(game, ++sequence, gc::PrepareGalacticAbility{neutralizer(config), config.planets[0].id, gc::AbilityKind::hero_neutralization});
+    hashes.push_back(take(game.step(pool)).state_hash.get());
+    for (std::uint32_t i = 0; i < 4; ++i) refuse(gc::prepared_ability(before, i), gc::GalacticRejectReason::unknown_value);
+    const auto identities = cp::game_identities(config); const auto saved = take(cp::save_game_checkpoint(game, identities));
+    auto loaded = take(cp::load_game_checkpoint(saved, identities, {}, pool));
+    expect(take(cp::save_game_checkpoint(loaded.session, identities)) == saved, "a save keeps the disabled rows");
+    game = std::move(loaded.session);
+    order(game, ++sequence, gc::ExecutePreparedAbility{gc::prepared_ability(game.galaxy().ability_state()->preparations.at(0), *ordinary)});
+    hashes.push_back(take(game.step(pool)).state_hash.get());
+    expect(credits(game) == f(950) && !present(game, victim(config)) && present(game, named_hero) && present(game, generic_hero) && siphon_active(game),
+        "the ordinary hero beside them is bought");
+    {   // The surcharge for earlier neutralizations alone is too large, for a named hero without a neighbour.
+        auto surcharged = setup();
+        surcharged.ability_host->neutralization_targets.front().cost = f(1'000'000);
+        surcharged.ability_host->profiles[0].ground_activated = {gc::AbilityKind::hero_neutralization};
+        surcharged.ability_host->profiles[0].neutralize->history_curve = {{f(0), f(1'000'000)}, {f(1000), f(1'000'000)}};
+        const auto played = drop(surcharged);
+        const auto& alone = played.galaxy().ability_state()->preparations;
+        expect(alone.size() == 1 && alone[0].target_choices.size() == 1 && !alone[0].target_choices[0].valid
+            && alone[0].target_choices[0].price.raw() == unpayable, "a menu with a disabled row alone opens too");
+    }
+    {   // A computer player buys the only row it can.
+        auto computer = crowd(400'000'000'000);
+        for (auto& row : computer.economy_corruption->players) if (row.player == 2) row.human = false;
+        const auto played = drop(computer);
+        expect(credits(played) == f(950) && !present(played, victim(computer)) && present(played, named_hero) && siphon_active(played),
+            "a computer player never picks a row without a price");
+    }
+    {   // What the local player's menu shows: the row, not affordable and not valid.
+        auto watched = crowd(400'000'000'000); ability_fixture::add_observer(watched, 2, {1000, named_type, generic_type});
+        const auto played = drop(watched);
+        const auto snapshot = played.galaxy().snapshot();
+        const auto* shown = snapshot->hero_action_menus();
+        const bool offered = shown && shown->neutralization && shown->neutralization->size() == 4;
+        expect(offered, "the published menu has every row");
+        if (offered) for (const auto& row : *shown->neutralization) {
+            const bool buyable = !row.prepared.siphon && row.prepared.target == victim(watched);
+            expect(row.affordable == buyable && row.prepared.valid == buyable, "only the ordinary row can be chosen");
+        }
+    }
+}
+// #13514: a step that an order stops names the order and the real cause.
+void failed_order_names_its_cause(const eawr::sim::PartitionExecutor& pool) {
+    const auto config = setup();
+    auto world = take(gc::GalacticSession::create(config));
+    world.set_ability_consumption_handler([](const gc::HeroDefeat&) {
+        eawr::core::Diagnostic cause; cause.code = "TEST-LOSS"; cause.message = "the loss owner refuses";
+        return eawr::core::Result<void>::failure(std::move(cause)); });
+    take(world.submit({{world.completed_tick(), {2}, 1},
+        gc::PrepareGalacticAbility{neutralizer(config), config.planets[0].id, gc::AbilityKind::hero_neutralization}}));
+    static_cast<void>(take(world.step(pool)));
+    take(world.submit({{world.completed_tick(), {2}, 2},
+        gc::ExecutePreparedAbility{gc::prepared_ability(world.ability_state()->preparations.at(0), 0)}}));
+    const auto stopped = world.step(pool);
+    expect(!stopped && stopped.error().code == "TEST-LOSS"
+        && stopped.error().message == "order 2 of seat 2 could not be carried out: the loss owner refuses", "the step names the order and its cause");
+}
 // WGUI-187-S8 (legacy #9823): a neutralization's advisor lines. The acting owner and the neutralized hero's owner each get a line
 // in the acting owner's faction colour; a generic hero the planet captures tells its owner it failed and the victim's owner that
 // it was prevented.
@@ -308,7 +762,7 @@ void advisor_lines(const eawr::sim::PartitionExecutor& pool) {
     for (const bool captured : {false, true}) {
         auto config = setup();
         if (captured) {
-            config.ability_host->profiles[0].named = false;
+            config.ability_host->profiles[0].named = false; config.ability_host->generic_hero_types = {1000};
             for (auto& row : config.ability_host->theft_planets) row.auto_capture_minor = true;
         }
         ability_fixture::add_observer(config, 2, {1000}); config.observer->human_observers = {1, 2}; config.observer->solo_reference_human = 0;
@@ -331,7 +785,7 @@ void advisor_lines(const eawr::sim::PartitionExecutor& pool) {
     }
     {   // WGCH-25 (#8793): a generic neutralizer on a planet that does not author the capture flag neutralizes normally.
         auto config = setup();
-        config.ability_host->profiles[0].named = false;
+        config.ability_host->profiles[0].named = false; config.ability_host->generic_hero_types = {1000};
         for (auto& row : config.ability_host->theft_planets) row.auto_capture_minor.reset();
         ability_fixture::add_observer(config, 2, {1000});
         auto game = take(eawr::campaign::GameSession::create(config));
@@ -428,7 +882,7 @@ void story_moment(const eawr::sim::PartitionExecutor& pool) {
     expect(play(ai, false) == both, "a computer player's neutralization fires it too");
     auto poor = setup(); poor.player_economy->players[1].credits = f(10);
     expect(play(poor, true).empty(), "a neutralization the player cannot pay fires nothing");
-    auto captured = setup(); captured.ability_host->profiles[0].named = false;
+    auto captured = setup(); captured.ability_host->profiles[0].named = false; captured.ability_host->generic_hero_types = {1000};
     for (auto& row : captured.ability_host->theft_planets) row.auto_capture_minor = true;
     expect(play(captured, true).empty(), "a hunter the planet captures neutralized nobody and fires nothing");
 }
@@ -490,7 +944,7 @@ std::string story_landing(const eawr::sim::PartitionExecutor& pool) {
 
     auto poor = setup(); poor.player_economy->players[1].credits = f(10);
     expect(play(poor, ordered, true).empty(), "a neutralization the player cannot pay lands nobody");
-    auto captured = setup(); captured.ability_host->profiles[0].named = false;
+    auto captured = setup(); captured.ability_host->profiles[0].named = false; captured.ability_host->generic_hero_types = {1000};
     for (auto& row : captured.ability_host->theft_planets) row.auto_capture_minor = true;
     expect(play(captured, ordered, true).empty(), "a hunter the planet captures is not reported as landed");
     return hashes;
@@ -590,11 +1044,11 @@ std::string counted_kills(const std::size_t workers, const std::filesystem::path
 int case_galactic_ability_neutralize_tests(int argc, char** argv) {
     ability_fixture::arm_watchdog();
     try {
-        std::vector<std::string> baseline; eawr::platform::ThreadWorkerAdapter one(1); cases(one, baseline); undiscovered_planet(one, baseline); advisor_lines(one);
+        std::vector<std::string> baseline; eawr::platform::ThreadWorkerAdapter one(1); cases(one, baseline); undiscovered_planet(one, baseline); siphon_target(one, baseline); target_marks(one, baseline); capture_marks(one, baseline); unworkable_prices(one, baseline); failed_order_names_its_cause(one); advisor_lines(one);
         const auto root = argc > 1 ? std::filesystem::path(argv[1]) : std::filesystem::path("ability-neutralize");
         story_moment(one); const auto landed = story_landing(one); const auto counted = counted_kills(1, root);
         for (std::size_t workers : {2U, 4U, 8U}) {
-            eawr::platform::ThreadWorkerAdapter pool(workers); std::vector<std::string> hashes; cases(pool, hashes); undiscovered_planet(pool, hashes);
+            eawr::platform::ThreadWorkerAdapter pool(workers); std::vector<std::string> hashes; cases(pool, hashes); undiscovered_planet(pool, hashes); siphon_target(pool, hashes); target_marks(pool, hashes); capture_marks(pool, hashes); unworkable_prices(pool, hashes);
             expect(hashes == baseline, "neutralization effects, draws and restore hashes equal on 1/2/4/8");
             expect(story_landing(pool) == landed, "a reported landing leaves the same state on 1/2/4/8");
             expect(counted_kills(workers, root) == counted, "the counted kills leave the same state on 1/2/4/8");

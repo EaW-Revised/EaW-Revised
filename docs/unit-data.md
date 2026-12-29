@@ -538,6 +538,8 @@ and `_Dead`; the footprint and model collision; and the death presentation rows 
 hardpoints or turret poses are read for land. Pad types and construction children read production rows, and
 land unit types read authored income abilities. The land table encoding ends with a
 `land-combat-rows-v2` record for the rows the core unit encoding lacks; space tables write nothing.
+What a company's own row or its container's row places (the squad's mines, WLAB-70) goes in a
+`land-company-payload-v1` record, written only when some company row holds such a payload.
 
 `build_land_bindings` turns the loaded rows into `LandStartBindings::durability` and `::combat` (the same
 `durability_table` and `combat_table` the space start uses, with the land health multiplier), and
@@ -545,9 +547,10 @@ land unit types read authored income abilities. The land table encoding ends wit
 tables. `LandContentInputs::content_errors` defaults to `skip_object`: a type with a bad combat row is left
 out and named in the binding notes. The land step reads the tables: Attack orders, target choice, weapon fire,
 projectiles, damage and death run from them (docs/behaviour/land-combat-slice.md), so this is a behaviour
-change; the `land-content` identity domain is version 3, the adapter fingerprint `land-content-adapter-v13` (the
-formation constants, stopped-pair overlap coefficient, container collision class and jiggle distance, and start clip
-clock bind into it). The company record `land-companies-v8` adds the effective `OccupationStyle` dimensions for members and
+change. The `land-content` identity domain is version 3. The adapter fingerprint `land-content-adapter-v14` includes
+formation constants, stopped-pair overlap coefficient, container collision class and jiggle distance, start clip
+clock and the scaled building bounds for flight. Land section 18 version 57 retains a flying member's attack leg
+and committed altitude alongside its waypoint. The company record `land-companies-v8` adds the effective `OccupationStyle` dimensions for members and
 containers to the WLPA-102 hover turn inputs (v7), landing transport and formation data; the adapter includes them too.
 Land checkpoint section 18 version 24 interprets the transport group cursor using the next authored
 member's `Create_Team` and the company's optional `Max_Squad_Size` at each unload call (LR5-11).

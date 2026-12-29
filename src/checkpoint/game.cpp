@@ -747,7 +747,14 @@ core::Result<Checkpoint> capture(const campaign::GameSession& session, const Ide
     if (latch.used()) {
         detail::Writer debug;
         debug.u64(latch.first_tick); debug.u32(latch.count); debug.u16(latch.last_verb);
-        out.sections.push_back({static_cast<std::uint16_t>(SectionId::debug_console), 1, false, std::move(debug.bytes())});
+        // #13445: version 2 adds the factions whose instant build switch is on; with none the section stays version 1.
+        const auto& holders = session.galaxy().instant_build_players();
+        if (!holders.empty()) {
+            debug.u32(static_cast<std::uint32_t>(holders.size()));
+            for (const auto player : holders) debug.u32(player);
+        }
+        out.sections.push_back({static_cast<std::uint16_t>(SectionId::debug_console),
+            static_cast<std::uint16_t>(holders.empty() ? 1 : 2), false, std::move(debug.bytes())});
     }
     auto resume = resume_section(session, out, hash, sealed.value().digest, probe.digests);
     if (!resume) return core::Result<Checkpoint>::failure(resume.error());
@@ -1786,12 +1793,26 @@ static core::Result<GameRestore> load_game_checkpoint_impl(std::span<const std::
         detail::Reader reader(debug->bytes);
         gc::DebugUsedLatch latch;
         latch.first_tick = reader.u64(); latch.count = reader.u32(); latch.last_verb = reader.u16();
-        if (debug->version != 1 || reader.failed() || reader.remaining() != 0 || latch.count == 0 || gc::find_debug_verb(latch.last_verb) == nullptr)
+        std::vector<gc::PlayerId> holders;
+        bool shaped = debug->version == 1 || debug->version == 2;
+        if (debug->version == 2) {
+            const auto count = reader.u32();
+            shaped = count != 0 && count <= gc::galactic_max_players && reader.remaining() == std::size_t{count} * 4;
+            const auto& known = session.galaxy().setup().players;
+            for (std::uint32_t index = 0; shaped && index < count; ++index) {
+                const auto player = reader.u32();
+                shaped = (holders.empty() || holders.back() < player)
+                    && std::any_of(known.begin(), known.end(), [&](const auto& row) { return row.player_id == player; });
+                holders.push_back(player);
+            }
+        }
+        if (!shaped || reader.failed() || reader.remaining() != 0 || latch.count == 0 || gc::find_debug_verb(latch.last_verb) == nullptr)
             return fail<GameRestore>("malformed debug-console section", path, diagnostic_codes::invalid_save);
         // A restore that executed the recorded commands has rebuilt the latch itself: the save must agree with it.
-        if (session.debug_used().used() && !(session.debug_used() == latch))
+        if (session.debug_used().used() && (!(session.debug_used() == latch) || session.galaxy().instant_build_players() != holders))
             return fail<GameRestore>("debug-console section differs from the recorded commands", path, diagnostic_codes::inconsistent);
         session.restore_debug_used(latch);
+        session.restore_instant_build(holders);
     }
     // #8946: script hosts restored by binding name (saved with another binding list) rebase the hash and what derives from it.
     const auto* script_hosts = session.galactic_scripts();

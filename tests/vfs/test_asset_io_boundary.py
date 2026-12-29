@@ -29,6 +29,9 @@ REVIEWED = {
     # Identity-checked native DLL loader; no game-asset or VFS reads.
     "include/eawr/presentation/shader_runtime.hpp": "identity-checked native DLL loader, no asset/VFS reads",
     "src/presentation/shader_runtime.cpp": "identity-checked native DLL loader, no asset/VFS reads",
+    # Reads the game's own launcher program, whose path the launcher or the installation gives, for the record of its build before it is
+    # started as a helper (docs/behaviour/shader-helper.md, SHP-12). No file of a mod or of the original game.
+    "src/presentation/shader_stage/child_start.cpp": "build record in our own launcher program, no asset read",
     # Asks the OS whether a drive letter's volume is a spinning disk (a storage-property query on the volume device, zero
     # bytes read, no file of the game); the model prefetch uses it to size its reader pool.
     "src/core/host_probe.cpp": "volume seek-penalty query for the reader count, no asset read",

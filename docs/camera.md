@@ -98,6 +98,13 @@ environment far plane. This is a project rule based on the authored start
 markers and tactical defaults; the original executable's opening target/yaw
 rule has not been recovered. A fixed `--eawr-space-camera` still takes priority.
 
+Comparing with a still of the original that was taken with its free camera (the
+`Unlocked` one of scripts and film scenes): there objects fade out between
+`Object_Fade_Begin` and `Object_Fade_End` (10,000 and 11,000 units), nebulae and
+planets do not. `--eawr-space-camera` has no such fade, so asteroid fields farther
+away show in our picture only. That is no fault of the scene (RC-02 in the
+[retreat schedule](behaviour/gc-retreat-frame-schedule.md)).
+
 The interactive space map camera configs open further out than that. Project
 deviation (owner, not retail) (legacy EAWR-348): the Coruscant space map and live-session configs
 (`zoom="owner-opening"`) and the generated skirmish and campaign cameras start at the

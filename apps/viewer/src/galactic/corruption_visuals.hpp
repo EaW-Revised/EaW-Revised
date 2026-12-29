@@ -74,7 +74,7 @@ struct GalacticEffectFact final {
     std::optional<float> lifetime_seconds;
     std::optional<std::uint64_t> born_frame{};
     float scale{1};
-    bool turned{}; // script particle on a world planet model, which is turned a quarter about +Z
+    bool turned{}; // script particle on a planet model, which is turned a quarter about +Z
 };
 // WGP-50: the GameConstants particle types a carried-out sabotage and super weapon hack leave on their planet; empty: none.
 struct AbilityEffectTypes final {

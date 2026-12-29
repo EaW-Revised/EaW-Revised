@@ -2,6 +2,7 @@
 #include "eawr/vfs/vfs.hpp"
 #include "space_entry_private.hpp"
 #include "galactic_support.hpp"
+#include "eawr/core/text.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/campaign/space_entry.hpp"
 #include "eawr/campaign/standalone_replay.hpp"
@@ -11,6 +12,8 @@
 #include "eawr/checkpoint/tactical.hpp"
 #include "eawr/skirmish/ai.hpp"
 #include "eawr/platform/sim_workers.hpp"
+#include "eawr/sim/galactic/synthetic.hpp"
+#include "eawr/sim/tactical/pads.hpp"
 #include "eawr/sim/tactical/replay.hpp"
 #include "eawr/sim/tactical/visibility.hpp"
 
@@ -1541,8 +1544,595 @@ void controller_entry_contracts() {
     }
 }
 
+// WGT-84, WBP-18/19/27/32 (#12262): what a space battle finishes on a build pad is a record of the planet, and the pad at that
+// place shows it again in the next battle there. The pad looks up its own X and Y; no other pad is tried and no owner changes.
+struct PadScene {
+    units::UnitTables tables;
+    campaign::SpaceEntryInputs input;
+    campaign::ConflictRecord record;
+    campaign::SpaceRuleInputs rules;
+    tt::TypeId satellite{skirmish::type_id("Satellite")}, site{skirmish::type_id("SatelliteSite")}, pad{skirmish::type_id("Pad")};
+    tt::TypeId mine{skirmish::type_id("Mine")}, mine_site{skirmish::type_id("MineSite")};
+
+    // `sideways`: the pads' attachment lies beside their own place, not only above it.
+    explicit PadScene(const bool sideways = false) {
+        tables = tables_for_entry();
+        tables.campaign_scene = true;
+        tables.ai_credit_multiplier = whole(1); tables.pad_ai_build_multiplier = whole(1);
+        units::NamedConstant credit_cap; credit_cap.tag = "Credit_Cap_Per_Planet"; credit_cap.value = whole(10000);
+        tables.constants.scalars.push_back(credit_cap);
+        auto& pad_type = type("Pad");
+        pad_type.production.buildable_campaign = {{"Rebel", {"SatelliteSite", "MineSite"}}, {"Empire", {"SatelliteSite", "MineSite"}}};
+        pad_type.build_attachment.position = sideways ? Vec3{whole(3), whole(5), whole(7)} : Vec3{{}, {}, whole(7)};
+        units::UnitType building; building.id = "SatelliteSite"; building.kind = units::UnitKind::station; building.hull = whole(100);
+        building.under_construction = true; building.constructed_type = "Satellite";
+        building.production.build_time_seconds = whole(1); building.production.build_cost_campaign = whole(10);
+        units::UnitType finished; finished.id = "Satellite"; finished.kind = units::UnitKind::station; finished.hull = whole(80);
+        finished.tactical_sale = true;
+        tables.units.push_back(building); tables.units.push_back(finished);
+        building.id = "MineSite"; building.constructed_type = "Mine"; finished.id = "Mine";
+        tables.units.push_back(building); tables.units.push_back(finished);
+        input = entry_inputs(tables);
+        for (auto& faction : input.map.factions) faction.space_unit_cap = 9;
+        input.riders.clear(); input.types[0].escorts.clear(); input.structures.clear();
+        for (auto& side : input.sides) side.cap = whole(9);
+        place(8, 3000, 0); place(9, 500, 0); place(10, 1000, 1); // the first is out of everybody's reach
+        record.id = 90; record.planet = 2; record.invader = 1; record.defender = 2;
+        record.map_identity = input.map.map; record.station_level = 1;
+        record.forces = {{20, 1, 1, 10}, {30, 1, 2, 12}};
+        rules.players = {{1, whole(100), 0, 5, 1, {}, false, {}}, {2, whole(100), 0, 5, 1, {}, false, {}}};
+    }
+    PadScene(const PadScene& other) : tables(other.tables), input(other.input), record(other.record), rules(other.rules) {
+        input.map.tables = &tables;
+    }
+    PadScene& operator=(const PadScene&) = delete;
+
+    units::UnitType& type(const std::string_view name) {
+        return *std::find_if(tables.units.begin(), tables.units.end(), [&](const auto& row) { return row.id == name; });
+    }
+    void place(const std::uint32_t ordinal, const std::int64_t x, const std::int8_t level) {
+        skirmish::MapPlacement row; row.record = ordinal; row.type = "Pad"; row.element = "SpaceStructure"; row.owner_index = 2;
+        row.position = Vec3{whole(x), {}, {}}; row.orientation_degrees = Vec3{{}, {}, whole(90)}; row.enable_at_level = level;
+        input.map.placements.push_back(row);
+    }
+    [[nodiscard]] campaign::ConflictEntry enter(const std::vector<gc::TacticalBuiltStructure>& rows, const campaign::ConflictRecord& conflict,
+        const sim::EntityId first_free = 100) const {
+        auto scene = input; scene.built_structures = rows;
+        auto entry = take(campaign::build_space_entry(conflict, scene, first_free, 17));
+        check(campaign::apply_space_rules(entry, input.map, rules));
+        return entry;
+    }
+    [[nodiscard]] campaign::ConflictEntry enter(const std::vector<gc::TacticalBuiltStructure>& rows) const { return enter(rows, record); }
+    [[nodiscard]] core::Result<tt::TacticalContent> content(const tt::TacticalSetup& setup) const {
+        auto bound = campaign::space_entry_content(setup, input.map);
+        if (!bound) return bound;
+        if (auto ruled = campaign::bind_space_rules(setup, input.map, bound.value()); !ruled)
+            return core::Result<tt::TacticalContent>::failure(ruled.error());
+        return bound;
+    }
+    [[nodiscard]] std::vector<tt::UnitState> pads(const tt::TacticalSetup& setup) const { return of(setup, pad); }
+    [[nodiscard]] std::vector<tt::UnitState> satellites(const tt::TacticalSetup& setup) const { return of(setup, satellite); }
+    [[nodiscard]] campaign::TacticalBuiltChanges changes(const tt::TacticalSession& battle, const std::span<const tt::StandingPadChild> before,
+        const std::span<const std::pair<sim::EntityId, sim::tactical::PlayerId>> gone) const {
+        return campaign::tactical_built_changes(tables, input.map.placements, battle, before, gone);
+    }
+
+private:
+    [[nodiscard]] static std::vector<tt::UnitState> of(const tt::TacticalSetup& setup, const tt::TypeId wanted) {
+        std::vector<tt::UnitState> rows;
+        for (const auto& unit : setup.units) if (unit.type_id == wanted) rows.push_back(unit);
+        return rows;
+    }
+};
+
+const tt::UnitState* live_unit(const std::vector<tt::UnitState>& units, const sim::EntityId id) {
+    const auto found = std::find_if(units.begin(), units.end(), [&](const auto& unit) { return unit.entity_id == id; });
+    return found == units.end() ? nullptr : &*found;
+}
+
+// A galaxy that keeps planet records: two human sides whose fleets orbit the first planet, and a neutral player.
+gc::GalacticSetup pad_galaxy() {
+    auto setup = gc::synthetic_galaxy({7, 2, 2, 1, 1, false});
+    for (auto& fleet : setup.fleets) fleet.orbit = setup.planets.front().id;
+    setup.players.push_back({3, 3, 0});
+    setup.control.emplace(); auto& control = *setup.control;
+    control.change_seconds = whole(7); control.max_ground_forces = 10;
+    for (const auto& player : setup.players) {
+        control.players.push_back({player.player_id, player.player_id == 3, player.player_id != 3, player.faction_id});
+        for (const auto& other : setup.players)
+            control.relations.push_back({player.player_id, other.player_id, player.player_id == other.player_id});
+    }
+    for (const auto& fleet : setup.fleets) for (const auto& member : fleet.members)
+        if (std::none_of(control.types.begin(), control.types.end(), [&](const auto& row) { return row.type == member.type; }))
+            control.types.push_back({member.type, 1, false, false});
+    for (const auto& route : setup.routes) control.routes.push_back({route.id, whole(1)});
+    for (const auto& planet : setup.planets) {
+        gc::ControlPlanet row; row.planet = planet.id; row.type = planet.id + 100;
+        row.ground_base = {planet.owner, 1}; row.special_control = {whole(1)};
+        control.planets.push_back(std::move(row));
+    }
+    return setup;
+}
+
+// The planet's records beside a battle, written step by step as the campaign does it.
+struct PadRecords {
+    const PadScene& scene;
+    gc::GalacticSession galaxy{take(gc::GalacticSession::create(pad_galaxy()))};
+    gc::PlanetId planet{galaxy.snapshot()->control()->planets.front().planet};
+    std::vector<std::string> hashes;
+
+    explicit PadRecords(const PadScene& value, const std::vector<gc::TacticalBuiltStructure>& known = {}) : scene(value) {
+        for (const auto& row : known) check(galaxy.add_tactical_built_structure(planet, row, row.owner));
+    }
+    [[nodiscard]] std::vector<gc::TacticalBuiltStructure> rows() const { return galaxy.snapshot()->control()->planets.front().built_structures; }
+    void write(const tt::TacticalSession& battle, const std::vector<tt::StandingPadChild>& before,
+        const std::vector<std::pair<sim::EntityId, sim::tactical::PlayerId>>& gone) {
+        const auto changes = scene.changes(battle, before, gone);
+        for (const auto& row : changes.removed) check(galaxy.remove_tactical_built_structure(planet, row.type, row.position));
+        for (const auto& row : changes.built) check(galaxy.add_tactical_built_structure(planet, row, row.owner));
+    }
+    void step(tt::TacticalSession& battle, const sim::PartitionExecutor& executor) {
+        const auto before = battle.pad_children();
+        const auto ticked = take(battle.step(executor));
+        write(battle, before, ticked.deaths);
+        hashes.push_back(ticked.state_hash.get());
+    }
+};
+
+// WGT-84: every order of finishing, selling, killing and despawning on one pad. A place holds one record; while it does, a new
+// child gets none. A sale and a death remove the record of the child's type at that place; a despawn removes nothing.
+// A: a satellite is finished; B: a mine; s: sold; k: killed; d: despawned by a script; c: the battle is saved and loaded;
+// p: the pad is killed; q: the pad is despawned; z: the child is sold and its pad despawned in one step.
+void pad_child_order_contracts() {
+    const PadScene scene;
+    const auto fresh = scene.enter({});
+    const auto fresh_pads = scene.pads(fresh.conflict.tactical);
+    const auto place = take(tt::pad_attachment_position(*fresh.content.economy.pads.point(scene.pad), fresh_pads[2].position, fresh_pads[2].rotation));
+    const gc::TacticalBuiltStructure attackers{scene.satellite, place, 0, 1}, defenders{scene.satellite, place, 0, 2};
+    struct Case { std::string_view name; std::vector<gc::TacticalBuiltStructure> known; std::string_view order; std::vector<std::pair<tt::TypeId, std::uint32_t>> left; };
+    const auto A = scene.satellite, B = scene.mine;
+    const std::vector<Case> cases{
+        {"finished and kept", {}, "A", {{A, 2}}},
+        {"finished, then despawned", {}, "Ad", {{A, 2}}},
+        {"finished, saved, then despawned", {}, "Acd", {{A, 2}}},
+        {"finished, then sold", {}, "As", {}},
+        {"finished, then killed", {}, "Ak", {}},
+        {"finished, sold, finished", {}, "AsB", {{B, 2}}},
+        {"finished, killed, finished", {}, "AkB", {{B, 2}}},
+        {"finished, despawned, finished", {}, "AdB", {{A, 2}}},
+        {"finished, despawned, saved, finished", {}, "AdcB", {{A, 2}}},
+        {"a refused child of another type is sold", {}, "AdBs", {{A, 2}}},
+        {"a refused child of another type is killed", {}, "AdBk", {{A, 2}}},
+        {"a refused child of the same type is killed", {}, "AdAk", {}},
+        {"a refused child of the same type is sold, then a mine", {}, "AdAsB", {{B, 2}}},
+        {"sold, then the next one is despawned and replaced", {}, "AsBdA", {{B, 2}}},
+        {"the pad dies with its child", {}, "Ap", {}},
+        {"the pad is despawned with its child", {}, "Aq", {{A, 2}}},
+        {"sold in the step that despawns the pad", {}, "Az", {}},
+        {"the defender replaces the attacker's despawned satellite", {attackers}, "dB", {{A, 1}}},
+        {"the attacker's restored satellite is killed", {attackers}, "k", {}},
+        {"the attacker's restored satellite is killed and replaced", {attackers}, "kB", {{B, 2}}},
+        {"the restored satellite is saved with the battle, then despawned", {attackers}, "cd", {{A, 1}}},
+        {"the pad of a restored satellite dies", {attackers}, "p", {}},
+        {"a restored satellite is sold and replaced twice", {defenders}, "sBdA", {{B, 2}}},
+        {"another type's record at the place", {{B, place, 0, 1}}, "dA", {{B, 1}}},
+    };
+    std::vector<std::string> reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const platform::ThreadWorkerAdapter executor(workers);
+        std::vector<std::string> hashes;
+        for (const auto& row : cases) {
+            const std::string name(row.name);
+            PadRecords records(scene, row.known);
+            const auto entry = scene.enter(records.rows());
+            const auto& setup = entry.conflict.tactical;
+            const auto pad = scene.pads(setup)[2].entity_id; // beside the defender's ship
+            std::optional<tt::TacticalSession> battle(take(tt::TacticalSession::create(setup, entry.content)));
+            std::uint64_t sequence{};
+            const auto order = [&](const std::uint32_t player, const sim::EntityId unit, tt::CommandPayload payload) {
+                check(battle->submit({{battle->completed_tick(), player, ++sequence}, {unit}, std::move(payload)}));
+            };
+            const auto child = [&] { const auto at = battle->pads().find(pad); return at == battle->pads().end() ? sim::EntityId{} : at->second.constructed; };
+            for (const char act : row.order) {
+                if (act == 'A' || act == 'B') {
+                    const auto held = [&] { const auto unit = battle->unit_state(pad); return unit && unit->owner == 2; };
+                    for (int tick = 0; tick < 200 && !held(); ++tick) records.step(*battle, executor);
+                    expect(held(), name + ": the defender holds the pad");
+                    const auto known = records.rows();
+                    order(2, pad, tt::PadBuildPayload{act == 'A' ? scene.site : scene.mine_site});
+                    records.step(*battle, executor);
+                    expect(records.rows() == known && !child(), name + ": a construction under way writes nothing");
+                    for (int tick = 0; tick < 60 && !child(); ++tick) records.step(*battle, executor);
+                    expect(child() != 0 && battle->unit_state(child())->type_id == (act == 'A' ? A : B), name + ": the construction is finished");
+                    if (!child()) return;
+                } else if (act == 'c') {
+                    const checkpoint::TacticalSessionFactory factory = [&](const tt::TacticalReplay& recorded) {
+                        auto content = scene.content(recorded.setup);
+                        if (!content) return core::Result<tt::TacticalSession>::failure(content.error());
+                        return tt::TacticalSession::from_replay(recorded, content.value());
+                    };
+                    const auto identity = checkpoint::tactical_identities(setup.content_identity);
+                    const auto saved = take(checkpoint::save_tactical_checkpoint(*battle, {}, checkpoint::default_seats(setup), identity));
+                    battle.emplace(std::move(take(checkpoint::load_tactical_checkpoint(saved, identity, factory, executor)).session));
+                } else {
+                    const auto target = act == 'p' || act == 'q' ? pad : child();
+                    const auto owner = battle->unit_state(target)->owner;
+                    const auto standing = child();
+                    if (act == 'z') { order(owner, target, tt::PadSellPayload{}); order(2, pad, tt::ScriptDespawnPayload{}); }
+                    else if (act == 's') order(owner, target, tt::PadSellPayload{});
+                    else if (act == 'd' || act == 'q') order(2, target, tt::ScriptDespawnPayload{});
+                    else order(owner == 1 ? 2 : 1, target, tt::DamagePayload{whole(100000)});
+                    for (int tick = 0; tick < 3; ++tick) records.step(*battle, executor);
+                    expect(!battle->unit_state(target) && !battle->unit_state(standing), name + ": the child is gone");
+                }
+            }
+            std::vector<std::pair<tt::TypeId, std::uint32_t>> left;
+            for (const auto& kept : records.rows()) left.emplace_back(kept.type, kept.owner);
+            expect(left == row.left, name + ": the planet's records");
+            // The next battle there shows exactly what the records say.
+            const auto next = scene.enter(records.rows());
+            const auto again = take(tt::TacticalSession::create(next.conflict.tactical, next.content));
+            const auto shown = again.pad_children();
+            expect(shown.size() == left.size() && (left.empty() || (shown.front().child.type_id == left.front().first && shown.front().child.owner == left.front().second)),
+                name + ": the next battle shows that record and nothing else");
+            hashes.insert(hashes.end(), records.hashes.begin(), records.hashes.end());
+        }
+        if (reference.empty()) reference = hashes; else expect(reference == hashes, "the orders on one pad agree on 1/2/4/8 workers");
+    }
+}
+
+// The scripted side of a scene: every pad runs `lua`.
+std::pair<script::foc::AiSetup, std::map<std::string, std::string>> pad_scripts(const PadScene& scene, const tt::TacticalSetup& battle, const std::string& lua) {
+    namespace foc = script::foc;
+    foc::AiSetup setup;
+    setup.seed = battle.seed;
+    for (const auto& player : battle.players) {
+        const auto faction = std::find_if(scene.input.map.factions.begin(), scene.input.map.factions.end(),
+            [&](const auto& row) { return skirmish::faction_id(row.name) == player.faction_id; });
+        setup.players.push_back({player.player_id, faction->name, faction->neutral, false, {}});
+    }
+    for (const auto& type : scene.tables.units) {
+        foc::AiType row; row.type_id = skirmish::type_id(type.id); row.name = core::to_upper(type.id);
+        if (type.id == "Pad") row.lua_script = "OBJ_PAD";
+        setup.content.types.push_back(std::move(row));
+    }
+    std::map<std::string, std::string> modules;
+    for (const auto& path : foc::required_modules(setup)) modules.insert_or_assign(path, "");
+    for (auto list : {foc::plan_library_modules(), foc::selected_plans()}) for (const auto& path : list) modules.insert_or_assign(path, "");
+    modules["Data/Scripts/Library/PGAICommands.lua"] = "function Base_Definitions() EnemyContrastTypes={}; FriendlyContrastTypes={} end";
+    modules["Data/Scripts/GameObject/OBJ_PAD.lua"] = lua;
+    return {std::move(setup), std::move(modules)};
+}
+
+// Battle one through a GameSession whose pad script takes the attacker's satellite away, with a campaign save between finishing
+// and despawning; then a save after the battle, and battle two from the loaded campaign's records.
+void pad_child_campaign_contracts() {
+    namespace foc = script::foc;
+    PadScene scene;
+    const auto setup = pad_galaxy();
+    for (const auto& fleet : setup.fleets) for (const auto& member : fleet.members)
+        if (std::none_of(scene.input.types.begin(), scene.input.types.end(), [&](const auto& row) { return row.galactic == member.type; })) {
+            auto bound = scene.input.types.front(); bound.galactic = member.type;
+            scene.input.types.push_back(bound);
+        }
+    campaign::ConflictRecord record;
+    record.id = take(gc::GalacticSession::create(setup)).next_entity_id();
+    record.planet = setup.planets.front().id; record.invader = 1; record.defender = 2;
+    record.map_identity = scene.input.map.map; record.station_level = 1;
+    record.tactical.content_identity = setup.content_identity; record.tactical.first_free_entity_id = record.id + 1;
+    for (const auto& fleet : setup.fleets) record.forces.push_back({fleet.members.front().id, fleet.members.front().type, fleet.owner, fleet.id});
+    std::sort(record.forces.begin(), record.forces.end(), [](const auto& a, const auto& b) { return a.id < b.id; });
+    for (const auto& seat : setup.seats) record.seats.push_back({seat.seat_id, seat.player});
+    // It counts from the start of the construction, so the satellite stands for some time before it goes.
+    const std::string lua = "function Base_Definitions() ServiceRate=0; LastService=0; waited=0 end\n"
+        "function main()\n  while true do\n    if waited >= 0 then\n      local child = Object.Get_Build_Pad_Contents()\n"
+        "      if child ~= nil then waited = waited + 1 end\n"
+        "      if waited > 90 then\n        waited = -1\n"
+        "        if child.Get_Owner().Get_Faction_Name() == \"REBEL\" then child.Despawn() end\n      end\n"
+        "    end\n    coroutine.yield(true)\n  end\nend\n";
+    const auto configure = [&](campaign::GameSession& game) {
+        campaign::GameSession::ConflictLayerServices services;
+        const auto bind = std::make_shared<campaign::GameSession::ChildConfigurator>();
+        services.admission = [](const auto&, const auto&, auto) { return core::Result<std::optional<campaign::RecordedAdmission>>::success({}); };
+        services.content = [&scene](const auto& conflict) { return scene.content(conflict.tactical); };
+        services.entry = [&scene](const auto& conflict, const auto& snapshot, auto next) {
+            const auto planet = std::find_if(snapshot.control()->planets.begin(), snapshot.control()->planets.end(),
+                [&](const auto& row) { return row.planet == conflict.planet; });
+            auto built = scene.enter(planet->built_structures, conflict, next);
+            return core::Result<campaign::ResolvedConflictEntry>::success({built.conflict, built.content});
+        };
+        services.built = [&scene](const auto&, const auto& battle, const auto before, const auto gone) {
+            return core::Result<campaign::TacticalBuiltChanges>::success(scene.changes(battle, before, gone));
+        };
+        services.scripts = [&scene, &lua, bind](const auto& conflict) {
+            const auto [ai, modules] = pad_scripts(scene, conflict.tactical, lua);
+            auto prepared = foc::prepare_session(ai, modules);
+            if (!prepared) return core::Result<script::authoritative::ScriptScheduler>::failure(prepared.error());
+            *bind = std::move(prepared.value().bind);
+            return core::Result<script::authoritative::ScriptScheduler>::success(std::move(prepared.value().scripts));
+        };
+        services.configure = [bind](script::authoritative::ScriptedTacticalSession& child) { return (*bind)(child); };
+        return game.install_conflict_layer(campaign::BattleLayer::space, std::move(services));
+    };
+    const auto identities = checkpoint::game_identities(setup);
+    checkpoint::GameLoadOptions options;
+    options.content = [&](const auto& conflict) { return scene.content(conflict.tactical); };
+    options.configure_session = configure;
+    const auto rows = [](const campaign::GameSession& owner) { return owner.galaxy().snapshot()->control()->planets.front().built_structures; };
+    std::string reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const platform::ThreadWorkerAdapter executor(workers);
+        auto game = take(campaign::GameSession::create(setup));
+        check(configure(game));
+        check(game.queue_conflict(record, {campaign::ConflictRoute::tactical, false}));
+        for (int tick = 0; tick < 4 && !game.battle(); ++tick) (void)take(game.step(executor));
+        expect(game.battle() && game.conflict(), "the campaign enters its first battle at the planet");
+        if (!game.battle()) return;
+        const auto first = game.conflict()->tactical;
+        const auto pads = scene.pads(first);
+        const auto owner_of = [&](const sim::EntityId id) { const auto unit = game.battle()->unit_state(id); return unit ? unit->owner : 0U; };
+        for (int tick = 0; tick < 200 && (owner_of(pads[1].entity_id) != 1 || owner_of(pads[2].entity_id) != 2); ++tick) (void)take(game.step(executor));
+        std::map<std::uint32_t, std::uint64_t> sequences;
+        std::vector<campaign::GameSession*> owners{&game};
+        const auto order = [&](const std::uint32_t player, std::vector<sim::EntityId> units, tt::CommandPayload payload) {
+            const tt::PlayerCommand command{{0, player, ++sequences[player]}, std::move(units), std::move(payload)};
+            for (auto* owner : owners)
+                check(owner->submit({{owner->completed_tick(), {player}, sequences[player]}, gc::TacticalLayerCommand{owner->conflict()->id,
+                    tt::command_body_opcode(command), take(tt::encode_command_body(command, first))}}));
+        };
+        const auto on = [](const campaign::GameSession& owner, const tt::UnitState& pad) { return owner.battle()->pads().at(pad.entity_id).constructed; };
+        order(1, {pads[1].entity_id}, tt::PadBuildPayload{scene.site});
+        order(2, {pads[2].entity_id}, tt::PadBuildPayload{scene.site});
+        for (int tick = 0; tick < 60 && !(on(game, pads[1]) && on(game, pads[2])); ++tick) (void)take(game.step(executor));
+        expect(on(game, pads[1]) && on(game, pads[2]), "both sides finish a satellite in the campaign's battle");
+        if (!on(game, pads[1]) || !on(game, pads[2])) return;
+        std::vector<gc::TacticalBuiltStructure> expected;
+        std::vector<sim::EntityId> children{on(game, pads[1]), on(game, pads[2])};
+        std::sort(children.begin(), children.end());
+        for (const auto id : children) {
+            const auto child = *game.battle()->unit_state(id);
+            expected.push_back({scene.satellite, child.position, child.owner == 2 ? 1U : 0U, child.owner});
+        }
+        expect(rows(game) == expected, "a satellite is on the planet's record from the moment it is finished, with place, enable level and owner");
+        // Saved between finishing and despawning; the loaded campaign goes on beside the first one.
+        auto loaded = take(checkpoint::load_game_checkpoint(take(checkpoint::save_game_checkpoint(game, identities)), identities, options, executor));
+        expect(loaded.session.battle() && rows(loaded.session) == expected && loaded.session.state_sha256() == game.state_sha256(),
+            "a campaign saved inside the battle keeps the records");
+        owners.push_back(&loaded.session);
+        const auto step_both = [&] {
+            const auto one = take(game.step(executor)).state_hash.get();
+            expect(take(loaded.session.step(executor)).state_hash.get() == one, "the loaded battle goes on the same way");
+        };
+        for (int tick = 0; tick < 200 && on(game, pads[1]); ++tick) step_both();
+        expect(!on(game, pads[1]) && on(game, pads[2]) && rows(game) == expected && rows(loaded.session) == expected,
+            "the script's despawn leaves the attacker's record, also after the load");
+        // The defender sells and builds a mine: that place's record goes and comes.
+        order(2, {on(game, pads[2])}, tt::PadSellPayload{});
+        for (int tick = 0; tick < 3; ++tick) step_both();
+        std::erase_if(expected, [](const auto& row) { return row.owner == 2; });
+        expect(!on(game, pads[2]) && rows(game) == expected && rows(loaded.session) == expected, "a sale removes the record at once");
+        order(2, {pads[2].entity_id}, tt::PadBuildPayload{scene.mine_site});
+        for (int tick = 0; tick < 60 && !on(game, pads[2]); ++tick) step_both();
+        expect(on(game, pads[2]) != 0, "the defender's mine is finished");
+        if (!on(game, pads[2])) return;
+        expected.push_back({scene.mine, game.battle()->unit_state(on(game, pads[2]))->position, 1, 2});
+        expect(rows(game) == expected, "the next child of an empty place is recorded");
+        order(2, {}, tt::QuitPayload{});
+        for (int tick = 0; tick < 10 && game.battle(); ++tick) step_both();
+        expect(!game.battle() && !loaded.session.battle(), "the campaign's first battle returns");
+        expect(rows(game) == expected && rows(loaded.session) == expected, "an ordinary space return keeps the rows of both sides, whoever won");
+        // A recording repeats the battle and must not write the records a second time.
+        const auto recording = game.recording();
+        auto replay = take(campaign::GameSession::from_recording(recording, options.content, {}, campaign::ScriptRequirement::required, configure));
+        while (replay.completed_tick() < recording.commands.final_tick_count) (void)take(replay.step(executor));
+        expect(rows(replay) == expected && replay.state_sha256() == game.state_sha256(), "the campaign's replay ends with the same records");
+        const auto after = take(checkpoint::load_game_checkpoint(take(checkpoint::save_game_checkpoint(game, identities)), identities, options, executor));
+        expect(rows(after.session) == expected && after.session.galaxy().state_sha256() == game.galaxy().state_sha256(),
+            "the planet's records survive a campaign save and load");
+        const auto second = scene.enter(rows(after.session));
+        const auto stood = scene.pads(second.conflict.tactical);
+        const auto battle = take(tt::TacticalSession::create(second.conflict.tactical, second.content));
+        const auto shown = battle.pad_children();
+        expect(shown.size() == 2 && shown[0].pad == stood[1].entity_id && shown[0].child.type_id == scene.satellite && shown[0].child.owner == 1
+            && shown[1].pad == stood[2].entity_id && shown[1].child.type_id == scene.mine && shown[1].child.owner == 2,
+            "the battle after the load shows the attacker's satellite again and the defender's mine, each on its pad");
+        if (reference.empty()) reference = game.galaxy().state_sha256();
+        else expect(reference == game.galaxy().state_sha256(), "the campaign's records agree on 1/2/4/8 workers");
+    }
+}
+
+// WBP-42: the pad's own script reads the restored child at its first question. It keeps the defender's and removes the attacker's.
+void pad_child_script_contracts(const PadScene& scene, const std::vector<gc::TacticalBuiltStructure>& rows) {
+    namespace foc = script::foc;
+    const auto entry = scene.enter(rows);
+    const auto [setup, modules] = pad_scripts(scene, entry.conflict.tactical,
+        "function Base_Definitions() ServiceRate=0; LastService=0; asked=false end\n"
+        "function main()\n  while true do\n    if not asked then\n      asked = true\n"
+        "      local child = Object.Get_Build_Pad_Contents()\n"
+        "      if child ~= nil and child.Get_Owner().Get_Faction_Name() ~= \"EMPIRE\" then child.Despawn() end\n"
+        "    end\n    coroutine.yield(true)\n  end\nend\n");
+    std::string reference;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const platform::ThreadWorkerAdapter executor(workers);
+        auto battle = take(foc::create_session(take(tt::TacticalSession::create(entry.conflict.tactical, entry.content)), setup, modules));
+        PadRecords records(scene, rows);
+        std::string hash;
+        for (int tick = 0; tick < 20; ++tick) {
+            const auto before = battle.world().pad_children();
+            const auto stepped = take(battle.step(executor));
+            records.write(battle.world(), before, stepped.world.deaths);
+            for (const auto& note : stepped.scripts.diagnostics) expect(false, "the pad script runs without an error: " + note.message);
+            hash = stepped.world.state_hash.get();
+        }
+        const auto pads = scene.pads(entry.conflict.tactical);
+        const auto units = battle.world().units();
+        const auto* kept = live_unit(units, battle.world().pads().at(pads[2].entity_id).constructed);
+        expect(battle.world().pads().at(pads[1].entity_id).constructed == 0 && kept && kept->owner == 2
+            && std::count_if(units.begin(), units.end(), [&](const auto& unit) { return unit.type_id == scene.satellite; }) == 1,
+            "a pad script sees the restored child at once, keeps the defender's and removes the attacker's");
+        expect(records.rows() == rows, "a despawn by script is neither a sale nor a death, so the record stays");
+        if (reference.empty()) reference = hash; else expect(reference == hash, "the pad script agrees on 1/2/4/8 workers");
+    }
+}
+
+void pad_child_contracts() {
+    const PadScene scene;
+    const auto first = scene.enter({});
+    const auto pads = scene.pads(first.conflict.tactical);
+    expect(pads.size() == 3 && scene.satellites(first.conflict.tactical).empty(), "a planet without records starts its battle with three empty pads");
+    if (pads.size() != 3) return;
+    const auto neutral = pads[0].owner;
+    expect(neutral != 1 && neutral != 2 && pads[1].owner == neutral && pads[2].owner == neutral, "the map's three pads are neutral");
+    std::vector<std::string> reference;
+    std::vector<gc::TacticalBuiltStructure> kept_rows;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const platform::ThreadWorkerAdapter executor(workers);
+        PadRecords records(scene);
+        const auto& hashes = records.hashes;
+        const auto step = [&](tt::TacticalSession& battle) { records.step(battle, executor); };
+        // Battle one: each side takes the pad beside its ship, the second and the third, and builds there.
+        auto battle = take(tt::TacticalSession::create(first.conflict.tactical, first.content));
+        const auto owner_of = [&](const sim::EntityId id) { const auto units = battle.units(); const auto* unit = live_unit(units, id); return unit ? unit->owner : 0U; };
+        for (int tick = 0; tick < 200 && (owner_of(pads[1].entity_id) != 1 || owner_of(pads[2].entity_id) != 2); ++tick) step(battle);
+        expect(owner_of(pads[1].entity_id) == 1 && owner_of(pads[2].entity_id) == 2, "each side holds the pad beside its ship");
+        const auto now = battle.snapshot()->completed_tick();
+        check(battle.submit({{now, 1, 1}, {pads[1].entity_id}, tt::PadBuildPayload{scene.site}}));
+        check(battle.submit({{now, 2, 1}, {pads[2].entity_id}, tt::PadBuildPayload{scene.site}}));
+        step(battle);
+        expect(battle.pads().at(pads[1].entity_id).under_construction != 0
+            && records.rows().empty(), "a construction under way is no record");
+        for (int tick = 0; tick < 60; ++tick) step(battle);
+        const auto made = records.rows();
+        expect(made.size() == 2, "both finished satellites become records");
+        if (made.size() != 2) return;
+        const auto finished = battle.units();
+        const auto* finished_one = live_unit(finished, battle.pads().at(pads[1].entity_id).constructed);
+        expect(finished_one && std::count(made.begin(), made.end(),
+            gc::TacticalBuiltStructure{scene.satellite, finished_one->position, 0, 1}) == 1
+            && std::any_of(made.begin(), made.end(), [&](const auto& row) { return row.owner == 2 && row.enable_level == 1; }),
+            "a record holds the satellite's type and place, its pad's enable level and its owner");
+        const auto rows = [&] { return records.rows(); };
+        if (kept_rows.empty()) kept_rows = rows();
+        // Battle two.
+        const auto second = scene.enter(rows());
+        const auto& setup = second.conflict.tactical;
+        const auto stood = scene.pads(setup);
+        expect(second.start.setup == setup && setup.campaign->upgrades.empty(), "a pad's child is no purchased upgrade");
+        expect(stood[0].owner == neutral && stood[1].owner == neutral && stood[2].owner == neutral, "all three pads stay neutral");
+        auto again = take(tt::TacticalSession::create(setup, second.content));
+        const auto units = again.units();
+        const auto* one = live_unit(units, again.pads().at(stood[1].entity_id).constructed);
+        const auto* two = live_unit(units, again.pads().at(stood[2].entity_id).constructed);
+        expect(again.pads().at(stood[0].entity_id).constructed == 0 && one && two && one->owner == 1 && two->owner == 2
+            && one->type_id == scene.satellite && two->type_id == scene.satellite && scene.satellites(setup).size() == 2,
+            "the first pad is empty and the other two hold their own satellite, each for its owner");
+        if (!one || !two) return;
+        // Two heights: 0.1 above the attachment when finished in the battle, at the attachment when restored.
+        const auto socket = take(tt::pad_attachment_position(*second.content.economy.pads.point(scene.pad), stood[1].position, stood[1].rotation));
+        expect(one->position == socket && one->rotation == stood[1].rotation, "a restored satellite stands exactly at the attachment, with the pad's facing");
+        expect(finished_one && finished_one->position == Vec3{socket.x, socket.y, take(sim::math::add(socket.z, Fixed::from_raw(Fixed::scale / 10)))},
+            "a satellite finished in the battle stands 0.1 above the attachment");
+        const auto child_one = one->entity_id, child_two = two->entity_id;
+        const auto replay = take(tt::parse_replay(take(tt::write_replay(again.record()))));
+        expect(replay.setup == setup && take(tt::TacticalSession::from_replay(replay, take(scene.content(setup)))).pads() == again.pads(),
+            "the replay header alone gives the same links");
+        // A save inside the battle continues with the saved pads: one satellite is sold before it, so the entry step must not run again.
+        for (int tick = 0; tick < 5; ++tick) step(again);
+        expect(rows() == made, "untouched satellites change no record");
+        check(again.submit({{again.snapshot()->completed_tick(), 1, 1}, {child_one}, tt::PadSellPayload{}}));
+        step(again);
+        const auto after_sale = again.units();
+        expect(!live_unit(after_sale, child_one) && again.pads().at(stood[1].entity_id).constructed == 0, "a restored satellite can be sold");
+        const checkpoint::TacticalSessionFactory factory = [&](const tt::TacticalReplay& recorded) {
+            auto content = scene.content(recorded.setup);
+            if (!content) return core::Result<tt::TacticalSession>::failure(content.error());
+            return tt::TacticalSession::from_replay(recorded, content.value());
+        };
+        const auto identity = checkpoint::tactical_identities(setup.content_identity);
+        const auto saved = take(checkpoint::save_tactical_checkpoint(again, {}, checkpoint::default_seats(setup), identity));
+        auto restored = take(checkpoint::load_tactical_checkpoint(saved, identity, factory, executor));
+        expect(restored.session.pads() == again.pads(), "a loaded battle takes its pads from the save");
+        for (int tick = 0; tick < 40; ++tick) {
+            step(again);
+            expect(take(restored.session.step(executor)).state_hash.get() == hashes.back(), "a battle saved with restored satellites goes on the same way");
+        }
+        expect(rows().size() == 1 && rows().front().owner == 2, "a sold satellite's record goes although the restored one stood 0.1 lower");
+        check(again.submit({{again.snapshot()->completed_tick(), 1, 2}, {child_two}, tt::DamagePayload{whole(1000)}}));
+        for (int tick = 0; tick < 5; ++tick) step(again);
+        expect(rows().empty(), "a destroyed satellite's record goes too");
+        expect(scene.satellites(scene.enter(rows()).conflict.tactical).empty(), "a sold and a destroyed satellite are gone from the battle after that");
+        if (reference.empty()) reference = hashes; else expect(reference == hashes, "kept satellites agree on 1/2/4/8 workers");
+    }
+    const auto count = [](const PadScene& changed, const std::vector<gc::TacticalBuiltStructure>& rows) {
+        return changed.satellites(changed.enter(rows).conflict.tactical).size();
+    };
+    const auto silent = [](const PadScene& changed, const std::vector<gc::TacticalBuiltStructure>& rows) {
+        const auto entry = changed.enter(rows);
+        auto battle = take(tt::TacticalSession::create(entry.conflict.tactical, entry.content));
+        PadRecords records(changed, rows);
+        for (int tick = 0; tick < 5; ++tick) records.step(battle, sim::InlineExecutor{});
+        return records.rows() == rows;
+    };
+    {
+        PadScene missing(scene); std::erase_if(missing.input.map.placements, [](const auto& row) { return row.record == 9 || row.record == 10; });
+        expect(count(missing, kept_rows) == 0 && silent(missing, kept_rows), "without the pad nothing appears on another one, and the records stay");
+        PadScene moved(scene);
+        for (auto& row : moved.input.map.placements) if (row.record == 9) row.position->x = whole(501);
+        const auto entry = moved.enter(kept_rows);
+        expect(moved.satellites(entry.conflict.tactical).size() == 1 && moved.satellites(entry.conflict.tactical).front().owner == 2 && silent(moved, kept_rows),
+            "a moved pad finds no record, the pad that stayed finds its own, and both records stay");
+        PadScene raised(scene);
+        for (auto& row : raised.input.map.placements) if (row.record == 9) row.position->z = whole(40);
+        expect(count(raised, kept_rows) == 2, "the lookup ignores the height");
+    }
+    {
+        PadScene list(scene); list.type("Pad").production.buildable_campaign.clear();
+        expect(count(list, kept_rows) == 2, "a pad whose build list no longer offers the satellite still shows it");
+        PadScene plain(scene); auto& pad = plain.type("Pad");
+        pad.capture_point = false; pad.capture_radius.reset(); pad.capture_seconds.reset();
+        const auto entry = plain.enter(kept_rows);
+        const auto battle = take(tt::TacticalSession::create(entry.conflict.tactical, entry.content));
+        expect(std::count_if(battle.pads().begin(), battle.pads().end(), [](const auto& row) { return row.second.constructed != 0; }) == 2,
+            "a pad without capture behaviour gets its satellite too");
+        PadScene broken(scene); broken.type("Pad").capture_seconds.reset();
+        expect(count(broken, kept_rows) == 0 && silent(broken, kept_rows), "a pad with incomplete capture data refuses no battle, and the records stay");
+    }
+    {
+        // The record holds the satellite's place and the lookup uses the pad's, so an attachment beside the pad finds nothing.
+        const PadScene sideways(true);
+        const auto entry = sideways.enter({});
+        const auto places = sideways.pads(entry.conflict.tactical);
+        const auto socket = take(tt::pad_attachment_position(*entry.content.economy.pads.point(sideways.pad), places[1].position, places[1].rotation));
+        const std::vector<gc::TacticalBuiltStructure> rows{{sideways.satellite, socket, 0, 1}};
+        expect(socket.x != places[1].position.x && count(sideways, rows) == 0 && silent(sideways, rows),
+            "a pad whose attachment lies beside it does not find its own satellite, as in the original");
+    }
+    {
+        // A record of a third side. Its number 3 is the map's own neutral player here, which must not be taken for it.
+        const std::vector<gc::TacticalBuiltStructure> rows{{scene.satellite, kept_rows.front().position, 0, 3}};
+        PadScene third(scene);
+        third.input.sides.push_back({3, "Hutts", {}, false});
+        third.input.map.factions.push_back({"Hutts", true, false, false, {}});
+        const auto conflicting = [](const gc::PlayerId a, const gc::PlayerId b) { return (a == 3) != (b == 3); };
+        for (const auto a : {1U, 2U, 3U}) for (const auto b : {1U, 2U, 3U}) // neither friend nor foe: no battle can hold it
+            third.input.relations.push_back({a, b, a == b, a != b && !conflicting(a, b)});
+        expect(third.enter(rows).conflict.tactical.units == first.conflict.tactical.units && silent(third, rows),
+            "a third side without a place in the battle changes nothing, and its record waits");
+        PadScene hostile(third); hostile.input.relations.clear();
+        for (const auto a : {1U, 2U, 3U}) for (const auto b : {1U, 2U, 3U}) hostile.input.relations.push_back({a, b, a == b, a != b});
+        const auto joined = hostile.enter(rows);
+        const auto stood = hostile.satellites(joined.conflict.tactical);
+        expect(stood.size() == 1 && stood.front().owner == 3 && tt::TacticalSession::create(joined.conflict.tactical, joined.content),
+            "a third side whose relations fit has its satellite back");
+    }
+    pad_child_script_contracts(scene, kept_rows);
+    pad_child_order_contracts();
+    pad_child_campaign_contracts();
+}
+
 void scene_contracts() {
     controller_entry_contracts();
+    pad_child_contracts();
     {
         // WCB-01/02, WAD-35: nested projectile references survive the GC table reduction,
         // even when neither projectile is referenced by an ordinary weapon or ability row.

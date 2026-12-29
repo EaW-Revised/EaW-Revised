@@ -76,6 +76,10 @@ struct AiControllerChoice {
 [[nodiscard]] AiControllerChoice ai_controller_choice(const data::galactic::GalacticData& data,
     const data::galactic::Campaign& campaign, CampaignRulesFlavour rules, std::string_view faction);
 
+// The AI player type the campaign assigns `faction` (WGS-136), whoever holds the seat: the last complete AI_Player_Control pair for
+// it. Empty without one, and for the literal `Human`, which takes the AI away. The caller checks that the type is defined.
+[[nodiscard]] std::string_view campaign_assigned_ai_type(const data::galactic::Campaign& campaign, std::string_view faction);
+
 // The faction a start with one local human (no lobby to choose) seats that player on. A single-player entry names it
 // (Starting_Active_Player); a multiplayer entry authors none, so it is the first faction the entry's lobby row lets a
 // player hold (the row's playable flag, in the data's faction order). Empty when the entry has no such faction.

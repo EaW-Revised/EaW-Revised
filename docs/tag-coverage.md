@@ -253,6 +253,20 @@ repeat `--statuses path` to supply a list of roots. Report and census readers us
   (the file, and the identifier in it), every rule ID is in a `docs/behaviour` note, rows are sorted and
   each shard is in its canonical layout and has its rows in the correct area. A defective row is reported by name with what it lacks; the gate does not
   stop at the first. `inventory_contracts` runs the same checks on synthetic fixtures.
+- **`ci_sound_routes`** (label `ci-tools`, no game data): the registry has no column for the battle mode, and a sound tag that is
+  read may still never play. `docs/tag-coverage/sound-routes.json` gives every sound tag one state for a space battle and one for
+  a land battle: `plays <function>:<reason>`, `partly #<issue> ...`, `gap #<issue> <sign>` or `none <why>`. The test
+  (`tools/inventory/sound_routes.py check`) follows the calls of `battle_audio_events.cpp` with their `options_.land` guards. It
+  fails when a tag of the data has no row, when a named route is not run in that mode, and when a listed gap is out of date, so
+  the row must change with the fix. The sign of a gap says how the test sees that:
+  - a start reason: the reason can start in that mode now;
+  - `unread` (no source file names the tag): a source file names it now;
+  - `unplayed` (the tag is read, nothing starts it), and every other gap too: the registry has the tag `applied` in a function
+    of `battle_audio_events.cpp` that this mode runs. For an `unplayed` tag this is the only sign, so flip its registry row
+    with the fix.
+
+  `sound_routes.py routes` prints which mode reaches each start reason. It shows that a call exists, not that the simulation
+  sends the fact or that the timing is right.
 - **`ci_xml_literal_gate`** (label `ci-tools`, no game data): `tools/inventory/xml_literal_check.py` fails when code under `src/`,
   `include/` or `apps/` names a registry tag (in a string, a trailing comment, or the comment block directly above a
   declaration) next to a numeric literal. Read the value from the XML; a default that stands in for a missing tag carries

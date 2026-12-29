@@ -113,6 +113,7 @@ void attach_recovery_receiver() {
             || adapter_->completed_tick() < *recovery_incident_->barrier)
             && (!recovery_rebase_ || adapter_->completed_tick() < recovery_rebase_->tick);
     });
+    session_->set_galactic_recovery_fence([this] { return recovery_incident_ ? recovery_incident_->barrier : std::nullopt; });
 }
 // One log line per recovery decision (no addresses, keys or payloads): the incident's start, every stop, refusal and quarantine.
 // `site` is the source line of the decision, so a refusal on a real network can be traced to its cause.

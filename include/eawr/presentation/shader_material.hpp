@@ -11,7 +11,7 @@
 #include "eawr/presentation/shader_techniques.hpp"
 
 namespace eawr::presentation::shader_material {
-inline constexpr std::uint32_t policy_version = 36U;
+inline constexpr std::uint32_t policy_version = 37U;
 namespace diagnostic_codes {
 inline constexpr std::string_view interface_mismatch = "EAWR-SHADER-MATERIAL-0001";
 inline constexpr std::string_view semantic = "EAWR-SHADER-MATERIAL-0002";
@@ -170,6 +170,9 @@ inline constexpr std::uint32_t carried_vertex_semantics = vertex_semantic_bit(us
 // A uniform of every translated program, so that one prepared program serves all places: 0 in the world; from 1 on a surface of
 // the background scene, which takes no distance fog; 2 a sky, which lies at the far end and never covers anything.
 inline constexpr std::string_view background_uniform = "eawr_background";
+// The same factor as MaterialDescription::depth_scale (BP-75) as a value of the program. Ours is written into the text (depth_band_source.hpp).
+// It stays 1 where the depth buffer cannot hold the small numbers.
+inline constexpr std::string_view depth_scale_uniform = "eawr_depth_scale";
 
 // Takes a vertex from the rest pose of its model, in which the shared upload stores it, back to its own mesh, in the source basis.
 // A uniform of every translated program, because an effect may use that space directly (SAC-36).
@@ -205,10 +208,10 @@ struct Instance final {
 // The material an evaluated instance draws with. `blend_on` alone names the pass from one update to the next, so that objects with
 // different alphas do not copy the source text in every frame; the instance keeps the blend-off source.
 [[nodiscard]] MaterialDescription drawn_material(const Program& program, const Instance& instance);
-// The text of a surface that is a sky. A sky lies at the far end, so it writes a position of its own also where the vertex is
-// left to the engine (SAC-39). Such a text is an object of its own, so that nothing that knows a program by its shared text takes
+// The text of a surface whose depth is not that of its place: a sky at the far end, a planet in its band (BP-75). It writes a
+// position of its own also where the vertex is left to the engine (SAC-39). Such a text is an object of its own, so that nothing that knows a program by its shared text takes
 // the one for the other. For a program that writes its position in any case it is the same object.
-[[nodiscard]] std::shared_ptr<const std::string> sky_program(const std::shared_ptr<const std::string>& program);
+[[nodiscard]] std::shared_ptr<const std::string> background_program(const std::shared_ptr<const std::string>& program);
 [[nodiscard]] core::Result<void> update(const Program& program,
     shader_evaluation::Inputs inputs, Instance& instance);
 // Where a solid object whose pass blends stands among all that the engine blends (S-42).

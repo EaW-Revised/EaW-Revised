@@ -369,63 +369,97 @@ void circles() {
     expect(!ui::selection_circle_side(0.0F, 1.0F), "no Select_Box_Scale, no circle (a squadron container)");
 }
 
-// #7191: the land circle is draped on the ground, so ground rising above a flat plane cannot cut it.
-void draped_circles() {
-    // A ramp rising 0.5 per unit of source x, and a bump at the corner that is off the sampled ground.
-    const auto ramp = [](const float x, const float y) -> std::optional<float> {
-        if (x > 40.0F && y > 40.0F) return std::nullopt;
-        return 0.5F * x;
+// WU-02a (#7191): the land circle lies on the ground's own triangles wherever its unit stands, so uneven ground cannot cut it.
+void land_circles() {
+    // Uneven ground, vertices 20 apart: a slope with a different twist in every cell.
+    constexpr float spacing = 20.0F, lift = 0.4F, side = 65.0F; // a stock squad's ring
+    const ui::GroundGrid grid{40, 40, spacing};
+    const auto vertex = [](const std::uint32_t column, const std::uint32_t row) {
+        return 6.0F * static_cast<float>(column) + static_cast<float>((column * 7 + row * 5) % 11);
     };
-    const std::array<float, 3> centre{10.0F, 20.0F, 7.0F};
-    const auto circle = ui::draped_selection_circle(centre, 8.0F, 4, ramp, 0.25F);
-    expect(circle.positions.size() == 25 && circle.uvs.size() == 25, "a 4 x 4 grid has 5 x 5 vertices");
-    expect(circle.indices.size() == 4 * 4 * 6, "two triangles per cell");
-    bool on_ground = true;
-    bool inside_square = true;
-    for (const auto& p : circle.positions) {
-        on_ground = on_ground && close_to(p[1], 0.5F * p[0] + 0.25F);
-        inside_square = inside_square && p[0] >= 6.0F - 1e-4F && p[0] <= 14.0F + 1e-4F
-            && -p[2] >= 16.0F - 1e-4F && -p[2] <= 24.0F + 1e-4F;
-    }
-    expect(on_ground, "every vertex lies the lift above the ground at its own x, y");
-    expect(inside_square, "the grid covers the side x side square around the unit in the render basis (x, z, -y)");
-    expect(close_to(circle.positions.front()[1], 0.5F * 6.0F + 0.25F)
-        && close_to(circle.positions.back()[1], 0.5F * 14.0F + 0.25F), "the corners differ in height on the ramp");
-    expect(close_to(circle.uvs.front()[0], 0.0F) && close_to(circle.uvs.front()[1], 0.0F)
-        && close_to(circle.uvs.back()[0], 1.0F) && close_to(circle.uvs.back()[1], 1.0F), "uv spans the whole texture");
-    bool facing_up = true;
-    for (std::size_t n = 0; n + 2 < circle.indices.size(); n += 3) {
-        const auto& a = circle.positions[circle.indices[n]];
-        const auto& b = circle.positions[circle.indices[n + 1]];
-        const auto& c = circle.positions[circle.indices[n + 2]];
-        // Clockwise seen from above (x right, z toward the viewer): positive signed area in (x, z).
-        facing_up = facing_up && (b[0] - a[0]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[0] - a[0]) > 0.0F;
-    }
-    expect(facing_up, "every triangle faces up for Godot's clockwise front face");
-    // Off the sampled ground a vertex keeps the unit's own height.
-    const auto edge = ui::draped_selection_circle({50.0F, 50.0F, 3.0F}, 8.0F, 2, ramp, 0.25F);
-    expect(close_to(edge.positions.back()[1], 3.25F), "a vertex off the sampled ground uses the unit's height");
-    expect(ui::draped_selection_circle(centre, 8.0F, 0, [](float, float) { return std::optional<float>{}; }, 0.0F).positions.size() == 4,
-        "a zero grid is one quad");
-    expect(ui::draped_circle_segments(210.0F, 10.0F) == 42, "two segments per ground cell");
-    expect(ui::draped_circle_segments(5.0F, 10.0F) == 4 && ui::draped_circle_segments(1000.0F, 1.0F) == 64,
-        "the grid stays within 4 and 64 segments");
-    expect(ui::draped_circle_segments(10.0F, 0.0F) == 4, "no ground spacing falls back to the smallest grid");
-    const auto flat = ui::draped_selection_circle(centre, 8.0F, 4,
-        [](float, float) { return std::optional<float>{12.0F}; }, 0.25F);
-    expect(std::all_of(flat.positions.begin(), flat.positions.end(), [](const auto& p) { return close_to(p[1], 12.25F); }),
-        "flat terrain keeps every vertex at the same height");
-    // Eight moving rings stay in their sample cells for 99 frames: only the initial mesh is built.
-    std::array<ui::DrapedSampleCache, 8> caches{};
+    // The drawn ground: two triangles per cell, cut from its (0,0) to its (1,1) corner.
+    const auto ground = [&](const float x, const float y) {
+        const auto column = static_cast<std::uint32_t>(x / spacing), row = static_cast<std::uint32_t>(y / spacing);
+        const float fx = x / spacing - static_cast<float>(column), fy = y / spacing - static_cast<float>(row);
+        const float a = vertex(column, row), b = vertex(column + 1, row), c = vertex(column + 1, row + 1), d = vertex(column, row + 1);
+        return fx >= fy ? a + fx * (b - a) + fy * (c - b) : a + fy * (d - a) + fx * (c - d);
+    };
+    // A squad walks uphill in small steps. The sheet is rebuilt only when the ring reaches other cells, as the viewer does.
+    std::optional<ui::GroundCells> cells;
+    ui::GroundSheet sheet;
     std::size_t rebuilds = 0;
-    for (int frame = 0; frame < 100; ++frame) {
-        for (std::size_t unit = 0; unit < caches.size(); ++unit) {
-            if (caches[unit].update(static_cast<float>(unit * 100) + 0.01F * frame, 2.0F, 8.0F, 10.0F)) ++rebuilds;
+    bool on_ground = true, covered = true;
+    for (int step = 0; step <= 400; ++step) {
+        const std::array<float, 2> at{200.0F + 0.25F * static_cast<float>(step), 303.0F + 0.1F * static_cast<float>(step)};
+        const auto next = ui::ground_overlay_cells(at, side, grid);
+        expect(next.has_value(), "the ring is on the ground");
+        if (!next) return;
+        if (cells != next) {
+            cells = next;
+            sheet = ui::ground_overlay_sheet(at, side, grid, vertex, lift);
+            ++rebuilds;
+        }
+        covered = covered && static_cast<float>(cells->columns[0]) * spacing <= at[0] - side * 0.5F
+            && static_cast<float>(cells->columns[1]) * spacing >= at[0] + side * 0.5F
+            && static_cast<float>(cells->rows[0]) * spacing <= at[1] - side * 0.5F
+            && static_cast<float>(cells->rows[1]) * spacing >= at[1] + side * 0.5F;
+        // The middle of every triangle of the sheet, where it is, is the lift above the drawn ground.
+        for (std::size_t n = 0; n + 2 < sheet.indices.size(); n += 3) {
+            const auto& a = sheet.positions[sheet.indices[n]];
+            const auto& b = sheet.positions[sheet.indices[n + 1]];
+            const auto& c = sheet.positions[sheet.indices[n + 2]];
+            const auto middle = [&](const std::size_t axis) { return (a[axis] + b[axis] + c[axis]) / 3.0F; };
+            on_ground = on_ground && std::abs(middle(1) - lift - ground(middle(0), -middle(2))) < 0.01F;
         }
     }
-    expect(rebuilds == 8, "moving group reuses meshes within terrain sample cells");
-    expect(ui::draped_sample_anchor(4.99F, -0.01F, 10.0F) != ui::draped_sample_anchor(5.01F, -0.01F, 10.0F),
-        "crossing a terrain sample cell updates the mesh");
+    expect(on_ground, "the ring's ground is the drawn ground at every step, never carried along with the unit");
+    expect(covered, "the sheet covers the whole ring at every step");
+    // 100 units along x and 40 along y pass 5 and 2 cell lines, once for each edge of the ring.
+    expect(rebuilds >= 2 && rebuilds <= 1 + 2 * (6 + 3), "a walking squad reuses its sheet between ground cells");
+    expect(!ui::ground_overlay_cells({-500.0F, 90.0F}, side, grid) && !ui::ground_overlay_cells({200.0F, 90.0F}, 0.0F, grid),
+        "off the ground or without a size there is nothing to lie on");
+}
+
+// LDZ-02: the landing mark lies on the ground's own vertices, so ground that drops away bends it and never lifts it off.
+void ground_overlay_sheets() {
+    // A platform at height 234 whose edge drops to 70 between columns 6 and 7; vertices 20 apart, 12 x 10 of them.
+    const auto cliff = [](const std::uint32_t column, const std::uint32_t) { return column <= 6 ? 234.0F : 70.0F; };
+    const ui::GroundGrid grid{12, 10, 20.0F};
+    const auto sheet = ui::ground_overlay_sheet({110.0F, 90.0F}, 100.0F, grid, cliff, 0.1F);
+    // The square spans 60..160 by 40..140: columns 3..9 and rows 2..8 cover every ground cell it touches.
+    expect(sheet.positions.size() == 7 * 7 && sheet.uvs.size() == 7 * 7 && sheet.indices.size() == 6 * 6 * 6,
+        "the sheet covers every ground cell the square touches, two triangles each");
+    bool on_ground = true, projected = true, facing_up = true, on_diagonal = true;
+    for (std::size_t n = 0; n < sheet.positions.size(); ++n) {
+        const auto& p = sheet.positions[n];
+        const auto column = static_cast<std::uint32_t>(p[0] / 20.0F + 0.5F);
+        on_ground = on_ground && close_to(p[0], 20.0F * static_cast<float>(column)) && close_to(p[1], cliff(column, 0) + 0.1F);
+        projected = projected && close_to(sheet.uvs[n][0], (p[0] - 110.0F) / 100.0F + 0.5F)
+            && close_to(sheet.uvs[n][1], (-p[2] - 90.0F) / 100.0F + 0.5F);
+    }
+    expect(on_ground, "every vertex is a ground vertex, on both sides of the cliff");
+    expect(projected, "the art is projected straight down whatever the height");
+    for (std::size_t n = 0; n + 2 < sheet.indices.size(); n += 3) {
+        const auto& a = sheet.positions[sheet.indices[n]];
+        const auto& b = sheet.positions[sheet.indices[n + 1]];
+        const auto& c = sheet.positions[sheet.indices[n + 2]];
+        facing_up = facing_up && (b[0] - a[0]) * (c[2] - a[2]) - (b[2] - a[2]) * (c[0] - a[0]) > 0.0F;
+        // Each triangle holds its cell's (0,0) and (1,1) corners: the diagonal the ground is cut along.
+        const auto has = [&](const float x, const float z) {
+            return (close_to(a[0], x) && close_to(a[2], z)) || (close_to(b[0], x) && close_to(b[2], z))
+                || (close_to(c[0], x) && close_to(c[2], z));
+        };
+        const float west = std::min({a[0], b[0], c[0]}), south = std::max({a[2], b[2], c[2]});
+        on_diagonal = on_diagonal && has(west, south) && has(west + 20.0F, south - 20.0F);
+    }
+    expect(facing_up, "every triangle faces up for Godot's clockwise front face");
+    expect(on_diagonal, "the cells are cut along the ground's own diagonal");
+    const auto corner = ui::ground_overlay_sheet({0.0F, 0.0F}, 100.0F, grid, cliff, 0.1F);
+    expect(corner.positions.size() == 4 * 4, "a square over the map edge keeps the part on the map");
+    expect(ui::ground_overlay_sheet({-500.0F, 90.0F}, 100.0F, grid, cliff, 0.1F).indices.empty()
+        && ui::ground_overlay_sheet({110.0F, 90.0F}, 0.0F, grid, cliff, 0.1F).indices.empty()
+        && ui::ground_overlay_sheet({110.0F, 90.0F}, 100.0F, {12, 10, 0.0F}, cliff, 0.1F).indices.empty(),
+        "off the map, without a size or without a ground spacing there is nothing to draw");
 }
 
 void authored_world_ui() {
@@ -620,7 +654,7 @@ void bars() {
     capital.destroyed_with_hardpoints = true;
     for (int index = 0; index < 4; ++index) {
         capital.hardpoints.push_back(HardpointProfile{.destroyable = true, .max_health = fixed(100)});
-        durable.hardpoints.push_back(HardpointStatus{.health = index < 2 ? fixed(0) : fixed(100)});
+        durable.hardpoints.push_back(HardpointStatus{.health = index < 2 ? fixed(0) : fixed(100), .max_health = fixed(100)});
     }
     capital.hardpoints.push_back(HardpointProfile{.destroyable = false});
     durable.hardpoints.push_back(HardpointStatus{});
@@ -636,6 +670,22 @@ void bars() {
     undefended.destroyed_with_hardpoints = true;
     undefended.hardpoints.push_back(HardpointProfile{.destroyable = false});
     expect(close_to(ui::display_health(durable, &undefended), 0.3F), "no destroyable hardpoints: the hull alone");
+    // #13622 (WTA-46): an Easy AI's station has 0.4 of the type's health; untouched, it is at full health.
+    InstanceDurability easy;
+    easy.max_hull = easy.hull = fixed(400);
+    for (int index = 0; index < 4; ++index)
+        easy.hardpoints.push_back(HardpointStatus{.health = fixed(40), .max_health = fixed(40)});
+    easy.hardpoints.push_back(HardpointStatus{});
+    expect(close_to(ui::display_health(easy, &capital), 1.0F), "an untouched station of an Easy AI shows full health");
+    easy.hardpoints[0].health = fixed(0);
+    expect(close_to(ui::display_health(easy, &capital), 0.75F), "its damage is measured against its own maximum");
+    // WPR-51: a health bonus raises the maximum, so damage shows at once instead of being hidden above 100 %.
+    InstanceDurability raised;
+    raised.max_hull = raised.hull = fixed(1250);
+    for (int index = 0; index < 4; ++index)
+        raised.hardpoints.push_back(HardpointStatus{.health = fixed(100), .max_health = fixed(125)});
+    raised.hardpoints.push_back(HardpointStatus{});
+    expect(close_to(ui::display_health(raised, &capital), 0.8F), "a raised maximum counts in the display health");
 
     // WU-24 (#500): the icon's Y offset is 4.8 % of the screen height, so it hovers below the
     // squadron's projected centre instead of covering it (never over 5 % even at a tall viewport).
@@ -1221,7 +1271,8 @@ int main() {
     bracket_garrison_flag();
     group_numbers();
     circles();
-    draped_circles();
+    land_circles();
+    ground_overlay_sheets();
     bars();
     authored_world_ui();
     candidates();

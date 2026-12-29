@@ -354,6 +354,9 @@ struct SetupRuntime final : SessionMonitor, MessageTransport {
     }
     std::vector<PeerIndex> waiting_for_peers() const override { return providers.monitor->waiting_for_peers(); }
     std::vector<PeerIndex> false_match_ends() const override { return providers.monitor->false_match_ends(); }
+    core::Result<void> settle_match_ends(std::span<const PeerIndex> lost = {}) override { return providers.monitor->settle_match_ends(lost); }
+    bool unproven_match_end(PeerIndex peer) const override { return providers.monitor->unproven_match_end(peer); }
+    std::uint64_t peers_ahead() const override { return providers.monitor->peers_ahead(); }
     bool frozen() const override { return refusal.has_value() || providers.monitor->frozen(); }
     core::Result<void> on_reconnect(std::uint64_t tick, std::string_view hash, std::span<const PeerIndex> inactive) override {
         return providers.monitor->on_reconnect(tick, hash, inactive);
@@ -362,6 +365,7 @@ struct SetupRuntime final : SessionMonitor, MessageTransport {
     std::optional<std::uint64_t> deferred_resync_frontier() const override { return providers.monitor->deferred_resync_frontier(); }
     core::Result<void> on_resync(std::uint64_t tick, std::string_view hash) override { return providers.monitor->on_resync(tick, hash); }
     bool may_step() const override { return released && !refusal && providers.monitor->may_step(); }
+    bool may_advance() const override { return providers.monitor->may_advance(); }
 
     core::Result<void> refuse(SetupRefusal value, bool notify = true) {
         // The live session still routes unrecognized frames here. Once it owns

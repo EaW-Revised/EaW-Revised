@@ -6,10 +6,12 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace eawr::presentation::particles {
@@ -46,6 +48,15 @@ struct ScalarTrack final {
 };
 
 enum class Shape : std::uint8_t { point, direction, sphere, range, spherical_range, cylinder, torus, pinched_cylinder };
+// PS-48: what a particle does where its next step meets the ground. The "die" mode is still killer 21.
+enum class GroundMode : std::uint8_t { none, bounce, stop };
+struct GroundContact final { Vec3 point{}; Vec3 normal{0.0F, 0.0F, 1.0F}; };
+class GroundTrace {
+public:
+    virtual ~GroundTrace() = default;
+    // The first contact of a segment with the scene's ground. Called from every thread that steps particles.
+    [[nodiscard]] virtual std::optional<GroundContact> contact(const Vec3& from, const Vec3& to) const = 0;
+};
 enum class MeshSpawnMode : std::uint8_t { disabled, random_vertex, random_surface, every_vertex };
 struct MeshVertex final { Vec3 position{}, normal{}; };
 struct MeshSubmesh final {
@@ -119,6 +130,7 @@ struct EmitterDefinition final {
     float inward_acceleration{};
     float wind_response{};
     bool wind_disturbances{};
+    GroundMode ground{GroundMode::none};
     float terrain_elasticity{};
     ScalarTrack red, green, blue, alpha;
     ScalarTrack size;
@@ -179,6 +191,8 @@ struct SystemDefinition final {
     // Presentation role, not authored data: the system is a galaxy backdrop model's particle effect (set by the galactic layer
     // that loads it). Its kite plans sample the particle texture's base level (docs/rendering.md "Kite sprite sampling").
     bool base_level_sampling{};
+    // Presentation role as well: the depth band of the object the effect belongs to (BP-75), a factor on its depth. 1 keeps the real depth.
+    float depth_scale{1.0F};
     std::vector<EmitterDefinition> emitters;
 };
 
@@ -207,6 +221,7 @@ struct Particle final {
     std::uint64_t id{}; // stable across packed storage moves
     std::size_t draw_slot{}; // emitter-local, stable while this particle lives
     bool draw_eligible{true};
+    bool stopped{}; // PS-48: lies on the ground until it dies
     std::size_t emitter_index{};
     Vec3 position{};
     Vec3 previous_position{}; // PS-16: segment start for dependent trail sampling.
@@ -257,6 +272,19 @@ struct WindDisturbance final {
 // once (EmitterCapacity::stored). The particles are the same: a birth past the storage grows it, up to the reserve.
 enum class ParticleStorage : std::uint8_t { full, needed };
 
+// WLEN-44: the authored inputs of a WIND_DISTURBANCE object (Wind_Disturbance_Strength, _Radius, _Sphere_Alpha), with the
+// debug build's type defaults.
+struct WindDisturbanceSource final {
+    float strength{10.0F}, radius{50.0F}, sphere_alpha{0.5F};
+};
+
+// WLEN-44: the disturbance a WIND_DISTURBANCE object adds to the scene for one game frame: at its current position, along
+// its facing scaled by how far it moved from the frame before last to the last frame, with the authored strength and
+// radius and the sphere alpha limited to [-1, 1]. None when it did not move, for a non-finite input or a radius that is not
+// positive (the particle input needs a positive radius). `forward` is the object's facing axis; only its ground part counts.
+[[nodiscard]] std::optional<WindDisturbance> object_wind_disturbance(Vec3 position, Vec3 forward, Vec3 previous,
+    Vec3 before_previous, const WindDisturbanceSource& source);
+
 class CpuSystem final {
 public:
     explicit CpuSystem(SystemDefinition definition, std::uint32_t seed = 0x00c0ffeeU,
@@ -267,12 +295,22 @@ public:
     void set_origin(Vec3 origin);
     void set_basis(Basis3 basis);
     void set_wind(Vec3 acceleration);
+    // PS-48: the ground that bouncing and stopping particles meet. Without one they move as if nothing were there.
+    // It belongs to the scene, so reset() keeps it.
+    void set_ground(std::shared_ptr<const GroundTrace> ground) noexcept { ground_ = std::move(ground); }
     // WGP-47, PS-17/28: opt-in dynamic settings; unchanged consumers retain
     // their existing scheduling/random stream. Size does not scale positions.
     [[nodiscard]] core::Result<void> set_dynamic(float size, float energy);
     // WGP-49: replace the local position volume without rebuilding live particles.
     [[nodiscard]] core::Result<void> set_pinched_cylinder(float radius, float height, float fraction);
+    // At most max_wind_disturbances samples (a bounded-work project limit).
     [[nodiscard]] core::Result<void> set_wind_disturbances(std::span<const WindDisturbance> disturbances);
+    static constexpr std::size_t max_wind_disturbances = 64;
+    // PS-26: whether an emitter of this system feels the wind and reads the scene's wind disturbances.
+    [[nodiscard]] bool collects_wind_disturbances() const noexcept {
+        return std::any_of(definition_.emitters.begin(), definition_.emitters.end(),
+            [](const EmitterDefinition& emitter) { return emitter.wind_response != 0 && emitter.wind_disturbances; });
+    }
     [[nodiscard]] core::Result<void> set_detail(ParticleDetail detail);
     [[nodiscard]] ParticleDetail detail() const noexcept { return detail_; }
     [[nodiscard]] bool emitter_enabled(std::size_t index) const noexcept;
@@ -344,6 +382,9 @@ private:
         float next_spawn{};
         bool active{true};
         bool started{};
+        // The whole-number index of the burst at next_spawn, carried across updates so the burst count
+        // stops at exactly N however small or large the steps are (#13215). next_spawn alone drifts.
+        long schedule_index{};
         std::size_t submesh{}, vertex{};
         float elapsed{};
         bool frozen{};
@@ -414,7 +455,7 @@ private:
     std::vector<EmitterCapacity> capacities_;
     std::vector<ParentEvent> events_;
     std::vector<ChildInstance> child_instances_;
-    struct ScheduleState final { float next_spawn{}; bool started{}; };
+    struct ScheduleState final { float next_spawn{}; bool started{}; long schedule_index{}; };
     std::vector<ScheduleState> schedules_before_;
     std::uint64_t next_particle_id_{1};
     std::uint64_t next_instance_id_{1};
@@ -445,6 +486,7 @@ private:
     Basis3 basis_{};
     Basis3 previous_basis_{};
     Vec3 wind_{};
+    std::shared_ptr<const GroundTrace> ground_;
     std::vector<WindDisturbance> disturbances_;
     std::optional<MeshBinding> mesh_binding_;
     std::size_t mesh_vertex_count_{};

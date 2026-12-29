@@ -96,6 +96,63 @@ private:
     sim::math::Vec2 centre_;
 };
 
+// Takes nothing and notes every place it is asked for.
+class NoteAll final : public LandPlacementFilter {
+public:
+    mutable std::vector<sim::math::Vec2> places;
+    bool rejects(const sim::math::Vec2 position) const override { places.push_back(position); return true; }
+};
+
+// LP-21: ring n lies 1, then 1.8, 2.6 and so on further out. It holds its circumference over the hard radius, plus one, at least
+// four, places, counter-clockwise from the unit's facing.
+void placement_rings() {
+    auto open = make_field(std::vector<std::string>(40, std::string(40, '.')));
+    NoteAll all;
+    LandPlacementQuery query;
+    query.mask = walker;
+    query.from = centre(5, 5); // with a facing the side of the mover does not count
+    query.desired = centre(20, 20);
+    query.radius = whole(10);
+    query.facing = Fixed::from_ratio(1, 4).value();
+    query.filter = &all;
+    const auto none = land_find_open_position(open.occupancy, query);
+    expect(none.status == LandPlacementStatus::none && none.tries == land_placement_tries, "every ring was tried");
+    const auto lies = [&](const std::size_t index, const Fixed x, const Fixed y) {
+        const auto matches = [](const std::int64_t a, const std::int64_t b) { return a - b < Fixed::scale / 1000 && b - a < Fixed::scale / 1000; };
+        return index < all.places.size() && matches(all.places[index].x.raw() - query.desired.x.raw(), x.raw())
+            && matches(all.places[index].y.raw() - query.desired.y.raw(), y.raw());
+    };
+    const auto tenths = [](const std::int64_t value) { return Fixed::from_ratio(value, 10).value(); };
+    expect(lies(0, {}, {}) && lies(1, {}, whole(1)) && lies(2, whole(-1), {}) && lies(3, {}, whole(-1)) && lies(4, whole(1), {}),
+        "the first ring has four places, counter-clockwise from the facing");
+    expect(lies(5, {}, tenths(28)) && lies(9, {}, tenths(54)) && lies(13, {}, tenths(88)), "the next two rings have four as well");
+    expect(lies(19, {}, whole(13)) && lies(28, {}, whole(18)), "a ring of 8.8 has six places and one of 13 has nine");
+
+    all.places.clear();
+    query.radius = {};
+    static_cast<void>(land_find_open_position(open.occupancy, query));
+    expect(all.places.size() == 1 + 4 * (land_placement_tries - 1), "an object without a radius has four places on every ring");
+    expect(lies(1 + 4 * 18, {}, whole(83)), "its rings grow by five at most");
+
+    // WLPA-57: only the places up to 45 degrees counter-clockwise of the facing.
+    all.places.clear();
+    query.radius = whole(10); query.facing = Fixed{}; query.sweep = Fixed::from_ratio(1, 8).value();
+    static_cast<void>(land_find_open_position(open.occupancy, query));
+    expect(lies(1, whole(1), {}) && lies(2, tenths(28), {}) && lies(3, tenths(54), {}) && lies(4, tenths(88), {}),
+        "rings of four and six places keep one in an eighth of a turn");
+    expect(std::ranges::all_of(all.places, [&](const auto& at) {
+        const auto x = at.x.raw() - query.desired.x.raw(), y = at.y.raw() - query.desired.y.raw();
+        return y >= -Fixed::scale / 1000 && x >= y - Fixed::scale / 1000;
+    }), "no place lies outside the sweep");
+
+    // WLAB-16: a search that starts 50 units out does not try the point itself.
+    all.places.clear();
+    query.sweep.reset(); query.start_radius = whole(50);
+    static_cast<void>(land_find_open_position(open.occupancy, query));
+    expect(lies(0, whole(50), {}) && lies(32, whole(51), {}),
+        "the first ring lies 50 out with 32 places, the next one 51");
+}
+
 void placement() {
     auto field = make_field({
         "...............",
@@ -121,19 +178,32 @@ void placement() {
     expect(moved.status == LandPlacementStatus::adjusted && moved.tries > 1, "a blocked destination moves");
     const auto column = land_cell_of(moved.position.x, whole(20), 15), row = land_cell_of(moved.position.y, whole(20), 9);
     expect(column && row && field.occupancy.admits(*column, *row, walker), "the new position is on open ground");
-    expect(moved.position.x < query.desired.x && moved.position.y < query.desired.y, "the first legal sample lies on the mover's side");
+    query.facing = Fixed{};
+    const auto faced = land_find_open_position(field.occupancy, query);
+    expect(faced.status == LandPlacementStatus::adjusted && faced.tries == 10 && faced.position.y > query.desired.y
+        && faced.position.x > centre(5, 4).x && faced.position.x < centre(7, 4).x,
+        "the first ring that reaches past the block is tried counter-clockwise from the facing, so its north side wins");
+    query.facing.reset();
     expect(land_find_open_position(field.occupancy, query).position == moved.position, "the search is deterministic");
 
-    // A wide object needs more room: the footprint plus padding must fit.
+    // LP-20/21: neither the radius nor its padding widens the ground test, so a wide object may stand beside the wall.
     LandPlacementQuery wide = query;
     wide.desired = centre(3, 4);
     wide.radius = whole(14);
+    expect(land_find_open_position(field.occupancy, wide).status == LandPlacementStatus::exact, "WLPA-25: a wide object keeps an open cell beside the wall");
+    wide.desired = centre(4, 4);
+    expect(land_find_open_position(field.occupancy, wide).status == LandPlacementStatus::adjusted, "its own cell must be open");
+    wide.desired = centre(3, 4);
+
+    // LP-03: an authored grid of three cells to a side needs all nine; width zero converts the footprint radius.
+    wide.occupation_width = 0; wide.footprint = whole(14);
+    expect(land_find_open_position(field.occupancy, wide).status == LandPlacementStatus::adjusted, "width zero converts the footprint radius and moves off the wall's edge");
+    wide.occupation_width = 3;
     const auto roomy = land_find_open_position(field.occupancy, wide);
-    expect(roomy.status == LandPlacementStatus::adjusted, "a wide object moves off the wall's edge");
+    expect(roomy.status == LandPlacementStatus::adjusted, "a three-cell grid moves off the wall's edge");
     const auto wide_column = land_cell_of(roomy.position.x, whole(20), 15), wide_row = land_cell_of(roomy.position.y, whole(20), 9);
-    const auto padded = land_footprint(Fixed::from_raw(wide.radius.raw() + land_placement_padding(wide.radius, wide.formation_spacing).raw()), whole(20));
-    expect(wide_column && wide_row && field.occupancy.admits_footprint(*wide_column + padded.low, *wide_row + padded.low,
-            *wide_column + padded.high, *wide_row + padded.high, walker), "the whole padded footprint is open");
+    expect(wide_column && wide_row && *wide_column > 0 && *wide_row > 0 && field.occupancy.admits_footprint(*wide_column - 1, *wide_row - 1,
+            *wide_column + 1, *wide_row + 1, walker), "the whole three-cell grid is open");
 
     // The caller's filter rejects candidates after the grid gates.
     RejectNear near_filter(centre(2, 2));
@@ -326,6 +396,6 @@ void standoff() {
 }
 
 int main() {
-    common_class(); zones(); padding_and_width(); placement(); standoff(); ground_zone_destination();
+    common_class(); zones(); padding_and_width(); placement_rings(); placement(); standoff(); ground_zone_destination();
     return checks.finish();
 }

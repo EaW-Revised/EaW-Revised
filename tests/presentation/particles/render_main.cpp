@@ -3,6 +3,7 @@
 using namespace particle_render_contracts;
 
 int main() {
+    test_registry_ground();
     test_authored_effect_admission();
     test_authored_effect_capacity_and_reset();
     test_parser_retains_renderer_fields();
@@ -26,6 +27,7 @@ int main() {
     test_legacy_sort_triangles_and_atlas();
     test_cpu_steady_state_allocates_nothing();
     test_particle_detail_batch();
+    test_scene_wind_disturbances();
     test_release_and_replacement_lifecycle();
     test_effect_brightness();
     test_corruption_registry_settings();

@@ -924,6 +924,35 @@ void test_command_source_and_held_orders(const std::filesystem::path& fixtures) 
     expect(headless_hashes(replay) == session.tick_hashes(), "the run with a command source reproduces headless");
 }
 
+// #13014: orders and the target that follows them can both arrive while the simulation thread is between taking its orders
+// and stepping. The tick must wait for the next pass, which takes the orders; stepping at once would lose them.
+// The sink of a requested save runs on the simulation thread at exactly that point.
+void test_driven_step_takes_orders_given_before_its_target(const std::filesystem::path& fixtures) {
+    const auto parsed = tactical::parse_replay(read_bytes(fixtures / "tactical-motion.eawr-replay"), "tactical-motion");
+    if (!parsed) return;
+    for (const std::size_t workers : {std::size_t{1}, std::size_t{8}}) {
+        const std::string label = std::to_string(workers) + " workers: ";
+        auto live = LiveSession::start(parsed.value().setup, {}, {}, motion_table(), {},
+            {.workers = workers, .pacing = LiveSession::Pacing::driven});
+        expect(static_cast<bool>(live), label + "the session for orders before a target starts");
+        if (!live) continue;
+        auto& session = *live.value();
+        session.request_save([&session](std::uint64_t, eawr::core::Result<std::vector<std::uint8_t>>) {
+            static_cast<void>(session.submit({1, {1}, tactical::StopPayload{}, 0}));
+            static_cast<void>(session.submit({2, {2}, tactical::MovePayload{at(-1500, 2500, 0)}, 0}));
+            session.advance_to(3);
+        });
+        expect(session.wait_for(3, std::chrono::seconds(60)), label + "the session reaches the target");
+        session.stop();
+        expect(session.rejected_orders().empty(), label + "no order given before the target is refused as late");
+        const auto replay = session.record();
+        expect(replay.commands.size() == 2 && replay.commands[0].key == eawr::sim::CommandKey{0, 1, 0}
+                && replay.commands[1].key == eawr::sim::CommandKey{0, 2, 0},
+            label + "orders given before the target run on their tick");
+        expect(headless_hashes(replay) == session.tick_hashes(), label + "the run reproduces headless");
+    }
+}
+
 // DC-7 #8374 (review of #9631): a watched replay announces only the cheats the simulation applied. A presentation that stalls
 // until the snapshots of a refused cheat's tick have left the history must still see it as refused: the record carries the
 // tick's own result (it is not looked up in the evicted snapshot's events).
@@ -2335,6 +2364,12 @@ void test_script_presentation_requests() {
     expect(later.size() == 1 && objective(later[0]) && objective(later[0])->value
         && objective(later[0])->value->status == st::ObjectiveStatus::complete && objective(later[0])->value->number == 2,
         "a later completion marks the battle's own objective");
+    // WGT-31: the battle objectives plot's ENABLE_OBJECTIVE_DISPLAY: empty shows, 0 hides, text that is no integer changes nothing.
+    const auto display = sp::story_battle(std::vector<auth::ScriptCommand>{reward({"ENABLE_OBJECTIVE_DISPLAY", "0"}),
+        reward({"ENABLE_OBJECTIVE_DISPLAY", "x"}), reward({"ENABLE_OBJECTIVE_DISPLAY"})}, goals, 10);
+    expect(display.size() == 2 && objective(display[0]) && objective(display[0])->action == st::ObjectiveAction::display
+        && !objective(display[0])->visible && objective(display[1]) && objective(display[1])->visible && goals && goals->state().objectives_visible,
+        "WGT-31: ENABLE_OBJECTIVE_DISPLAY hides and shows the battle's objective list");
     // WST-48: the command-bar movie (the speaker's hologram): MULTIMEDIA's parameter 9 with its loop flag 10, COMMANDBAR_MOVIE's
     // parameter 1 with its flag 2 (absent: play once), and STOP_COMMANDBAR_MOVIE.
     const auto movies = sp::story_battle(std::vector<auth::ScriptCommand>{
@@ -2358,7 +2393,107 @@ void test_script_presentation_requests() {
     expect(sp::calls(cleared, 12).empty(), "OPC-17: Remove_All_Text is no presentation call");
 }
 
+#include <cstdlib>
+#include <functional>
+#include <new>
+
+#if defined(_MSC_VER)
+// #7556: with tracing off, a held step driver allocates nothing per poll. The probe replaces operator new and relies on how many
+// captures the Microsoft standard library keeps inside a std::function, so it runs in Windows builds only.
+namespace {
+thread_local std::size_t poll_allocations = 0;
+}
+void* operator new(const std::size_t size) {
+    ++poll_allocations;
+    if (void* p = std::malloc(size == 0 ? 1 : size)) return p;
+    throw std::bad_alloc{};
+}
+void operator delete(void* p) noexcept { std::free(p); }
+void operator delete(void* p, std::size_t) noexcept { std::free(p); }
+
+namespace {
+using ProbeBytes = std::vector<std::uint8_t>;
+using ProbeFn = std::function<ProbeBytes()>;
+
+// Keep type erasure observable and exercise both sides of the MS STL limit.
+__declspec(noinline) bool probe_has_fn(const ProbeFn& fn) { return static_cast<bool>(fn); }
+struct ProbeCaptures {
+    int world{};
+    void controls(int& driver_tick, int& executor, const bool legacy,
+                  int& context, int& serial, int& measured) {
+        const auto three = [&] { return ProbeBytes(static_cast<std::size_t>(driver_tick ? driver_tick : world + executor)); };
+        const auto six = [&] {
+            if (!driver_tick) return ProbeBytes(static_cast<std::size_t>(world + executor));
+            if (!context) context = serial + measured;
+            return ProbeBytes(static_cast<std::size_t>(driver_tick));
+        };
+        const auto seven = [&] {
+            if (!driver_tick) return ProbeBytes(static_cast<std::size_t>(world + executor));
+            if (legacy && !context) context = serial + measured;
+            return ProbeBytes(static_cast<std::size_t>(driver_tick));
+        };
+        static_assert(sizeof(void*) == 8 && sizeof(three) == 24 && sizeof(six) == 48 && sizeof(seven) == 56);
+        static_assert(!(sizeof(seven) <= 6 * sizeof(void*)));
+        const auto before = poll_allocations;
+        const bool a = probe_has_fn(three);
+        const auto after3 = poll_allocations;
+        const bool b = probe_has_fn(six);
+        const auto after6 = poll_allocations;
+        const bool c = probe_has_fn(seven);
+        const auto after7 = poll_allocations;
+        std::cout << "allocation probe: captures of 3=" << after3-before << " 6=" << after6-after3
+                  << " 7=" << after7-after6 << std::endl;
+        expect(a && b && c && before == after3 && after3 == after6 && after7 == after6 + 1,
+               "three and six are inline, seven allocates once");
+    }
+};
+
+void test_untraced_poll_allocations() {
+    int tick{}, executor{}, context{}, serial{}, measured{};
+    ProbeCaptures{}.controls(tick, executor, false, context, serial, measured);
+    tactical::TacticalSetup setup;
+    setup.players = {{1, 0, 1, tactical::player_flag_commandable}};
+    LiveSession::Options options;
+    options.pacing = LiveSession::Pacing::driven;
+    options.measure_phases = false;
+    unsigned calls = 0;
+    std::size_t previous = 0, between = 0, copies = 0;
+    bool valid = true;
+    options.step_driver = [&](eawr::platform::LiveStepContext& ctx,
+            std::span<const tactical::PlayerCommand>, std::uint64_t) {
+        const auto entered = poll_allocations;
+        if (calls > 0) between += entered - previous;
+        const ProbeFn copy(ctx.canonical_state);
+        copies += poll_allocations - entered;
+        valid = valid && probe_has_fn(copy) && !ctx.check_encoding && ctx.completed_tick() == 0;
+        ++calls;
+        previous = poll_allocations;
+        using Result = eawr::core::Result<bool>;
+        if (calls <= 32) return Result::success(false);
+        const auto stepped = ctx.step();
+        if (!stepped) return Result::failure(stepped.error());
+        const auto bytes = ctx.canonical_state();
+        valid = valid && !bytes.empty() && !ctx.check_encoding;
+        return Result::success(true);
+    };
+    auto live = LiveSession::start(setup, {}, {}, {}, {}, options);
+    expect(static_cast<bool>(live), "allocation probe starts");
+    if (!live) return;
+    live.value()->advance_to(1);
+    const bool finished = live.value()->wait_for(1, std::chrono::seconds(10));
+    live.value()->stop();
+    std::cout << "allocation probe: driver calls=" << calls << " allocations between polls=" << between
+              << " callback copy allocations=" << copies << " valid=" << valid << std::endl;
+    expect(finished && calls == 33 && valid && between == 0 && copies == 0,
+           "untraced driver holds have no per-poll allocations");
+}
+}
+#endif // _MSC_VER
+
 int main(const int argc, const char* const argv[]) {
+#if defined(_MSC_VER)
+    test_untraced_poll_allocations();
+#endif
     {
         namespace profile = eawr::core::tick_profile;
         profile::Recording recording;
@@ -2419,6 +2554,7 @@ int main(const int argc, const char* const argv[]) {
     test_unit_loss_delivery_after_restart_and_catch_up();
     test_content_bundle_matches_arguments();
     test_driven_matches_headless(argv[1]);
+    test_driven_step_takes_orders_given_before_its_target(argv[1]);
     test_phase_timings_preserve_hashes(argv[1]);
     test_perf_feed_runtime_switch(argv[1]);
     test_event_log_outlives_the_history();

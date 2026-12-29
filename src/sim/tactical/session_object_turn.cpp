@@ -196,6 +196,7 @@ core::Result<void> session_detail::Tick::object_turn_seam() {
                         const auto* leader = frames && frame != frames->end() && craft_prep_->craft_views
                             ? craft_view(frame->second.leader) : nullptr;
                         row.escort_underway = escort_underway(formation->second, leader ? &leader->position : nullptr);
+                        row.combat_cell = formation->second.cell.has_value();
                     }
                     if (unit.durability) {
                         row.has_durability = true;
@@ -286,8 +287,7 @@ core::Result<RejectReason> session_detail::Tick::apply_object_turn_use(const Obj
     LiveUnit* unit = live_unit(moving, use.unit);
     if (unit == nullptr) return Result::success(RejectReason::unit_not_live);
     if (use.action == object_turn_reset_all_counters) {
-        if (unit->abilities) for (auto& slot : unit->abilities->slots)
-            if (slot.ready_tick > tick) slot.ready_tick = tick + 1;
+        if (unit->abilities) end_recharges(*unit->abilities, tick);
         return Result::success(RejectReason::none);
     }
     // AB-72: only the space path is bound here; a land squad's SPREAD_OUT needs its team formation (WLAB-12).

@@ -612,6 +612,12 @@
     "constant": "opcode_script_enable_behavior",
     "name": "script enable behavior",
     "documented": true
+   },
+   {
+    "value": 74,
+    "constant": "opcode_land_strike",
+    "name": "land strike",
+    "documented": true
    }
   ]
  },

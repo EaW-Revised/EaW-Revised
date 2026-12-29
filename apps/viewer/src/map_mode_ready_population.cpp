@@ -5,6 +5,7 @@
 #include "texture_prefetch_policy.hpp"
 #include "texture_volumes.hpp"
 #include "battle_content.hpp"
+#include "clone_emitter_pose.hpp"
 #include "map_mode.hpp"
 #include "map_mode_internal.hpp"
 #include "shader_activation_owner.hpp"
@@ -40,6 +41,7 @@
 #include "map_mode_ready_internal.hpp"
 #include "particle_lane.hpp"
 #include "menu_timeline.hpp"
+#include "viewer_log_path.hpp"
 #include "eawr/units/simulation_model.hpp"
 
 namespace eawr::presentation::godot_backend {
@@ -747,21 +749,7 @@ SpacePopulateHook MapMode::State::make_population_hook() {
                             // #421: a death clone's pose and clip pose at a sample's tick.
                             [live_session, population, emitters](const std::size_t ship, const double tick)
                                 -> std::optional<UnitEmitters::ClonePose> {
-                                FrameTimer timer(emitters->clone_prepare_timer(), true);
-                                const auto shown = live_session->clone_frame(*population, ship, tick);
-                                const animation::Player* player = population->live_clip(ship);
-                                if (!shown || (player != nullptr && !shown->death)) return std::nullopt;
-                                const auto transform = population->live_transform(shown->pose);
-                                if (!transform) return std::nullopt;
-                                // No death clip: no bones, so its proxies run on the rest pose (BP-46).
-                                if (player == nullptr) return UnitEmitters::ClonePose{*transform, {}};
-                                const auto held = population->held_clip_bones(ship, shown->death->position,
-                                    shown->death->blend_from);
-                                if (!held.empty()) return UnitEmitters::ClonePose{*transform,
-                                    std::vector<animation::BonePose>(held.begin(), held.end())};
-                                auto pose = animation::sample_death_frame(*player, *shown->death);
-                                if (!pose) return std::nullopt;
-                                return UnitEmitters::ClonePose{*transform, std::move(pose.value().bones)};
+                                return clone_emitter_pose(*live_session, *population, *emitters, ship, tick);
                             },
                             // #456: a model projectile's pose at a sample's tick.
                             [input = frame_input.get(), population, effects](const std::size_t ship, const double tick)
@@ -789,6 +777,13 @@ SpacePopulateHook MapMode::State::make_population_hook() {
                     // frame as the pre phase read it (one value per frame).
                     const auto effects_frame = [live_session, population, effects, frame_input, retiring]() -> bool {
                         const auto& in = *frame_input;
+                        effects->set_clones([population, retiring](const sim::EntityId unit, const std::string& bone)
+                                -> std::optional<BattleEffects::CloneBone> {
+                            const auto posed = population->clone_bone_frame(unit, bone, *retiring);
+                            if (!posed) return std::nullopt;
+                            return BattleEffects::CloneBone{{particles::source_emitter_frame(posed->frame.transform),
+                                posed->frame.visible}, posed->named};
+                        });
                         return effects->frame(in.reached, *in.previous, *in.latest, in.alpha,
                             [live_session](const sim::EntityId entity) { return live_session->unit_frame(entity); },
                             in.camera, in.presented_tick,
@@ -1204,6 +1199,8 @@ bool MapMode::State::ready_space(Node3D& host, const assets::Map& map,
                 .model_prefetch_solid_state = population_uses_texture_prefetch(live, state.live_options.texture_prefetch)
                     && game_data_volumes_solid_state(ViewerPath::utf8(state.options.game_root), ViewerPath::utf8(state.options.mod_root)),
                 .compose_models_ahead = live && state.live_options.ship_models_ahead,
+                .share_ship_builds = state.live_options.share_ship_builds,
+                .compose_digest = state.live_options.compose_digest,
             });
         } else if (state.space_place_object || !state.space_hardpoint_states.empty()) {
             return state.fail_ready("--eawr-space-place-object requires --eawr-populate");
@@ -1406,7 +1403,7 @@ bool MapMode::State::finish_ready_space(const bool ready) {
         if (!ready && state.failure.empty()) {
             // The view's own cause (the report carries it too), so the caller can say why.
             state.failure = state.space->failure();
-            if (!state.failure.empty()) godot::UtilityFunctions::printerr(godot::String::utf8(state.failure.c_str()));
+            if (!state.failure.empty()) godot::UtilityFunctions::printerr(viewer_log_text(state.failure));
         }
         // Keep initial-load sharing, then release models without active owners.
         if (ready) TextureCensusJournal::snapshot("pre_trim");

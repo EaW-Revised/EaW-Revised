@@ -70,6 +70,7 @@ struct ChaseRun {
     bool corvette_hit{};
     std::size_t remembered{}; // the most attackers the squadron's craft remembered at once
     std::size_t wing_remembered{}; // the same for craft 14
+    std::optional<std::size_t> wing_hit{}; // the first recorded tick craft 14 remembers an attacker
     // The last tick the squadron was diverted, if it ever was.
     [[nodiscard]] std::optional<std::size_t> last_diverted() const {
         for (auto index = ticks.size(); index != 0; --index)
@@ -232,33 +233,42 @@ struct ChaseContent {
 [[nodiscard]] ChaseRun run_chase(const std::size_t workers, const ChaseCase& chase,
     const std::optional<int> saved_at = std::nullopt) {
     ChaseRun run;
-    const auto content = chase_content(chase);
+    // Every unit of the chase takes its first scan (FC-06) in one tick, under a seed whose draws give that; the
+    // chase's orders and events, its saves and its recorded ticks count from that tick.
+    auto content = chase_content(chase);
+    std::vector<eawr::sim::EntityId> scanners;
+    for (const auto& unit : content.setup.units) {
+        const bool container = unit.entity_id == 12 || (unit.entity_id == 10 && chase.team);
+        if (!container) scanners.push_back(unit.entity_id);
+    }
+    content.setup.seed = seed_scanning_together(content.setup.seed, scanners);
+    const std::uint64_t lead = first_scan(content.setup.seed, scanners.front());
     auto made = tactical::TacticalSession::create(content.setup, sight_of(chase), content.durability, content.motion,
         std::nullopt, content.combat);
     expect(static_cast<bool>(made), "WMV-17: the chase session builds" + (made ? std::string{} : ": " + made.error().message));
     if (!made) return run;
     auto session = std::move(made).value();
     const auto flee = [&](const int tick) {
-        expect(static_cast<bool>(session.submit({{static_cast<std::uint64_t>(tick), rebel, 1}, {20},
-                   tactical::MovePayload{chase.sideways ? at(chase.gap, 20000) : at(20000, 0)}})),
-            "WMV-17: the target's flight submits");
+        const auto given = session.submit({{static_cast<std::uint64_t>(tick), rebel, 2}, {20},
+            tactical::MovePayload{chase.sideways ? at(chase.gap, 20000) : at(20000, 0)}});
+        expect(static_cast<bool>(given), "WMV-17: the target's flight submits" + (given ? std::string{} : ": " + given.error().message));
     };
-    if (chase.flees_at == 0) flee(0);
     if (chase.order == ChaseOrder::guard_unit)
-        expect(static_cast<bool>(session.submit({{0, empire, 1}, {10}, tactical::GuardPayload{{}, 30}})), "WMV-17: the guard submits");
+        expect(static_cast<bool>(session.submit({{lead, empire, 1}, {10}, tactical::GuardPayload{{}, 30}})), "WMV-17: the guard submits");
     if (chase.order == ChaseOrder::guard_unit && chase.second && !chase.second_idle)
-        expect(static_cast<bool>(session.submit({{0, empire, 2}, {12}, tactical::GuardPayload{{}, 30}})), "FT-09: the second guard submits");
+        expect(static_cast<bool>(session.submit({{lead, empire, 2}, {12}, tactical::GuardPayload{{}, 30}})), "FT-09: the second guard submits");
     if (chase.guarded_turns)
-        expect(static_cast<bool>(session.submit({{0, empire, 3}, {30}, tactical::FacePayload{at(-1000, 0)}})), "WMV-17: the corvette's turn submits");
+        expect(static_cast<bool>(session.submit({{lead, empire, 3}, {30}, tactical::FacePayload{at(-1000, 0)}})), "WMV-17: the corvette's turn submits");
     if (chase.order == ChaseOrder::attack_move)
-        expect(static_cast<bool>(session.submit({{0, empire, 1}, {10}, tactical::AttackMovePayload{at(0, 4000), 0}})),
+        expect(static_cast<bool>(session.submit({{lead, empire, 1}, {10}, tactical::AttackMovePayload{at(0, 4000), 0}})),
             "WMV-17: the attack-move submits");
     if (chase.ambush)
-        expect(static_cast<bool>(session.submit({{0, rebel, 2}, {30}, tactical::MovePayload{at(0, 300)}})), "WTA-29: the corvette's move submits");
+        expect(static_cast<bool>(session.submit({{lead, rebel, 1}, {30}, tactical::MovePayload{at(0, 300)}})), "WTA-29: the corvette's move submits");
     const eawr::platform::ThreadWorkerAdapter executor(workers);
     std::map<eawr::sim::EntityId, math::Vec3> before;
-    for (int tick = 0; tick < chase.ticks; ++tick) {
-        if (saved_at && tick == *saved_at) {
+    for (int tick = 0; tick < static_cast<int>(lead) + chase.ticks; ++tick) {
+        const int at_tick = tick - static_cast<int>(lead);
+        if (saved_at && at_tick == *saved_at) {
             const auto saved = session.save_checkpoint_state();
             auto fresh = tactical::TacticalSession::from_replay(session.record(), sight_of(chase), content.durability,
                 content.motion, std::nullopt, content.combat);
@@ -270,11 +280,11 @@ struct ChaseContent {
             expect(restored.canonical_state_bytes() == live, "WMV-17: the restored chase is the live one");
             session = std::move(restored);
         }
-        if (chase.flees_at != 0 && chase.flees_at == tick) flee(tick);
-        if (chase.kill == tick)
+        if (chase.flees_at == at_tick) flee(tick);
+        if (chase.kill == at_tick)
             expect(static_cast<bool>(session.submit({{static_cast<std::uint64_t>(tick), rebel, 3}, {20}, tactical::DamagePayload{units(6000)}})),
                 "FD-09: the frigate's end submits");
-        if (chase.second_dies == tick)
+        if (chase.second_dies == at_tick)
             expect(static_cast<bool>(session.submit({{static_cast<std::uint64_t>(tick), empire, 4}, {13}, tactical::DamagePayload{units(6000)}})),
                 "FT-09: the second squadron's end submits");
         const auto stepped = session.step(executor);
@@ -286,13 +296,14 @@ struct ChaseContent {
         const auto state = session.squadron_state(10);
         const auto* squadron = instance(*stepped.value().snapshot, 10);
         const auto* target = instance(*stepped.value().snapshot, 20);
-        const bool killed = chase.kill && tick >= *chase.kill;
+        const bool killed = chase.kill && at_tick >= *chase.kill;
         expect(state && state->formation && squadron != nullptr && (target != nullptr || killed), "WMV-17: both sides live through the chase");
         if (!state || !state->formation || squadron == nullptr || (target == nullptr && !killed)) break;
+        if (at_tick < 0) continue;
         const auto seen = [&](const tactical::SquadronState& one, const tactical::TacticalInstance& container) {
             const auto& held = *one.formation;
             return ChaseTick{held.attack_target, held.attack_target == 20, one.approach, one.mode,
-                one.attack_path ? one.attack_path->next_refresh_frame : 0, position(container), held.base_position, target != nullptr ? position(*target) : math::Vec3{},
+                one.attack_path ? one.attack_path->next_refresh_frame - lead : 0, position(container), held.base_position, target != nullptr ? position(*target) : math::Vec3{},
                 one.attack_path ? one.attack_path->cached_position : math::Vec3{}, held.wait.has_value(), held.flight,
                 one.idle_cell.has_value(), tactical::idle_hold(one), 0.0};
         };
@@ -313,8 +324,10 @@ struct ChaseContent {
         if (const auto health = session.durability_state(30)) run.corvette_hit |= health->hull < units(1000);
         if (const auto health = session.durability_state(chase.team ? 11 : 10))
             run.remembered = std::max(run.remembered, health->attackers.size());
-        if (const auto health = chase.wing ? session.durability_state(14) : std::nullopt)
+        if (const auto health = chase.wing ? session.durability_state(14) : std::nullopt) {
             run.wing_remembered = std::max(run.wing_remembered, health->attackers.size());
+            if (!run.wing_hit && !health->attackers.empty()) run.wing_hit = run.ticks.size() - 1;
+        }
     }
     return run;
 }
@@ -582,19 +595,20 @@ void test_chase_extension() {
 }
 
 void test_chase_extension_member() {
-    // Only the unarmed wing craft 14 can be hit, and only it tracks damage. The team flies in from 900 units out
+    // Only the unarmed wing craft 14 can be hit, and only it tracks damage. The team flies in from 800 units out
     // to guard the corvette at the origin. The frigate stands in the armed craft 11's scan box on that way but
     // beyond the guard range and 11's reach from its edge; 11 alone can take it, and must count 14's record.
     ChaseCase chase{true, units(600), units(5000), 1500, units(1), 300, ChaseOrder::guard_unit, true};
     chase.wing = chase.tracked_wing = true;
-    chase.start = 900;
+    chase.start = 800;
     const auto run = run_chase(1, chase);
     expect(run.ticks.size() == 300 && run.wing_remembered == 1 && run.remembered == 0,
         "WTA-30: only the wing craft remembers the frigate, " + std::to_string(run.wing_remembered) + " and "
             + std::to_string(run.remembered));
     const auto taken = std::find_if(run.ticks.begin(), run.ticks.end(), [](const auto& tick) { return tick.diverted; });
     expect(taken != run.ticks.end(),
-        "WMV-17: an undamaged craft's scan extends against an attacker that damaged another member of its team");
+        "WMV-17: an undamaged craft's scan extends against an attacker that damaged another member of its team, wing hit at "
+            + (run.wing_hit ? std::to_string(*run.wing_hit) : std::string{"none"}));
     expect_worker_equality(chase, run, "WMV-17 member extension");
     auto plain = chase;
     plain.extension = {};
@@ -674,7 +688,13 @@ void test_diversion_return() {
         expect(run.ticks[301].waiting && run.ticks[303].waiting && run.ticks[303].mode == tactical::SquadronMode::idle,
             label + ": it waits for its craft's next scans first");
         expect(gap_between(run.ticks[303].at, run.ticks[300].at) < 100.0, label + ": where the fight ended");
-        expect(!run.ticks[350].waiting && run.ticks[350].mode == tactical::SquadronMode::move, label + ": then it flies back");
+        // The wait lasts until its craft scanned, and while it still flies the approach it had planned to the target.
+        const auto back = std::find_if(run.ticks.begin() + 301, run.ticks.end(), [](const auto& tick) { return !tick.waiting; });
+        const auto back_at = back - run.ticks.begin();
+        expect(back != run.ticks.end() && back->mode == tactical::SquadronMode::move
+                && (back_at <= 350 || run.ticks[350].approach),
+            label + ": then it flies back, waiting until " + std::to_string(back_at) + ", approach "
+                + std::to_string(run.ticks[350].approach));
         expect(run_chase(1, chase, 303).hashes == run.hashes, label + ": a save in the wait continues like the live run");
         expect(run.ticks.back().mode == tactical::SquadronMode::idle
                 && gap_between(run.ticks.back().at, run.ticks[299].hold) < 200.0,

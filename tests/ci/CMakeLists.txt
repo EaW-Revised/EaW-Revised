@@ -37,6 +37,9 @@ add_test(
 )
 add_test(NAME ci_tag_registry_no_targets COMMAND "${Python3_EXECUTABLE}"
          "${CMAKE_CURRENT_SOURCE_DIR}/test_tag_registry_no_targets.py")
+# Every sound tag of the data names what starts it in a space and in a land battle (docs/tag-coverage.md, sound routes).
+add_test(NAME ci_sound_routes COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_sound_routes.py")
+set_tests_properties(ci_sound_routes PROPERTIES LABELS "ci-tools")
 
 # The XML literal gate (docs/tag-coverage.md): source code must not name a FoC XML tag next to a numeric literal, except
 # a documented `xml-fallback:` default or an entry of config/xml-literal-allowlist.json (which may only shrink).
@@ -133,6 +136,8 @@ add_test(
     COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/test_release_version.py"
 )
 set_tests_properties(ci_release_version PROPERTIES ENVIRONMENT "EAWR_CMAKE_COMMAND=${CMAKE_COMMAND}")
+# Configures with CMake's default generator, whose build tool a Windows host without a compiler does not have (#13318).
+set_property(TEST ci_release_version APPEND PROPERTY LABELS needs-compiler)
 
 # Contracts added by the melee, menu, minimap and galactic HUD work.
 eawr_add_python_contract(python_performance_melee_parity_analyze tests.performance.test_melee_parity_analyze)
@@ -158,6 +163,8 @@ eawr_add_python_contract(python_performance_hull_drill tests.performance.test_hu
 eawr_add_python_contract(python_performance_load_frame_watchdog tests.performance.test_load_frame_watchdog)
 eawr_add_python_contract(python_performance_gc_quality tests.performance.test_gc_quality)
 eawr_add_python_contract(python_performance_perf_capture_summary tests.performance.test_perf_capture_summary)
+
+
 
 
 

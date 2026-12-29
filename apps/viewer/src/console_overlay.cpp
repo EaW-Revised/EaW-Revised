@@ -3,6 +3,7 @@
 
 #include "viewer_path.hpp"
 #include "settings_store.hpp"
+#include "viewer_log_path.hpp"
 
 #include "eawr/presentation/ui/text_file.hpp"
 
@@ -398,7 +399,7 @@ void EawrConsoleOverlay::save_height() {
     settings.gameplay.developer_console_height_permille = static_cast<int>(height_fraction_ * 1000.0F + 0.5F);
     std::string error;
     if (!SettingsStore{ViewerPath(settings_file_).native()}.save(settings, error))
-        UtilityFunctions::push_warning(String("[console] the height was not saved: ") + godot_text(error));
+        UtilityFunctions::push_warning(String("[console] the height was not saved: ") + viewer_log_text(error));
     ActiveSettings::set(std::move(settings));
 }
 
@@ -406,7 +407,7 @@ void EawrConsoleOverlay::save_history() {
     if (history_file_.empty()) return;
     std::string error;
     if (!presentation::ui::write_text_file_atomic(ViewerPath(history_file_).native(), console::serialize_history(session_.history()), error))
-        UtilityFunctions::push_warning(String("[console] the history file was not written: ") + godot_text(error));
+        UtilityFunctions::push_warning(String("[console] the history file was not written: ") + viewer_log_text(error));
 }
 
 std::string EawrConsoleOverlay::report_json() const {

@@ -231,10 +231,11 @@ void CampaignScoreDialog::refresh() {
             if (auto* list = Object::cast_to<ItemList>(control)) {
                 list->clear();
                 auto text = captions_.list_key.empty() ? std::string{} : style_.text(captions_.list_key);
-                if (view_ && view_->cheated) {
-                    // DC-3 #8377: a game that used a debug command says so on its result screen.
-                    auto line = style_.text("TEXT_EAWR_CHEATS_VICTORY");
-                    if (line.empty() || line == "TEXT_EAWR_CHEATS_VICTORY") line = "Cheats were used in this game.";
+                // DC-3 #8377: a game that used a debug command says so on its result screen; DC-7 #8374: so does one whose host
+                // allowed them.
+                if (const auto cheats = viewer::galactic::campaign_score_cheats(view_.get()); !cheats.key.empty()) {
+                    auto line = style_.text(cheats.key);
+                    if (line.empty() || line == cheats.key) line = cheats.fallback;
                     text += (text.empty() ? std::string{} : std::string(1, char{10})) + line;
                 }
                 for (const auto& line : wrap_lines(*list, text)) {

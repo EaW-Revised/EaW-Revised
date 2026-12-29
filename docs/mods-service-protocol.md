@@ -221,19 +221,20 @@ The first request of every session.
 ```
 
 - `protocol`: the version this service speaks.
-- `service_version`: the service's own version; in v1 the game's project version.
+- `service_version`: the service's own version; the service ships with the game, so it equals `game_release`, suffix included
+  (the launcher's About box shows it).
 - `engine_build`: the engine build identity (the same string the multiplayer handshake shows; it changes with
   every build and is informational).
 - `game_release`: the game release version this service ships with: the release's own version, which is the
-  project version, or for a numbered preview or candidate build the version with its label (`0.3.14-preview.2`,
-  `0.3.14-rc1`, from the `EAWR_KIT_LABEL` the release is cut with); the project version for a local build, a kit or any
-  other label. The launcher's update check compares this with the release tags, so a preview build must report its own
+  project version, or for a numbered preview, candidate or private kit the version with its label (`0.3.14-preview.2`,
+  `0.3.14-rc1`, `0.3.14-preview.2.kit.6`, from the `EAWR_KIT_LABEL` the build is cut with); the project version for a local
+  build or any other label. The launcher's header shows it ("Game 0.3.14-preview.2"). The launcher's update check compares this with the release tags, so a preview build must report its own
   number: a plain `0.3.14` ranks above every `0.3.14-preview.N` and hides the next preview from its players. The
   launcher's release manifest range (for example `game >=0.3.0 <0.4.0`) is checked against this.
 - `kit_build` (1.10): the player-facing form of `engine_build`, `<label> (<short commit>)` plus ` dirty` for a modified
   tree. A release build sets the label to the kit (for example `0.3.2g`) through the `EAWR_KIT_LABEL` configure
   override; a development build's label is the project version. Display only. `game_release` stays a version the
-  launcher parses (the project version, or with a `-rc<N>` / `-preview.<N>` suffix). Older services omit it: show
+  launcher parses (the project version, or with a `-rc<N>` / `-preview.<N>` / `-preview.<P>.kit.<N>` suffix). Older services omit it: show
   `engine_build`.
 - `capabilities`: the implemented method names, sorted.
 
@@ -908,6 +909,7 @@ patched copy (1.21) is written with its changes in it. **It writes
 only inside that patch mod.** The folder is created on first use and
 carries `eawr-patch.json` with the profile id, which is how it is found again; a folder of that name without the marker
 is left alone and a numbered name is used. A file already in the patch is left as it is.
+Folders and files that are already there keep their upper and lower case (`data` stays `data`).
 
 ```json
 {"dry_run": false, "files": 3, "bytes": 4200, "from_archive": 2, "already_there": 1,
@@ -950,14 +952,17 @@ chain_fingerprint}`. Exactly one of `text` and `problem` is null. A text is only
 
 `patches.save {profile, layer, path, name, text}` writes that text to `Data/EAWR/Patches/<name>.eawpatch` of the mod and moves the full
 copy, which would hide it, to `Edited copies/` in the same mod. It returns `{file, kept_copy}`, both absolute paths. Nothing is
-deleted or overwritten, and a failure leaves the mod as it was. The next step is a new load check.
+deleted or overwritten, and a failure leaves the mod as it was. Folders the mod already has are used in their own upper and
+lower case, so a mod with `data` gets no second folder `Data`. The next step is a new load check.
 
 - `name`: 1 to 60 of `a-z`, `0-9`, `-` and `_`.
 - Errors: `EAWR-MODS-SVC-0016` while a game runs the profile; `EAWR-MODS-SVC-0017` when the folder cannot be written;
   `EAWR-MODS-SVC-0005` for a mod outside the game's Mods folder, a name in use, a missing copy or an unsafe path.
 
 The load check (`loadcheck.start`) reports each unfit feature as error `EAWR-VFS-0014` and is then not clean, and each skipped line of a
-text list (`EAWR-UI-0106`) and each skipped icon (`EAWR-ASSET-0015`) as a warning.
+text list (`EAWR-UI-0106`) and each skipped icon (`EAWR-ASSET-0015`) as a warning. A text that a stronger
+submod's list replaces is allowed: it is information with a code of its own (`EAWR-UI-0107`), so it is not in `warning_count` and does
+not hide a skipped line.
 
 ## 7. Process lifetime
 

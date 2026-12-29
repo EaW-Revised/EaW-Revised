@@ -107,6 +107,36 @@ struct BattleSeatView {
     return {true, binding->player, true};
 }
 
+// #12690: whether `seat` is on its way into a battle, so its galaxy map takes no input: from the accepted Begin (the camera flight
+// and its fade, then the set-up of the battle) until the battle view is up. The caller drops the hold once that view exists. An open
+// prompt or vote and an open join do not hold, nor does a seat outside the fight: other players act on. A Begin that was refused, a
+// battle that ended and one whose view failed (`failed_view`) open the map again, because the rule reads only the publication.
+// A battle that starts without a prompt has no Begin; it holds from its active conflict on.
+[[nodiscard]] inline bool battle_load_closes_galaxy(const platform::LiveGameFrame& frame, const sim::SeatId seat,
+    const bool on_map = false, const sim::EntityId failed_view = 0) {
+    if (frame.pending_conflict) {
+        const auto& pending = *frame.pending_conflict;
+        const bool accepted = pending.zoom_wait || (!pending.choice_ready && !pending.votes.empty()
+            && pending.arbitration.route == campaign::ConflictRoute::tactical);
+        if (!accepted || !frame.latest) return false;
+        const auto seats = frame.latest->seats();
+        return std::any_of(seats.begin(), seats.end(), [&](const auto& row) {
+            return row.seat_id == seat && row.active && row.kind == sim::SeatKind::human
+                && (row.player == pending.conflict.invader || row.player == pending.conflict.defender);
+        });
+    }
+    return frame.conflict && frame.conflict->id != failed_view && battle_seat_view(frame, seat, on_map).enter;
+}
+// What the closed map does with one input event. The loading screen, once it is up, has its own input rules (its Begin button and
+// error box must work), and an open window (the game menu, a network dialog) keeps its input: nobody else can answer it.
+struct BattleLoadGate final {
+    bool closed{}, loading_screen{}, window_open{};
+    [[nodiscard]] constexpr bool takes(const bool button_release) const noexcept {
+        // A button release passes: its press came before the gate closed and must not leave a control held down.
+        return closed && !loading_screen && !window_open && !button_release;
+    }
+};
+
 // #9283: this seat stays out of the running battle (no battle player): the galaxy stays held for the clock, but the seat's own
 // orders are open. The viewer reads it once per publication; the session admits the same orders.
 [[nodiscard]] inline bool stayout_orders_open(const platform::LiveGameFrame& frame, const sim::SeatId seat, const sim::galactic::PlayerId local_player) {

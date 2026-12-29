@@ -6,6 +6,7 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <string>
 #include <vector>
 
 namespace eawr::sim::tactical {
@@ -45,6 +46,11 @@ struct LandFireDeployment {
     Gate body;
     std::vector<Gate> mounts; // XML HardPoints order including inert slots
     std::optional<Clocks> clocks;
+    // LDA-01. The locomotor owns these phases independently of any modal ability.
+    bool automatic{}, shield_only_deployed{};
+    bool auto_deploys{true}; // WLAB-90: Auto_Deploys, Yes when the tag is absent
+    math::Fixed walk_distance{}, walk_speed{}, walk_rate{};
+    std::string shield_mesh{};
 
     // WLAB-09, LR13-19. An expiring slot cannot own a stationary phase.
     // A clip with only the duplicate terminal sample has no playable pose.

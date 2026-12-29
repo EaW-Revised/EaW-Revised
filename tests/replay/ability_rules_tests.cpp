@@ -971,6 +971,54 @@ void test_turbo_session() {
 }
 
 
+// #13443: while a player's switch is on, a recharge of its units ends on the next tick (RCC-101). Off, or another player's switch,
+// leaves the normal recharge. TURBO from tick 60 runs out at 660 and would recharge to 2160.
+void test_instant_recharge() {
+    struct Case { tactical::PlayerId issuer; std::optional<std::uint64_t> off; bool instant; };
+    for (const auto& scenario : {Case{1, std::nullopt, true}, Case{1, 100, false}, Case{2, std::nullopt, false}}) {
+        std::vector<std::string> reference;
+        for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+            auto start = setup();
+            start.debug_permitted = true;
+            auto created = tactical::TacticalSession::create(start, {}, durability(), motion(), std::nullopt, {}, {}, abilities({}));
+            expect(static_cast<bool>(created), "instant recharge: the session is created");
+            if (!created) return;
+            auto session = std::move(created).value();
+            const auto cheat = [&](const std::uint64_t tick, const std::uint64_t sequence, const std::uint32_t value) {
+                tactical::PlayerCommand order{{tick, scenario.issuer, sequence}, {},
+                    tactical::BattleCheatPayload{tactical::BattleCheatKind::instant_recharge, value, 0}};
+                order.debug = true;
+                expect(static_cast<bool>(session.submit(order)), "instant recharge: the switch submits");
+            };
+            const tactical::AbilityPayload turbo_on{tactical::AbilityKind::turbo, tactical::AbilityAction::activate};
+            cheat(0, 0, 1);
+            expect(static_cast<bool>(session.submit(command(60, 1, 1, 1, turbo_on))), "instant recharge: TURBO submits");
+            if (scenario.off) cheat(*scenario.off, 2, 0);
+            expect(static_cast<bool>(session.submit(command(661, 1, 3, 1, turbo_on))), "instant recharge: TURBO submits again");
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            std::vector<std::string> hashes;
+            while (session.completed_tick() < 670) {
+                const auto stepped = session.step(executor);
+                expect(static_cast<bool>(stepped), "instant recharge: a step succeeds");
+                if (!stepped) return;
+                hashes.push_back(stepped.value().state_sha256);
+                if (session.completed_tick() != 661) continue;
+                const auto spent = session.ability_state(1);
+                expect(spent && !spent->slots[0].active && spent->slots[0].ready_tick == (scenario.instant ? 661U : 2160U),
+                    "instant recharge: the expired ability is ready on the next tick only for the player whose switch is on");
+            }
+            const auto state = session.ability_state(1);
+            expect(state && state->slots[0].active == scenario.instant && (!scenario.instant || state->slots[0].started_tick == 661),
+                "instant recharge: the ability can be used again at once only with the switch on");
+            if (reference.empty()) reference = hashes;
+            expect(hashes == reference, "instant recharge: the same hashes with every worker count");
+            const auto bytes = tactical::write_replay(session.record());
+            const auto parsed = bytes ? tactical::parse_replay(bytes.value()) : eawr::core::Result<tactical::TacticalReplay>::failure({});
+            expect(parsed && parsed.value() == session.record(), "instant recharge: the switch survives the replay format");
+        }
+    }
+}
+
 void test_expiry_snapshot_keeps_timed_duration() {
     std::vector<std::string> baseline;
     for (const std::size_t workers : {1U, 2U, 4U, 8U}) {

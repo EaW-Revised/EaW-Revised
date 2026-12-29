@@ -198,7 +198,7 @@ StoryQuietNotice story_quiet_notice(const std::string_view text, const std::stri
     // WST-144: no text means no line, but the sound does not depend on the text.
     StoryQuietNotice notice;
     notice.line = !text.empty();
-    if (sound_on) (notice.line ? notice.line_sound : notice.sound) = mission_sound;
+    if (sound_on) notice.sound = mission_sound;
     return notice;
 }
 

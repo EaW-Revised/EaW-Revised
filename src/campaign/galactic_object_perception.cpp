@@ -198,7 +198,7 @@ struct WorldResolver final : ai::LookupResolver {
         }
         if (targeted && tokens.size() == 2
             && (tokens[1] == "STARBASELEVELUNNORMALIZED" || tokens[1] == "MAXSTARBASELEVELUNNORMALIZED")) {
-            // GOL-23: the current level can change during a story call. The authored maximum cannot.
+            // GOL-24: the current level can change during a story call. The authored maximum cannot.
             if (tokens[1] == "STARBASELEVELUNNORMALIZED" && staged) {
                 const auto level = staged->starbase_level(*target);
                 if (!level) { why = level.error().message; return {}; }

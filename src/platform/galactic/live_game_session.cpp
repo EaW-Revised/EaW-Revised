@@ -87,6 +87,8 @@ void configure_galactic_ai_lane_executor() {
 }
 
 namespace {
+constexpr std::string_view prebattle_save_name = "Auto Save";
+
 // Diagnostic timing is opt-in; the mutex wait probes log after releasing the lock.
 bool publication_timing_enabled() {
     static const bool enabled = [] {
@@ -529,7 +531,11 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::prepar
                 if (stopped()) return work; // the consuming steps check it before they read the work
                 if (story_only) {
                     work.story_scripts.emplace(load_story_scripts());
-                    if (!*work.story_scripts || !work.story_scripts->value()->runs_scripts() || stopped()) return work;
+                    if (!*work.story_scripts || stopped()) return work;
+                    if (!work.story_scripts->value()->runs_scripts()) {
+                        const auto perceives = campaign::campaign_serves_human_perception(filesystem, catalog, data, plan);
+                        if (!perceives || !perceives.value() || stopped()) return work;
+                    }
                 }
                 work.runtime.emplace(campaign::prepare_stock_galactic_ai_runtime(filesystem, catalog, data, types, plan, {},
                     std::make_shared<sim::InlineExecutor>(), uses_fog, galactic::galactic_max_objects, galactic::galactic_max_objects, difficulty,
@@ -724,6 +730,7 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::prepar
     // ambient factions without an authored campaign assignment (GCMP-AI-03) starts like an all-human one.
     const bool has_ai = campaign::galactic_ai_selects_any_player(data, campaign_plan);
     // WST-03/53: authored plot scripts run even when no seat has an AI controller.
+    // WGA-80: so is the perception of a human whom the campaign assigns an AI player type; the same runtime serves both.
     // Old checkpoints with no native owner restore by their original empty-story path.
     bool story_only = false;
     bool old_without_native = false;
@@ -752,7 +759,14 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::prepar
             if (!old_without_native && !exact_checkpoint.empty()) return Result::failure(scripts.error());
             optional_runtime_notes.push_back(std::string(old_without_native ? "story-only future restore unavailable: "
                 : "story scripts not started: ") + scripts.error().message);
-        } else story_only = scripts.value()->runs_scripts();
+        } else {
+            story_only = scripts.value()->runs_scripts();
+            if (!story_only) {
+                const auto perceives = campaign::campaign_serves_human_perception(filesystem, catalog, data, campaign_plan);
+                if (perceives) story_only = perceives.value();
+                else optional_runtime_notes.push_back("perception of the human players not started: " + perceives.error().message);
+            }
+        }
     }
     std::vector<NativeAiPlayer> native_ai_players;
     if (stopped()) return cancelled();
@@ -805,7 +819,7 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::prepar
                 own_vocabulary.emplace(std::move(vocabulary).value());
             }
             if (core::gc_load::trace.active()) core::gc_load::trace.mark(std::string("prep.ai_runtime.object_query_unit_tables.shared=") + (shared_hit ? "hit" : "own"));
-            auto query_catalog = campaign::make_galactic_object_query_catalog(shared_hit ? shared_tables->tables() : *own_vocabulary, players.types, players.unplaced_types);
+            auto query_catalog = campaign::make_galactic_object_query_catalog(shared_hit ? shared_tables->tables() : *own_vocabulary, players.types, players.unplaced_types, &types);
             if (!query_catalog) return Result::failure(query_catalog.error());
             campaign::GalacticObjectEffectsFactory effects = [starting = services.value().stock_starting_forces,
                 query_catalog = std::make_shared<const campaign::GalacticObjectQueryCatalog>(std::move(query_catalog).value()), players, perception = content.value()->perception()](galactic::GalacticSession& world,
@@ -929,7 +943,7 @@ core::Result<std::unique_ptr<PreparedLiveCampaign>> PreparedLiveCampaign::prepar
             return core::Result<void>::success();
         };
         if (auto configured = configure_runtime(); !configured) {
-            // Only a story-only runtime can be given up, and only where no saved native state needs it: the AI-less campaign
+            // Only a runtime without an AI player can be given up, and only where no saved native state needs it: the AI-less campaign
             // started before this runtime existed, so its data (AI players, plans, perception) must not refuse it now.
             if (!story_only || (!old_without_native && !exact_checkpoint.empty())) return Result::failure(configured.error());
             optional_runtime_notes.push_back(std::string(old_without_native ? "story-only future restore unavailable: "
@@ -1111,6 +1125,23 @@ std::uint64_t PreparedLiveRestore::completed_tick() const noexcept { return impl
 const std::vector<std::uint8_t>& PreparedLiveRestore::presentation_hints() const noexcept { return impl_->restored.presentation_hints; }
 const std::string& PreparedLiveRestore::state_sha256() const noexcept { return impl_->state_sha256; }
 
+void LiveStoryPause::step(const std::uint32_t depth, const bool battle_hold,
+    const std::span<const galactic::story::Triggered> rewards) {
+    const auto change = [](const galactic::story::Triggered& reward) {
+        if (!reward.outcome.starts_with("applied")) return 0;
+        return reward.reward_type == "PAUSE_GALACTIC" ? 1 : reward.reward_type == "UNPAUSE_GALACTIC" ? -1 : 0;
+    };
+    const auto limit = [&](const std::int64_t counter) {
+        levels_ = std::clamp<std::int64_t>(levels_, 0, std::max<std::int64_t>(0, counter - (battle_hold ? 1 : 0)));
+    };
+    // The step's commands came before its rewards: take the rewards off the counter to see what the commands left.
+    std::int64_t before = depth;
+    for (const auto& reward : rewards) before -= change(reward);
+    limit(before);
+    for (const auto& reward : rewards) levels_ = std::max<std::int64_t>(0, levels_ + change(reward));
+    limit(depth);
+}
+
 class LiveGameSession::Impl {
 public:
     class Feed;
@@ -1129,6 +1160,7 @@ public:
     }
     void initialize(bool recovering = false) {
         story_feed_.play_movies(options_.story_movies && !options_.step_driver);
+        story_pause_ = {};
         script_faults_ = ScriptFaultLedger(options_.fault_files);
         if (!options_.manual_ability_players.empty()) session_->set_manual_ability_players(options_.manual_ability_players);
         debug_used_.store(session_->debug_used().used(), std::memory_order_relaxed);
@@ -1478,6 +1510,7 @@ public:
                 view.condition = result->condition; view.local_player = player;
                 view.local_won = view.condition.player == player;
                 view.cheated = session_->debug_used().used();
+                view.cheats_allowed = save_detail::host_allowed_cheats(session_->galaxy().setup());
                 if (winner != monitor->context.players.end()) view.winner_faction = winner->faction;
                 view.route = snapshot->multiplayer() ? CampaignEndRoute::multiplayer_quit : CampaignEndRoute::score;
                 view.ending_mode = snapshot->multiplayer() ? CampaignEndingMode::other_multiplayer : CampaignEndingMode::solo;
@@ -1626,6 +1659,9 @@ public:
                         published.pending_alert = LiveGalacticEvent::PendingAlert{
                             alert->second.invader, alert->second.defender, alert->second.land};
                 }
+                if (event.kind == galactic::GalacticEventKind::planet_combat_begin)
+                    if (const auto found = stepped.value().land_invasions.find(event.value); found != stepped.value().land_invasions.end())
+                        published.land_invader = found->second;
                 if (event.kind == galactic::GalacticEventKind::planet_owner_changed) {
                     if (const auto* control = stepped.value().galaxy->control()) {
                         const auto owner = std::find_if(control->players.begin(), control->players.end(),
@@ -1718,10 +1754,21 @@ public:
             if (particle_feed_.size() > particle_retention) particle_feed_.pop_front(); // a presentation bound
         }
         // WST-58: unhashed holocron goal requests; the feed also keeps each owner's objective state for a reader that falls behind.
+        // WST-124: a seat with a battle player leaves the galaxy for the battle. One that stays out or only watches does not.
+        std::set<sim::galactic::story::Player> in_battle;
+        if (const auto* conflict = session_ ? session_->conflict() : nullptr)
+            for (const auto& bound : conflict->seats) {
+                if (bound.player == 0) continue;
+                for (const auto& seat : frame_.latest->seats())
+                    if (seat.seat_id == bound.seat && seat.active && seat.kind == galactic::SeatKind::human) in_battle.insert(seat.player);
+            }
         story_feed_.publish(stepped.value().story_presentation, [this](sim::galactic::story::Player owner) {
             return session_ ? session_->story_goals(owner) : nullptr;
-        });
+        }, LiveStoryFeed::Clock::now(), in_battle);
         settle_story_movie();
+        story_pause_.step(session_->galaxy().clock().pause_depth,
+            session_->pending_conflict() || session_->conflict() || session_->battle_summary_hold() != 0, stepped.value().story_triggers);
+        frame_.story_pause_levels = story_pause_.levels();
         story_notice_publications_.clear();
         frame_.story_notices.reset();
         if (!stepped.value().story_notices.empty()) {
@@ -1793,7 +1840,8 @@ public:
             battle_frame_ = {battle_frame_.latest ? battle_frame_.latest : snapshot, snapshot, Clock::now()};
             battle_snapshots_.push_back(snapshot);
             if (battle_snapshots_.size() > 64) battle_snapshots_.pop_front();
-            battle_events_.record(*snapshot, stepped.value().asteroid_impacts, battle_base_types_, stepped.value().damage_changes);
+            battle_events_.record(*snapshot, stepped.value().asteroid_impacts, battle_base_types_, stepped.value().damage_changes,
+                stepped.value().land_notices, stepped.value().duel_wins);
             publish_battle_presentation(stepped.value().battle_presentation, snapshot->completed_tick());
             if (session_->conflict()) {
                 for (auto& call : script_presentation::calls(stepped.value().battle_presentation, snapshot->completed_tick())) {
@@ -2297,7 +2345,7 @@ public:
         const auto mounted = options_.saves.mounted_mods_snapshot ? options_.saves.mounted_mods_snapshot() : options_.saves.mounted_mods;
         auto saved = checkpoint::capture_save_sections(*session_, identities, request.presentation_hints, mounted);
         if (!saved) return saved;
-        if (auto identity = save_detail::save_campaign(options_.saves, session_->galaxy().setup(), request.seat)) {
+        if (auto identity = save_detail::save_campaign(options_.saves, session_->galaxy().seats(), request.seat)) {
             identity->this_pc_only = true; // #8876: the list tells it apart from a save every player agreed to
             saved.value().sections.push_back(save_detail::encode_campaign(*identity));
         }
@@ -2321,7 +2369,7 @@ public:
             if (section.id == static_cast<std::uint16_t>(checkpoint::SectionId::mod_list)) section.bytes = std::move(*description);
         if (!presentation_hints.empty()) container.value().sections.push_back({
             static_cast<std::uint16_t>(checkpoint::SectionId::presentation_hints), 1, false, presentation_hints});
-        if (const auto identity = save_detail::save_campaign(options_.saves, session_->galaxy().setup(), seat))
+        if (const auto identity = save_detail::save_campaign(options_.saves, session_->galaxy().seats(), seat))
             container.value().sections.push_back(save_detail::encode_campaign(*identity));
         if (auto seating = save_detail::seating_section(options_.saves)) container.value().sections.push_back(std::move(*seating));
         return container;
@@ -2341,7 +2389,7 @@ public:
             return finish_write_times(saved.write_times, publish_from, &none);
         }
         LiveSaveRequest request;
-        request.seat = *saved.copy_for; request.name = "Auto Save"; request.overwrite = true;
+        request.seat = *saved.copy_for; request.name = prebattle_save_name; request.overwrite = true;
         request.autosave = true; request.prebattle = true;
         auto container = agreed_save_file(saved, request.seat, request.presentation_hints);
         if (!container) return drop(container.error());
@@ -2449,7 +2497,7 @@ public:
                 }
                 saved.value().sections.push_back(std::move(encoded).value());
             }
-            if (const auto identity = save_detail::save_campaign(options_.saves, session_->galaxy().setup(), request.seat))
+            if (const auto identity = save_detail::save_campaign(options_.saves, session_->galaxy().seats(), request.seat))
                 saved.value().sections.push_back(save_detail::encode_campaign(*identity));
             saved.value().sections.push_back(checkpoint::encode_build_identity(core::build_identity()));
             if (auto seating = save_detail::seating_section(options_.saves)) saved.value().sections.push_back(std::move(*seating));
@@ -2523,7 +2571,7 @@ public:
             prebattle_saved_ = pending->id;
             if (std::exchange(skip_next_prebattle_autosave_, false)) return;
             LiveSaveRequest request;
-            request.seat = host->seat_id; request.name = "Auto Save"; request.overwrite = true;
+            request.seat = host->seat_id; request.name = prebattle_save_name; request.overwrite = true;
             request.autosave = true; request.prebattle = true;
             const std::lock_guard lock(mutex_);
             const bool busy = std::any_of(save_outcomes_.begin(), save_outcomes_.end(), [](const auto& row) {
@@ -2544,7 +2592,7 @@ public:
             prebattle_saved_ = pending->id;
             if (std::exchange(skip_next_prebattle_autosave_, false)) return;
             LiveSaveRequest request;
-            request.seat = at->seat; request.name = "Auto Save"; request.overwrite = true;
+            request.seat = at->seat; request.name = prebattle_save_name; request.overwrite = true;
             request.autosave = true; request.prebattle = true;
             LiveGameOrder save{at->seat, galactic::SaveRequest{0, false, true, true}, tick};
             {
@@ -2668,6 +2716,13 @@ public:
             context.reject_order = [&](const LiveGameOrder& order, core::Diagnostic error) {
                 const std::lock_guard lock(mutex_);
                 settle_refused_save_locked(order, error);
+            };
+            context.save_filename = [&](const galactic::GalacticEvent& event, const bool copy) -> std::string {
+                if (copy) return save_detail::slot_file({}, prebattle_save_name).filename().string();
+                const std::lock_guard lock(mutex_);
+                const auto found = save_requests_.find(event.value);
+                if (found == save_requests_.end() || found->second.seat != event.producer) return {};
+                return save_detail::slot_file({}, found->second.name).filename().string();
             };
             context.adopt_recovered_owner = [&](RecoveredGameOwner replacement) -> core::Result<void> {
                 if (!replacement.session || replacement.session->completed_tick() != replacement.completed_tick
@@ -3008,6 +3063,7 @@ public:
     std::uint64_t galactic_cursor_{};
     std::deque<LiveGalacticEvent> galactic_events_;
     LiveStoryFeed story_feed_;
+    LiveStoryPause story_pause_;
     // WST-73: the movie the story waited for after the last step, and the one whose end is on its way to it; guarded by mutex_.
     std::uint64_t story_movie_{}, story_movie_reported_{};
     static constexpr std::size_t particle_retention = 4096;
@@ -4028,6 +4084,15 @@ LiveStoryPresentations LiveGameSession::story_presentation_after(const std::uint
     std::set<galactic::story::Player> humans;
     for (const auto& [seat_id, frame] : impl_->view_frames_) if (frame.latest) humans.insert(frame.latest->view_player());
     return impl_->story_feed_.after(cursor, view->second.latest->view_player(), humans);
+}
+LiveStoryPresentations LiveGameSession::read_story_presentation(const std::shared_ptr<LiveStoryTextWatch>& watch,
+    const std::vector<std::uint64_t>& shown, const std::uint64_t cursor, const galactic::SeatId seat) {
+    const std::lock_guard lock(impl_->mutex_);
+    const auto view = impl_->view_frames_.find(seat);
+    if (view == impl_->view_frames_.end() || !view->second.latest) return impl_->story_feed_.read(watch, shown, cursor, std::nullopt);
+    std::set<galactic::story::Player> humans;
+    for (const auto& [seat_id, frame] : impl_->view_frames_) if (frame.latest) humans.insert(frame.latest->view_player());
+    return impl_->story_feed_.read(watch, shown, cursor, view->second.latest->view_player(), humans);
 }
 std::optional<LiveStoryMovie> LiveGameSession::story_movie() const {
     const std::lock_guard lock(impl_->mutex_);

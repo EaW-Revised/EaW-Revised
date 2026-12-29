@@ -1,11 +1,13 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <span>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace eawr::presentation::godot_backend::detail {
@@ -77,6 +79,56 @@ private:
     std::vector<std::uint8_t> current_, previous_;
     std::size_t split_{};
     bool pending_{}, comparable_{};
+};
+
+// One merged emitter's part of its group: what it packed, what the group last took, and whether a pack, a commit, a
+// leave or a rejoin changes the group's mesh. A pack runs on a worker and touches only this object; the rest runs on
+// the caller thread. Each bool answer says that the group is dirty.
+class MergedEmitterStream final {
+public:
+    // The caller writes every byte of vertices() and attributes() between begin_pack and end_pack.
+    void begin_pack(const std::size_t vertices, const std::size_t vertex_stride, const std::size_t attribute_stride) {
+        bytes_.prepare(vertices * vertex_stride, vertices * attribute_stride);
+        live_vertices_ = vertices;
+    }
+    void end_pack(const std::span<const std::uint32_t> indices) {
+        const bool same_topology = committed_vertices_ == live_vertices_
+            && std::equal(indices_.begin(), indices_.end(), indices.begin(), indices.end());
+        unchanged_ = same_topology && bytes_.unchanged();
+        if (!same_topology) indices_.assign(indices.begin(), indices.end());
+    }
+    // An empty stream was prepared: nothing to pack.
+    void pack_empty() noexcept { live_vertices_ = 0; }
+
+    // The group takes a nonempty packed stream.
+    [[nodiscard]] bool commit() noexcept {
+        const bool dirties = !in_group_ || !unchanged_;
+        in_group_ = true;
+        committed_vertices_ = live_vertices_;
+        bytes_.commit();
+        return dirties;
+    }
+    // The emitter has nothing to draw any more; the caller also leaves the group.
+    void commit_empty() noexcept {
+        live_vertices_ = committed_vertices_ = 0;
+        bytes_.commit();
+    }
+    [[nodiscard]] bool leave() noexcept { return std::exchange(in_group_, false); }
+    // Shown again: the stream it held when it left is drawn as it is.
+    [[nodiscard]] bool can_rejoin() const noexcept { return !in_group_ && live_vertices_ != 0; }
+    [[nodiscard]] bool rejoin() noexcept { return can_rejoin() && !std::exchange(in_group_, true); }
+
+    [[nodiscard]] bool in_group() const noexcept { return in_group_; }
+    [[nodiscard]] std::size_t live_vertices() const noexcept { return live_vertices_; }
+    [[nodiscard]] const std::vector<std::uint32_t>& indices() const noexcept { return indices_; }
+    [[nodiscard]] std::uint8_t* vertices() noexcept { return bytes_.vertices(); }
+    [[nodiscard]] std::uint8_t* attributes() noexcept { return bytes_.attributes(); }
+
+private:
+    MergedEmitterBytes bytes_;
+    std::vector<std::uint32_t> indices_;
+    std::size_t live_vertices_{}, committed_vertices_{};
+    bool unchanged_{}, in_group_{};
 };
 
 // `--eawr-particle-merge-additive [on|off]`: the merge is on by default; the flag turns it off only

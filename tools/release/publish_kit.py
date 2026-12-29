@@ -7,8 +7,9 @@ One command that:
   1. checks the kit: the zip's SHA-256 against its `.zip.sha256` and its `.zip.manifest.json` sidecar (the one
      `finish_kit.py` delivers; a release-mode sidecar is refused);
   2. refuses unless the target repository is private;
-  3. derives the tag `kit-<release version>-kit.<n>` (n = next free number for that version among the repository's
-     existing kit-* releases and tags);
+  3. takes the version from the kit itself: the label its programs report (`<version>-preview.<P>.kit.<N>`,
+     release_version.py), with the tag `kit-<label>`. It refuses a kit whose programs report anything else, such as the plain
+     version, and one that does not rank above every kit of that version already published (the launcher would not offer it);
   4. writes `update-manifest.json` for channel `private` with the same generator the public release uses
      (`update_manifest.py`) and a `SHA256SUMS` of the zip and the manifest;
   5. creates the GitHub release with `gh`: NOT a draft, NOT a pre-release, `--latest=false`, target = the kit commit
@@ -41,6 +42,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import hidden_console  # noqa: E402
 
 hidden_console.install()
+import check_release_builds  # noqa: E402
 import kit_manifest  # noqa: E402
 import release_version  # noqa: E402
 import update_manifest  # noqa: E402
@@ -51,7 +53,6 @@ REPO_ENV = "EAWR_KIT_REPO"
 SUMS_NAME = "SHA256SUMS"
 _REPO = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 _HEX40 = re.compile(r"[0-9a-f]{40}")
-_NUMBER = re.compile(r"[1-9][0-9]{0,2}")
 
 
 class Refused(Exception):
@@ -151,9 +152,31 @@ def has_movie_decoder(zip_path: Path) -> bool:
         return any(name.endswith("licenses/ffmpeg/COPYING.LGPLv2.1") for name in archive.namelist())
 
 
-def kit_numbers(version: str, tags: set[str]) -> list[int]:
-    pattern = re.compile(re.escape(f"{update_manifest.KIT_PREFIX}{version}-kit.") + r"([0-9]+)")
-    return [int(m.group(1)) for tag in tags if (m := pattern.fullmatch(tag))]
+def kit_label(zip_path: Path, manifest: dict) -> str:
+    """The version the kit's launcher shows. Refuses a kit whose label or programs would make that the plain release version."""
+    version = manifest["plan"]["version"]
+    label, base = str(version.get("label")), version.get("release_version")
+    if not base:
+        raise Refused("the kit's release version is unknown: a game head that old reports a plain version for every kit")
+    try:
+        release_version.check_kit_label(label, base)
+    except ValueError as error:
+        raise Refused(str(error)) from error
+    found = {name: check_release_builds.identities(data) for name, data in check_release_builds.archive_files(zip_path)}
+    if not any(found.values()):
+        raise Refused(f"{zip_path.name}: no program names its build, so the version it reports cannot be checked")
+    problems = [p for name, own in sorted(found.items()) for p in check_release_builds.label_problems(name, own, label)]
+    if problems:
+        raise Refused("; ".join(problems[:4]))
+    return label
+
+
+def newer_kits(version: str, tags: set[str]) -> list[str]:
+    """The published kits of the same release version that the launcher ranks at or above `version`."""
+    base = release_version.VERSION.match(version)[0]
+    pattern = re.compile(re.escape(update_manifest.KIT_PREFIX) + "(" + re.escape(base) + r"-[0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)")
+    kits = [m[1] for tag in tags if (m := pattern.fullmatch(tag))]
+    return sorted((kit for kit in kits if release_version.order_key(kit) >= release_version.order_key(version)), key=release_version.order_key)
 
 
 def existing_tags(repo: str) -> set[str]:
@@ -180,6 +203,7 @@ def plan(args: argparse.Namespace) -> dict:
     manifest, zip_hash = check_kit(zip_path)
     source = manifest["plan"]["source"]
     kit_sha = source["kit_sha"]
+    version = kit_label(zip_path, manifest)
 
     repo = args.repo or os.environ.get(REPO_ENV) or repo_from_origin(ROOT)
     if _REPO.fullmatch(repo) is None:
@@ -188,15 +212,12 @@ def plan(args: argparse.Namespace) -> dict:
     if info.get("isPrivate") is not True:
         raise Refused(f"{repo} is {str(info.get('visibility', 'not private')).lower()}: kits are only published to a private repository")
 
-    base_version = args.release_version or manifest["plan"]["version"].get("release_version")
-    if not base_version or release_version.VERSION.fullmatch(base_version) is None:
-        raise Refused("the kit's release version is unknown (an older kit commit): pass --release-version <major.minor.patch[.hotfix]>")
     tags = existing_tags(repo)
-    number = args.number or max(kit_numbers(base_version, tags), default=0) + 1
-    version = f"{base_version}-kit.{number}"
     tag = update_manifest.KIT_PREFIX + version
     if tag in tags or gh_exists("api", f"repos/{repo}/git/ref/tags/{tag}"):
         raise Refused(f"the tag {tag} already exists in {repo}: nothing was created")
+    if newer := newer_kits(version, tags):
+        raise Refused(f"kit {newer[-1]} is already published and ranks above {version}: the launcher would not offer this one")
 
     target, target_note = (args.target, "") if args.target else pick_target(repo, kit_sha, source["base_sha"])
 
@@ -304,8 +325,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--kit", required=True, type=Path, help="the delivered kit .zip (or the kit folder beside its .zip)")
     parser.add_argument("--notes", type=Path, help="changelog (markdown) for the release body and the manifest notes the launcher shows")
     parser.add_argument("--repo", help=f"owner/name of the private repository (default: ${REPO_ENV}, else this checkout's origin)")
-    parser.add_argument("--release-version", help="override the kit's release version (an older kit commit without one)")
-    parser.add_argument("--number", type=int, help="force the kit number n instead of the next free one (the tag must still be free)")
     parser.add_argument("--target", help="commit the release points at (default: the kit commit, else its base commit)")
     parser.add_argument("--work", type=Path, help="folder for the staged manifest, sums and notes (kept; default: a temporary one)")
     parser.add_argument("--dry-run", action="store_true", help="run every read-only check and print the exact gh command; create nothing")
@@ -314,9 +333,6 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if args.number is not None and _NUMBER.fullmatch(str(args.number)) is None:
-        print("publish_kit: --number must be 1..999", file=sys.stderr)
-        return 2
     if args.target is not None and _HEX40.fullmatch(args.target) is None:
         print("publish_kit: --target must be a full lowercase commit hash", file=sys.stderr)
         return 2

@@ -4,6 +4,7 @@
 #include "eawr/campaign/space_entry.hpp"
 #include "eawr/core/text.hpp"
 #include "eawr/sim/tactical/motion.hpp"
+#include "eawr/sim/tactical/session.hpp"
 
 #include <algorithm>
 #include <string_view>
@@ -199,6 +200,7 @@ core::Result<void> apply_space_rules(ConflictEntry& entry, const skirmish::Start
             input.ai, input.reinforcement_yaw, input.tech, input.max_tech};
         player.credit_cap = !participant && input.strategic_credit_cap ? *input.strategic_credit_cap : credit_cap.value();
         player.credit_multiplier = input.credit_multiplier.value_or(tables.ai_credit_multiplier.value_or(Fixed::from_raw(Fixed::scale)));
+        player.tutorial = input.tutorial;
         player.ai_build_time_multiplier = input.ai
             ? input.build_time_multiplier.value_or(tables.pad_ai_build_multiplier.value_or(Fixed::from_raw(Fixed::scale)))
             : Fixed::from_raw(Fixed::scale);
@@ -344,6 +346,44 @@ core::Result<SpaceRuleReturn> space_rule_return(const tactical::TacticalSetup& s
     });
     return core::Result<SpaceRuleReturn>::success(std::move(result));
 }
+TacticalBuiltChanges tactical_built_changes(const units::UnitTables& tables,
+    const std::span<const battle::MapPlacement> placements, const tactical::TacticalSession& fight,
+    const std::span<const tactical::StandingPadChild> before,
+    const std::span<const std::pair<sim::EntityId, tactical::PlayerId>> gone) {
+    TacticalBuiltChanges changes;
+    const auto leaver = [&](const sim::EntityId id) {
+        return std::find_if(gone.begin(), gone.end(), [&](const auto& row) { return row.first == id; });
+    };
+    for (const auto& [pad, child] : before) {
+        if (fight.unit_state(child.entity_id)) continue;
+        const auto events = fight.snapshot()->events();
+        const bool sold = std::any_of(events.begin(), events.end(), [&](const auto& event) {
+            return event.kind == tactical::EventKind::pad_structure_sold && event.unit == child.entity_id;
+        });
+        // A child that left with its pad has no row of its own: the pad's tells whether it was killed or only taken away.
+        auto left = leaver(child.entity_id);
+        if (left == gone.end()) left = leaver(pad);
+        if (!sold && left != gone.end() && tactical::is_leave_marker(left->second)) continue;
+        changes.removed.push_back({child.type_id, child.position, 0, child.owner});
+    }
+    auto standing = fight.pad_children();
+    std::erase_if(standing, [&](const auto& row) {
+        return std::any_of(before.begin(), before.end(), [&](const auto& old) { return old.child.entity_id == row.child.entity_id; });
+    });
+    std::sort(standing.begin(), standing.end(), [](const auto& a, const auto& b) { return a.child.entity_id < b.child.entity_id; });
+    for (const auto& [pad_id, child] : standing) {
+        const auto pad = fight.unit_state(pad_id);
+        const auto* pad_type = pad ? type_of(tables, pad->type_id) : nullptr;
+        if (!pad_type || !pad_type->child_persists) continue;
+        const auto placement = std::find_if(placements.begin(), placements.end(), [&](const auto& row) {
+            return row.position && row.position->x == pad->position.x && row.position->y == pad->position.y
+                && battle::type_id(row.type) == pad->type_id;
+        });
+        const int level = placement == placements.end() ? 0 : placement->enable_at_level;
+        changes.built.push_back({child.type_id, child.position, static_cast<std::uint32_t>(std::clamp(level, 0, 5)), child.owner});
+    }
+    return changes;
+}
 std::vector<ReturnedCredits> collected_salvage(const std::span<const tactical::PlayerEconomy> ledgers) {
     std::vector<ReturnedCredits> rows;
     rows.reserve(ledgers.size());
@@ -354,6 +394,7 @@ std::vector<ReturnedCredits> collected_salvage(const std::span<const tactical::P
 void configure_space_ai(script::foc::AiSetup& ai, const ConflictRecord& conflict) {
     ai.perception.campaign_game = true;
     ai.perception.campaign_defender = conflict.defender;
+    ai.perception.campaign_attacker = conflict.invader;
     ai.perception.base_level = static_cast<int>(conflict.station_level);
 }
 std::optional<SpaceBriefingRequest> service_space_briefing(bool& done,

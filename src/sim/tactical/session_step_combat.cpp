@@ -550,6 +550,7 @@ core::Result<void> session_detail::CombatPhases::launch_shots() {
             math::Vec3 offset{};
             std::uint64_t id{};
             math::Fixed range{}; // the weapon's authored range (a hardpoint's Fire_Range_Distance)
+            std::uint32_t muzzle_delay{}; // WWP-54
         };
         std::vector<LaunchInput> inputs;
         std::size_t shot_index{};
@@ -571,7 +572,10 @@ core::Result<void> session_detail::CombatPhases::launch_shots() {
                 : (event.outcome & fired_maximum_firepower_shot) != 0U ? weapon->maximum_firepower_shot
                 : (event.outcome & fired_charged_shot) != 0U && weapon->charged_shot ? weapon->charged_shot : weapon->shot;
             if (!shot) continue;
-            inputs.push_back({&event, &*shot, offset, next_projectile++, weapon->range});
+            const auto& delays = weapon->muzzle_delays;
+            const auto muzzle = event.presentation_muzzle;
+            inputs.push_back({&event, &*shot, offset, next_projectile++, weapon->range,
+                muzzle && *muzzle < delays.size() ? delays[*muzzle] : 0U});
         }
         std::vector<std::optional<Projectile>> prepared(inputs.size());
         std::vector<std::optional<core::Diagnostic>> errors(inputs.size());
@@ -604,6 +608,10 @@ core::Result<void> session_detail::CombatPhases::launch_shots() {
                         ranged_shot = *input.shot;
                         ranged_shot->max_travel = travel;
                     }
+                }
+                if (input.muzzle_delay != 0) {
+                    if (!ranged_shot) ranged_shot = *input.shot;
+                    ranged_shot->appearance_delay_frames = input.muzzle_delay;
                 }
                 auto projectile = detail::launch_projectile(
                     event, ranged_shot ? *ranged_shot : *input.shot, shooter->owner, allow_diminishing_firepower,
@@ -893,6 +901,7 @@ core::Result<void> session_detail::Tick::deliver_redirected_impact(const EntityI
     hit.target_script_invulnerable = unit.script_invulnerable;
     hit.target_cannot_be_killed = unit.script_view && unit.script_view->cannot_be_killed;
     const auto hull = unit.durability->hull, shields = unit.durability->shields;
+    if (impl_->land) hit.shield_stowed = impl_->land->shield_stowed(unit.state);
     auto taken = apply_hit(*impl_->health_profile(unit), *damage_rules, *unit.durability, hit, tick,
         impact_cover(impl_->land.get(), unit.state));
     if (!taken) return core::Result<void>::failure(taken.error());
@@ -956,6 +965,7 @@ core::Result<void> session_detail::Tick::deliver_area_impact(const Projectile& p
     if (redirected.value()) return core::Result<void>::success();
     const auto hull = target->second.durability->hull;
     const auto shields = target->second.durability->shields;
+    if (impl_->land) hit.value().shield_stowed = impl_->land->shield_stowed(target->second.state);
     auto taken = apply_hit(*profile, *damage_rules, *target->second.durability, hit.value(), tick,
         impact_cover(impl_->land.get(), target->second.state));
     if (!taken) return core::Result<void>::failure(taken.error());
@@ -1060,6 +1070,7 @@ core::Result<void> session_detail::CombatPhases::apply_direct_impact(const UnitS
         UnitStage& staged, auto& deliver_blast, std::size_t& flight_index) {
     const auto hull_before = target->second.durability->hull;
     const auto shields_before = target->second.durability->shields;
+    if (context_.impl_->land) hit.shield_stowed = context_.impl_->land->shield_stowed(target->second.state);
     auto outcome = apply_hit(profile, *damage_rules, *target->second.durability, hit, context_.tick,
         impact_cover(context_.impl_->land.get(), target->second.state));
     if (!outcome) {
@@ -1393,7 +1404,8 @@ core::Result<void> session_detail::Tick::commit_projectile_flight(std::size_t& f
     // WCC-40: a pending result spends the projectile without delivering a hit.
     if (damage_blocked()) return core::Result<void>::success();
     const auto target = staged.find(*flight->hit);
-    if (target == staged.end() || !target->second.durability) {
+    // LBS-05: a raised dome takes the direct damage whole; the blast is still delivered at the crossing.
+    if (flight->dome || target == staged.end() || !target->second.durability) {
         auto delivered = deliver_blast(flight_index);
         if (!delivered) return core::Result<void>::failure(delivered.error());
         return core::Result<void>::success();
@@ -1600,6 +1612,59 @@ core::Result<void> session_detail::CombatPhases::impacts() {
     return core::Result<void>::success();
 }
 
+core::Result<void> session_detail::Tick::passive_damage() {
+    const auto& arrivals = staging_->arrivals.value();
+    const auto& craft_defense = moved_->craft_defense.value();
+    const auto* damage_rules = flights_->damage_rules.value();
+    auto& staged = tracked_->staged.value();
+    auto& events = impacts_->events.value();
+    auto& killed = impacts_->killed.value();
+    // WSH-09: a negative automatic Heal_Amount is passive damage. Victims are selected from immutable inputs in
+    // workers; deadlines and damage commit serially in source then victim order, through the scripted-damage hit
+    // route, so death credit, redirection and take-damage modes follow the beam rules.
+    // Without damage rules nothing is delivered and no deadline moves, so a later rules table starts clean.
+    if (damage_rules != nullptr) {
+        std::vector<TacticalSession::Impl::PassiveDamagePulse> pulses;
+        if (auto selected = impl_->select_passive_damage(staged, arrivals, tick, executor, pulses); !selected) return selected;
+        auto& pulse_events = targets_->combat_events.value();
+        for (const auto& pulse : pulses) {
+            const auto source = staged.find(pulse.source);
+            // A source or victim killed earlier in this tick (an earlier pulse included) takes part no further.
+            if (source == staged.end() || !source->second.abilities || !impl_->heal_source_serves(source->second)) continue;
+            const auto& source_profile = *impl_->abilities.find(source->second.state.type_id);
+            const auto& handler = source_profile.special[pulse.slot];
+            if (pulse.target == invalid_entity_id) {
+                // WSH-06: a due service moves its deadline before the scan, even with no victim.
+                source->second.abilities->special.slots[pulse.slot].next_service_frame = tick + handler.heal_interval_frames;
+                continue;
+            }
+            // Two auras on one single target: a lethal first pulse takes the kill, later pulses this tick are dropped
+            // (accepted, pinned by the shared-victim test); the next due tick picks the next enemy.
+            const auto target = staged.find(pulse.target);
+            if (target == staged.end() || !target->second.durability
+                || target->second.durability->hull.raw() <= 0) continue;
+            Hit hit{math::Fixed::from_raw(-handler.heal_amount.raw()), impl_->abilities.passive_damage_type, false, true, true,
+                hull_target, false, true};
+            const auto caused = impl_->caused_damage(source->second.cause_damage_mode, source->second.state.owner);
+            if (!caused) return core::Result<void>::failure(caused.error());
+            hit.cause_damage_multiplier = caused.value();
+            pulse_events.push_back({tick, CombatEventKind::heal_pulse, source->second.state.entity_id,
+                static_cast<std::uint32_t>(pulse.slot), target->second.state.entity_id, hull_target,
+                source->second.state.position, target->second.state.position});
+            const auto owner = source->second.state.owner;
+            const auto deliver = [&](const EntityId id, Hit share) {
+                return deliver_redirected_impact(id, share, owner, pulse.source, staged, arrivals, craft_defense,
+                    damage_rules, events, killed);
+            };
+            auto redirected = redirect_damage(pulse.target, hit, deliver);
+            if (!redirected) return core::Result<void>::failure(redirected.error());
+            if (redirected.value()) continue;
+            if (auto delivered = deliver(pulse.target, hit); !delivered) return delivered;
+        }
+    }
+    return core::Result<void>::success();
+}
+
 core::Result<void> session_detail::Tick::late_impacts() {
     const auto& arrivals = staging_->arrivals.value();
     const auto& craft_defense = moved_->craft_defense.value();
@@ -1760,47 +1825,7 @@ core::Result<void> session_detail::Tick::late_impacts() {
     }
     }
     }
-    // WSH-09: a negative automatic Heal_Amount is passive damage. Victims are selected from immutable inputs in
-    // workers; deadlines and damage commit serially in source then victim order, through the scripted-damage hit
-    // route, so death credit, redirection and take-damage modes follow the beam rules.
-    // Without damage rules nothing is delivered and no deadline moves, so a later rules table starts clean.
-    if (damage_rules != nullptr) {
-        std::vector<TacticalSession::Impl::PassiveDamagePulse> pulses;
-        if (auto selected = impl_->select_passive_damage(staged, arrivals, tick, executor, pulses); !selected) return selected;
-        auto& pulse_events = targets_->combat_events.value();
-        for (const auto& pulse : pulses) {
-            const auto source = staged.find(pulse.source);
-            // A source or victim killed earlier in this tick (an earlier pulse included) takes part no further.
-            if (source == staged.end() || !source->second.abilities || !impl_->heal_source_serves(source->second)) continue;
-            const auto& source_profile = *impl_->abilities.find(source->second.state.type_id);
-            const auto& handler = source_profile.special[pulse.slot];
-            if (pulse.target == invalid_entity_id) {
-                // WSH-06: a due service moves its deadline before the scan, even with no victim.
-                source->second.abilities->special.slots[pulse.slot].next_service_frame = tick + handler.heal_interval_frames;
-                continue;
-            }
-            // Two auras on one single target: a lethal first pulse takes the kill, later pulses this tick are dropped
-            // (accepted, pinned by the shared-victim test); the next due tick picks the next enemy.
-            const auto target = staged.find(pulse.target);
-            if (target == staged.end() || !target->second.durability
-                || target->second.durability->hull.raw() <= 0) continue;
-            Hit hit{math::Fixed::from_raw(-handler.heal_amount.raw()), impl_->abilities.passive_damage_type, false, true, true,
-                hull_target, false, true};
-            const auto caused = impl_->caused_damage(source->second.cause_damage_mode, source->second.state.owner);
-            if (!caused) return core::Result<void>::failure(caused.error());
-            hit.cause_damage_multiplier = caused.value();
-            pulse_events.push_back({tick, CombatEventKind::heal_pulse, source->second.state.entity_id,
-                static_cast<std::uint32_t>(pulse.slot), target->second.state.entity_id, hull_target,
-                source->second.state.position, target->second.state.position});
-            const auto owner = source->second.state.owner;
-            auto redirected = redirect_damage(pulse.target, hit, [&](const EntityId id, Hit share) {
-                return deliver_redirected(id, share, owner, pulse.source);
-            });
-            if (!redirected) return core::Result<void>::failure(redirected.error());
-            if (redirected.value()) continue;
-            if (auto delivered = deliver_redirected(pulse.target, hit, owner, pulse.source); !delivered) return delivered;
-        }
-    }
+    if (auto pulsed = passive_damage(); !pulsed) return pulsed;
     // WLS-02: immutable per-owner checks, followed by shield-only drain in source order.
     if (std::any_of(impl_->abilities.profiles.begin(), impl_->abilities.profiles.end(), [](const auto& profile) {
         return ability_slot(profile, AbilityKind::leech_shields).has_value();

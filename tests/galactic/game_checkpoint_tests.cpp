@@ -1,6 +1,7 @@
 #include "../support/result.hpp"
 #include "galactic_support.hpp"
 #include "ability_fixture.hpp"
+#include "eawr/campaign/galactic_world_immediate_host.hpp"
 #include "eawr/campaign/tactical_return.hpp"
 #include "eawr/checkpoint/game.hpp"
 #include "eawr/campaign/debug_console_live.hpp"
@@ -722,9 +723,10 @@ void object_script_random_and_planet_calls() {
     const std::vector<campaign::FleetTypeBinding> types{{1000, "ScriptedProbe"}};
     const auto content = take(campaign::load_world_object_scripts(files, catalog.catalog, types));
     auth::SessionConfig script_config; script_config.seed = 913; script_config.galactic_clock = true;
-    const campaign::GalacticObjectEffectsFactory effects = [](galactic::GalacticSession&,
+    const campaign::GalacticObjectEffectsFactory effects = [](galactic::GalacticSession& world,
             const eawr::sim::PartitionExecutor&) {
-        return eawr::core::Result<std::shared_ptr<auth::ImmediateEffectHost>>::success(std::make_shared<NoObjectEffectsHost>());
+        return eawr::core::Result<std::shared_ptr<auth::ImmediateEffectHost>>::success(
+            campaign::make_galactic_world_immediate_host(world, {}, galactic::galactic_max_objects));
     };
     campaign::GalacticStoryPlayers players;
     players.players.push_back({config.players.front().player_id, "Probe"});
@@ -786,6 +788,42 @@ void object_script_random_and_planet_calls() {
         const std::array<std::int32_t, 2> drawn{static_cast<std::int32_t>(*first), static_cast<std::int32_t>(*second)};
         if (!reference) reference = drawn;
         expect(drawn == *reference, "the draws are equal across worker counts");
+    }
+    // #12996: at one free journal entry the first script's Unlock_Tech takes it. Its Lock_Tech and every other script's call are errors
+    // of their scripts; the session goes on, and a replay with the same scripts refuses the same calls.
+    std::string bounded_state;
+    std::optional<galactic::GalacticReplay> tape;
+    for (const std::size_t workers : {std::size_t{1}, std::size_t{2}, std::size_t{4}, std::size_t{8}}) for (const bool replaying : {false, true}) {
+        const std::string where = std::string("object scripts at one free journal entry, ") + (replaying ? "in a replay, " : "live, ") + std::to_string(workers) + " workers: ";
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto game = replaying ? take(campaign::GameSession::from_replay(*tape)) : take(campaign::GameSession::create(config));
+        galactic::story::SubPlotDef plot; plot.name = "idle.xml"; plot.owner = owner;
+        galactic::story::EventDef event; event.name = "IDLE"; event.type = "STORY_CLICK_GUI"; event.params[0] = {"never"};
+        plot.events.push_back(std::move(event));
+        check(game.install_story({}, {{owner, "idle.xml"}}, {plot}));
+        check(campaign::install_world_object_scripts(game, content, script_config, players,
+            std::make_shared<campaign::GalacticStoryLink>(), effects));
+        game.set_story_rewards([](auto& world, const auto& record, const auto&)
+            -> eawr::core::Result<campaign::GameSession::StoryRewardOutcome> {
+            using Outcome = eawr::core::Result<campaign::GameSession::StoryRewardOutcome>;
+            const auto applied = world.apply_production_lock(
+                galactic::GalacticSession::script_tech_write(record.owner, 1000, record.reward_type == "UNLOCK_TECH"));
+            return applied ? Outcome::success({true, {}}) : Outcome::failure(applied.error());
+        });
+        game.galactic_scripts()->parent_world().set_command_journal_bound(1);
+        bool refused{};
+        for (int tick = 0; tick < 4; ++tick) for (const auto& row : take(game.step(executor)).diagnostics)
+            refused = refused || row.message.find("journal is full") != std::string::npos;
+        const auto snapshot = game.galaxy().snapshot();
+        const auto& accounts = snapshot->production()->players;
+        const auto account = std::find_if(accounts.begin(), accounts.end(), [&](const auto& row) { return row.player == owner; });
+        expect(refused && game.galaxy().native_effects().size() == 1, where + "a call without room is an error of its script");
+        expect(account != accounts.end() && account->unlocked == std::vector<galactic::TypeId>{1000} && account->locked.empty(),
+            where + "only the call that reserved the entry applies");
+        const auto state = game.state_sha256();
+        if (!replaying) tape = game.record();
+        if (bounded_state.empty()) bounded_state = state;
+        expect(state == bounded_state, where + "equal to the live game on one worker");
     }
 }
 // The data's base library defines TestValid in Lua. Its load must succeed, and a module that does fail to load is
@@ -2983,6 +3021,115 @@ void debug_console_phase1() {
     }
 }
 
+// #13445: the standing instant build switch. Everything its faction queues finishes through the normal service without a further
+// command; it is journaled as the resulting state, saved and hashed only while it is on, and names only the issuer's own faction.
+void debug_console_instant_build() {
+    auto config = tech_setup();
+    for (auto& producer : config.production->planets) {
+        for (auto& offer : producer.offers.mutable_rows()) offer.seconds = f(100);
+        producer.offers[1].domain = galactic::ProductionDomain::space;
+    }
+    config.player_economy->players.front().credits = f(2000);
+    const auto identities = cp::game_identities(config);
+    const auto bind = [](campaign::GameSession& game) { return campaign::bind_debug_console_verbs(game, {}); };
+    cp::GameLoadOptions options; options.configure_session = bind;
+    const eawr::sim::InlineExecutor serial;
+    const auto turn = [](const galactic::PlayerId player, const std::uint8_t mode) {
+        return galactic::encode_debug_verb(galactic::DebugInstantBuildArgs{player, mode});
+    };
+    expect(turn(1, 2).verb == 208 && turn(1, 2).args == std::vector<std::uint8_t>{1, 0, 0, 0, 2}
+        && galactic::decode_debug_instant_build(turn(1, 2)) == galactic::DebugInstantBuildArgs{1, 2}
+        && !galactic::decode_debug_instant_build(turn(1, 3)), "instant build envelope: player u32, mode u8 up to 2");
+    const auto buy = [&](const std::size_t planet, const galactic::TypeId type, const galactic::ProductionDomain domain) {
+        return galactic::ProductionCommand{config.planets[planet].id, type, galactic::ProductionAction::buy, domain, 0, {}};
+    };
+    const auto queued = [](const campaign::GameSession& game) {
+        std::size_t entries{};
+        const auto snapshot = game.galaxy().snapshot();
+        for (const auto& planet : snapshot->production()->planets) entries += planet.queues[0].size() + planet.queues[1].size();
+        return entries;
+    };
+    const auto run = [&](campaign::GameSession& game, const std::uint64_t until) {
+        std::size_t diagnostics{};
+        while (game.completed_tick() < until) diagnostics += take(game.step(serial)).diagnostics.size();
+        return diagnostics;
+    };
+    const auto shop = [&](campaign::GameSession& game, const std::uint64_t tick, const std::uint64_t sequence) {
+        check(game.submit({{tick, {1}, sequence}, buy(0, 1000, galactic::ProductionDomain::ground)}));
+        check(game.submit({{tick, {1}, sequence + 1}, buy(0, 1000, galactic::ProductionDomain::ground)}));
+        check(game.submit({{tick, {1}, sequence + 2}, buy(0, 1001, galactic::ProductionDomain::space)}));
+        check(game.submit({{tick, {1}, sequence + 3}, buy(1, 1000, galactic::ProductionDomain::ground)}));
+    };
+
+    // Clean: the same orders wait their normal time, and nothing of the switch reaches the save.
+    auto clean = take(campaign::GameSession::create(config)); check(bind(clean));
+    shop(clean, 5, 1);
+    run(clean, 20);
+    expect(queued(clean) == 4 && clean.galaxy().instant_build_players().empty(), "without the switch the builds wait");
+    const auto clean_bytes = take(cp::save_game_checkpoint(clean, identities));
+    expect(!take(cp::parse_checkpoint(clean_bytes, {})).find(cp::SectionId::debug_console), "a clean save has no debug section");
+    const auto clean_loaded = take(cp::load_game_checkpoint(clean_bytes, identities, options, RestoreExecutor(serial)));
+    expect(clean_loaded.session.state_sha256() == clean.state_sha256()
+        && take(cp::save_game_checkpoint(clean_loaded.session, identities)) == clean_bytes, "a clean save keeps its bytes and its hash");
+
+    // Refused by name with nothing changed: another faction, a mode that does not exist, and no permission at all.
+    {
+        auto game = take(campaign::GameSession::create(config)); check(bind(game));
+        check(game.submit({{1, {1}, 1}, turn(2, 1)}));
+        expect(run(game, 3) == 1 && !game.debug_used().used() && game.galaxy().instant_build_players().empty(),
+            "the switch names only the issuer's own faction, and the refusal does not mark the game");
+        check(game.submit({{4, {1}, 2}, turn(1, 3)}));
+        expect(run(game, 6) == 1 && game.galaxy().instant_build_players().empty(), "an unknown mode is refused");
+        auto networked = config; networked.networked_transport = true; networked.debug_commands = false;
+        auto closed = take(campaign::GameSession::create(networked)); check(bind(closed));
+        expect(!closed.submit({{1, {1}, 1}, turn(1, 1)}), "the switch is refused where the console is refused");
+    }
+
+    auto live = take(campaign::GameSession::create(config)); check(bind(live));
+    check(live.submit({{2, {1}, 1}, turn(1, galactic::debug_switch_flip)}));
+    shop(live, 5, 2);
+    expect(run(live, 20) == 0 && queued(live) == 0, "with the switch on both domains finish on every planet with no further command");
+    expect(live.galaxy().instant_build_players() == std::vector<galactic::PlayerId>{1}, "the faction holds the switch");
+    const auto on_bytes = take(cp::save_game_checkpoint(live, identities));
+    const auto on_parsed = take(cp::parse_checkpoint(on_bytes, {}));
+    const auto* on_section = on_parsed.find(cp::SectionId::debug_console);
+    expect(on_section && !on_section->required && on_section->version == 2 && on_section->bytes.size() == 14 + 8,
+        "a save with the switch on carries it as version 2 of section 23");
+
+    // On: a restore keeps building at once. Off: the hash and the save are those of any other used cheat again.
+    const auto finish = [&](campaign::GameSession& game) {
+        shop(game, 25, 6);
+        check(game.submit({{40, {1}, 10}, turn(1, galactic::debug_switch_flip)}));
+        shop(game, 45, 11);
+        run(game, 60);
+    };
+    auto expected = std::string{};
+    for (const auto workers : eawr::platform::determinism_worker_counts()) {
+        const eawr::platform::ThreadWorkerAdapter pool(workers);
+        auto replayed = take(cp::replay_game_checkpoint_for_testing(on_bytes, identities, options, pool));
+        const RestoreExecutor restore_executor(pool);
+        auto direct = take(cp::load_game_checkpoint(on_bytes, identities, options, restore_executor));
+        for (auto* restored : {&replayed.session, &direct.session}) {
+            expect(restored->state_sha256() == live.state_sha256()
+                && restored->galaxy().instant_build_players() == live.galaxy().instant_build_players(), "live == replay == direct restore with the switch on");
+        }
+        expect(take(cp::save_game_checkpoint(direct.session, identities)) == on_bytes, "the switch recaptures byte for byte");
+        finish(direct.session);
+        expect(queued(direct.session) == 4 && direct.session.galaxy().instant_build_players().empty(),
+            "the restored switch finished the second round, and after the flip off the third one waits");
+        if (expected.empty()) expected = direct.session.state_sha256();
+        expect(direct.session.state_sha256() == expected, "the same result on every worker count");
+    }
+    finish(live);
+    expect(live.state_sha256() == expected, "the restored game goes on like the live one");
+    const auto off_bytes = take(cp::save_game_checkpoint(live, identities));
+    const auto off_parsed = take(cp::parse_checkpoint(off_bytes, {}));
+    const auto* off_section = off_parsed.find(cp::SectionId::debug_console);
+    expect(off_section && off_section->version == 1 && off_section->bytes.size() == 14, "with the switch off the section is version 1 again");
+    auto replayed = take(cp::replay_game_checkpoint_for_testing(off_bytes, identities, options, serial));
+    expect(replayed.session.state_sha256() == live.state_sha256(), "the journal repeats every recorded state of the switch");
+}
+
 // #10793: the tech cheat past the supported level is refused and the campaign runs on; where the agreed setup gives a
 // player more than the engine's five, that level is supported and the retained timeline carries it.
 void debug_console_tech_limit() {
@@ -4051,7 +4198,7 @@ int case_galactic_game_checkpoint_tests(int argc, char** argv) {
         if (argc == 3 && std::string_view(argv[1]) == "--other-build-battle-records") {
             other_build_battle_records(argv[2]); other_build_pending_record(argv[2]); return failures == 0 ? 0 : 1;
         }
-        squadron_refill_rule(); squadron_refill_battle(); squadron_refill_reinforcement(); pending_actor_checkpoint_roundtrip(); mod_description_contracts(); resume_metadata_contracts(); agreed_capture_contracts(); save_log_line_contracts(); prebattle_autosave_window_contracts(); nested_child_commands(); debug_console_backbone(); debug_console_phase1(); debug_console_tech_limit(); debug_console_tech_clamp(); debug_victory_roundtrip(); large_blob_contracts<GalacticArchive>("galactic"); large_blob_contracts<TacticalArchive>("tactical"); direct_child_refusals(); direct_restore_equality(); eight_side_checkpoint_roundtrip(); owner_journal_refusal(); owner_journal_after_rebase(); human_command_history_growth(); future_native_frontier(); scripted_roundtrip(); script_binding_upgrade_checkpoint(); goal_identity_detail_contracts(); object_script_checkpoint(); on_demand_scripted_session(); attached_object_script_checkpoint(); object_script_random_and_planet_calls(); object_script_load_errors_are_published(); victory_tail_barrier(); victory_tail_refusals(); hero_return_tail_barrier(); story_clock_refusals(); pending_conflict_resave(); player_paused_ai_lead_resave();
+        squadron_refill_rule(); squadron_refill_battle(); squadron_refill_reinforcement(); pending_actor_checkpoint_roundtrip(); mod_description_contracts(); resume_metadata_contracts(); agreed_capture_contracts(); save_log_line_contracts(); prebattle_autosave_window_contracts(); nested_child_commands(); debug_console_backbone(); debug_console_phase1(); debug_console_instant_build(); debug_console_tech_limit(); debug_console_tech_clamp(); debug_victory_roundtrip(); large_blob_contracts<GalacticArchive>("galactic"); large_blob_contracts<TacticalArchive>("tactical"); direct_child_refusals(); direct_restore_equality(); eight_side_checkpoint_roundtrip(); owner_journal_refusal(); owner_journal_after_rebase(); human_command_history_growth(); future_native_frontier(); scripted_roundtrip(); script_binding_upgrade_checkpoint(); goal_identity_detail_contracts(); object_script_checkpoint(); on_demand_scripted_session(); attached_object_script_checkpoint(); object_script_random_and_planet_calls(); object_script_load_errors_are_published(); victory_tail_barrier(); victory_tail_refusals(); hero_return_tail_barrier(); story_clock_refusals(); pending_conflict_resave(); player_paused_ai_lead_resave();
         admission_and_fixups(); prebattle_autosave_admission(); refusals(); child_roundtrip(); battle_salvage_roundtrip(); observer_load_clock(); child_return_and_future_input();
         scripted_child_barriers(); child_casualty_return(); child_despawn_return(true); child_despawn_return(false); child_reinforcement_return();
         if (argc != 2) throw std::runtime_error("expected corpus directory");

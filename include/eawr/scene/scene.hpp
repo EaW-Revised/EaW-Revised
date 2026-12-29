@@ -345,7 +345,7 @@ struct Placement final {
     bool capture_point{};
     bool decoration{};  // Is_Decoration; see merged_into_one_mesh
     bool reinforcement_point{};  // A station may have a faction model without capture behaviour.
-    bool marker{};               // UDE-05: a land object with the MARKER behaviour; the scene gives it no model.
+    bool marker{};               // UDE-05, #13635: the scene gives a marker no model.
     CaptureState capture_state{CaptureState::uncaptured};
     std::string capture_owner_faction;
     std::optional<std::array<std::uint8_t, 3>> team_colour;
@@ -475,6 +475,10 @@ struct BuildResult final {
 [[nodiscard]] core::Result<sim::math::Mat3x4> placement_transform(
     sim::math::Fixed x, sim::math::Fixed y, sim::math::Fixed z, sim::math::Fixed yaw_degrees,
     sim::math::Fixed pitch_degrees, sim::math::Fixed roll_degrees, sim::math::Fixed scale);
+
+// The transform a build gives `placement`'s object at the pose of `source`; empty where that pose does not convert. For a
+// placement already built at another pose: nothing else in it depends on the pose.
+[[nodiscard]] std::optional<Transform> transform_at(const Placement& placement, const assets::Placement& source);
 
 // The model file scene::build gives a placement of `object_id` in a `kind` map: the kind-specific model tag where the
 // object declares one, else Model_Name, probed in the VFS as the build does. Empty when the object does not resolve, names no

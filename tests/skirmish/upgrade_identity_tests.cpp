@@ -390,10 +390,10 @@ static int mode_ineligible_upgrades() {
             && card && eawr::core::iequals(card->xml_type, "UpgradeObject"),
             "explicit vehicle, structure and upgrade names resolve to their authored classes in every mode");
         if (!vehicle || !structure || !card) continue;
-        expect(!redirect_count(*structure)
+        expect(redirect_count(*structure) == (active ? 1 : 0)
             && redirect_count(*vehicle) == (active ? 1 : 0)
             && card->production.ability_enables.size() == (active ? 1U : 0U),
-            "only standalone land retains the passive vehicle handler and its switch");
+            "only standalone land retains the passive vehicle and building handlers and their switch");
         if (domain == t::BattleDomain::land) {
             const auto passive = eawr::units::land_ability_table(rows, eawr::units::ContentErrors::strict);
             const auto* guard = passive ? passive.value().find(sk::type_id("Probe_Guard")) : nullptr;
@@ -414,6 +414,20 @@ static int mode_ineligible_upgrades() {
         expect(bound && bound->abilities.empty() && bound->special.size() == 1
             && bound->special.front().filter.applicable_categories == 8 && bound->special.front().initially_enabled == false,
             "a passive block has no command slot and uses the loaded category bit");
+        const auto* sealed = profiles ? profiles.value().find(sk::type_id("Probe_Structure")) : nullptr;
+        expect(sealed && sealed->abilities.empty() && sealed->special.size() == 1
+            && sealed->special.front().name == "Sealed" && sealed->special.front().initially_enabled == false,
+            "WRB-01: a building binds its disabled block like a vehicle");
+        // A load without the handler's author drops the switch, unless its caller matches the names itself.
+        auto alone = input;
+        alone.types = {"Vehicle_Upgrade"};
+        for (const bool keep : {false, true}) {
+            alone.keep_unmatched_switches = keep;
+            const auto cards = eawr::units::load_unit_tables(alone);
+            const auto* lone = cards ? cards.value().find("Vehicle_Upgrade") : nullptr;
+            expect(lone && lone->production.ability_enables.size() == (keep ? 1U : 0U),
+                "an unmatched switch survives only on request");
+        }
         const auto unbound = sk::economy_rules(start, {}, rows);
         expect(unbound && !unbound.value().upgrade(sk::type_id("Vehicle_Upgrade")),
             "without a physical start no vehicle switch is admitted");

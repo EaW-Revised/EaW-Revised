@@ -69,7 +69,7 @@ core::Result<std::uint64_t> stage_script_creation(const HostPtr& host, BindingCo
                           || host->world->motion().squadrons.find_craft(body) != nullptr)));
     if (host->setup.domain != tactical::BattleDomain::space || !(upgrade || unit)
         || host->world->economy().disabled_types.contains(type->type_id))
-        return refuse(verb + ": this host supports ordinary space upgrade objects and space units only");
+        return refuse(verb + ": " + type->name + ": this host supports ordinary space upgrade objects and space units only");
     const auto layout = host->world->motion().squadrons.spawn_layout(body);
     if (!layout || layout->members == 0 || layout->members > tactical::script_reference_member_limit
         || layout->teams.size() > tactical::script_reference_member_limit - layout->members)
@@ -456,7 +456,7 @@ void register_battle_object_bindings(authoritative::ScriptScheduler& scripts, co
     global("Spawn_Unit", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         if (arguments.size() < 3) return fail("Spawn_Unit expects type, position and player");
         const auto* kind = as_handle(arguments[0], handle_type);
-        if (kind == nullptr) return fail("Spawn_Unit: parameter 1 is not an object type");
+        if (kind == nullptr) return fail("Spawn_Unit: parameter 1 is not an object type: " + (as_text(arguments[0]) ? *as_text(arguments[0]) : std::string("no type name given")));
         auto position = position_of(*host, arguments[1]);
         if (!position) if (const auto pending = pending_created_object(*host, context, arguments[1])) position = pending->position;
         // The original faces each created unit toward the map origin.
@@ -475,7 +475,7 @@ void register_battle_object_bindings(authoritative::ScriptScheduler& scripts, co
     // in at the position: here the same ordered creation Spawn_Unit makes (the nearest free spot), arriving through a
     // reinforcement's hyperspace arrival. The call answers a block and brings nothing in by itself: each IsFinished tries once while the unit
     // has not arrived, so a block no script polls never arrives. IsFinished is true once the unit's arrival flight is over, Result
-    // then answers the units (a list of objects). The fifth argument (obey the reinforcement rules; true unless the script passes false) marks the
+    // then answers the units (a list of objects, a squadron by its team object). The fifth argument (obey the reinforcement rules; true unless the script passes false) marks the
     // creation script_creation_obey_rules: the unit arrives only at a point its owner may bring a unit in at, the requested
     // point or the first accepted point on the rings around it (TL-20). A `false` position (the pool-only form), a battle that has a parent
     // galactic mode and a land battle each answer nothing and report a counted unsupported_api note. A story battle (a
@@ -544,10 +544,11 @@ void register_battle_object_bindings(authoritative::ScriptScheduler& scripts, co
                     return one(boolean(!finished_only));
             if (finished_only) return one(boolean(true));
             std::vector<authoritative::Value> made;
-            // The block's objects answer to their script references (base + k), as Spawn_Unit's list does.
+            // TL-20: one entry per unit the block brought in, a squadron by its team object (never its craft), each by its
+            // script reference (base + k), as Spawn_Unit's list does.
             for (std::uint64_t member = 0; member < tactical::script_reference_member_limit; ++member) {
                 const ViewUnit* unit = host->view->find(block->id + member);
-                if (unit != nullptr && !unit->is_team()) made.push_back(handle(handle_game_object, block->id + member));
+                if (unit != nullptr && !unit->craft) made.push_back(handle(handle_game_object, block->id + member));
             }
             return one(authoritative::Value{std::move(made)});
         };

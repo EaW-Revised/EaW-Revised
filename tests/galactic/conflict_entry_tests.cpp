@@ -513,10 +513,13 @@ void queued_pending_alerts() {
         expect(bool(services->configure(game)), "two conflicts queue before the first conflict retires");
         std::size_t emitted = 0;
         std::vector<std::string> hashes;
+        std::map<sim::EntityId, gc::PlayerId> invasions;
         for (int tick = 0; tick < 8; ++tick) {
             auto step = game.step(executor);
             expect(bool(step), "queued automatic conflicts step successfully");
             if (!step) { std::cerr << step.error().message << '\n'; return; }
+            for (const auto& row : step.value().land_invasions)
+                expect(invasions.insert(row).second, "a land invasion is announced once");
             hashes.push_back(step.value().state_hash.get());
             for (const auto& event : step.value().conflict_events) {
                 if (event.kind != gc::GalacticEventKind::conflict_pending) continue;
@@ -533,6 +536,8 @@ void queued_pending_alerts() {
             }
         }
         expect(emitted == 2 && !game.pending_conflict(), "both queued conflicts emit once and retire");
+        expect(invasions == std::map<sim::EntityId, gc::PlayerId>{{conflicts[1].id, conflicts[1].invader}},
+            "WGP-206: only the land conflict names an invader");
         if (reference.empty()) reference = hashes;
         else expect(hashes == reference, "queued conflict hashes match on 1/2/4/8 workers");
         platform::LiveGameSession::Options options;
@@ -547,6 +552,9 @@ void queued_pending_alerts() {
         const auto publication = live->galactic_events_after(0);
         std::size_t published = 0;
         for (const auto& row : publication.events) {
+            const bool begins_on_land = row.event.kind == gc::GalacticEventKind::planet_combat_begin && row.event.value == conflicts[1].id;
+            expect(row.land_invader == (begins_on_land ? std::optional(conflicts[1].invader) : std::nullopt),
+                "WGP-206: the invader is published on the beginning of its land combat only");
             if (row.event.kind != gc::GalacticEventKind::conflict_pending) continue;
             expect(row.pending_alert.has_value(), "publisher attaches metadata for both queued subjects");
             if (row.pending_alert && published < conflicts.size()) {
@@ -1871,18 +1879,21 @@ RetreatRun run_solo_retreat(const Handoff& handoff, const RetreatKit& kit, const
     run.state = game.state_sha256();
     return run;
 }
-// #6819 (GA-18): a retreat at the prompt fights no tactical battle, so a script's stance survives it. Player 3 is the neutral
-// faction: a fought battle's return would put the 1 -> 3 alliance back to neutral.
-void retreat_keeps_stances_contract() {
+// The handoff galaxy with a control layer and the neutral player 3; `third_side` adds the playable player 4, who has no fleet.
+std::unique_ptr<Handoff> make_control_handoff(const bool third_side) {
     namespace gc = sim::galactic;
     auto handoff = make_handoff(false);
     auto& galaxy = handoff->galaxy;
-    galaxy.players.push_back({3, 3, 0});
-    galaxy.movement->players.push_back({3, whole(1), whole(1), false});
-    for (const auto& planet : galaxy.planets) galaxy.movement->access.push_back({3, planet.id, true, false});
+    for (const gc::PlayerId extra : {3U, 4U}) {
+        if (extra == 4 && !third_side) continue;
+        galaxy.players.push_back({extra, extra, 0});
+        galaxy.movement->players.push_back({extra, whole(1), whole(1), false});
+        for (const auto& planet : galaxy.planets) galaxy.movement->access.push_back({extra, planet.id, true, false});
+    }
     galaxy.control.emplace(); auto& control = *galaxy.control;
     control.change_seconds = whole(7); control.max_ground_forces = 10;
     control.players = {{1, false, true, 1}, {2, false, true, 2}, {3, true, false, 3}};
+    if (third_side) control.players.push_back({4, false, true, 4});
     for (const auto& a : control.players) for (const auto& b : control.players)
         control.relations.push_back({a.player, b.player, a.player == b.player});
     control.types = {{skirmish::type_id("Ship"), 0, false, false}};
@@ -1890,6 +1901,13 @@ void retreat_keeps_stances_contract() {
         gc::ControlPlanet row; row.planet = planet.id; row.type = 100 + planet.id; row.surface_accessible = true;
         control.planets.push_back(row);
     }
+    return handoff;
+}
+// #6819 (GA-18): a retreat at the prompt fights no tactical battle, so a script's stance survives it. Player 3 is the neutral
+// faction: a fought battle's return would put the 1 -> 3 alliance back to neutral.
+void retreat_keeps_stances_contract() {
+    namespace gc = sim::galactic;
+    auto handoff = make_control_handoff(false);
     const platform::ThreadWorkerAdapter executor(1);
     auto created = campaign::GameSession::create(handoff->galaxy);
     expect(bool(created), created ? std::string{"the retreat galaxy with control is valid"} : created.error().message);
@@ -1908,9 +1926,76 @@ void retreat_keeps_stances_contract() {
     expect(std::any_of(relations.begin(), relations.end(), [](const auto& row) { return row.player == 1 && row.other == 3 && row.allied; }),
         "a retreat at the prompt keeps a script's stance");
 }
+// #12776: the station of the side that does not retreat stays. The live admission names the planet's starbase (owner and level) and
+// binds no battle station: only the entry of a chosen Fight makes that stand-in, so at the prompt `ConflictRecord::station` is zero.
+// The retreating side still gives its own station up (WGM-58). Equal on 1/2/4/8 workers.
+void prompt_retreat_station_contract() {
+    namespace gc = sim::galactic;
+    enum class Allied { none, attacker, defender };
+    struct Case { const char* label; gc::PlayerId retreats, holder; std::uint32_t level; Allied third; bool named, kept; };
+    const Case cases[] = {
+        {"the attacker retreats from the defender's level 1 station", 1, 2, 1, Allied::none, true, true},
+        {"the attacker retreats from the defender's level 3 station", 1, 2, 3, Allied::none, true, true},
+        {"the attacker retreats, the record names no station owner (the defender)", 1, 2, 3, Allied::none, false, true},
+        {"the attacker retreats from the station of its own ally", 1, 4, 3, Allied::attacker, true, true},
+        {"the attacker retreats from the station of the defender's ally", 1, 4, 3, Allied::defender, true, true},
+        {"the defender retreats from the attacker's station", 2, 1, 3, Allied::none, true, true},
+        {"the defender retreats and gives its station up", 2, 2, 3, Allied::none, true, false},
+        {"the attacker retreats and gives its own station up", 1, 1, 3, Allied::none, true, false}};
+    for (const auto& row : cases) {
+        const std::string label = std::string(row.label) + ": ";
+        auto handoff = make_control_handoff(true);
+        auto& galaxy = handoff->galaxy;
+        galaxy.seats[1].kind = gc::SeatKind::human; galaxy.seats[1].human_side_id = 2;
+        galaxy.control->planets[1].starbase = {row.holder, row.level};
+        if (row.third != Allied::none) {
+            const gc::PlayerId friendly = row.third == Allied::attacker ? 1 : 2;
+            for (auto& relation : galaxy.control->relations)
+                if ((relation.player == 4 && relation.other == friendly) || (relation.player == friendly && relation.other == 4)) relation.allied = true;
+        }
+        const campaign::GameSession::ConflictService service = [&](const auto& snapshot, const auto& event, sim::EntityId next) {
+            auto made = handoff->service(snapshot, event, next);
+            if (made && made.value()) {
+                const auto& starbase = snapshot.control()->planets[1].starbase;
+                made.value()->conflict.station_level = starbase.level;
+                made.value()->conflict.station_owner = row.named ? starbase.owner : 0;
+            }
+            return made;
+        };
+        std::string reference;
+        for (const std::size_t workers : {std::size_t{1}, std::size_t{2}, std::size_t{4}, std::size_t{8}}) {
+            const RetreatKit kit;
+            const platform::ThreadWorkerAdapter executor(workers);
+            auto created = campaign::GameSession::create(galaxy);
+            expect(bool(created), label + (created ? std::string{"the galaxy is valid"} : created.error().message));
+            if (!created) break;
+            auto game = std::move(created).value();
+            game.set_conflict_service(service, handoff->content, {}, campaign::ScriptRequirement::none);
+            game.set_pending_retreat_planner(campaign::BattleLayer::space, retreat_planner(kit));
+            game.set_vote_progress([](const auto&, const auto&) { return core::Result<std::optional<bool>>::success(std::optional<bool>{}); });
+            const auto id = reach_prompt(game, executor);
+            const auto* pending = game.pending_conflict();
+            expect(id && pending && !pending->station && pending->station_level == row.level, label + "the prompt knows the level and has no battle station");
+            if (!id) break;
+            const std::uint64_t sequence = row.retreats == 1 ? 2 : 1;
+            expect(bool(game.submit({{game.completed_tick(), {row.retreats}, sequence}, gc::PendingBattleRetreat{id}})), label + "the retreat is submitted");
+            const auto step = game.step(executor);
+            expect(bool(step) && step.value().diagnostics.empty() && !game.pending_conflict() && !game.battle(), label + "the retreat ends the prompt");
+            const auto* result = game.latest_tactical_result();
+            expect(result && result->retreat_player == std::optional<gc::PlayerId>{row.retreats}
+                && result->station_level == (row.kept ? row.level : 0U), label + "the result states the station's fate");
+            const auto& starbase = game.galaxy().snapshot()->control()->planets[1].starbase;
+            expect(starbase == (row.kept ? gc::ControlBase{row.holder, row.level} : gc::ControlBase{}),
+                label + (row.kept ? "the station stays on the galaxy map" : "the station is gone"));
+            if (workers == 1) reference = game.state_sha256();
+            else expect(game.state_sha256() == reference, label + "equal on 1/2/4/8 workers");
+        }
+    }
+}
 void pending_retreat_contracts() {
     namespace gc = sim::galactic;
     retreat_keeps_stances_contract();
+    prompt_retreat_station_contract();
     const auto handoff = make_handoff(false);
     // The blocker: an enemy unit that authors a retreat-preventing source keeps the choice off, and the prompt says which unit.
     {

@@ -127,6 +127,20 @@ const tactical::BuildOption* Engine::build_option(const tactical::PlayerId playe
     return host_->ai_world->build_option(player, producer_id, type);
 }
 
+const tactical::ConstructionProfile* Engine::unlisted_structure(const tactical::PlayerId player, const sim::EntityId pad,
+    const tactical::TypeId type) const {
+    if (!host_->ai_world->available() || !host_->ai_world->pads().contains(pad)) return nullptr;
+    const auto& economy = host_->ai_world->economy();
+    const auto* site = host_->view != nullptr ? host_->view->find(pad) : nullptr;
+    const auto* point = site != nullptr ? economy.pads.point(site->type) : nullptr;
+    if (point == nullptr || !point->build_pad || economy.disabled_types.contains(type)) return nullptr;
+    const auto players = host_->ai_world->players();
+    const auto builder = std::find_if(players.begin(), players.end(), [&](const auto& row) { return row.player_id == player; });
+    if (builder == players.end()) return nullptr;
+    const auto* menu = economy.menu(site->type, builder->faction_id);
+    return menu != nullptr && menu->find(type) != nullptr ? nullptr : economy.pads.child(type);
+}
+
 void Engine::observe_purchases(PlayerAi& player, const World& world) {
     auto taskforces_ = all_taskforces();
     auto running_ = all_plans();
@@ -165,7 +179,7 @@ void Engine::observe_purchases(PlayerAi& player, const World& world) {
     }
 }
 
-void Engine::service_execution(PlayerAi& player, const bool direct_pad_only) {
+void Engine::service_execution(PlayerAi& player, const bool pads_only) {
     auto taskforces_ = all_taskforces();
     auto blocks_ = all_blocks();
     auto running_ = all_plans();
@@ -180,9 +194,16 @@ void Engine::service_execution(PlayerAi& player, const bool direct_pad_only) {
         if (foreign_row(RuntimeTable::plans, plan_id)) operate({CrossOwnerOp::Kind::plan_release_pad, plan_id, pad, 0, false});
         else std::erase(running->second.reserved_pads, pad);
     };
+    // A structure on a build pad, whether it was ordered yet or not; every other purchase brings a unit or an upgrade.
+    const auto builds_on_pad = [&](const BuildTask& task) {
+        return task.direct_pad || task.pad_build || (task.source == 2 && host_->ai_world->available()
+            && host_->ai_world->economy().pads.child(task.type) != nullptr);
+    };
+    // The service that follows a script's own order starts pad builds alone; it has no producer index to find a pad with.
+    const auto served = [&](const BuildTask& task) { return !pads_only || (builds_on_pad(task) && task.producer != 0); };
     std::set<std::uint64_t> touched;
     for (BuildTask& task : player.tasks) {
-        if (direct_pad_only && !task.direct_pad) continue;
+        if (!served(task)) continue;
         if (task.finished) { touched.insert(task.block); continue; }
         auto tf = taskforces_.find(task.taskforce);
         if (tf == taskforces_.end()) {
@@ -209,17 +230,24 @@ void Engine::service_execution(PlayerAi& player, const bool direct_pad_only) {
             if (task.issued == 0) {
                 if (task.producer == 0) task.producer = producer(player.player, task.type);
                 const auto* option = build_option(player.player, task.type, task.producer);
+                // WBP-48: an order that crosses two reservations can bring a structure to a pad whose menu does not offer it.
+                const auto* unlisted = option == nullptr ? unlisted_structure(player.player, task.producer, task.type) : nullptr;
                 task.prepaid = player.reserved_credits.contains(plan->goal);
-                if (option == nullptr || (!task.prepaid && host_->credits(player.player) < option->price)
-                    || !host_->ai_world->build_allowed(player.player, task.producer, task.type)) {
+                if (option == nullptr && unlisted == nullptr) { task.finished = task.failed = true; continue; }
+                const auto price = option != nullptr ? option->price : unlisted->price;
+                if ((!task.prepaid && host_->credits(player.player) < price)
+                    || !(option != nullptr ? host_->ai_world->build_allowed(player.player, task.producer, task.type)
+                        : pad_takes_construction(player.player, task.producer))) {
                     task.finished = task.failed = true; continue;
                 }
-                task.pad_build = option->kind == tactical::BuildKind::structure;
+                task.pad_build = unlisted != nullptr || option->kind == tactical::BuildKind::structure;
                 if (task.pad_build) {
                     const auto* reservation = pad_claim(task.producer);
+                    // WBP-48: a direct order takes any type and any pad of the plan; a Build_All order has taken its own already.
+                    auto pairs = task.direct_pad ? pad_pairs(*plan) : std::vector<PadPair>{};
                     if (task.prepaid && (reservation == nullptr || reservation->consumed
                         || reservation->player != player.player || reservation->goal != plan->goal
-                        || reservation->type != task.type)) {
+                        || (task.direct_pad ? !take_pad_pair(pairs, task.type, task.producer) : reservation->type != task.type))) {
                         task.finished = task.failed = true; continue;
                     }
                     if (!host_->ai_world->construction_allowed(player.player, task.producer)) {
@@ -227,23 +255,15 @@ void Engine::service_execution(PlayerAi& player, const bool direct_pad_only) {
                     }
                 }
                 const auto* info = host_->type(task.type);
-                task.generic_cost = fixed(info != nullptr && info->tactical_cost ? *info->tactical_cost : option->price);
+                task.generic_cost = fixed(info != nullptr && info->tactical_cost ? *info->tactical_cost : price);
                 if (task.pad_build && task.prepaid) {
                     auto& funds = player.reserved_credits.at(plan->goal);
                     funds = std::max(Real{}, funds - task.generic_cost);
+                    if (task.direct_pad) static_cast<void>(take_pad_claim(*plan, task.type, task.producer));
                     auto claim = *pad_claim(task.producer);
                     claim.consumed = true;
                     claim.issued = static_cast<std::uint64_t>(frame_);
                     set_pad_claim(task.producer, claim);
-                }
-                if (task.direct_pad) {
-                    for (std::size_t index = 0; index < tf->second.types.size(); ++index) {
-                        if (tf->second.types[index] == task.type && tf->second.producers[index] == task.producer) {
-                            if (foreign) operate({CrossOwnerOp::Kind::taskforce_consume, tf->second.id, task.type, task.producer, false});
-                            else tf->second.types[index] = 0;
-                            break;
-                        }
-                    }
                 }
                 task.completion = 1;
                 if (const auto built = account->lifetime.find(task.type); built != account->lifetime.end()) task.completion += built->second;
@@ -253,7 +273,7 @@ void Engine::service_execution(PlayerAi& player, const bool direct_pad_only) {
                 }
                 authoritative::ScriptCommand buy;
                 buy.issuer = plan->instance;
-                buy.verb = std::string(option->kind == tactical::BuildKind::structure ? verb_pad_build : verb_buy);
+                buy.verb = std::string(task.pad_build ? verb_pad_build : verb_buy);
                 buy.arguments = {Value::number(real(player.player)), Value{authoritative::Handle{handle_game_object, task.producer}},
                     Value{authoritative::Handle{handle_type, task.type}}};
                 if (!task.pad_build) buy.arguments.push_back(Value{task.prepaid});
@@ -318,8 +338,10 @@ void Engine::service_execution(PlayerAi& player, const bool direct_pad_only) {
         if (block == blocks_.end()) continue;
         bool done = true;
         bool any = false;
+        bool only_pads = true;
         for (const BuildTask& task : player.tasks) {
             if (task.block != id) continue;
+            only_pads = only_pads && builds_on_pad(task);
             done = done && task.finished;
             any = any || (task.finished && !task.failed);
         }
@@ -336,23 +358,24 @@ void Engine::service_execution(PlayerAi& player, const bool direct_pad_only) {
             if (const Plan* plan = this->plan(tf->second.plan)) {
                 record(plan, player.player, "produced", tf->second.name + " " + std::to_string(tf->second.units.size()) + " units"
                     + members_of(tf->second.units));
-                if (!any && tf->second.units.empty()) emit_call(*plan, tf->second, "No_Units_Remaining", {});
+                // WBP-48, EX-11: nothing that happens to a pad or its structure empties the TaskForce's list of types.
+                if (!any && !only_pads && tf->second.units.empty() && !selected_for_pad(tf->second)) emit_call(*plan, tf->second, "No_Units_Remaining", {});
             }
         }
     }
     // WBP-48: an early refusal retains the allocation as well as its refundable funds.
     for (const auto& task : player.tasks) if (task.finished && task.source == 2 && task.issued != 0
-        && (!direct_pad_only || task.direct_pad)) {
+        && served(task)) {
         release_pad_claim(task.producer);
         const auto tf = taskforces_.find(task.taskforce);
         if (tf != taskforces_.end()) release_plan_pad(tf->second.plan, task.producer);
     }
     // A pad-only service must leave other finished tasks for ordinary execution
     // to settle their blocks, including station refusals observed earlier this tick.
-    std::erase_if(player.tasks, [direct_pad_only](const BuildTask& task) {
-        return task.finished && (!direct_pad_only || task.direct_pad);
+    std::erase_if(player.tasks, [&](const BuildTask& task) {
+        return task.finished && served(task);
     });
-    if (!direct_pad_only) service_reinforcements(player);
+    if (!pads_only) service_reinforcements(player);
 }
 
 std::optional<math::Vec3> reinforcement_candidate(const math::Vec3& requested, const std::uint32_t attempt,

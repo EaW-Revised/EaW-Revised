@@ -14,6 +14,7 @@
 #include "eawr/sim/tactical/replay.hpp"
 #include "eawr/sim/tactical/session.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -89,6 +90,23 @@ LiveSession::Options options_for(const std::size_t workers, std::shared_ptr<cons
     options.pacing = LiveSession::Pacing::driven;
     options.scripts = std::move(scripts);
     return options;
+}
+
+// A failed comparison prints both runs' per-tick rows, so one rare failure still shows the first tick that differs.
+void expect_equal_hashes(const std::vector<std::string>& actual, const std::vector<std::string>& wanted,
+    const LiveSession& session, const std::string& message) {
+    expect(actual == wanted, message);
+    if (actual == wanted) return;
+    for (std::size_t index = 0; index < std::max(actual.size(), wanted.size()); ++index) {
+        const auto row = [index](const std::vector<std::string>& hashes) {
+            return index >= hashes.size() ? std::string("(no tick)") : hashes[index].empty() ? std::string("(no hash)") : hashes[index];
+        };
+        std::cerr << "  tick " << index + 1 << (row(actual) == row(wanted) ? "  same  " : "  DIFF  ")
+                  << row(actual) << "  wanted " << row(wanted) << '\n';
+    }
+    for (const auto& command : session.record().commands)
+        std::cerr << "  order tick " << command.key.tick << " player " << command.key.player_id << " sequence " << command.key.sequence << '\n';
+    for (const auto& refused : session.rejected_orders()) std::cerr << "  refused " << refused.code << ' ' << refused.message << '\n';
 }
 
 bool run_to(LiveSession& session, const std::uint64_t tick) {
@@ -177,7 +195,7 @@ void run(const tactical::TacticalReplay& replay) {
         expect(later_order, "run A records an order after the save" + label);
         expect(hashes.size() == end && !hashes.back().empty(), "run A hashes every tick" + label);
         if (!reference) reference = hashes;
-        expect(hashes == *reference, "saving leaves run A's hashes equal at every worker count" + label);
+        expect_equal_hashes(hashes, *reference, *first.value(), "saving leaves run A's hashes equal at every worker count" + label);
 
         // Run B: the same battle loaded from that save.
         auto second = LiveSession::start(save->value().value(), replay.setup, content, options_for(workers, scripts));
@@ -262,7 +280,8 @@ void run(const tactical::TacticalReplay& replay) {
         expect(run_to(*session.value(), end), "the requested-save battle continues" + label);
         session.value()->stop();
         const auto saved_hashes = session.value()->tick_hashes();
-        expect(uninterrupted_hashes.size() == end && saved_hashes == uninterrupted_hashes,
+        expect(uninterrupted_hashes.size() == end, "the never-saved battle hashes every tick" + label);
+        expect_equal_hashes(saved_hashes, uninterrupted_hashes, *session.value(),
             "requesting a save leaves every tick equal to a never-saved battle" + label);
         const std::lock_guard lock(taken->mutex);
         if (!taken->result || !taken->result->second) { expect(false, "the requested save succeeds" + label); return; }

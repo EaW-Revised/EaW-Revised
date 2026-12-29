@@ -10,11 +10,11 @@
     <Feature Id="selection_hotkeys" Offered="Yes" Default="Yes"/>
     <Feature Id="hover_owner_names" Offered="Yes" Default="Yes"/>
     <Feature Id="reinforcement_areas_only_while_placing" Offered="Yes" Default="Yes"/>
+    <Feature Id="space_fleet_grouping" Offered="Yes"/>
     <Feature Id="animated_loading_background" Offered="Yes" Default="Yes"/>
     <Feature Id="fit_radar_to_galaxy" Offered="Yes" Default="Yes"/>
     <Feature Id="space_pauses_galactic" Offered="Yes" Default="Yes"/>
     <Feature Id="galactic_build_tray" Offered="Yes" Default="replace_bar"/> <!-- off, tray, replace_bar -->
-    <Feature Id="developer_console" Offered="Yes" Default="Yes"/>
     <Feature Id="energy_bars" Offered="Yes" Default="No"/>
     <Feature Id="pending_battle_retreat" Offered="Yes" Default="Yes"/> <!-- multiplayer: the host's value -->
     <Feature Id="gc_battle_colours" Offered="Yes" Default="faction"/> <!-- faction, player -->

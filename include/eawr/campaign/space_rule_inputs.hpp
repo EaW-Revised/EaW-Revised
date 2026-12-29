@@ -17,6 +17,7 @@ struct SpaceRulePlayer {
     std::optional<sim::math::Fixed> strategic_credit_cap{}; // WGP-188: nonparticipant modifier owner
     // WGT-128: an AI side's Credit_Multiplier and Space_Build_Time_Multiplier at its level; absent: the unit tables' values.
     std::optional<sim::math::Fixed> credit_multiplier{}, build_time_multiplier{};
+    bool tutorial{}; // WST-146: the galaxy's tutorial player
 };
 struct SpaceRuleInputs {
     bool corrupted{};

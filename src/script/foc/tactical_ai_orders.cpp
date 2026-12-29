@@ -343,11 +343,13 @@ core::Result<authoritative::TacticalOrder> translate_order(const authoritative::
             return bad("expects issuer, unit and frames");
         const auto* frames = std::get_if<LuaNumber>(&arguments[2].data);
         if (frames == nullptr) return bad("malformed frames");
-        // The retail wrapper rounds the delay to the nearest whole frame (truncating value + 0.5); the sim's sequence is
-        // 150 frames long, so a delay outside 0 to 150 is clamped.
-        const auto whole = static_cast<std::int32_t>(*frames + LuaNumber(1) / LuaNumber(2));
-        const auto clamped = std::clamp<std::int64_t>(whole, 0, static_cast<std::int64_t>(tactical::arrival_frames));
-        return OrderResult::success(make_order({unit->id}, tactical::ScriptHyperspaceInPayload{static_cast<std::uint32_t>(clamped)}));
+        // The retail wrapper rounds the delay to the nearest whole frame (truncating value + 0.5); a delay outside 0 to the
+        // sim's longest is clamped.
+        const auto rounded = *frames + LuaNumber(1) / LuaNumber(2);
+        const auto longest = static_cast<LuaNumber>(tactical::script_arrival_delay_max);
+        const auto clamped = !(rounded > 0) ? std::uint32_t{0}
+            : rounded >= longest ? tactical::script_arrival_delay_max : static_cast<std::uint32_t>(rounded);
+        return OrderResult::success(make_order({unit->id}, tactical::ScriptHyperspaceInPayload{clamped}));
     }
     if (command.verb == verb_garrison_spawn) {
         if (arguments.size() != 3 || player.value() > std::numeric_limits<tactical::PlayerId>::max())

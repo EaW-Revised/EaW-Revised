@@ -522,6 +522,28 @@ void test_object_turret() {
     ++world.frame; idle_step();
     expect(state.weapons[0].turret->yaw == Fixed::from_raw(21 * one / 2),
         "FC-61: stock default returns on the first admitted turn after two seconds");
+    // FC-61, BP-01: with the power back the return to rest waits for the power-up clip; aiming does not.
+    source.weapons[0].object_turret_power_up_frames = 39;
+    state = tactical::initial_combat(source, 1, 0, 1);
+    state.weapons[0].turret->yaw = units(14);
+    world.units.front().unpowered = true;
+    for (unsigned tick = 0; tick < 100; ++tick) { ++world.frame; idle_step(); }
+    expect(state.weapons[0].turret->yaw == units(14) && state.weapons[0].turret->power_up_left == 39
+        && !state.weapons[0].turret->returning_to_rest, "FC-61: without base power the turret holds and no rest delay starts");
+    world.units.front().unpowered = false;
+    const auto off = state;
+    for (unsigned tick = 0; tick < 39; ++tick) {
+        ++world.frame; idle_step();
+        expect(!state.weapons[0].turret->returning_to_rest, "FC-61: no rest delay starts while the power-up clip runs");
+    }
+    ++world.frame; idle_step();
+    expect(state.weapons[0].turret->rest_started_frame == world.frame && state.weapons[0].turret->yaw == units(14),
+        "FC-61: the rest delay starts once the clip stands on its last shown frame");
+    state = off;
+    static_cast<void>(point());
+    expect(state.weapons[0].turret->yaw == Fixed::from_raw(35 * one / 2) && state.weapons[0].turret->power_up_left == 38,
+        "BP-01: the gun turns to a target while the power-up clip runs");
+    source.weapons[0].object_turret_power_up_frames = 0;
     auto cases = table();
     cases.profiles.back().weapons = {weapon};
     const auto initial = setup({unit(1, gunship_type, 1, at(0, 0)), unit(2, bomber_type, 2, at(0, 200, 200))});
@@ -560,7 +582,8 @@ void test_object_turret() {
         recorded_snapshots.push_back(step.value().snapshot->sha256());
         recorded_turrets.push_back(*step.value().snapshot->instances().front().object_turret);
     }
-    expect(recorded_turrets.front().yaw.raw() != 0 && recorded_turrets.back().ready,
+    // The order takes its target in tick 1, with no scan due yet (FC-06); the turret turns from then on.
+    expect(recorded_turrets[2].yaw.raw() != 0 && recorded_turrets.back().ready,
         "OTUR: round-trip covers moving nonzero angles and firing readiness");
     const auto recording = original.record();
     const auto encoded = tactical::write_replay(recording);
@@ -600,6 +623,87 @@ void test_object_turret() {
         expect(published, "UA-05: snapshot publishes the ordinary target and moving angles");
         if (reference.empty()) reference = std::move(hashes);
         else expect(reference == hashes, "UA-05: ordinary turret canonical state equals on 1/2/4/8 workers");
+    }
+}
+
+// FC-61, BP-01: a battle in which a turret loses its power and its target and gets the power back, saved at each stage.
+void test_object_turret_power_up() {
+    constexpr std::uint64_t off = 40, kill = 50, on = 80, end = 200;
+    constexpr std::uint32_t clip = 39;
+    auto guns = table();
+    auto weapon = ion();
+    weapon.hardpoint = tactical::object_weapon;
+    weapon.pulse_count = 1;
+    weapon.cone_width = weapon.cone_height = units(360);
+    weapon.object_turret_required = true;
+    auto& turret = weapon.object_turret.emplace();
+    turret.axes = {at(1, 0), at(0, 1), at(0, 0, 1)};
+    turret.speed = Fixed::from_raw(7 * one / 2);
+    turret.yaw_extent = units(360);
+    turret.pitch_extent = units(90);
+    weapon.muzzles = {at(10, 0)};
+    weapon.object_turret_power_up_frames = clip;
+    for (auto& profile : guns.profiles) if (profile.type_id == gunship_type) profile.weapons = {weapon};
+    tactical::DurabilityTable health;
+    for (const auto type : {bomber_type, transport_type, gunship_type}) {
+        tactical::DurabilityProfile profile;
+        profile.type_id = type;
+        profile.max_hull = units(1000000);
+        profile.requires_base_power = type == gunship_type;
+        profile.provides_base_power = type == transport_type;
+        health.profiles.push_back(profile);
+    }
+    const auto create = [&] {
+        auto created = tactical::TacticalSession::create(setup({unit(1, gunship_type, 1, at(0, 0)),
+            unit(2, bomber_type, 2, at(0, 200)), unit(3, transport_type, 1, at(-500, 0))}), sensors(2000), health, {}, std::nullopt, guns);
+        expect(static_cast<bool>(created), "FC-61: the power-up session is created");
+        return std::move(created).value();
+    };
+    std::vector<std::string> reference;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        auto value = create();
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        std::vector<std::string> hashes;
+        std::optional<std::uint64_t> powered, resting;
+        const auto submit = [&](const std::uint64_t tick, const tactical::PlayerId player, const std::uint32_t sequence,
+            const eawr::sim::EntityId id, const tactical::CommandPayload& payload) {
+            expect(static_cast<bool>(value.submit({{tick, player, sequence}, {id}, payload})), "FC-61: a command is submitted");
+        };
+        for (std::uint64_t tick = 0; tick < end; ++tick) {
+            if (tick == 0) submit(tick, 1, 0, 1, tactical::AttackPayload{2});
+            if (tick == off) submit(tick, 1, 1, 3, tactical::ScriptChangeOwnerPayload{2});
+            if (tick == kill) submit(tick, 2, 0, 2, tactical::DamagePayload{units(2000000), tactical::hull_target});
+            if (tick == on) submit(tick, 2, 1, 3, tactical::ScriptChangeOwnerPayload{1});
+            const auto stepped = value.step(executor);
+            expect(static_cast<bool>(stepped), "FC-61: the power-up session steps");
+            if (!stepped) return;
+            hashes.push_back(stepped.value().state_sha256);
+            const auto& instance = stepped.value().snapshot->instances().front();
+            const auto& gun = *instance.object_turret;
+            if (tick >= on && gun.power_up_left != clip && !powered) powered = tick; // the first turret turn with power
+            if (tick > off + 1 && gun.returning_to_rest && !resting) resting = tick;
+            if (tick == kill + 10) expect(instance.unpowered && gun.power_up_left == clip && gun.yaw.raw() != 0,
+                "FC-61: a turned gun without power holds its pose and owes the whole clip");
+            if (tick == 20 || tick == kill + 10 || tick == on + 10) {
+                const auto saved = value.save_checkpoint_state();
+                expect(static_cast<bool>(saved), "FC-61: a checkpoint saves");
+                if (!saved) return;
+                const auto& bytes = saved.value();
+                const auto domain = bytes[0] | bytes[1] << 8 | bytes[2] << 16 | bytes[3] << 24;
+                expect((((domain - 38) & 2097152) != 0) == (tick != 20), "FC-61: only a waiting turret selects the wider turret record");
+                auto reserved = bytes;
+                reserved[2] = static_cast<std::uint8_t>(reserved[2] | 16U);
+                expect(!create().load_checkpoint_state(reserved), "FC-61: the reserved domain bit is refused");
+                auto fresh = create();
+                expect(fresh.load_checkpoint_state(bytes).has_value()
+                    && fresh.canonical_state_bytes() == value.canonical_state_bytes(), "FC-61: the checkpoint restores the wait");
+                value = std::move(fresh);
+            }
+        }
+        expect(powered && resting && *resting == *powered + clip,
+            "FC-61: the rest delay starts one power-up clip after the power is back");
+        if (reference.empty()) reference = std::move(hashes);
+        else expect(reference == hashes, "FC-61: the power-up wait is equal on 1/2/4/8 workers");
     }
 }
 
@@ -1632,6 +1736,150 @@ void test_ship_formation_hardpoint() {
     self.ship_formation = true;
     static_cast<void>(shoot(191));
     expect(!state.formationless, "T-10: the missing formation is cleared once the ship is in one");
+}
+
+void test_ordered_hardpoint_split() {
+    // A-02: a ship's weapon hardpoint without opportunity fire while targeting holds its attack order's target
+    // whatever the ship's own target does; it loses it only to its death, the ship's stealth or the next hand-off
+    // to every weapon hardpoint (T-10). The other hardpoints keep the ship's handed target meanwhile.
+    tactical::detail::CombatWorld world;
+    const std::vector<tactical::Player> owners{{1, 1, 1, tactical::player_flag_commandable},
+        {2, 2, 2, tactical::player_flag_commandable}};
+    const std::vector<tactical::SnapshotPlayer> relationships{{1, 1, false}, {2, 2, false}};
+    world.players = owners;
+    world.relationships = relationships;
+    world.seed = 778;
+    tactical::CombatProfile shooter_profile;
+    auto own = ion();
+    own.hardpoint = tactical::object_weapon;
+    own.cone_width = own.cone_height = units(360);
+    own.has_fire_b = false;
+    own.fire_a = {};
+    own.pulse_count = 1;
+    auto held = ion();
+    held.cone_width = held.cone_height = units(360);
+    held.pulse_count = 1;
+    held.opportunity_when_idle = false;
+    held.opportunity_when_targeting = false;
+    auto free = held;
+    free.hardpoint = 1;
+    free.opportunity_when_targeting = true;
+    shooter_profile.weapons = {own, held, free};
+    shooter_profile.hardpoints = {{0, at(5, 0), true}, {1, at(5, 0), true}};
+    tactical::CombatProfile target_profile;
+    target_profile.hardpoints = {{0, at(0, 30), true}, {1, at(-20, -10), true}};
+    tactical::DurabilityProfile durability;
+    durability.hardpoints.resize(2);
+    for (auto& hardpoint : durability.hardpoints) {
+        hardpoint.max_health = units(100);
+        hardpoint.destroyable = true;
+    }
+    tactical::DurabilityState ordered_health;
+    tactical::DurabilityState other_health;
+    tactical::CombatState state;
+    tactical::detail::CombatUnit self;
+    self.id = 1;
+    self.owner = self.team = 1;
+    self.profile = &shooter_profile;
+    self.combat = &state;
+    self.transform = math::identity_matrix();
+    self.ship = true;
+    self.ship_formation = true;
+    const auto enemy = [&](const eawr::sim::EntityId id, const math::Vec3 position, tactical::DurabilityState& health) {
+        tactical::detail::CombatUnit target;
+        target.id = id;
+        target.owner = target.team = 2;
+        target.visible_to = 1;
+        target.position = target.previous_position = position;
+        target.transform = math::to_matrix(math::identity_quat(), target.position).value();
+        target.profile = &target_profile;
+        target.durability_profile = &durability;
+        target.durability = &health;
+        return target;
+    };
+    auto ordered = enemy(2, at(200, 0), ordered_health);
+    auto other = enemy(3, at(150, 60), other_health);
+    // The ship holds target 3 of its own choice with a held hardpoint handed to every weapon hardpoint; its order
+    // names target 2, handed only to the hardpoint without opportunity fire while targeting.
+    const auto reset = [&] {
+        ordered_health.hull = other_health.hull = units(1000);
+        ordered_health.hardpoints = other_health.hardpoints = {units(100), units(100)};
+        ordered.visible_to = 1;
+        self.stealth_on = false;
+        self.order_target = 2;
+        self.order_hardpoint = tactical::no_hardpoint;
+        state = tactical::CombatState{};
+        state.attack_target = 3;
+        state.attack_hardpoint = 1;
+        state.handed_target = 3;
+        state.handed_hardpoint = 1;
+        state.ordered_split = true;
+        state.ordered_target = 2;
+        state.weapons.resize(3);
+    };
+    struct Shots {
+        std::optional<tactical::CombatEvent> own, held, free;
+    };
+    const auto shoot = [&](const std::uint64_t frame) {
+        for (auto& weapon : state.weapons) {
+            weapon.countdown = 0;
+            weapon.pulses_left = 1;
+        }
+        world.frame = frame;
+        world.units = {self, ordered, other};
+        Shots shots;
+        const auto step = tactical::detail::step_combat(world, world.units.front());
+        expect(static_cast<bool>(step), "A-02: the step succeeds");
+        if (!step) return shots;
+        state = step.value().state;
+        for (const auto& event : step.value().events) {
+            if (event.kind != tactical::CombatEventKind::weapon_fired) continue;
+            if (event.weapon == tactical::object_weapon) shots.own = event;
+            else if (event.weapon == 0) shots.held = event;
+            else shots.free = event;
+        }
+        return shots;
+    };
+
+    reset();
+    auto shots = shoot(100);
+    expect(shots.held && shots.held->target == 2, "A-02: the hardpoint without opportunity fire while targeting fires at the order's target");
+    expect(shots.free && shots.free->target == 3 && shots.own && shots.own->target == 3,
+        "A-02: the ship and its other hardpoints keep the ship's own target");
+    expect(state.ordered_split && state.ordered_target == 2 && state.handed_target == 3, "A-02: the split stays");
+
+    // Fogged: the ship's targets drop nothing from the hardpoint, which holds fire until it sees the target again.
+    reset();
+    ordered.visible_to = 0;
+    shots = shoot(110);
+    expect(!shots.held && state.ordered_split && state.ordered_target == 2, "A-02: a fogged order's target stays with its hardpoint");
+    ordered.visible_to = 1;
+    shots = shoot(111);
+    expect(shots.held && shots.held->target == 2, "A-02: the hardpoint fires at it again once it is seen");
+
+    // Dead: the hardpoint loses it and does not fall back to the ship's handed target.
+    reset();
+    ordered_health.hull = math::Fixed{};
+    shots = shoot(120);
+    expect(state.ordered_split && state.ordered_target == 0 && state.ordered_hardpoint == tactical::no_hardpoint,
+        "A-02: a dead order's target is dropped from its hardpoint");
+    expect(!shots.held, "A-02: its hardpoint is left with no target, not the ship's handed one");
+    expect(shots.free && shots.free->target == 3, "A-02: the other hardpoint keeps the ship's handed target");
+
+    // A hand-off to every weapon hardpoint ends the split: the ship's held hardpoint is lost and replaced.
+    reset();
+    other_health.hardpoints = {units(100), math::Fixed{}};
+    shots = shoot(130);
+    expect(!state.ordered_split && state.ordered_target == 0 && state.handed_target == 3 && state.handed_hardpoint == 0,
+        "T-10: the hand-off to every weapon hardpoint ends the split");
+    expect(shots.held && shots.held->target == 3, "T-10: the hardpoint then fires at the handed target");
+
+    // Stealth drops both.
+    reset();
+    self.stealth_on = true;
+    static_cast<void>(shoot(140));
+    expect(!state.ordered_split && state.ordered_target == 0 && state.handed_target == 0,
+        "A-02: the ship's stealth drops every hardpoint's target");
 }
 
 void test_unit_weapon_targeting_and_muzzles() {

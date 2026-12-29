@@ -873,7 +873,7 @@ folder); the command and its default come from the key map ([keyboard map](../ui
 
 
 Beacon visibility extension: the battle model's authored scale is multiplied by the
-project's `beacon_space_model_scale` (3) in a space battle and by `beacon_land_model_scale` (2.1, 30% smaller) in a
+project's `beacon_space_model_scale` (3) in a space battle and by `beacon_land_model_scale` (1.2, 40% of the space size) in a
 land battle. This presentation choice is not a retail data value. The screen-edge arrow has its own size.
 The white silhouette expands back faces about the model bounds centre by `beacon_outline_pixels` (2 screen pixels); its
 `beacon_outline_priority` (-1) draws the shell before the fill. The nearly white shell's

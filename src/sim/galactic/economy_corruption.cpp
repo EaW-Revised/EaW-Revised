@@ -365,10 +365,11 @@ void GalacticSession::Impl::execute_black_market(const GameCommand& command,
         if (buyer_tech >= 1 && buyer_tech <= 5
             && static_cast<std::size_t>(buyer_tech) <= actor->absence_min.size()) {
             auto sampled = economy_draw(staged, setup.seed);
-            if (!sampled) { failed = true; return; } draw = sampled.value();
+            if (!sampled) return stop(sampled.error());
+            draw = sampled.value();
         }
         auto absence = cf::absence(buyer_tech, actor->absence_min, actor->absence_max, draw);
-        if (!absence) { failed = true; return; }
+        if (!absence) return stop(absence.error());
         auto* menu = find(staged.menus, identity, [](const auto& m) { return m.buyer; });
         BlackMarketMenu value{identity, prepare->planet, std::move(offers).value(), absence.value(), true};
         if (menu) *menu = std::move(value);
@@ -386,12 +387,12 @@ void GalacticSession::Impl::execute_black_market(const GameCommand& command,
         auto purchased = cf::purchase(ledger, offer, actor->present, true);
         if (!purchased || !purchased.value()) return reject(GalacticRejectReason::unknown_value);
         const auto delta = math::subtract(ledger.credits, account->credits);
-        if (!delta) { failed = true; return; }
+        if (!delta) return stop(delta.error());
         // WGA-85/170: market debit uses the same retained funding notification.
         if (credit_notification_handler) {
             auto notified = credit_notification_handler({CreditNotification::Kind::windfall,
                 player->player, ledger.credits, delta.value(), {}});
-            if (!notified) { failed = true; return; }
+            if (!notified) return stop(notified.error());
         }
         account->credits = ledger.credits; player->unlocks = std::move(ledger.black_market_unlocks);
         menu->active = false;
@@ -410,6 +411,6 @@ void GalacticSession::Impl::execute_black_market(const GameCommand& command,
     dirty[static_cast<std::size_t>(StateSection::economy_corruption)] = true;
     events.push_back(event);
     if (ability_story_handler && issuer->kind == SeatKind::human)
-        if (auto told = ability_story_handler(story); !told) failed = true;
+        if (auto told = ability_story_handler(story); !told) stop(told.error());
 }
 } // namespace eawr::sim::galactic

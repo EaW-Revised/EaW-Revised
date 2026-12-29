@@ -67,6 +67,7 @@ struct CraftProfile {
     // #457 (FD-05, FD-06): Minimum_Follow_Distance and Targeting_Max_Attack_Distance, not scaled.
     math::Fixed follow_distance{};
     math::Fixed attack_distance{};
+    math::Vec2 arrival_extents{}; // WR-26: hard half sizes for team placement only.
     friend constexpr bool operator==(const CraftProfile&, const CraftProfile&) noexcept = default;
 };
 

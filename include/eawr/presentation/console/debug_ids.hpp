@@ -16,17 +16,16 @@ namespace eawr::presentation::console {
 
 // What decides whether an id may be shown for one hovered object.
 struct DebugIdContext {
-    bool toggled{};         // the console's `debug_ids` switch of this game: off until typed, never saved (#10137)
-    bool console_enabled{}; // Options > Tweaks "developer console" is on (the switch that gates the console itself)
-    bool permitted{};       // the agreed setup permits debug commands: a single-human game, or a multiplayer room whose host allowed cheats
-    bool live{};            // a live session that takes console commands (never a replay, a watched battle or a loading screen)
-    bool visible{};         // the object is in the local player's fog-filtered view
+    bool toggled{};   // the console's `debug_ids` switch of this game: off until typed, never saved (#10137)
+    bool permitted{}; // the agreed setup permits debug commands: a single-human game, or a multiplayer room whose host allowed cheats
+    bool live{};      // a live session that takes console commands (never a replay, a watched battle or a loading screen)
+    bool visible{};   // the object is in the local player's fog-filtered view
 };
 
 // True only when the viewer is switched on and the console could run a command in this session on this object. Any missing
 // condition shows nothing.
 [[nodiscard]] constexpr bool debug_id_shown(const DebugIdContext& context) noexcept {
-    return context.toggled && context.console_enabled && context.permitted && context.live && context.visible;
+    return context.toggled && context.permitted && context.live && context.visible;
 }
 
 // The text appended to a hover line: `#<id> <name> (<faction>)`. An empty name or faction leaves its part out

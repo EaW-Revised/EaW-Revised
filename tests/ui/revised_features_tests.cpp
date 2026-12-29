@@ -48,6 +48,14 @@ void shipped_file_states_the_project_rules(const std::filesystem::path& shipped)
     // rule on, the built-in value (no file) stays the original rule's off.
     auto stated = expected.rules;
     stated[static_cast<std::size_t>(Feature::untagged_story_events_mp)].default_value = 1;
+    const auto grouping = Feature::space_fleet_grouping;
+    const auto forced = load(text, wrap(R"(<Feature Id="space_fleet_grouping" Fixed="No"/>)"));
+    ui::PlayerSettings player;
+    ui::choose_tweak(player, policy, grouping, 1);
+    ui::apply_revised_features(player, policy);
+    expect(player.gameplay.space_fleet_grouping, "the player can choose fleet grouping");
+    ui::apply_revised_features(player, forced);
+    expect(!player.gameplay.space_fleet_grouping, "a mod can force grouping off");
     expect(policy.rules == stated, "the shipped file states the project rules");
     expect(policy.session_value(Feature::untagged_story_events_mp) == 1 && expected.session_value(Feature::untagged_story_events_mp) == 0,
         "WST-D1: the Revised layer's file sets untagged story events on, no file leaves them off");
@@ -63,7 +71,10 @@ void shipped_file_states_the_project_rules(const std::filesystem::path& shipped)
     }
     // The project defaults are the settings record's own, so an untouched profile reads as it did before the file.
     ui::PlayerSettings settings;
-    const auto untouched = settings;
+    auto untouched = settings;
+#ifdef EAWR_KIT_FLEET_GROUPING
+    untouched.gameplay.space_fleet_grouping = true;
+#endif
     ui::apply_revised_features(settings, expected);
     expect(settings == untouched, "the project rules change nothing for an untouched profile");
 }
@@ -73,15 +84,15 @@ void mod_overrides() {
         wrap(R"(<Feature Id="fit_radar_to_galaxy" Offered="No"/>
                 <Feature Id="cursor_size" Fixed="3"/>
                 <Feature Id="energy_bars" Default="yes"/>
-                <Feature Id="developer_console" Fixed="off"/>)"),
-        wrap(R"(<Feature Id="developer_console" Offered="Yes"/>)"));
+                <Feature Id="unit_icon_colours" Fixed="frame_only"/>)"),
+        wrap(R"(<Feature Id="unit_icon_colours" Offered="Yes"/>)"));
     expect(policy.warnings.empty(), "a good override has no warnings");
     expect(!policy.rule(Feature::fit_radar_to_galaxy).offered && policy.locked(Feature::fit_radar_to_galaxy)
         && policy.session_value(Feature::fit_radar_to_galaxy) == 0, "Offered=No takes the original behaviour");
     expect(policy.rule(Feature::cursor_size).fixed == 3 && policy.locked(Feature::cursor_size), "Fixed locks the value");
     expect(policy.rule(Feature::energy_bars).default_value == 1 && policy.rule(Feature::energy_bars).default_from_mod,
         "a mod's Default replaces ours");
-    expect(!policy.rule(Feature::developer_console).fixed, "a higher mod's element replaces a lower mod's");
+    expect(!policy.rule(Feature::unit_icon_colours).fixed, "a higher mod's element replaces a lower mod's");
     expect(policy.rule(Feature::space_pauses_galactic) == ui::default_revised_features().rule(Feature::space_pauses_galactic),
         "an entry the mod leaves out keeps our rule");
 
@@ -149,6 +160,11 @@ void bad_input() {
     const auto broken = load(wrap(R"(<Feature Id="energy_bars" Default="Yes"/>)"), "<Revised_Features><Feature");
     expect(broken.warnings.size() == 1 && broken.rule(Feature::energy_bars).default_value == 1, "a broken mod file is skipped");
     expect(load({}, {}).rules == ui::default_revised_features().rules, "no file at all is the project rules");
+    // The console switch is gone (owner 12-28): an older Revised layer's or mod's entry changes nothing and warns about nothing.
+    const auto retired = load(wrap(R"(<Feature Id="developer_console" Offered="Yes" Default="Yes"/>)"),
+        wrap(R"(<Feature Id="developer_console" Offered="No"/><Feature Id="energy_bars" Default="Yes"/>)"));
+    expect(retired.warnings.empty() && retired.rule(Feature::energy_bars).default_value == 1,
+        "the retired console entry is skipped quietly and the rest of the file applies");
 }
 } // namespace
 

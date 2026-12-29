@@ -115,6 +115,8 @@ std::shared_ptr<Host> make_tactical_host() {
     }
     const PlayerAi* EngineContractAccess::player(const Engine& engine, tactical::PlayerId id) { return engine.player_ai(id); }
     void EngineContractAccess::initialize_goals(Engine& engine, PlayerAi& player) { engine.initialize_goals(player); }
+    void EngineContractAccess::choose_enemy(Engine& engine, PlayerAi& player) { engine.choose_enemy(player); }
+    Context EngineContractAccess::context_of(const Engine& engine, const PlayerAi& player) { return engine.context_of(player, nullptr); }
     void EngineContractAccess::build_targets(Engine& engine, PlayerAi& player) { engine.build_targets(player); }
     void EngineContractAccess::update_targets(Engine& engine) { engine.update_targets(); }
     bool EngineContractAccess::matches(const Engine& engine, tactical::PlayerId player, const std::set<std::string>& flags,
@@ -699,6 +701,19 @@ std::shared_ptr<Host> make_tactical_host() {
         owner.plan_of_instance[1] = 1; owner.running.at(1).reserved_pads = {pad};
         auto& force = owner.taskforces.at(1); force.types = {type}; force.sources = {2}; force.producers = {pad};
         engine.frame_ = static_cast<std::int64_t>(engine.host_->world->completed_tick());
+
+        engine.rebuild_runtime_index();
+        return owner;
+    }
+    PlayerAi& EngineContractAccess::pad_forces_fixture(Engine& engine, Goal goal) {
+        const auto& selection = *goal.potential;
+        auto& owner = direct_pad_fixture(engine, selection.units.at(0), selection.producers.at(0));
+        auto& plan = owner.running.at(1); plan.reserved_pads = selection.producers; plan.taskforces = {1, 2, 3};
+        TaskForce second; second.id = 2; second.plan = 1; second.definition = 1;
+        second.types = {selection.units.at(1)}; second.sources = {2}; second.producers = {selection.producers.at(1)};
+        TaskForce third; third.id = 3; third.plan = 1; third.definition = 2;
+        owner.taskforces[2] = second; owner.taskforces[3] = third;
+        goal.active = true; goal.plan = 1; owner.active.push_back(std::move(goal));
 
         engine.rebuild_runtime_index();
         return owner;
@@ -1920,6 +1935,8 @@ void departed_side_preparation_contract() {
     expect(three.departure_players == std::vector<tactical::PlayerId>{1, 4}, "MP-37: every human side with a Basic_AI is prepared, in player order");
     expect(three.players[0].ai && !three.players[0].human && three.players[0].player_type == "FirstPlayer"
         && three.players[1].ai && !three.players[2].ai && three.players[2].human, "MP-37: a lobby AI and a side without Basic_AI stay as they were");
+    expect(!three.players[0].profile && three.players[1].profile && !three.players[2].profile && !three.players[3].profile,
+        "TL-27: only the lobby's computer side holds an AI player type; a human's stand-in is none");
     const auto two = prepared({{"First", true}, {"First", false}, {"First", true}});
     expect(two.departure_players.empty() && two.players[0].human && !two.players[0].ai, "MP-38: two humans end with the first departure; nothing is prepared");
 }
@@ -2731,6 +2748,7 @@ int main(int argc, char** argv) {
         order_block_ends();
         order_block_wait();
         neutral_ship_orders();
+        ability_effect_battle();
         production_object_turns();
         object_turn_wallet_contracts();
         object_turn_tech_read_contracts();
@@ -2789,7 +2807,8 @@ int main(int argc, char** argv) {
         else if (mode == "--spending-wallet") spending_wallet_reservations();
         else if (mode == "--spending-pad-refunds") spending_pad_refunds();
         else if (mode == "--pad-built-structure") pad_built_structure_joins_no_taskforce();
-        else if (mode == "--reachable-target") { reachable_target_contract(); find_target_reach_contract(); retail_soft_error_contract(); script_error_thread_contract(); }
+        else if (mode == "--unreserved-pad-build") { unreserved_pad_build_ends_the_plan(); crossed_pad_builds(); pad_plans_across_a_load(); }
+        else if (mode == "--reachable-target") { reachable_target_contract(); find_target_reach_contract(); retail_soft_error_contract(); unit_order_no_destination_contract(); script_error_thread_contract(); }
         else if (mode == "--installed-galactic-freestore") installed_galactic_freestore();
         else if (mode == "--installed-tsw-plan") installed_stock_fire_death_star();
         else if (mode == "--script-evaluators") script_evaluator_contracts();
@@ -2835,6 +2854,8 @@ int main(int argc, char** argv) {
     active_tactical_preference();
     released_reservations();
     initial_goal_budget();
+    enemy_chosen_once();
+    seat_enemy_chosen_once();
     capture_target_application();
     forced_object_fog();
     collect_free_categories();
@@ -2842,6 +2863,7 @@ int main(int argc, char** argv) {
     goal_type_name_binding();
     freestore_unit_service();
     time_till_dead_bindings();
+    team_health_bindings();
     hull_read_bindings();
     hardpoint_mesh_lowest_type();
     type_range_and_hero_bindings();
@@ -2873,6 +2895,7 @@ int main(int argc, char** argv) {
     unit_ai_grid_admission();
     shared_view_prepass();
     shared_view_formation_join();
+    team_health_view();
     shared_input_prepasses();
     threat_preparation();
     threat_prepared_key_cap();
@@ -2913,6 +2936,7 @@ int main(int argc, char** argv) {
     squadron_movement_blocks();
     guard_block_lifecycle();
     refused_attack_block();
+    refused_attack_move_block();
     attack_move_block_members();
     attack_positioning();
     order_locks();
@@ -2923,6 +2947,7 @@ int main(int argc, char** argv) {
     target_choice();
     reachable_target_contract();
     retail_soft_error_contract();
+    unit_order_no_destination_contract();
     script_error_thread_contract();
     script_error_message_contract();
     find_target_reach_contract();
@@ -2950,6 +2975,9 @@ int main(int argc, char** argv) {
     spending_pad_states();
     spending_pad_refunds();
     pad_built_structure_joins_no_taskforce();
+    unreserved_pad_build_ends_the_plan();
+    crossed_pad_builds();
+    pad_plans_across_a_load();
     spending_wallet_reservations();
     allied_resource_upgrade_selection();
     completed_purchases_are_available();

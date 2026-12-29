@@ -1239,7 +1239,36 @@ struct HeroStart {
     bool production{true}; // the home planet has production behaviour
     std::vector<std::pair<gc::TypeId, const char*>> behaviors{}; // a further behaviour of a type
     std::vector<std::string> squadron{"Ship", "Ship"};
+    bool cleared_chain{}; // the running game creates the chain, see a_cleared_chain_leaves_no_record
+    std::size_t budget{};    // a smaller object budget than the hard bound
+    std::uint64_t omitted{}; // the first record that this budget leaves out
 };
+// #12805: a recording of a cut start says where the cut was, and only that start's recording has the value.
+void the_start_records_its_cut(const gc::GalacticSetup& setup, const cp::GameSession& game, const HeroStart& start) {
+    const auto check = [&](const bool ok, const char* what) {
+        if (!ok) std::cerr << start.what << ": " << what << '\n';
+        expect(ok, what);
+    };
+    check(setup.first_omitted_start_record == start.omitted, "the setup records the first record that was left out");
+    const auto recorded = game.record();
+    auto whole = recorded; whole.setup.first_omitted_start_record = 0;
+    const auto bytes = gc::write_replay(recorded), plain = gc::write_replay(whole);
+    check(bytes && plain, "the start is recorded with and without its cut"); if (!bytes || !plain) return;
+    const std::size_t extra = !start.omitted ? 0 : setup.first_free_entity_id ? 8 : 16;
+    check(bytes.value().size() == plain.value().size() + extra, "only a cut start takes room for its cut");
+    const auto parsed = gc::parse_replay(bytes.value());
+    const auto again = parsed ? gc::write_replay(parsed.value()) : bytes;
+    check(parsed && parsed.value().setup == recorded.setup && again && again.value() == bytes.value(), "a recording gives the same cut and the same bytes back");
+    if (!start.omitted) return;
+    // The reader on its own: only the cut changes. A second value shows where it is.
+    auto later = recorded; ++later.setup.first_omitted_start_record;
+    const auto moved = gc::write_replay(later);
+    check(moved && moved.value().size() == bytes.value().size(), "another cut is written in the same place"); if (!moved) return;
+    auto damaged = bytes.value();
+    const auto at = std::mismatch(damaged.begin(), damaged.end(), moved.value().begin()).first - damaged.begin();
+    damaged.at(static_cast<std::size_t>(at)) = 0;
+    check(!gc::parse_replay(damaged), "the reader refuses a cut of zero");
+}
 void story_hears_the_multiplayer_heroes(const gc::GalacticSetup& setup, const cp::CampaignSetupPlan& plan,
     const eawr::data::galactic::GalacticData& data, const HeroStart& start, const unsigned workers, std::string& reference) {
     const eawr::platform::ThreadWorkerAdapter executor(workers);
@@ -1256,6 +1285,7 @@ void story_hears_the_multiplayer_heroes(const gc::GalacticSetup& setup, const cp
     const auto installed = story.install(game);
     if (!installed) std::cerr << start.what << ": " << installed.error().message << '\n';
     expect(bool(installed), "the hero start's plot installs"); if (!installed) return;
+    if (start.budget) the_start_records_its_cut(setup, game, start);
     const auto trail = story.step(game, executor, nullptr, 0);
     if (trail != start.trail) std::cerr << start.what << ": " << trail << ", expected " << start.trail << '\n';
     expect(trail == start.trail, "the plots hear every creation of each admitted hero, and nothing of a skipped one");
@@ -1263,6 +1293,105 @@ void story_hears_the_multiplayer_heroes(const gc::GalacticSetup& setup, const cp
     const auto result = trail + ConstructionPlot::state(game);
     if (workers == 1U) reference = result;
     expect(result == reference, "the hero start is equal on 1/2/4/8 workers");
+}
+// CGS-10 / GOL-08 (#12963): a space structure created in a running game brings a level-one base as its additional creation, and that
+// base clears it again. Like at the campaign start it keeps its identity and is told, but the galaxy holds no record of it. The same
+// for a story reward, a script's batch, an AI player's layer and a direct creation.
+void a_cleared_chain_leaves_no_record(const gc::GalacticSetup& setup, const cp::CampaignSetupPlan& plan,
+    const eawr::data::galactic::GalacticData& data, const std::shared_ptr<const cp::StartingForceInputs>& inputs,
+    const unsigned workers, std::string& reference) {
+    constexpr gc::TypeId structure = 14;
+    const eawr::platform::ThreadWorkerAdapter executor(workers);
+    const auto clean = [](const gc::GalacticSnapshot& view) {
+        const auto names = [](const auto& row) { return row.original_type == structure; };
+        const auto& objects = view.production()->planets.front().objects;
+        return std::none_of(view.actor_records().begin(), view.actor_records().end(), names)
+            && std::none_of(view.commissioned_originals().begin(), view.commissioned_originals().end(), names)
+            && std::none_of(objects.begin(), objects.end(), [](const auto& row) { return row.type == structure; })
+            && view.control()->planets.front().starbase == gc::ControlBase{1, 1};
+    };
+    ConstructionPlot story{plan, data};
+    for (const auto& [name, type] : {std::pair{"SPACESTRUCTURE", "SpaceStructure"}, std::pair{"STARBASE", "Starbase"}, std::pair{"SHIP", "Ship"}})
+        story.add(name, "STORY_CONSTRUCT", {{type}}).perpetual = true;
+    story.add("LEVEL", "STORY_CONSTRUCT_LEVEL", {{"A"}, {"1"}, {"SPACE"}}).perpetual = true;
+    auto& go = story.add("GO", "STORY_CLICK_GUI", {{"GO"}});
+    story.give(go, "UNIQUE_UNIT", "2"); go.reward_params[0] = {"SpaceStructure"};
+    story.give(story.add("LATER", "STORY_CLICK_GUI", {{"LATER"}}), "UNIQUE_UNIT", "1");
+    auto created = cp::GameSession::create(setup);
+    expect(bool(created), "the cleared chain's campaign is created"); if (!created) return;
+    auto game = std::move(created).value();
+    const auto installed = story.install(game);
+    if (!installed) std::cerr << installed.error().message << '\n';
+    expect(bool(installed), "the cleared chain's plot installs"); if (!installed) return;
+    auto trail = story.step(game, executor, nullptr, 0);
+    const auto first = game.galaxy().next_entity_id();
+    const auto given = story.step(game, executor, "GO", 1);
+    if (given != "SPACESTRUCTURE;STARBASE;LEVEL;SPACESTRUCTURE;STARBASE;LEVEL;GO;") std::cerr << "cleared chain " << given << '\n';
+    expect(given == "SPACESTRUCTURE;STARBASE;LEVEL;SPACESTRUCTURE;STARBASE;LEVEL;GO;",
+        "a structure that its own base cleared was created: it is told, and the reward goes on with its next unit");
+    expect(game.galaxy().next_entity_id() == first + 2, "each cleared structure keeps the identity it was given");
+    expect(clean(*game.galaxy().snapshot()), "a reward's cleared structure leaves no record");
+    story.repeats(setup, game, trail + given, executor);
+    trail += given + story.step(game, executor, "LATER", 2);
+    expect(game.galaxy().snapshot()->current_type(first + 2).has_value(), "the next creation takes the next identity");
+    story.repeats(setup, game, trail, executor);
+
+    // The planet also holds such a structure from before, which has no additional creation of its own.
+    auto plain = std::make_shared<cp::StartingForceInputs>(*inputs);
+    plain->types.types[structure - 7].additional_creation_type.clear();
+    const gc::GalacticSession::NativeProductionRequest request{1, 1, structure, {}};
+    std::string state;
+    for (const char* way : {"direct creation", "script batch", "player layer"}) {
+        const auto check = [&](const bool ok, const char* what) {
+            if (!ok) std::cerr << way << ": " << what << '\n';
+            expect(ok, what);
+        };
+        auto built = gc::GalacticSession::create(setup);
+        check(bool(built), "the cleared chain's galaxy is created"); if (!built) return;
+        auto& world = built.value(); world.set_hash_verification(true);
+        std::vector<gc::GalacticSession::NativeActorChange> changes;
+        world.set_native_actor_changes_handler([&](const auto&, auto rows) {
+            changes.insert(changes.end(), rows.begin(), rows.end()); return eawr::core::Result<void>::success();
+        });
+        const auto held = world.next_entity_id();
+        check(bool(world.create_native_force(request, cp::stock_native_force_builder(plain, request)))
+            && world.snapshot()->current_type(held).has_value(), "the planet holds a space structure before the chain");
+        changes.clear();
+        const auto id = world.next_entity_id();
+        const std::vector<eawr::sim::EntityId> expected{id};
+        if (std::string_view(way) == "direct creation") {
+            const auto made = world.create_native_force(request, cp::stock_native_force_builder(inputs, request));
+            check(made && made.value() == expected, "the creation returns the structure it made");
+        } else {
+            auto opened = std::string_view(way) == "script batch" ? world.begin_native_actions(4) : world.begin_native_actions(1, 4);
+            check(bool(opened), "the batch opens"); if (!opened) return;
+            auto& batch = opened.value();
+            const auto made = batch.create_force(request, cp::stock_native_force_shadow_builder(inputs, request), executor);
+            check(made && made.value() == expected, "the creation returns the structure it made");
+            check(!batch.actor(id) && !batch.created_object(id) && batch.created_objects().empty(), "the batch itself no longer holds the structure");
+            // The view keeps the authored-type rows of what stood before the batch; the commit drops them, see below.
+            if (const auto view = batch.snapshot()) {
+                const auto same = [&](const auto& row) { return row.id == id; };
+                check(!view->current_type(id) && !view->current_type(held) && view->production()->planets.front().objects.size() == 1
+                    && std::none_of(view->commissioned_originals().begin(), view->commissioned_originals().end(), same),
+                    "the player's own view holds no record of it");
+            }
+            const auto committed = world.commit_native_actions(batch);
+            if (!committed) std::cerr << committed.error().message << '\n';
+            check(bool(committed), "the batch commits");
+        }
+        check(clean(*world.snapshot()) && world.next_entity_id() == id + 1, "neither structure leaves a record");
+        check(std::none_of(changes.begin(), changes.end(), [&](const auto& row) { return row.actor == id; }),
+            "nobody hears of an actor that is gone before the creation ends");
+        check(bool(world.step(executor)), "the galaxy advances after the chain");
+        const auto bytes = world.canonical_state_bytes();
+        const std::string now(bytes.begin(), bytes.end());
+        if (state.empty()) state = now;
+        check(now == state, "every way to create the chain ends in the same galaxy");
+    }
+    const auto result = trail + ConstructionPlot::state(game) + state;
+    if (workers == 1U) reference = result;
+    expect(result == reference, "the cleared chain is equal on 1/2/4/8 workers");
 }
 // WST-20/33: every unit of a unit reward is a construction, told inside that reward after the unit's own link. So it reaches the
 // events alive then and what they trigger runs at once, but not an event that the reward's own event wakes, nor that event armed
@@ -1490,11 +1619,16 @@ struct UnitPlacement {
     const char* named;
     gc::PlanetId expected;
     bool battle{}; // the unit meets an enemy fleet there that came first
+    bool losing_b{};
 };
-void story_unit_takes_a_safe_orbit(const gc::GalacticSetup& setup, const cp::CampaignSetupPlan& plan,
+void story_unit_takes_a_safe_orbit(gc::GalacticSetup setup, const cp::CampaignSetupPlan& plan,
     const eawr::data::galactic::GalacticData& data, const UnitPlacement& placement, const unsigned workers, std::string& reference) {
     namespace story = gc::story;
     const eawr::platform::ThreadWorkerAdapter executor(workers);
+    if (placement.losing_b) {
+        // B's ground structure sets its target to player 2. Player 1 still holds it during the transition.
+        setup.planets[1].owner = setup.control->state[1].current_player = 1;
+    }
     auto created = cp::GameSession::create(setup);
     expect(bool(created), "the contested campaign is created"); if (!created) return;
     auto game = std::move(created).value();
@@ -1514,7 +1648,11 @@ void story_unit_takes_a_safe_orbit(const gc::GalacticSetup& setup, const cp::Cam
         std::cerr << placement.what << ": " << (triggers.empty() ? std::string("not triggered") : triggers[0].outcome) << '\n';
     expect(triggers.size() == 1 && triggers[0].outcome == "applied", "the contested unit reward applies");
     gc::PlanetId at{};
-    for (const auto& fleet : game.galaxy().snapshot()->fleets()) if (fleet.owner == 1 && fleet.id >= newest) at = fleet.orbit;
+    const auto snapshot = game.galaxy().snapshot();
+    if (placement.losing_b)
+        expect(snapshot->planets()[1].owner == 1 && snapshot->control()->state[1].target_player == 2,
+            "B is still held by the reward owner but targets the other player");
+    for (const auto& fleet : snapshot->fleets()) if (fleet.owner == 1 && fleet.id >= newest) at = fleet.orbit;
     if (at != placement.expected) std::cerr << placement.what << ": planet " << at << ", expected " << placement.expected << '\n';
     expect(at == placement.expected, placement.what);
     const auto result = game.state_sha256();
@@ -1745,6 +1883,7 @@ void root_checkpoint_and_parity(bool positive_planet = false, bool due_heroes = 
         for (const auto& [type, behavior] : hero_start->behaviors) fixture.source(type).behavior.push_back(behavior);
         fixture.source(11).squadron_units = hero_start->squadron;
     }
+    if (kept_reinforcement) { fixture.source(13).base_level = 1; fixture.source(14).additional_creation_type = "Starbase"; }
     if (cleared) fixture.source(13).base_level = 1;
     if (cleared && cleared->chained) fixture.source(14).additional_creation_type = "Starbase";
     if (empty_templates) { fixture.source(10).company_units.clear(); fixture.source(11).squadron_units.clear(); }
@@ -1863,6 +2002,7 @@ void root_checkpoint_and_parity(bool positive_planet = false, bool due_heroes = 
     services.location = [](const auto&) { return eawr::core::Result<void>::success(); };
     services.home = [](const auto&) { return eawr::core::Result<void>::success(); };
     if (hero_start) services.home_has_production = [&](const auto) { return eawr::core::Result<bool>::success(hero_start->production); };
+    if (hero_start && hero_start->budget) services.object_budget = hero_start->budget;
     services.credit_cap = [](const auto&, const auto&) { return eawr::core::Result<Fixed>::success(f(100)); };
     services.assign_tech = [](const auto& tech, const auto&) { return eawr::core::Result<std::int64_t>::success(tech.requested_current); };
     if (!three_planets && !empty_templates && !invalid_transport && !spread_ships && !replaced_start && !hero_start && !cleared) {
@@ -1933,6 +2073,10 @@ void root_checkpoint_and_parity(bool positive_planet = false, bool due_heroes = 
         }
         if (replaced_start) {
             story_hears_replaced_and_additional_creations(setup, planned.value(), data, workers, constructions);
+            continue;
+        }
+        if (hero_start && hero_start->cleared_chain) {
+            a_cleared_chain_leaves_no_record(setup, planned.value(), data, services.stock_starting_forces, workers, constructions);
             continue;
         }
         if (hero_start) {
@@ -2094,7 +2238,9 @@ void root_checkpoint_and_parity(bool positive_planet = false, bool due_heroes = 
             content.economy.players = {{1, {}, 0, true}, {2, {}, 0, true}};
             constexpr gc::TypeId unbound = 4242; // a type the stock builder has no original for: it refuses the placement
             constexpr gc::TypeId station = 13; // a star base: its placement raises the planet's level and makes no object
+            constexpr gc::TypeId cleared = 14; // a space structure that its own additional base clears again (#12963)
             content.economy.footprints = {tactical::FootprintProfile{7, std::nullopt, Fixed{}}, tactical::FootprintProfile{station, std::nullopt, Fixed{}},
+                tactical::FootprintProfile{cleared, std::nullopt, Fixed{}},
                 tactical::FootprintProfile{unbound, std::nullopt, Fixed{}}};
             const auto layer = [&](tactical::PlayerCommand command) {
                 tactical::TacticalReplay replay; replay.setup.players = conflict.tactical.players;
@@ -2126,13 +2272,14 @@ void root_checkpoint_and_parity(bool positive_planet = false, bool due_heroes = 
             expect(bool(game.submit({{2, {1}, 1}, reinforce(1, false)})) && bool(game.submit({{2, {1}, 2}, reinforce(2, true)}))
                 && bool(game.submit({{2, {1}, 3}, reinforce(3, true)})) && bool(game.submit({{2, {1}, 4}, reinforce(4, true)}))
                 && bool(game.submit({{2, {1}, 5}, reinforce(5, true, unbound)})) && bool(game.submit({{2, {1}, 6}, reinforce(6, false, station)}))
-                && bool(game.submit({{2, {1}, 7}, reinforce(7, true, station)})) && bool(game.submit({{2, {1}, 8}, reinforce(8, true, 7, stranger)})),
+                && bool(game.submit({{2, {1}, 7}, reinforce(7, true, station)})) && bool(game.submit({{2, {1}, 8}, reinforce(8, true, 7, stranger)}))
+                && bool(game.submit({{2, {1}, 9}, reinforce(9, true, cleared)})),
                 "the script's reinforcements submit");
             const auto block = [](std::uint64_t slot) {
                 return tactical::script_creation_namespace | (slot << tactical::script_reference_member_bits);
             };
             // The script polls the first three; the fourth, whose block it dropped, waits until the battle ends.
-            expect(bool(game.submit({{2, {1}, 9}, layer({{0, 1, 1}, {block(1), block(2), block(3)}, tactical::ScriptPollCreationsPayload{}})})),
+            expect(bool(game.submit({{2, {1}, 10}, layer({{0, 1, 1}, {block(1), block(2), block(3)}, tactical::ScriptPollCreationsPayload{}})})),
                 "the script's poll submits");
             std::vector<std::string> warnings;
             const auto collect = [&](const auto& tick) {
@@ -2171,8 +2318,8 @@ void root_checkpoint_and_parity(bool positive_planet = false, bool due_heroes = 
             if (game.battle()) for (const auto& [identity, unit] : game.battle()->script_references())
                 if (identity >= third && identity < third + tactical::script_reference_member_limit) doomed = unit;
             expect(doomed.has_value(), "the third reinforcement stands in the battle"); if (!doomed) return;
-            expect(bool(game.submit({{5, {1}, 10}, layer({{0, 1, 1}, {*doomed}, tactical::DamagePayload{f(1000)}})}))
-                && bool(game.submit({{8, {1}, 11}, layer({{0, 1, 1}, {theirs->members.front().id}, tactical::DamagePayload{f(1000)}})})),
+            expect(bool(game.submit({{5, {1}, 11}, layer({{0, 1, 1}, {*doomed}, tactical::DamagePayload{f(1000)}})}))
+                && bool(game.submit({{8, {1}, 12}, layer({{0, 1, 1}, {theirs->members.front().id}, tactical::DamagePayload{f(1000)}})})),
                 "the shots submit");
             std::optional<cp::BattleResult> result;
             while (game.completed_tick() < 20) {
@@ -2186,8 +2333,8 @@ void root_checkpoint_and_parity(bool positive_planet = false, bool due_heroes = 
                 return at < warnings.size() && warnings[at].find(subject) != std::string::npos && warnings[at].find(reason) != std::string::npos;
             };
             for (const auto& line : warnings) std::cout << line << '\n';
-            expect(warnings.size() == 3 && warns(0, "type 4242", "unbound") && warns(1, "type 13", "no galactic object of its own")
-                && warns(2, "for player 4", "no such type, planet or player"),
+            expect(warnings.size() == 4 && warns(0, "type 4242", "unbound") && warns(1, "type 13", "no galactic object of its own")
+                && warns(2, "for player 4", "no such type, planet or player") && warns(3, "type 14", "no galactic object of its own"),
                 "#9627: each kept reinforcement the stock spawner refuses warns with its own reason, and only those do");
             expect(ships_at(conflict.planet) == before + 2,
                 "TL-20: after the battle the kept reinforcements that stand or never arrived are galactic ships; the temporary and the fallen ones are gone");
@@ -2430,12 +2577,16 @@ void root_checkpoint_and_parity(bool positive_planet = false, bool due_heroes = 
 void story_units_and_contested_orbits() {
     const eawr::data::galactic::PlacedType a{"REBEL", "A", "GroundStructure"}, b{"REBEL", "B", "GroundStructure"},
         c{"EMPIRE", "C", "GroundStructure"}, station{"REBEL", "A", "Starbase"}, ours{"REBEL", "A", "Ship"},
-        enemy_a{"EMPIRE", "A", "Ship"}, enemy_b{"EMPIRE", "B", "Ship"};
+        enemy_a{"EMPIRE", "A", "Ship"}, enemy_b{"EMPIRE", "B", "Ship"},
+        losing_b{"EMPIRE", "B", "GroundStructure"}, kept_c{"REBEL", "C", "GroundStructure"};
     for (const UnitPlacement& placement : {
             UnitPlacement{"the owner's station holds the orbit with an enemy fleet there", {a, b, c, station, enemy_a}, "A", 1, true},
             UnitPlacement{"without a station the first fleet, the owner's, holds the orbit", {a, b, c, ours, enemy_a}, "A", 1},
             UnitPlacement{"an enemy fleet that came first sends the unit away", {a, b, c, enemy_a, ours}, "A", 2},
             UnitPlacement{"only a planet the owner holds is safe", {a, b, c, enemy_b}, "C", 1},
+            UnitPlacement{"the named planet is being lost, so the unit goes to C", {a, losing_b, kept_c}, "B", 3, false, true},
+            UnitPlacement{"leaving contested A skips the closer empty orbit at B while losing B",
+                {a, losing_b, kept_c, enemy_a}, "A", 3, false, true},
             UnitPlacement{"with no safe planet the unit stays at the contested one", {a, b, c, enemy_a, enemy_b}, "A", 1, true}})
         root_checkpoint_and_parity(false, false, false, false, false, false, &placement);
 }
@@ -2484,8 +2635,43 @@ void story_multiplayer_hero_starts() {
                 "GROUNDSTRUCTURE;LINK;SQUADRON;STARBASE;LEVEL;", true, {}, {"Ship", "SpaceStructure"}},
             HeroStart{"a space structure that only a later squadron holds is created first", {}, {ground},
                 {"SpaceStructure", "Squadron", "SpaceStructure"},
-                "GROUNDSTRUCTURE;SPACESTRUCTURE;LINK;SQUADRON;", true, {}, {"Ship", "SpaceStructure"}}})
+                "GROUNDSTRUCTURE;SPACESTRUCTURE;LINK;SQUADRON;", true, {}, {"Ship", "SpaceStructure"}},
+            HeroStart{"a running game creates a structure that its own base clears", {{14, "Starbase"}}, {ground}, {}, "", true, {},
+                {"Ship", "Ship"}, true}})
         root_checkpoint_and_parity(false, false, false, false, false, false, nullptr, false, &start);
+}
+// #12805: a start that the object budget cuts off tells the plots what was placed, in the order of an uncut start, and nothing of the
+// record that did not fit or of a later one, also when that one is a base or would still have fitted. The planet takes one object of
+// the budget, a structure one, a ship with its fleet two, a base none.
+void story_starts_over_the_object_budget() {
+    const eawr::data::galactic::PlacedType ground{"REBEL", "A", "GroundStructure"}, orbital{"REBEL", "A", "SpaceStructure"},
+        station{"REBEL", "A", "Starbase"}, ship{"REBEL", "A", "Ship"}, squadron{"REBEL", "A", "Squadron"}, company{"REBEL", "A", "Company"},
+        foe_ground{"EMPIRE", "A", "GroundStructure"}, foe_orbital{"EMPIRE", "A", "SpaceStructure"}, foe_station{"EMPIRE", "A", "Starbase"},
+        foe_ship{"EMPIRE", "A", "Ship"};
+    const auto run = [](const char* what, std::vector<eawr::data::galactic::PlacedType> forces, std::vector<std::string> heroes,
+        const char* trail, const std::size_t budget, const std::uint64_t omitted, std::vector<std::pair<gc::TypeId, const char*>> additional = {}) {
+        HeroStart start{what, std::move(additional), std::move(forces), std::move(heroes), trail};
+        start.budget = budget; start.omitted = omitted;
+        root_checkpoint_and_parity(false, false, false, false, false, false, nullptr, false, &start);
+    };
+    const std::vector mixed{ground, foe_orbital, foe_station, ship, foe_ground, orbital, station, squadron, company, foe_ship};
+    constexpr const char* whole = "GROUNDSTRUCTURE;SPACESTRUCTURE;STARBASE;LEVEL;LINK;SHIP;GROUNDSTRUCTURE;SPACESTRUCTURE;STARBASE;LEVEL;"
+        "LINK;SQUADRON;COMPANY;LINK;SHIP;";
+    run("a start below the budget", mixed, {}, whole, 1000, 0);
+    run("a cut at the first record", mixed, {"Starbase", "SpaceStructure"}, "", 1, 1);
+    run("a cut at a space structure of the other faction", mixed, {}, "GROUNDSTRUCTURE;", 2, 2);
+    // The base takes no object, so it is placed although the budget is used up exactly.
+    run("a cut at a ship, after a base that still fitted", mixed, {}, "GROUNDSTRUCTURE;SPACESTRUCTURE;STARBASE;LEVEL;", 3, 4);
+    // The first base cleared the space structure, so the budget has room for the ship and the ground structure.
+    run("a cut at a space structure, with bases and units of both factions after it", mixed, {},
+        "GROUNDSTRUCTURE;SPACESTRUCTURE;STARBASE;LEVEL;LINK;SHIP;GROUNDSTRUCTURE;", 5, 6);
+    run("a cut at a squadron, after the second base", mixed, {"Starbase"},
+        "GROUNDSTRUCTURE;SPACESTRUCTURE;STARBASE;LEVEL;LINK;SHIP;GROUNDSTRUCTURE;SPACESTRUCTURE;STARBASE;LEVEL;", 6, 8);
+    run("a cut at a base whose additional ship does not fit", {ground, foe_station, orbital, station}, {}, "GROUNDSTRUCTURE;", 3, 2, {{13, "Ship"}});
+    // The base cleared the structure placed last: the recording holds the identity frontier and the cut.
+    run("a cut after a cleared structure", {ground, orbital, station, ship, foe_station}, {}, "GROUNDSTRUCTURE;SPACESTRUCTURE;STARBASE;LEVEL;", 3, 4);
+    run("a cut in the forces leaves every hero out", {ground, ship, foe_station}, {"SpaceStructure", "Starbase"}, "GROUNDSTRUCTURE;", 3, 2);
+    run("a cut at a hero", {ground}, {"SpaceStructure", "Ship", "Starbase"}, "GROUNDSTRUCTURE;SPACESTRUCTURE;", 4, 3);
 }
 void initial_ability_predicates() {
     Fixture fixture;
@@ -2577,6 +2763,6 @@ int case_galactic_starting_forces_tests() {
     starting_ships_take_the_first_orbit_slot();
     level_one_starbase_clears_space_structures();
     excess_special_structures();
-    allocation_and_identity(); nested_live_stealth(); guards_and_hostility(); bases_structures_and_chains(); root_checkpoint_and_parity(); root_checkpoint_and_parity(true); root_checkpoint_and_parity(false, true); root_checkpoint_and_parity(false, false, true); root_checkpoint_and_parity(false, false, false, true); root_checkpoint_and_parity(false, false, false, false, true); root_checkpoint_and_parity(false, false, false, false, false, true); root_checkpoint_and_parity(false, false, false, false, false, false, nullptr, true); story_multiplayer_hero_starts(); story_units_and_contested_orbits(); starts_whose_last_structure_is_cleared(); initial_ability_predicates(); initial_relations(); initial_geometry(); initial_movement_roles();
+    allocation_and_identity(); nested_live_stealth(); guards_and_hostility(); bases_structures_and_chains(); root_checkpoint_and_parity(); root_checkpoint_and_parity(true); root_checkpoint_and_parity(false, true); root_checkpoint_and_parity(false, false, true); root_checkpoint_and_parity(false, false, false, true); root_checkpoint_and_parity(false, false, false, false, true); root_checkpoint_and_parity(false, false, false, false, false, true); root_checkpoint_and_parity(false, false, false, false, false, false, nullptr, true); story_multiplayer_hero_starts(); story_starts_over_the_object_budget(); story_units_and_contested_orbits(); starts_whose_last_structure_is_cleared(); initial_ability_predicates(); initial_relations(); initial_geometry(); initial_movement_roles();
     return galactic_test::failures ? 1 : 0;
 }

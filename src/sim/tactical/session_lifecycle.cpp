@@ -64,6 +64,46 @@ namespace session_detail {
 
 } // namespace session_detail
 
+const SpaceMovementRules& TacticalSession::space_movement_rules() const noexcept { return impl_->movement_rules; }
+const SpaceMovementRules& TacticalSession::initial_space_movement_rules() const noexcept { return impl_->initial_movement; }
+
+// Only the session's derived boxes change. The input table and range fallbacks keep the authored dimensions.
+void session_detail::SessionStoreRules::apply_movement_rules(const SpaceMovementRules& rules) {
+    if (rules.route_box != movement_rules.route_box) {
+        const auto mode = static_cast<std::size_t>(rules.route_box);
+        for (auto& sensor : sensors) {
+            if (const auto found = motion.route_boxes.find(sensor.type_id); found != motion.route_boxes.end()) {
+                const auto original = initial_sensor_boxes.try_emplace(sensor.type_id, sensor.half_extents).first;
+                sensor.half_extents = rules.route_box == SpaceRouteBox::file ? original->second : found->second[mode];
+            }
+        }
+        for (auto& craft : motion.squadrons.craft)
+            if (const auto found = motion.route_boxes.find(craft.type_id); found != motion.route_boxes.end())
+                craft.arrival_extents = found->second[mode];
+    }
+    movement_rules = rules;
+    for (auto& box : motion.footprints) {
+        if (const auto found = motion.route_boxes.find(box.type_id); found != motion.route_boxes.end()) {
+            const auto& choices = found->second;
+            if (rules.route_box != SpaceRouteBox::file) motion.original_extents.try_emplace(box.type_id, choices[1]);
+            const auto& resolved = choices[static_cast<std::size_t>(rules.route_box)];
+            box.x_extent = resolved.x;
+            box.y_extent = resolved.y;
+        }
+        box.parking_room = {};
+        if (!rules.parking_room || box.obstacle || !dynamic_layer_index(box.layer)) continue;
+        motion_detail::Calc calc;
+        auto room = calc.mul(calc.length(box.x_extent, box.y_extent), rules.parking_hull_factor);
+        if (const auto* profile = motion.find(box.type_id); profile && rules.parking_turning_factor.raw() > 0
+            && profile->rate_of_turn.raw() > 0) {
+            const auto turn = calc.div(calc.mul(profile->max_speed, motion_detail::whole(360)),
+                calc.mul(profile->rate_of_turn, motion_detail::two_pi));
+            room = calc.add(room, calc.mul(turn, rules.parking_turning_factor));
+        }
+        box.parking_room = std::min(motion_detail::whole(max_motion_coordinate), std::max(room, box.hull_sweep));
+    }
+}
+
 TacticalSession::Impl::Impl(const TacticalSetup& source, const std::span<const SensorProfile> sensor_table, const DurabilityTable& table,
     const MotionTable& motion_table, const std::optional<FogRules>& fog_rules, const CombatTable& combat_table,
     const VictoryRules& victory_rules, const AbilityTable& ability_table, const EconomyRules& economy_rules,
@@ -71,6 +111,14 @@ TacticalSession::Impl::Impl(const TacticalSetup& source, const std::span<const S
     : SessionStoreRules(source, sensor_table, table, motion_table, combat_table, victory_rules,
           ability_table, economy_rules, box),
       SessionStoreSquadronRoster(source), SessionStoreCommands(source) {
+        const bool enabled = source.space_fleet_grouping && source.domain == BattleDomain::space;
+        initial_movement.parking_room = initial_movement.keep_formation = initial_movement.no_group_dodging = enabled;
+        initial_movement.formation_turns = initial_movement.arrive_together = initial_movement.slow_only_while_turning = enabled;
+        if (motion.avoidance) {
+            initial_movement.parking_hull_factor = motion.avoidance->occupation_radius;
+            if (!enabled) initial_movement.parking_turning_factor = motion.avoidance->wait_speed;
+        }
+        apply_movement_rules(initial_movement);
         if (source.campaign) {
             TacticalReplay recording; recording.setup = source;
             const auto encoded = write_replay(recording);
@@ -207,6 +255,9 @@ TacticalSession::Impl::Impl(const TacticalSetup& source, const std::span<const S
             // #530 PU-02: the stations whose stream pays from creation, in unit order.
             if (!economy.empty() && economy.earner_stream(unit.type_id) != nullptr) earners.emplace_back(unit.entity_id, unit.owner);
         }
+        // WGT-84: before any script or service reads a pad. Neither the pad's owner nor the child's changes.
+        if (source.campaign && land_content == nullptr)
+            for (const auto& link : standing_pad_children(economy.pads, source.units)) pads.at(link.pad).constructed = link.child;
         if (source.units.empty()) {
             next_id = 1;
         } else if (source.units.back().entity_id == std::numeric_limits<EntityId>::max()) {
@@ -556,7 +607,11 @@ core::Result<TacticalSession> TacticalSession::create(const TacticalSetup& setup
         ? core::Result<MotionTable>::success(motion)
         : prepare_motion(motion, load_notes ? *load_notes : local_notes);
     if (!owned_motion) return core::Result<TacticalSession>::failure(owned_motion.error());
-    if (motion.profiles.empty()) valid = validate_squadron_table(motion.squadrons);
+    // SMS-02: a squadron's paced lane reads the multiplier, so a profile-empty table is checked for it too.
+    if (motion.profiles.empty()) {
+        valid = validate_speed_multiplier(motion.rules.speed_multiplier);
+        if (valid) valid = validate_squadron_table(motion.squadrons);
+    }
     if (valid && fog) {
         valid = validate_fog_rules(*fog);
     }
@@ -608,7 +663,11 @@ core::Result<TacticalSession> TacticalSession::from_replay(const TacticalReplay&
         ? core::Result<MotionTable>::success(motion)
         : prepare_motion(motion, load_notes ? *load_notes : local_notes);
     if (!owned_motion) return core::Result<TacticalSession>::failure(owned_motion.error());
-    if (motion.profiles.empty()) valid = validate_squadron_table(motion.squadrons);
+    // SMS-02: a squadron's paced lane reads the multiplier, so a profile-empty table is checked for it too.
+    if (motion.profiles.empty()) {
+        valid = validate_speed_multiplier(motion.rules.speed_multiplier);
+        if (valid) valid = validate_squadron_table(motion.squadrons);
+    }
     if (valid && fog) {
         valid = validate_fog_rules(*fog);
     }

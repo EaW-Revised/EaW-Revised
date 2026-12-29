@@ -120,6 +120,9 @@ struct MaterialDescription final {
     // The surface belongs to an object the original merges at map load: a family with stored_light_normals then lights it
     // with the normal of its file (BML-01). Without it that family lights with the placed normal.
     bool merged_object{};
+    // Below 1 for a surface of the scene the original draws first and then clears depth after (BP-75): its depth times this lies
+    // behind the whole world, and surfaces with the same factor keep their order. Neither its shape nor its place change.
+    float depth_scale{1.0F};
     // The caller made geometry, place or drawing order for exactly this program: a translated effect of the same surface
     // must not take its place (legacy #12574).
     bool own_program_only{};

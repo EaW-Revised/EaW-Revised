@@ -396,20 +396,23 @@ fs::path locate_foc_executable(const fs::path& game_root) {
 
 FontExtractResult ensure_font_cache(const fs::path& game_root, const fs::path& cache_directory,
                                     const bool allow_unknown_build, const FontExtractPolicy& policy) try {
+    // Players may share the viewer log publicly. Keep native paths out of failures.
     const fs::path executable = locate_foc_executable(game_root);
     if (executable.empty()) {
         return fail(FontExtractFailure::unreadable,
-                    "No Forces of Corruption program (corruption/StarWarsG.exe, or swfoc.exe of the disc or GOG edition) under " + game_root.string()
-                        + ". EAWR supports Forces of Corruption only; choose the folder that holds GameData and corruption.");
+                    "No Forces of Corruption program (corruption/StarWarsG.exe, or swfoc.exe of the disc or GOG edition) "
+                    "in the selected game folder. EAWR supports Forces of Corruption only; choose the folder that holds "
+                    "GameData and corruption.");
     }
+    const std::string filename = executable.filename().string();
     std::string data;
     if (!read_file(executable, data)) {
         return fail(FontExtractFailure::unreadable,
-                    "Cannot read " + executable.string() + ". Check read permissions for this account and verify or repair "
+                    "Cannot read " + filename + ". Check read permissions for this account and verify or repair "
                     "the FoC installation.");
     }
     if (!is_pe(data)) {
-        return fail(FontExtractFailure::unreadable, executable.string() + " is not a Windows executable.");
+        return fail(FontExtractFailure::unreadable, filename + " is not a Windows executable.");
     }
     FontExtractResult result;
     result.executable_sha256 = hash_hex(data);
@@ -431,7 +434,7 @@ FontExtractResult ensure_font_cache(const fs::path& game_root, const fs::path& c
         std::string known;
         for (const KnownFontBuild& build : policy.builds) known += (known.empty() ? "" : "; ") + std::string(build.label);
         return fail(FontExtractFailure::unknown_build,
-                    "This Forces of Corruption build is not one EAWR has verified (" + executable.string() + ", sha256 "
+                    "This Forces of Corruption build is not one EAWR has verified (" + filename + ", sha256 "
                         + result.executable_sha256 + ", " + std::to_string(data.size()) + " bytes), and it does not hold the same "
                           "fonts: " + selection.error + ". EAWR verifies: " + known
                         + ". Use the Steam, GOG or 2007 disc edition of Forces of Corruption, or start with "
@@ -446,23 +449,24 @@ FontExtractResult ensure_font_cache(const fs::path& game_root, const fs::path& c
     std::error_code error;
     fs::create_directories(cache_directory, error);
     if (error) {
-        return fail(FontExtractFailure::output, "Could not create the font cache " + cache_directory.string() + ": "
-                                                    + error.message());
+        return fail(FontExtractFailure::output, "Could not create the font cache folder: " + error.message());
     }
     for (const std::string_view name : embedded_faces) {
-        if (!publish(cache_directory / (std::string(name) + ".ttf"), selection.faces.at(std::string(name))->data)) {
-            return fail(FontExtractFailure::output, "Could not write the font cache in " + cache_directory.string());
+        const std::string file = std::string(name) + ".ttf";
+        if (!publish(cache_directory / file, selection.faces.at(std::string(name))->data)) {
+            return fail(FontExtractFailure::output, "Could not write " + file + " in the font cache.");
         }
     }
     // The manifest goes last: a cache without it is never taken as valid.
     if (!publish(cache_directory / std::string(manifest_name),
                  build_manifest(result.executable_sha256, data.size(), label, selection, policy))) {
-        return fail(FontExtractFailure::output, "Could not write the font cache in " + cache_directory.string());
+        return fail(FontExtractFailure::output, "Could not write " + std::string(manifest_name) + " in the font cache.");
     }
     result.status = FontExtractStatus::extracted;
     return result;
-} catch (const std::exception& error) {
-    return fail(FontExtractFailure::unreadable, std::string("Font extraction failed: ") + error.what());
+} catch (const std::exception&) {
+    // Filesystem exceptions can include both source and destination paths.
+    return fail(FontExtractFailure::unreadable, "Font extraction failed. Check access to the game and font cache folders.");
 }
 
 } // namespace eawr::presentation::ui

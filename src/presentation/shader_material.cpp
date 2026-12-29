@@ -338,7 +338,12 @@ bool engine_vertex(const Program& program, const RenderVariant& variant) {
     return program.engine_position && variant.blend == RenderVariant::Blend::none && variant.depth_write;
 }
 constexpr std::string_view engine_formula = "PROJECTION_MATRIX * vec4((MODELVIEW_MATRIX * vec4(VERTEX, 1.0)).xyz, 1.0)";
-constexpr std::string_view sky_mark = "    // sky\n";
+constexpr std::string_view background_mark = "    // background\n";
+// What the background scene changes in a finished clip position. In the world the factor is 1 and changes nothing.
+std::string background_depth(const std::string& indent) {
+    return indent + "if (" + std::string(background_uniform) + " > 1.5) POSITION.z = CLIP_SPACE_FAR * POSITION.w;\n"
+        + indent + "POSITION.z *= " + std::string(depth_scale_uniform) + ";\n";
+}
 // The fragment tail after ALBEDO: alpha for a blended or tested pass, and the alpha test itself.
 std::string alpha_epilogue(const RenderVariant& variant, const std::string& local) {
     std::string out;
@@ -491,7 +496,7 @@ void reconcile_ports(const runtime::StageArtifact& artifact, const lower::Lowere
         if (port.builtin == lower::Builtin::point_size) continue;
         if (port.builtin == lower::Builtin::position && by_engine) continue;
         if (port.builtin == lower::Builtin::position && like_engine) body += "    POSITION = " + std::string(engine_formula) + ";\n"
-            "    if (" + std::string(background_uniform) + " > 1.5) POSITION.z = CLIP_SPACE_FAR * POSITION.w;\n";
+            + background_depth("    ");
         else if (port.builtin == lower::Builtin::position) body += std::string(shadow_position_guard)
             + "    } else {\n"
             "        POSITION = " + local + ";\n"
@@ -501,8 +506,7 @@ void reconcile_ports(const runtime::StageArtifact& artifact, const lower::Lowere
             // distance does not; it takes its place unless the effect moved the depth by more than such an error.
             "        float eawr_depth = PROJECTION_MATRIX[3][2] - PROJECTION_MATRIX[2][2] * POSITION.w;\n"
             "        if (abs(POSITION.z - eawr_depth) <= 1.0e-6 * abs(POSITION.w)) POSITION.z = eawr_depth;\n"
-            "        if (" + std::string(background_uniform) + " > 1.5) POSITION.z = CLIP_SPACE_FAR * POSITION.w;\n"
-            "    }\n";
+            + background_depth("        ") + "    }\n";
         else if (vertex) {
             const auto found = widths.find(link_key(artifact, port));
             const auto width = found != widths.end() ? found->second : port.type.width;
@@ -1163,7 +1167,8 @@ Result<Program> assemble(const assets::EffectView& effect, const runtime::StageA
         out.engine_position = shader_object_space::places_like_engine(vp, out.vertex.updates);
         const auto build = [&](const RenderVariant& chosen, MaterialDescription& material, bool& receiver) {
             const bool by_engine = engine_vertex(out, chosen);
-            auto text = declarations + "uniform float " + std::string(background_uniform) + " = 0.0;\n"; std::string vertex_body, fragment_body;
+            auto text = declarations + "uniform float " + std::string(background_uniform) + " = 0.0;\nuniform float "
+                + std::string(depth_scale_uniform) + " = 1.0;\n"; std::string vertex_body, fragment_body;
             if (out.fog_of_war != Program::FogOfWar::unavailable) {
                 text += godot_backend::land_fog_declarations;
                 text += godot_backend::translated_fog_declarations;
@@ -1184,7 +1189,7 @@ Result<Program> assemble(const assets::EffectView& effect, const runtime::StageA
                                "    NORMAL = MODELVIEW_NORMAL_MATRIX * NORMAL;\n";
                 fragment_body += shadow_fragment;
             }
-            if (by_engine) vertex_body += sky_mark;
+            if (by_engine) vertex_body += background_mark;
             // The mesh upload swaps winding, and native clip positions apply the
             // target Y correction. Baseline source CCW culling therefore maps to
             // Godot front culling rather than its implicit back-cull default.
@@ -1240,12 +1245,12 @@ Instance make_instance(const Program& program) {
     return {program.material, shader_evaluation::make_output(program.vertex.updates),
         shader_evaluation::make_output(program.fragment.updates), program.instance_defaults, false, false};
 }
-std::shared_ptr<const std::string> sky_program(const std::shared_ptr<const std::string>& program) {
+std::shared_ptr<const std::string> background_program(const std::shared_ptr<const std::string>& program) {
     // The mark stands once, at the end of the vertex stage, where VERTEX is still the untouched one.
-    const auto at = program ? program->find(sky_mark) : std::string::npos;
+    const auto at = program ? program->find(background_mark) : std::string::npos;
     if (at == std::string::npos) return program;
     auto text = *program;
-    text.replace(at, sky_mark.size(), "    POSITION = " + std::string(engine_formula) + ";\n    POSITION.z = CLIP_SPACE_FAR * POSITION.w;\n");
+    text.replace(at, background_mark.size(), "    POSITION = " + std::string(engine_formula) + ";\n" + background_depth("    "));
     return std::make_shared<const std::string>(std::move(text));
 }
 MaterialDescription drawn_material(const Program& program, const Instance& instance) {

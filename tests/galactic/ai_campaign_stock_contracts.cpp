@@ -1813,6 +1813,12 @@ void mp_ai_uses_authored_faction_basic_ai() {
     const auto unresolved = fixture.select();
     expect(!unresolved && unresolved.error().message == "galactic AI provider absent: authored AI player type",
         "#8289 an authored row naming no defined AI player type refuses like any other authored assignment");
+    // WGA-80, WGS-136: the type the campaign assigns a faction, whoever holds its seat (a human's perception reads it).
+    auto assignment = campaign;
+    assignment.ai_player_control = {{"Azure", "First"}, {"Azure", ""}, {"AZURE", "Second"}, {"Copper", "First"}, {"Copper", "human"}};
+    expect(cp::campaign_assigned_ai_type(assignment, "Azure") == "Second" && cp::campaign_assigned_ai_type(assignment, "Copper").empty()
+        && cp::campaign_assigned_ai_type(assignment, "Jade").empty(),
+        "#13332 the last complete pair assigns the type, `Human` takes it away, and a faction without a pair has none");
     fixture.options.rules_flavour = cp::CampaignRulesFlavour::single_player;
     expect(!fixture.select(), "networked SP rules resolve authored AI_Player_Control instead of Basic_AI");
     fixture.data.campaigns.front().ai_player_control = {{"Copper", "Jade_Mod_Controller"}};

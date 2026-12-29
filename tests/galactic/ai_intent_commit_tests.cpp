@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <exception>
 #include <iostream>
+#include <tuple>
 #include <map>
 #include <memory>
 #include <optional>
@@ -911,6 +912,191 @@ void cancelled_row_still_names_its_entry() {
     expect(actions.restore(saved).has_value(), "the untouched row restores");
 }
 
+// #8596: the same gap through the campaign runtime. A save made while the AI's cancel waits is restored through the runtime's own
+// pending-finish reader, once with the cancel in a finished window the world has not adopted yet and once in the outbox behind it.
+// A synthetic setup and providers; the AI has no scripts and no plans. Its one decision per window is made where the runtime asks for the
+// player's route input (the player's own turn inside the window): buy one ship, then cancel it in a later window, when the world queues it.
+namespace runtime_cancel {
+namespace cp = eawr::campaign;
+namespace ck = eawr::checkpoint;
+namespace ai = eawr::script::foc::ai;
+namespace core = eawr::core;
+constexpr gc::PlayerId player = 1;
+constexpr std::uint64_t cancel_from = 60; // the purchase of the first window has applied by then on every schedule below
+constexpr std::uint64_t goal = 7;
+
+gc::GalacticSetup world_setup() {
+    auto config = commit_fixture();
+    // A queued ship needs its builder's space station; the build time keeps it queued whenever the cancel is decided.
+    config.control->planets[1].starbase = {player, 1};
+    config.production->planets[1].starbase_owner = player; config.production->planets[1].space_level = 1;
+    config.production->planets[1].offers[0].seconds = f(1000);
+    return config;
+}
+bool queued(const gc::GalacticSnapshot& snapshot, eawr::sim::EntityId build) {
+    for (const auto& planet : snapshot.production()->planets) for (const auto& queue : planet.queues) for (const auto& entry : queue)
+        if (entry.build_id == build) return true;
+    return false;
+}
+std::shared_ptr<const cp::GalacticAiRuntimeSetup> runtime_setup(const gc::GalacticSetup& world, const ga::AsyncSchedule& schedule,
+    std::shared_ptr<const eawr::sim::PartitionExecutor> executor) {
+    auto out = std::make_shared<cp::GalacticAiRuntimeSetup>();
+    auto& lifecycle = out->lifecycle;
+    lifecycle.players = {{player, "ORDINARY", "NORMAL", 2, 2}};
+    lifecycle.categories = {{"OFFENSIVE", 0}};
+    lifecycle.schedule = schedule;
+    lifecycle.xml = {
+        {"data/xml/ai/players/fixture.xml", R"(<AIPlayerType><Name>Ordinary</Name><Templates><Galactic>Default</Galactic></Templates><Difficulty_Adjustments><Normal>Normal</Normal></Difficulty_Adjustments></AIPlayerType>)"},
+        {"data/xml/ai/templates/fixture.xml", R"(<AITemplates><Default><Priority>1</Priority><Trigger>One</Trigger><Budget><Offensive>One</Offensive></Budget></Default></AITemplates>)"},
+        {"data/xml/ai/perceptualequations/fixture.xml", R"(<PerceptualEquations><One>1</One></PerceptualEquations>)"},
+        {"data/xml/difficultyadjustments.xml", R"(<Difficulty_Adjustments><Difficulty_Adjustment Name="Normal"/></Difficulty_Adjustments>)"}};
+    for (const auto& [path, bytes] : lifecycle.xml) { static_cast<void>(bytes); lifecycle.xml_paths.push_back(path); }
+    for (const auto& row : world.players)
+        out->perception.players.push_back({row.player_id, row.faction_id, "P" + std::to_string(row.player_id), "Normal", false,
+            row.player_id == player, false, 0});
+    for (const auto& planet : world.planets)
+        out->perception.planets.push_back({planet.id, "PLANET" + std::to_string(planet.id), 0, {}, {}, {}, {}, {}});
+    auto content = std::make_shared<ai::GalacticSelectionContent>();
+    for (const auto type : {gc::TypeId{1}, gc::TypeId{2}, gc::TypeId{3}}) content->types[type].name = "TYPE" + std::to_string(type);
+    content->types[1].value.cost = ai::real(4);
+    out->content = std::move(content);
+    out->modules.emplace("Data/Scripts/Library/Fixture.lua", "-- empty\n");
+    out->content_identity = std::string(64, 'a');
+    out->executor = std::move(executor);
+    out->immediate_instances = out->immediate_requests = 64;
+    return out;
+}
+struct Observed { cp::GalacticAiRuntimeView view; };
+
+// The decision depends on the AI's own saved rows and the window's snapshot only, so a restored campaign decides the same.
+void decide(ga::NativeActions& actions, ai::GalacticFunding& funding, const gc::GalacticSnapshot& snapshot) {
+    if (!funding.ledger(player)) return;
+    if (actions.purchases().empty()) {
+        take(funding.reserve(player, {goal, 0, f(10), {}, {}, {}}));
+        ga::ActionRequest request; request.kind = ga::ActionKind::produce; request.player = player; request.target = 2; request.type = 1;
+        expect(take(actions.admit_paid(request, goal)).admitted, "the window buys the ship");
+        // No engine goal stands behind it, so it may not stay live. The build then gets no payment and stays queued.
+        take(funding.remove_goal(player, goal));
+        return;
+    }
+    const auto& [build, row] = *actions.purchases().begin();
+    // The window's snapshot already shows what the AI decided and the world has not applied, so the queue alone does not tell.
+    if (row.task_finished || snapshot.completed_tick() < cancel_from || !queued(snapshot, build)) return;
+    take(actions.finish_task(build, false));
+}
+
+cp::GalacticAiRuntimeProviderFactory providers(std::shared_ptr<Observed> observed) {
+    return [observed] {
+        struct Owners { ga::NativeActions* actions{}; std::weak_ptr<const ai::GalacticFunding> funding; };
+        const auto owners = std::make_shared<Owners>();
+        cp::GalacticAiRuntimeProviders out;
+        out.execution_input = [owners](auto who, const auto& snapshot, const auto&, const auto&, const auto* reconstruction) {
+            ga::ExecutionRouteInput input; input.player = who; input.maximum_distance = ai::real(12);
+            for (const auto& planet : snapshot.planets()) {
+                ga::ExecutionPlanet row; row.planet = planet.id; row.position = planet.position; row.usable = true;
+                input.planets.push_back(row);
+            }
+            // The runtime made the funding owner; its view is read-only and only this stand-in for a plan reserves a goal in it.
+            if (const auto funding = std::const_pointer_cast<ai::GalacticFunding>(owners->funding.lock()); funding && owners->actions && !reconstruction)
+                decide(*owners->actions, *funding, snapshot);
+            return core::Result<ga::ExecutionRouteInput>::success(std::move(input));
+        };
+        out.prepare_connectivity = [](const auto&, auto&, auto&, const auto&) { return core::Result<ai::GalacticConnectivity>::success({}); };
+        out.bind_actions = [owners](auto&, auto&, auto& actions, auto, auto, auto) {
+            owners->actions = &actions;
+            actions.bind_actor_changes([](const auto&, auto) { return core::Result<ga::NativeActions::ActorFacts>::success({}); },
+                [](auto&, auto, const auto&) { return core::Result<void>::success(); });
+            return core::Result<void>::success();
+        };
+        out.prepare_battle = [](auto, auto, auto) -> cp::GalacticAiRuntimeProviders::BattleListener {
+            return [](const auto&) { return core::Result<void>::success(); };
+        };
+        out.prepare_child_scripts = [](auto, auto, auto) {
+            cp::GalacticAiRuntimeProviders::ChildScripts scripts;
+            scripts.parent_queries = [](const auto&) { return cp::GalacticParentQuery{}; };
+            return core::Result<cp::GalacticAiRuntimeProviders::ChildScripts>::success(std::move(scripts));
+        };
+        out.placement = [](const auto&, const auto&, auto first) { return core::Result<Placement>::success(placement_at(first, {})); };
+        out.shadow_placement = [](const auto&, const auto&, auto first) { return core::Result<Placement>::success(placement_at(first, {})); };
+        out.freestore_types = {{1, ga::FreestoreKind::unit, false}, {2, ga::FreestoreKind::unit, true}, {3, ga::FreestoreKind::unit, false}};
+        out.execution_writers_tracked = true;
+        out.watch = [owners, observed](cp::GalacticAiRuntimeView view) { owners->funding = view.funding; observed->view = std::move(view); };
+        return core::Result<cp::GalacticAiRuntimeProviders>::success(std::move(out));
+    };
+}
+
+enum class Place { none, finished_window, outbox };
+// Where the saved AI state holds the cancel.
+Place place_of_the_cancel(const cp::GalacticAiRuntimeView& view, eawr::sim::EntityId build) {
+    const auto saved = take(view.state.lock()->capture());
+    const auto lane = take(ga::decode_outbox_state(saved.components.at("galactic-async"), true));
+    ga::IntentOutbox outbox(lane.schedule);
+    outbox.restore(lane.frontier, lane.floor, lane.slices);
+    return outbox.holds_finish(build) ? Place::outbox : Place::finished_window;
+}
+
+// The places a save was restored from; the per-tick hashes of the campaign that kept running.
+std::pair<std::vector<Place>, std::vector<std::string>> run(const ga::AsyncSchedule& schedule, std::size_t workers) {
+    const auto executor = std::make_shared<eawr::platform::ThreadWorkerAdapter>(workers);
+    const auto world = world_setup();
+    const auto observed = std::make_shared<Observed>();
+    eawr::platform::CampaignServiceConfiguration configuration;
+    take(cp::configure_galactic_ai_runtime(configuration, runtime_setup(world, schedule, executor), providers(observed)));
+    auto game = take(cp::GameSession::create(world));
+    take(configuration.configure_native_ai(game));
+    const auto live = observed->view; // a restore observes its own runtime
+    const auto identities = ck::game_identities(game.galaxy().setup());
+    std::vector<Place> places;
+    std::vector<std::string> hashes;
+    std::vector<ck::GameRestore> restored;
+    for (unsigned tick = 0; tick < 400; ++tick) {
+        hashes.push_back(take(game.step(*executor)).state_hash.get());
+        for (auto& other : restored)
+            expect(take(other.session.step(*executor)).state_hash.get() == hashes.back(), "the restored campaign continues equally");
+        const auto actions = live.actions.lock();
+        if (!actions || actions->purchases().empty()) continue;
+        const auto& [build, row] = *actions->purchases().begin();
+        if (!row.failed) continue;
+        if (!queued(*game.galaxy().snapshot(), build)) {
+            for (const auto& other : restored)
+                expect(!queued(*other.session.galaxy().snapshot(), build), "the cancel leaves the restored queue at the same tick");
+            return {places, hashes};
+        }
+        const auto place = place_of_the_cancel(live, build);
+        if (std::find(places.begin(), places.end(), place) != places.end()) continue;
+        const auto bytes = take(ck::save_game_checkpoint(game, identities));
+        auto loaded = ck::load_game_checkpoint(bytes, identities, configuration.restore, *executor);
+        expect(loaded.has_value(), std::string("a save with the cancel waiting in the ") + (place == Place::outbox ? "outbox" : "finished window")
+            + " restores through the campaign runtime" + (loaded ? "" : ": " + loaded.error().message));
+        places.push_back(place);
+        if (!loaded) continue;
+        expect(take(ck::save_game_checkpoint(loaded.value().session, identities)) == bytes, "the restored campaign saves the same bytes");
+        restored.push_back(std::move(loaded).value());
+    }
+    expect(false, "the cancelled build leaves the world's queue");
+    return {places, hashes};
+}
+} // namespace runtime_cancel
+
+void restore_of_a_waiting_cancel_through_the_runtime() {
+    using runtime_cancel::Place;
+    // Adopted as the window ends, one tick later (the test schedule), and a whole window later (the production schedule).
+    const std::vector<std::pair<ga::AsyncSchedule, std::vector<Place>>> cases{
+        {ga::standard_async_schedule, {Place::outbox}},
+        {{15, 30, 1}, {Place::finished_window, Place::outbox}},
+        {ga::lane_async_schedule, {Place::finished_window, Place::outbox}}};
+    for (const auto& [schedule, places] : cases) {
+        std::vector<std::string> reference;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            const auto [reached, hashes] = runtime_cancel::run(schedule, workers);
+            expect(reached == places, "the save meets the cancel in every place it waits in (adoption delay "
+                + std::to_string(schedule.adopt_delay) + ")");
+            if (reference.empty()) reference = hashes;
+            expect(!hashes.empty() && hashes == reference, "the campaign hashes are equal on 1, 2, 4 and 8 workers");
+        }
+    }
+}
+
 // Async AI A2.2: the outbox keeps a batch's intents per virtual tick and releases them at their apply tick.
 // The async-lane determinism counts: the standard set plus 10 sim workers, as every W1 lane step proves.
 std::vector<std::size_t> lane_worker_counts() {
@@ -1075,6 +1261,50 @@ LaneRun lane_run(const eawr::sim::PartitionExecutor& executor, const ga::AsyncSc
 }
 
 // The saved form of the pending work: every request kind, commands, timing validation, no closure saved.
+// WGS-P10 (#13153): the script commands of a slice planned before a human took the faction go with its orders, from its plans and from
+// its free store, whatever the verb. Another AI's commands of the same slice run, in their order.
+void stood_down_commands() {
+    namespace auth = eawr::script::authoritative;
+    namespace foc = eawr::script::foc;
+    const std::array<gc::PlayerId, 2> players{1, 2}, slots{1, 2};
+    const auto run = [&](const std::vector<gc::PlayerId>& stood_down, const bool reload) {
+        auto world = take(gc::GalacticSession::create(native_control_fixture()));
+        ga::IntentOutbox outbox(ga::standard_async_schedule);
+        static_cast<void>(outbox.begin_batch(100, {world.next_entity_id(), world.next_native_invasion_id()}));
+        outbox.begin_virtual_tick(1);
+        const auto command = [](std::uint64_t issuer, std::uint64_t sequence, std::string_view verb, eawr::sim::EntityId unit) {
+            auth::ScriptCommand row; row.tick = 1; row.issuer = issuer; row.sequence = sequence; row.verb = std::string(verb);
+            row.arguments = {auth::Value::number(ga::Number(1)), auth::Value{auth::Handle{foc::handle_game_object, unit}}};
+            return row;
+        };
+        const auto plan = [](std::uint32_t slot) { return foc::ai::galactic_instance_base(slot) + 5; };
+        std::vector<auth::ScriptCommand> commands{command(players[0], 0, foc::verb_despawn, 20), command(plan(0), 0, foc::verb_despawn, 21),
+            command(plan(0), 1, foc::verb_story_event, 21), command(plan(1), 0, foc::verb_story_event, 31), command(plan(1), 1, foc::verb_despawn, 31)};
+        expect(outbox.add_commands(commands), "the slice keeps the commands");
+        outbox.end_batch();
+        ga::IntentOutbox loaded(ga::standard_async_schedule);
+        if (reload) {
+            auto decoded = take(ga::decode_outbox_state(take(ga::encode_outbox_state(outbox, 0))));
+            loaded.restore(decoded.frontier, decoded.floor, std::move(decoded.slices));
+        }
+        std::vector<std::pair<std::uint64_t, std::string>> kept;
+        for (auto& slice : (reload ? loaded : outbox).take_due(1000)) {
+            ga::drop_stood_down_commands(slice.commands, stood_down, slots);
+            take(ga::apply_script_despawns(world, slice.commands));
+            for (const auto& row : slice.commands) kept.emplace_back(row.issuer, row.verb);
+        }
+        const auto lives = [&](eawr::sim::EntityId id) { return static_cast<bool>(world.snapshot()->current_type(id)); };
+        return std::tuple(std::move(kept), lives(20), lives(21), lives(31), world.canonical_state_bytes());
+    };
+    const auto played = run({}, false), taken = run({1}, false);
+    expect(std::get<0>(played).size() == 5 && !std::get<1>(played) && !std::get<2>(played) && !std::get<3>(played), "every AI's commands run while the AIs play");
+    const auto other = foc::ai::galactic_instance_base(1) + 5;
+    expect(std::get<0>(taken) == std::vector<std::pair<std::uint64_t, std::string>>{{other, std::string(foc::verb_story_event)}, {other, std::string(foc::verb_despawn)}},
+        "neither a story event nor a despawn of the taken faction's AI is left, the other AI's are");
+    expect(std::get<1>(taken) && std::get<2>(taken) && !std::get<3>(taken), "the taken faction keeps its units");
+    expect(run({1}, true) == taken, "a save of the planned slice drops the same commands");
+}
+
 void outbox_state() {
     const auto& A = ga::standard_async_schedule;
     ga::IntentOutbox outbox(A);
@@ -1347,8 +1577,10 @@ struct InvasionRun {
     std::vector<std::uint8_t> after;
     std::uint64_t lane_handle{}, block_end{}, human_handle{}, final_next{};
     bool reserved{}, replay_matches{}, lane_held{}, human_held{}, held_after_apply{};
+    gc::PlayerId segment{}, orderer{}; bool refused_by_overlay{};
 };
-InvasionRun invasion_block_run(const eawr::sim::PartitionExecutor& executor, bool reload, std::vector<gc::PlayerId> stood_down = {}) {
+InvasionRun invasion_block_run(const eawr::sim::PartitionExecutor& executor, bool reload, std::vector<gc::PlayerId> stood_down = {},
+    bool shared = false) {
     const std::array<gc::PlayerId, 2> players{1, 2};
     InvasionRun run;
     auto config = native_control_fixture(); config.control->planets[1].ground_base.owner = 2;
@@ -1364,7 +1596,9 @@ InvasionRun invasion_block_run(const eawr::sim::PartitionExecutor& executor, boo
         auto barrier = take(world.begin_native_barrier(players, 64, std::move(options)));
         take(barrier->begin_players());
         outbox.begin_virtual_tick(1);
-        take(barrier->select_player(1));
+        // `shared`: the shared script phase after player 2's turn. Player 1's request then sits in an intent of player 2.
+        take(barrier->select_player(shared ? 2 : 1));
+        if (shared) take(barrier->begin_tail());
         const std::array<eawr::sim::EntityId, 1> lane_transports{31};
         const auto staged = take(world.admit_native_invasion(1, 10, lane_transports, false));
         expect(staged.admitted && staged.request == run.lane_handle, "invasion block: the lane invasion takes the block's first handle");
@@ -1388,6 +1622,10 @@ InvasionRun invasion_block_run(const eawr::sim::PartitionExecutor& executor, boo
     options.identity_floor = pending->lane_floor(); options.invasion_floor = pending->lane_invasion_floor(); options.stood_down = std::move(stood_down);
     run.lane_held = pending->holds_invasion(run.lane_handle); run.human_held = pending->holds_invasion(run.human_handle);
     for (auto& slice : pending->take_due(1000)) {
+        for (const auto& intent : slice.intents) if (ga::intent_kind(intent.record) == ga::IntentKind::invasion) {
+            run.segment = intent.player; run.orderer = ga::ordering_player(intent);
+            run.refused_by_overlay = ga::slice_step_refused(world, intent, options); // the question the window overlay asks
+        }
         auto committed = take(ga::commit_ordered_intents(world, std::move(slice.intents), executor, options));
         run.report.admitted += committed.admitted; run.report.refused += committed.refused; run.report.stale += committed.stale;
         run.report.outcomes.insert(run.report.outcomes.end(), committed.outcomes.begin(), committed.outcomes.end());
@@ -1436,31 +1674,126 @@ void invasion_block() {
     }
 }
 
-// WGS-P10: a human took the faction over between the window and the apply tick. What the faction's AI decided is refused (not as
-// stale), the world is the one without it, and another player's stand-down changes nothing.
+// WGS-P10: a human took the faction over between the window and the apply tick. What the faction's AI ordered is refused (not as
+// stale), the world is the one without it, and another player's stand-down changes nothing. The same holds for an order given in the
+// shared script phase, whose intent belongs to the player selected last (2) and not to the one who ordered (1).
 void stood_down_player() {
-    const eawr::sim::InlineExecutor serial;
-    const auto played = invasion_block_run(serial, false);
-    const auto taken = invasion_block_run(serial, false, {1});
-    const auto other = invasion_block_run(serial, false, {2});
-    const auto invasion = [](const auto& run) {
-        const auto found = std::find_if(run.report.outcomes.begin(), run.report.outcomes.end(),
-            [](const auto& outcome) { return outcome.kind == ga::IntentKind::invasion; });
-        return found == run.report.outcomes.end() ? ga::IntentOutcome{} : *found;
-    };
-    expect(invasion(played).fate == ga::IntentFate::admitted && invasion(taken).fate == ga::IntentFate::refused
-        && !invasion(taken).stale_identity && taken.report.stale == 0 && taken.report.admitted + 1 == played.report.admitted,
-        "an order the AI gave before a human took its faction is refused, not applied and not counted as stale");
-    expect(taken.after != played.after && taken.replay_matches && !taken.held_after_apply, "the refused order leaves a world the journal replays");
-    expect(other.after == played.after && other.report.outcomes == played.report.outcomes, "another player's stand-down changes nothing");
-    const auto reloaded = invasion_block_run(serial, true, {1});
-    expect(reloaded.after == taken.after && reloaded.report.outcomes == taken.report.outcomes, "a save in the middle of the window refuses the same order");
-    for (const auto workers : lane_worker_counts()) {
-        const eawr::platform::ThreadWorkerAdapter executor(workers);
-        const auto again = invasion_block_run(executor, false, {1});
-        expect(again.after == taken.after && again.report.outcomes == taken.report.outcomes,
-            "the refused order gives the same world at " + std::to_string(workers) + " workers");
+    for (const bool shared : {false, true}) {
+        const std::string what = shared ? "in the shared phase: " : "in the player's own turn: ";
+        const eawr::sim::InlineExecutor serial;
+        const auto played = invasion_block_run(serial, false, {}, shared);
+        const auto taken = invasion_block_run(serial, false, {1}, shared);
+        const auto other = invasion_block_run(serial, false, {2}, shared);
+        const auto invasion = [](const auto& run) {
+            const auto found = std::find_if(run.report.outcomes.begin(), run.report.outcomes.end(),
+                [](const auto& outcome) { return outcome.kind == ga::IntentKind::invasion; });
+            return found == run.report.outcomes.end() ? ga::IntentOutcome{} : *found;
+        };
+        expect(played.segment == (shared ? 2U : 1U) && played.orderer == 1, what + "player 1 orders, whoever's intent holds it");
+        expect(invasion(played).fate == ga::IntentFate::admitted && invasion(taken).fate == ga::IntentFate::refused
+            && !invasion(taken).stale_identity && taken.report.stale == 0 && taken.report.admitted + 1 == played.report.admitted,
+            what + "an order the AI gave before a human took its faction is refused, not applied and not counted as stale");
+        expect(!played.refused_by_overlay && taken.refused_by_overlay && !other.refused_by_overlay, what + "the window overlay leaves out the same order");
+        expect(taken.after != played.after && taken.replay_matches && !taken.held_after_apply, what + "the refused order leaves a world the journal replays");
+        expect(other.after == played.after && other.report.outcomes == played.report.outcomes && other.replay_matches,
+            what + "another player's stand-down changes nothing");
+        for (const auto* run : {&taken, &other}) {
+            const std::vector<gc::PlayerId> players{run == &taken ? 1U : 2U};
+            const auto reloaded = invasion_block_run(serial, true, players, shared);
+            expect(reloaded.after == run->after && reloaded.report.outcomes == run->report.outcomes && reloaded.segment == run->segment,
+                what + "a save in the middle of the window decides the same");
+            for (const auto workers : lane_worker_counts()) {
+                const eawr::platform::ThreadWorkerAdapter executor(workers);
+                const auto again = invasion_block_run(executor, false, players, shared);
+                expect(again.after == run->after && again.report.outcomes == run->report.outcomes,
+                    what + "the same world at " + std::to_string(workers) + " workers");
+            }
+        }
     }
+}
+
+// A landing or launch and a fleet order of player 1 in the shared phase after player 2's turn (what a plan's script commands and a freestore
+// move make there): player 1's takeover refuses both, player 2's neither.
+void stood_down_shared_phase_orders() {
+    const std::array<gc::PlayerId, 2> players{1, 2};
+    struct Result { std::vector<std::uint8_t> after; std::vector<ga::IntentOutcome> orders; bool overlay_agrees{true}, of_player_2{true}; };
+    const auto run = [&](const eawr::sim::PartitionExecutor& executor, const bool reload, const std::vector<gc::PlayerId>& stood_down) {
+        Result result;
+        auto world = take(gc::GalacticSession::create(commit_fixture()));
+        ga::IntentOutbox outbox(ga::standard_async_schedule);
+        const auto start = outbox.begin_batch(100, {world.next_entity_id(), world.next_native_invasion_id()});
+        {
+            gc::GalacticSession::NativeBarrierOptions options;
+            options.first_id = start.id; options.first_invasion = start.invasion; options.intent_sink = outbox.sink(); options.lane = true;
+            options.id_end = outbox.frontier().id; options.invasion_end = outbox.frontier().invasion;
+            take(world.reserve_native_frontiers(world.next_entity_id(), options.id_end, world.next_native_invasion_id(), options.invasion_end));
+            auto barrier = take(world.begin_native_barrier(players, 64, std::move(options)));
+            take(barrier->begin_players());
+            outbox.begin_virtual_tick(1);
+            take(barrier->select_player(2)); take(barrier->begin_tail());
+            expect(take(world.launch_native_transport(1, 51, 10)).admitted, "shared phase: player 1's transport launches");
+            expect(take(world.admit_native_fleet(1, gc::RemoveFleetMembers{10, {31}}, false)).admitted, "shared phase: player 1's fleet order is admitted");
+            take(barrier->discard());
+        }
+        outbox.end_batch();
+        if (reload) {
+            auto decoded = take(ga::decode_outbox_state(take(ga::encode_outbox_state(outbox, 0))));
+            outbox.restore(decoded.frontier, decoded.floor, std::move(decoded.slices));
+        }
+        ga::IntentCommitOptions options; options.refuse_stale_identities = true;
+        options.identity_floor = outbox.lane_floor(); options.invasion_floor = outbox.lane_invasion_floor(); options.stood_down = stood_down;
+        const auto ordered = [](const ga::IntentKind kind) { return kind == ga::IntentKind::control || kind == ga::IntentKind::fleet; };
+        for (auto& slice : outbox.take_due(1000)) {
+            for (const auto& intent : slice.intents) if (ordered(ga::intent_kind(intent.record))) {
+                result.of_player_2 = result.of_player_2 && intent.player == 2 && ga::ordering_player(intent) == 1;
+                result.overlay_agrees = result.overlay_agrees && ga::slice_step_refused(world, intent, options) == (stood_down == std::vector<gc::PlayerId>{1});
+            }
+            for (auto& outcome : take(ga::commit_ordered_intents(world, std::move(slice.intents), executor, options)).outcomes)
+                if (ordered(outcome.kind)) result.orders.push_back(std::move(outcome));
+        }
+        result.after = world.canonical_state_bytes();
+        return result;
+    };
+    const eawr::sim::InlineExecutor serial;
+    const auto played = run(serial, false, {});
+    for (const gc::PlayerId taken : {1U, 2U}) {
+        const auto what = "shared phase, player " + std::to_string(taken) + " taken: ";
+        const auto wanted = taken == 1 ? ga::IntentFate::refused : ga::IntentFate::admitted;
+        const auto first = run(serial, false, {taken});
+        expect(first.orders.size() == 2 && first.orders[0].kind == ga::IntentKind::control && first.orders[1].kind == ga::IntentKind::fleet
+            && std::all_of(first.orders.begin(), first.orders.end(), [&](const auto& row) { return row.fate == wanted && !row.stale_identity; }),
+            what + (taken == 1 ? "both orders are refused" : "both orders are carried out"));
+        expect(first.of_player_2 && first.overlay_agrees && (first.after == played.after) == (taken == 2), what + "the overlay and the world agree");
+        const auto reloaded = run(serial, true, {taken});
+        expect(reloaded.after == first.after && reloaded.orders == first.orders, what + "a save in between changes nothing");
+        for (const auto workers : lane_worker_counts()) {
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            const auto again = run(executor, false, {taken});
+            expect(again.after == first.after && again.orders == first.orders, what + "the same at " + std::to_string(workers) + " workers");
+        }
+    }
+}
+
+// Every kind of request that names a player: the one it names counts, not the one whose intent holds it. Records that settle something
+// are never refused for a takeover.
+void ordering_players() {
+    const auto world = take(gc::GalacticSession::create(native_control_fixture()));
+    const auto force = std::make_shared<const Shadow::Force>(Shadow::Force{force_request, {}});
+    const auto check = [&](Shadow::Intent request, const bool order, const gc::PlayerId named, const char* what) {
+        const ga::PlayerIntent intent{2, ga::IntentRecord{std::move(request), 100, 100, 1, 1}, {}};
+        ga::IntentCommitOptions one, two; one.stood_down = {1}; two.stood_down = {2};
+        expect(ga::ordering_player(intent) == named && ga::slice_step_refused(world, intent, one) == order && !ga::slice_step_refused(world, intent, two), what);
+    };
+    check(Shadow::FleetRequest{1, gc::MergeFleets{10, 11}, false, {}}, true, 1, "a fleet request belongs to the player it names");
+    check(Shadow::ControlRequest{Shadow::ControlRequest::Kind::fleet_land, 1, 10, 0, false, {}, {}, false}, true, 1, "a control request too");
+    check(Shadow::InvasionRequest{false, 1, 10, {}, false, {}, 0}, true, 1, "an invasion too");
+    check(Shadow::ProductionRequest{production_request, {}}, true, 1, "a production request too");
+    check(Shadow::ForceRequest{force, {}}, true, 1, "a created force too");
+    check(Shadow::CashRequest{1, f(1), f(1), f(1)}, false, 1, "a payment is settled whoever was taken");
+    check(Shadow::OrbitRecheckRequest{1, 10}, false, 1, "an orbit recheck too");
+    check(Shadow::InvasionRequest{true, 0, 0, {}, false, {}, 1}, false, 2, "a release names no player and is settled");
+    check(Shadow::FinishRequest{5, false, f(1)}, false, 2, "a finish too");
+    check(Shadow::JournalRequest{gc::NativeEffectKind::launch, {1}, gc::NativeEffectPhase::barrier}, false, 2, "a journal row too");
 }
 
 void identity_block_exhaustion() {
@@ -2350,10 +2683,14 @@ int case_galactic_ai_intent_commit_tests() {
         adopted_price_bills_to_completion();
         unbilled_entry_under_a_time_reduction();
         cancelled_row_still_names_its_entry();
+        restore_of_a_waiting_cancel_through_the_runtime();
         outbox_slices();
         identity_block_exhaustion();
         invasion_block();
         stood_down_player();
+        stood_down_shared_phase_orders();
+        ordering_players();
+        stood_down_commands();
         outbox_state();
         deferred_lane();
         rewind_closes_at_counter();

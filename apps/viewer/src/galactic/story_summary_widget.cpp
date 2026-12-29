@@ -28,8 +28,6 @@ using presentation::ui::StoryGoalRow;
 using presentation::ui::StorySummary;
 
 namespace {
-constexpr const char* story_button = "b_story_arc_g"; // the galactic command bar's story button
-
 StorySummary::Request request_of(const story::SummaryAction action) {
     switch (action) {
     case story::SummaryAction::open: return StorySummary::Request::open;
@@ -116,7 +114,7 @@ std::string read_dialog(const vfs::Vfs& files, const std::string& name) {
 void StorySummaryWidget::reset() {
     if (model_.visible() && state_) state_->galactic_movie.stop(); // the page's hologram goes with it
     model_ = StorySummary{};
-    cursor_ = 0; drawn_ = 0; dirty_ = true;
+    drawn_ = 0; dirty_ = true;
     playback_ = {}; playing_.reset(); playing_chapter_.reset(); list_tags_.clear(); transmission_.reset(); // a new session may play another faction
     if (root_) root_->hide();
 }
@@ -198,29 +196,34 @@ bool StorySummaryWidget::play(GalacticMode::State& state) {
     return playback_.advance(*playing_chapter_, godot::Time::get_singleton()->get_ticks_msec(), source) || changed;
 }
 
-void StorySummaryWidget::feed(GalacticMode::State& state) {
-    const auto published = state.game->story_presentation_after(cursor_, sim::SeatId{state.galaxy->local.seat});
-    if (published.incomplete) {
-        // The snapshot includes every visible goal change through this batch. Apply summary requests afterwards.
-        model_.clear_goals();
-        if (published.objectives)
-            for (auto goal = published.objectives->goals.rbegin(); goal != published.objectives->goals.rend(); ++goal)
-                model_.set_goal(row_of(*goal)); // oldest first: each one goes to the head
-    }
-    for (const auto& row : published.events) {
-        if (const auto* goal = std::get_if<story::GoalChanged>(&row.event.payload)) {
-            if (published.incomplete) continue;
-            if (goal->value) model_.set_goal(row_of(*goal->value)); else model_.erase_goal(goal->tag);
-        } else if (const auto* summary = std::get_if<story::SummaryRequest>(&row.event.payload)) {
-            const bool was_visible = model_.visible();
-            model_.request(request_of(summary->action), summary->tag, summary->chapter);
-            // WST-58/144: the quiet branch (the summary stays closed) flashes the holocron until it is pressed, gives the
-            // advisor the faction's transmission line and plays its mission-added sound when the event asked for it.
-            if (summary->action == story::SummaryAction::refresh_or_flash && !was_visible && !model_.visible())
-                announce_transmission(state, summary->mission_sound);
+void StorySummaryWidget::feed_started(const platform::LiveStoryPresentations& published) {
+    if (!published.incomplete) return;
+    // The snapshot includes every visible goal change through this batch. Apply summary requests afterwards.
+    model_.clear_goals();
+    if (published.objectives)
+        for (auto goal = published.objectives->goals.rbegin(); goal != published.objectives->goals.rend(); ++goal)
+            model_.set_goal(row_of(*goal)); // oldest first: each one goes to the head
+}
+
+bool StorySummaryWidget::feed_row(GalacticMode::State& state, const platform::LiveStoryPresentation& row, const bool incomplete) {
+    if (const auto* goal = std::get_if<story::GoalChanged>(&row.event.payload)) {
+        if (incomplete) return false;
+        if (goal->value) model_.set_goal(row_of(*goal->value)); else model_.erase_goal(goal->tag);
+    } else if (const auto* summary = std::get_if<story::SummaryRequest>(&row.event.payload)) {
+        const bool was_visible = model_.visible();
+        model_.request(request_of(summary->action), summary->tag, summary->chapter);
+        // WST-58/144: the quiet branch (the summary stays closed) flashes the holocron until it is pressed, gives the
+        // advisor the faction's transmission line and plays its mission-added sound when the event asked for it.
+        if (summary->action == story::SummaryAction::refresh_or_flash && !was_visible && !model_.visible()) {
+            announce_transmission(state, summary->mission_sound);
+            return true;
         }
+    } else if (const auto* request = std::get_if<story::ConsumerRequest>(&row.event.payload);
+            request && request->consumer == story::Consumer::gui && request->reward_name == "GUI_Component_Stop_Flash"
+            && request->parameters.size() == 1 && core::iequals(request->parameters.front(), story_button)) {
+        model_.stop_button_flash(); // the model's own flag, for the report; the flash belongs to story_hud
     }
-    cursor_ = published.through; // the cursor includes filtered notifications for the other owners
+    return false;
 }
 
 void StorySummaryWidget::announce_transmission(GalacticMode::State& state, const bool sound) {
@@ -237,16 +240,13 @@ void StorySummaryWidget::announce_transmission(GalacticMode::State& state, const
                 transmission_ = std::pair{read("Default_Transmission_Message"), read("SFXEvent_Mission_Added")};
             }
     }
-    state.story_hud.flash_until_pressed(story_button);
     const auto text = transmission_->first.empty() || !state.battle_text ? std::string() : state.battle_text(transmission_->first);
     const auto notice = presentation::ui::story_quiet_notice(text, transmission_->second, sound);
     if (!notice.sound.empty() && state.audio) state.audio->ui_sound(notice.sound);
-    if (!notice.line) return;
     GalacticMode::State::AdvisorLine line;
     line.text = godot::String::utf8(text.c_str());
     line.colour = {255, 255, 255, 255};
-    line.sound = notice.line_sound;
-    state.approach_text.push_back(std::move(line));
+    notice.enqueue(state.approach_text, state.approach_delay, std::move(line));
 }
 
 void StorySummaryWidget::close() {
@@ -406,9 +406,10 @@ void StorySummaryWidget::open(GalacticMode::State& state) {
 }
 
 void StorySummaryWidget::service(GalacticMode::State& state) {
-    if (!state.hud || !state.galaxy || !state.game || !state.filesystem) return;
+    if (!state.galaxy || !state.game) return;
     state_ = &state;
-    feed(state);
+    state.read_story_feed(); // before the checks below: the HUD's service relies on it for its own rows
+    if (!state.hud || !state.filesystem) return;
     // WST-137: the end of any speech ends the hologram while the window is open.
     if (state.audio && std::exchange(speeches_ended_, state.audio->speeches_ended()) != state.audio->speeches_ended() && model_.visible()) {
         playback_.speech_ended();
@@ -422,7 +423,7 @@ void StorySummaryWidget::service(GalacticMode::State& state) {
         root_->set_anchors_and_offsets_preset(godot::Control::PRESET_FULL_RECT); root_->hide();
         state.hud->add_child(root_);
     }
-    if (model_.visible() && godot::Input::get_singleton()->is_action_just_pressed("ui_cancel")) close();
+    if (model_.visible() && !state.battle_load_closes_input() && godot::Input::get_singleton()->is_action_just_pressed("ui_cancel")) close();
     // WST-96: refresh keeps the same token; closing releases only this dialog's
     // token, including when a player or another modal already paused the galaxy.
     if (const auto pause = model_.galactic_pause_change(static_cast<bool>(state.options.lan_match))) {

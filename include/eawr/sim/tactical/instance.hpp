@@ -218,7 +218,7 @@ struct TacticalInstance {
     // WST-12/13: its cloak is on, and it is hidden from enemies that cannot target stealth units
     // (WST-09). Presentation only; the hashed state is the STLH block. Excluded from canonical bytes.
     bool stealth_on{};
-    bool stun_revealed{}; // LR11-11 presentation transition
+    bool stun_revealed{}; // LR11-11, WST-05: the cloak ended this frame with the 0.3 s fade
     bool stealth_invisible{};
     bool target_stealth{}; // WST-07: frozen shooter capability used by special manual admission.
     std::uint64_t category_bits{}; // WSW-13/40: frozen targeting metadata, outside visual canonical bytes.
@@ -242,6 +242,7 @@ struct TacticalInstance {
     // #9156: the script reference a direct creation gave this object (zero for none). Presentation only: the console recognises
     // its own creations by it, so every peer draws them. Excluded from canonical snapshot bytes (the SVEW block carries it).
     std::uint64_t script_identity{};
+    bool unloading{}; // LR5-14: its company is still unloading, so it is not selectable and takes no order; presentation only
     bool unpowered{}; // BP-01: needs base power and its player has none; presentation only, not in canonical bytes
     bool script_ai_excluded{}; // TL-08 (Lua Prevent_AI_Usage): the AI's unit selection skips the unit
     // WR-37, OA-06: an arriving unit whose model is still hidden and silent.

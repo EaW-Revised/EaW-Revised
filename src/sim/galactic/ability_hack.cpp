@@ -136,15 +136,14 @@ void GalacticSession::Impl::prepare_hack(const GameCommand& command, const Censu
     GalacticEvent event{tick, GalacticEventKind::command_rejected, command.key.seat, actor.id, command.key.sequence};
     const auto reject = [&] { event.reason = GalacticRejectReason::unknown_value; events.push_back(event); };
     const auto& host = *setup.ability_host;
-    // WGCH-139: a named activated hack ability, a resolved required type and an exact current-type orbit match.
-    // No opposing-planet, hostility, ruins or credit gate applies here (WGCH-109).
-    if (!profile.hack || !planets.contains(target) || !host.hack_required_type
-        || std::find(host.activated_hack_abilities.begin(), host.activated_hack_abilities.end(), profile.hack->name)
-            == host.activated_hack_abilities.end()
-        || !find_hack_weapon(target)) return reject();
     // WGCH-110: a computer player's hacker opens no menu; it hacks at once and pays nothing.
     const auto* hacker = find(economy_corruption->players, actor.owner, [](const auto& r) { return r.player; });
     const bool direct = hacker && !hacker->human;
+    // WGCH-139: only the menu uses the activated names. Both routes require the matching weapon in orbit.
+    const auto& names = host.activated_hack_abilities;
+    if (!profile.hack || !planets.contains(target) || !host.hack_required_type
+        || (!direct && std::find(names.begin(), names.end(), profile.hack->name) == names.end())
+        || !find_hack_weapon(target)) return reject();
     // Preparation and execution each allocate one request in this command.
     if (direct && ability_host->next_request >= std::numeric_limits<std::uint64_t>::max() - 1) return reject();
     AbilityPreparation prepared; prepared.actor = actor.id; prepared.planet = target;
@@ -194,10 +193,10 @@ void GalacticSession::Impl::execute_hack(const GameCommand& command, const Censu
     // Mutations: WGCH-66 debit first, then the owner lookup (a missing owner fails AFTER payment, no refund).
     if (paid_route && prepared.price > Fixed{}) {
         auto balance = math::subtract(account->credits, prepared.price), delta = math::negate(prepared.price);
-        if (!balance || !delta) { failed = true; return; }
+        if (!balance || !delta) return stop(balance ? delta.error() : balance.error());
         if (credit_notification_handler) {
             auto notice = credit_notification_handler({CreditNotification::Kind::windfall, actor.owner, balance.value(), delta.value(), {}});
-            if (!notice) { failed = true; return; }
+            if (!notice) return stop(notice.error());
         }
         account->credits = balance.value(); dirty[static_cast<std::size_t>(StateSection::players)] = true;
     }
@@ -218,7 +217,7 @@ void GalacticSession::Impl::execute_hack(const GameCommand& command, const Censu
         dirty[static_cast<std::size_t>(StateSection::production)] = true;
     }
     // The hacker is removed with no explicit respawn schedule (WGCH-110).
-    if (auto removed = ability_consumption_handler(defeat); !removed) { failed = true; return; }
+    if (auto removed = ability_consumption_handler(defeat); !removed) return stop(removed.error());
     if (paid_route) { // WGCH-111, WGP-204: the direct AI route has neither the cue nor the map effect
         voice_to_every_human(feedback_notice_handler, observer, GalacticFeedbackNotice::Kind::hack_success, actor.owner,
             prepared.planet, events.size(), false);
@@ -228,14 +227,14 @@ void GalacticSession::Impl::execute_hack(const GameCommand& command, const Censu
     const auto* economic = find(economy_corruption->planets, prepared.planet, [](const auto& r) { return r.planet; });
     if (economic && economic->corruption != corruption_fixture::Type::none) {
         auto requested = begin_corruption(prepared.planet, corruption_fixture::Type::none, Fixed::from_integer(5).value());
-        if (!requested) { failed = true; return; }
+        if (!requested) return stop(requested.error());
     }
     if (ruins) {
         auto cleaned = execute_planet_ruins(*ruins);
-        if (!cleaned) { failed = true; return; }
+        if (!cleaned) return stop(cleaned.error());
     }
     for (const auto& loss : orbit_losses) {
-        if (auto lost = ability_consumption_handler(loss); !lost) { failed = true; return; }
+        if (auto lost = ability_consumption_handler(loss); !lost) return stop(lost.error());
     }
     // WGCH-66/111/142: hacking adds the starbase clear (WGEP-53 revalidates the space queue downstream).
     {
@@ -250,14 +249,14 @@ void GalacticSession::Impl::execute_hack(const GameCommand& command, const Censu
     // WGCH-111: Neutral ownership is forced only when the named neutral faction and its player resolve.
     if (neutral) {
         auto forced = force_planet_owner(prepared.planet, *neutral, tick, events);
-        if (!forced) { failed = true; return; }
+        if (!forced) return stop(forced.error());
     }
     population_stale = true; ++income_control_generation;
     invalidate_observer_projection();
     // WGCH-110/134: only a computer player's route reports the landing, after every effect of the hack; the human's paid menu
     // route reports none.
     if (ability_story_handler && !paid_route)
-        if (auto told = ability_story_handler({AbilityStoryNotice::Kind::hero_landed, actor.owner, prepared.planet, actor.current_type, {}}); !told) { failed = true; return; }
+        if (auto told = ability_story_handler({AbilityStoryNotice::Kind::hero_landed, actor.owner, prepared.planet, actor.current_type, {}}); !told) return stop(told.error());
     settle(AbilityOutcome::purchased);
 }
 } // namespace eawr::sim::galactic

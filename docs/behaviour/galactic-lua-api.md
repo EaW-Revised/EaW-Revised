@@ -155,6 +155,8 @@ Rules for the adapters of the missing names above; the wiki page "Lua Commands" 
   answers nothing, and on a dead object it is a warning (debug build, read 2026-12-24). The
   wiki's remaining GC-only notes (`FindPlanet`, `Get_All_Planets`, `Release_Credits_For_Tactical`, the
   effect of `Invade` outside the campaign) were not read.
+  `Get_Type` wraps the object's original type in every galactic script (WGA-312). A landed or orbiting ground company is
+  shown as its transport, and the script still gets the company, so `Is_Hero` and a free store's table of hero names work.
 - **GA-07 `Resume_Hyperspace_In()`** takes no argument and releases the held hyperspace-arrival
   cinematic only while a space battle is the active mode (WST-50); in any other mode it does
   nothing. It is the release for a link to a battle whose pre-battle cinematic option is 2 (WST-50).
@@ -248,7 +250,9 @@ capture or debug-build walk yet (fidelity list); a debug-build walk would settle
   stances.
 - **GA-19 Type and object questions of mod story scripts.** `Type.Get_Build_Cost()` answers the type's authored credit cost
   without a producer (RGC-125; also in the campaign AI's scripts), 0 for a type that authors none (WGEP-92), and `Type.Is_Hero()` the hero rule of the type it builds (WTA-36: first company unit, else
-  first squadron unit, else the type itself; named hero or special weapon in space). `Has_Property(names)` on a game object
+  first squadron unit, else the type itself; named hero or special weapon in space). Every company class counts, a `GroundCompany` variant with
+  its own member list too; the wrapper's own flag does not. The campaign AI's scripts get the same
+  hero answer: a free store script that asks it can send every hero on at each unit service, outside the share for other units. `Has_Property(names)` on a game object
   is true when any named property bit overlaps the current type's properties, and an unknown name is an error (EX-56).
   `Get_Game_Scoring_Type()` on a galactic object, in story and object scripts, answers its original type. This is inferred
   from WGP-117: that row also names team-company and transport dummy-company cases, which were not walked.

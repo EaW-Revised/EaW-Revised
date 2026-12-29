@@ -277,9 +277,10 @@ template <> struct Fields<detail::CollectionTrees> {
 };
 template <> struct Fields<SlicedPathSearch::Checkpoint> {
     template <class A, class T> static void apply(A& a, T& v) {
-        a(v.limits, v.footprint, v.layer, v.statics, v.interval, v.has_layer, v.has_statics,
+        a(v.layout, v.limits, v.footprint, v.layer, v.statics, v.interval, v.has_layer, v.has_statics,
             v.entity, v.tick, v.position, v.target, v.yaw, v.speed, v.through_hazards,
             v.filter_destination, v.expansions, v.started, v.ended);
+        if (a.space_fleet_grouping) a(v.fleet, v.ignore_fleet_in_transit);
     }
 };
 template <> struct Fields<CommandKey> {

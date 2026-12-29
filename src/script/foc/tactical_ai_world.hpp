@@ -38,6 +38,8 @@ inline ViewUnit build_view_row(const tactical::UnitState& unit, const tactical::
         entry.planetary_weapon = instance->planetary_weapon;
         entry.ai_excluded = instance->script_ai_excluded;
         entry.arrival_exit = instance->arrival_exit;
+        entry.in_tractor_beam = instance->in_tractor_beam;
+        entry.ion_stunned = instance->ion_stun_frames > 0;
         if (const auto& durability = instance->durability) {
             entry.hull = durability->hull;
             entry.max_hull = durability->max_hull;
@@ -183,7 +185,7 @@ inline std::shared_ptr<const WorldView> build_view(const tactical::TacticalSessi
     const auto squadrons = world.squadrons();
     using Member = std::pair<sim::EntityId, std::size_t>;
     std::array<std::vector<Member>, sim::tick_partition_count> member_rows;
-    struct FormationView { sim::EntityId target{}; bool moving{}; bool escort_underway{}; };
+    struct FormationView { sim::EntityId target{}; bool moving{}; bool escort_underway{}; bool combat_cell{}; };
     std::vector<std::optional<FormationView>> formations(squadrons.size());
     // The current publication supplies identities even if the requested snapshot
     // omits an instance. Read each exact live state in its own worker output row.
@@ -205,7 +207,7 @@ inline std::shared_ptr<const WorldView> build_view(const tactical::TacticalSessi
                     std::optional<tactical::UnitState> leader;
                     for (const auto member : squadron.members) if ((leader = world.unit_state(member))) break;
                     formations[index] = FormationView{state->target, state->mode == tactical::SquadronMode::move,
-                        tactical::escort_underway(*state, leader ? &leader->position : nullptr)};
+                        tactical::escort_underway(*state, leader ? &leader->position : nullptr), state->cell.has_value()};
                 }
                 for (const auto member : squadron.members) members.emplace_back(member, index);
             }
@@ -302,6 +304,7 @@ inline std::shared_ptr<const WorldView> build_view(const tactical::TacticalSessi
                 entry.formation_target = formation->target;
                 entry.formation_moving = formation->moving;
                 entry.escort_underway = formation->escort_underway;
+                entry.combat_cell = formation->combat_cell;
             }
         }
         if (!unit.contained.empty()) carried[index] = unit.contained;
@@ -394,6 +397,7 @@ inline std::shared_ptr<const WorldView> build_view(const tactical::TacticalSessi
     view->physical_references.reserve(view->script_references.size());
     for (const auto& [reference, physical] : view->script_references) view->physical_references.emplace_back(physical, reference);
     std::sort(view->physical_references.begin(), view->physical_references.end());
+    apply_team_health(*view);
     if (status_types && !status_types->empty()) add_status_rows(*view, snapshot.ability_spawns(), *status_types);
     return view;
 }
@@ -423,6 +427,7 @@ inline std::shared_ptr<const WorldView> build_turn_view(const sim::PartitionExec
                 entry.formation_target = row.formation_target;
                 entry.formation_moving = row.formation_moving;
                 entry.escort_underway = row.escort_underway;
+                entry.combat_cell = row.combat_cell;
                 entry.container = row.container;
                 entry.members = row.members;
                 entry.craft = row.squadron_parent != 0 && row.squadron_parent != row.state.entity_id; // WHE-SQ-02
@@ -440,6 +445,7 @@ inline std::shared_ptr<const WorldView> build_turn_view(const sim::PartitionExec
     view->hint_rows = previous.hint_rows;
     const auto first_script = previous.units.end() - static_cast<std::ptrdiff_t>(previous.script_objects);
     view->units.insert(view->units.end(), first_script, previous.units.end());
+    apply_team_health(*view);
     return view;
 }
 
@@ -538,8 +544,9 @@ inline Context TacticalWorld::goal_context(const PlayerAi& player, const Target*
     Context context;
     context.player = player.player;
     context.target = target;
+    if (player.enemy_chosen) context.enemy = player.enemy;
     for (const AiPlayer& other : host_.setup.players) {
-        if (!context.enemy && !other.neutral && !host_.allied(other.player, player.player)) context.enemy = other.player;
+        if (!player.enemy_chosen && !context.enemy && !other.neutral && !host_.allied(other.player, player.player)) context.enemy = other.player;
         if (!context.human && !host_.ai(other.player) && !other.neutral) context.human = other.player;
     }
     return context;

@@ -109,6 +109,7 @@ struct Fixture final {
     // DC-7 #8374: the agreed setup's host "cheats permitted" flag, copied from FixtureOptions. A network match records it
     // as the battle's debug permission (lan_recording_setup, replay header tag 21); single player permits them anyway.
     bool cheats_permitted{};
+    bool space_fleet_grouping{};
 };
 
 // The M2 fixture: Coruscant, slot 1 Rebel human on team 0, slot 2 Empire AI on
@@ -131,6 +132,7 @@ struct FixtureOptions final {
     // DC-7 #8374: the lobby host's "cheats permitted" setting, the ONE input for a multiplayer skirmish's debug-command
     // permission. Off by default; carried to every peer in the staging options (LAN staging since v4) and fixed at Start.
     bool cheats_permitted{};
+    bool space_fleet_grouping{};
     friend bool operator==(const FixtureOptions&, const FixtureOptions&) = default;
 };
 
@@ -293,6 +295,7 @@ struct DataIdentity {
     // One note per data/scripts .lua file the read left out (unreadable, or a path the manifest cannot name). The
     // script digest already carries each skipped path and reason, so peers with different files still differ.
     std::vector<core::LoadNote> notes;
+    std::string revised_fixes_digest{}; // Merged settings for the room's layer-only content check.
 };
 
 // One campaign Start, with a fixed mounted view, tables and lobby factions.

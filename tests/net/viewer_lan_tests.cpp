@@ -748,7 +748,16 @@ void threaded_loading_pair(int abort_side = -1, bool before_accept = false, bool
     initial.players[0].faction_id = eawr::skirmish::faction_id("Rebel");
     initial.players[1].faction_id = eawr::skirmish::faction_id("Empire");
     initial.players[2].faction_id = eawr::skirmish::faction_id("Underworld");
+    std::vector<std::string> traced_checks, ordinary_checks;
     auto host = make_match({}, 3, true), join = make_match({}, 3, true);
+    if (abort_side < 0 && !console_cheats) {
+        host->set_diagnostic_logger([&](std::string_view line) {
+            if (line.find("event=desync-encode ") != line.npos) traced_checks.emplace_back(line);
+        });
+        join->set_diagnostic_logger([&](std::string_view line) {
+            if (line.find("event=desync-encode ") != line.npos) ordinary_checks.emplace_back(line);
+        });
+    }
     host->host(0); join->join("127.0.0.1:" + std::to_string(host->view().port));
     expect(host->view().mapping.phase == eawr::net::MappingPhase::disabled, "router mapping is opt-in for ordinary hosts");
     auto mapped_view = host->view(); mapped_view.mapping = {eawr::net::MappingPhase::mapped, "203.0.113.7:40000", {}, "Share 203.0.113.7:40000"};
@@ -777,6 +786,7 @@ void threaded_loading_pair(int abort_side = -1, bool before_accept = false, bool
     eawr::platform::LiveSession::Options options;
     options.workers = 2; options.initially_paused = true;
     options.pacing = eawr::platform::LiveSession::Pacing::real_time;
+    options.measure_phases = abort_side < 0 && !console_cheats;
     options.target_rate = 1000; options.step_driver = host->driver(initial);
     if (console_cheats) {
         // The host's console, once: four orders aimed at other sides, one the wire cannot carry and one the battle refuses.
@@ -822,6 +832,7 @@ void threaded_loading_pair(int abort_side = -1, bool before_accept = false, bool
         std::this_thread::sleep_for(std::chrono::milliseconds(1200));
         expect(host->view().phase != viewer::LanPhase::ended, "ready host stays connected while joiner loads");
     }
+    options.measure_phases = false;
     options.step_driver = join->driver(initial);
     auto join_world = require(eawr::platform::LiveSession::start(initial, content(), options));
     wait([&] { return host_world->failure() || join_world->failure() ||
@@ -876,6 +887,24 @@ void threaded_loading_pair(int abort_side = -1, bool before_accept = false, bool
     // refusal must leave both drivers and the stream usable for another tick.
     wait([&] { return host_world->completed_tick() >= 241 && join_world->completed_tick() >= 241; });
     expect(!host_world->failure() && !join_world->failure(), "refused abort preserves runtime admission");
+    if (!console_cheats) {
+        host_world->stop(); join_world->stop();
+        expect(ordinary_checks.empty(), "the normal network logger alone does not trace encoding");
+        expect(traced_checks.size() == host_world->completed_tick() / net::default_hash_exchange_every,
+            "one encoding line per completed desync check, none at setup or between checks");
+        for (std::size_t i = 0; i < traced_checks.size(); ++i) {
+            const auto& line = traced_checks[i];
+            expect(line.size() < 256 && line.find_first_of("\r\n") == line.npos, "one bounded line");
+            const auto tick = (i + 1) * net::default_hash_exchange_every;
+            constexpr std::string_view size_field = " state_bytes=", time_field = " encode_ms=";
+            const auto bytes = line.find(size_field);
+            const auto ms = line.find(time_field);
+            expect(line.find(" tick=" + std::to_string(tick) + " ") != line.npos
+                && bytes != line.npos && std::stoull(line.substr(bytes + size_field.size())) > 0
+                && ms != line.npos && std::stod(line.substr(ms + time_field.size())) > 0,
+                "the check reports its completed tick, encoded byte count and encoding milliseconds");
+        }
+    }
     if (console_cheats) {
         stage = "console commands against another side over the LAN";
         expect(host->view().phase == viewer::LanPhase::running && join->view().phase == viewer::LanPhase::running,

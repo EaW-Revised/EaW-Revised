@@ -5,6 +5,7 @@
 #include "crash_log_path.hpp"
 #include "eawr/platform/log_cleanup.hpp"
 #include "viewer_path.hpp"
+#include "viewer_log_path.hpp"
 
 #include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/classes/project_settings.hpp>
@@ -36,7 +37,8 @@ inline void remove_old_viewer_logs() try {
         godot::UtilityFunctions::printerr(godot::String::utf8(("EAWR log cleanup: " + std::to_string(report.failed)
             + " items skipped; first: " + report.first_failure).c_str()));
 } catch (const std::exception& error) {
-    godot::UtilityFunctions::printerr(godot::String::utf8((std::string("EAWR log cleanup failed: ") + error.what()).c_str()));
+    godot::UtilityFunctions::printerr("EAWR log cleanup failed: ",
+        godot::String::utf8(log_text(error.what(), viewer_own_log_folders()).c_str()));
 }
 
 } // namespace eawr::presentation::godot_backend

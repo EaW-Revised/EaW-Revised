@@ -4,6 +4,7 @@
 // save/load operation copies the current cached description. Nothing here waits for hashing: a digest that is not ready stays null.
 #include "eawr/core/abandoned_work.hpp"
 #include "eawr/mods/content_digest.hpp"
+#include "eawr/mods/digest_progress.hpp"
 #include "eawr/mods/display_names.hpp"
 #include "eawr/mods/game_layout.hpp"
 #include "eawr/mods/save_description.hpp"
@@ -258,5 +259,24 @@ struct MountedModProgress { std::uint64_t files_done = 0, files_total = 0, bytes
         total.bytes_done += progress.bytes;
     }
     return total;
+}
+// #9009: the regular log line while the mounted mods are hashed, and one at the end. Call every frame on the main thread: it looks
+// once a second and stops looking after the last line. The hashing threads only keep their counters; the line is written here,
+// with no lock held.
+inline void log_mounted_mods_progress() {
+    static mods::DigestProgressLog log;
+    static std::chrono::steady_clock::time_point next_look{};
+    if (log.finished()) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (now < next_look) return;
+    next_look = now + std::chrono::seconds(1);
+    mods::DigestProgress progress;
+    {
+        auto& s = mounted_mods_detail::state();
+        std::lock_guard lock(s.mutex);
+        if (!s.discovered || !s.digests) return;
+        progress = mods::digest_progress(*s.digests, s.records, now);
+    }
+    if (const auto line = log.step(now, progress)) godot::UtilityFunctions::print(godot::String::utf8(("EAWR " + *line).c_str()));
 }
 } // namespace eawr::presentation::godot_backend

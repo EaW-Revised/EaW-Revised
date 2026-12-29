@@ -265,6 +265,14 @@ bool neutralise_ability_profile(tactical::UnitAbilityProfile& profile, const std
         }
     }
     profile.abilities = std::move(kept_abilities);
+    // A script stand-in and the deploy poses serve one ability each: they go with a dropped row.
+    const auto keep_with = [&](bool& flag, const tactical::AbilityKind kind) {
+        flag = flag && tactical::ability_slot(profile, kind).has_value();
+    };
+    keep_with(profile.defend_script, tactical::AbilityKind::defend);
+    keep_with(profile.self_destruct_script, tactical::AbilityKind::self_destruct);
+    keep_with(profile.mc30_script, tactical::AbilityKind::cluster_bomb);
+    keep_with(profile.deploy_poses, tactical::AbilityKind::spoiler_lock);
     if (valid(profile)) return true;
     degrade_note(notes, "unit type '" + owner + "' ability profile still fails the ability check: the type keeps no abilities (SKP-15)");
     profile.abilities.clear();
@@ -868,6 +876,14 @@ core::Result<tactical::AbilityTable> land_ability_table(const UnitTables& tables
                 entry.spawned = projectile_ability_profile(projectile, ability, kind,
                     damage_types.damage(projectile.damage_type), nullptr, owner);
             }
+            // WLAB-25/26: the dropped bomb is an object of its own, with its projectile's blast.
+            if (kind == tactical::AbilityKind::untargeted_sticky_bomb && entry.land_payload
+                && ability.spawned_projectile_index < tables.projectiles.size()) {
+                const auto& projectile = tables.projectiles[ability.spawned_projectile_index];
+                entry.spawned = projectile_ability_profile(projectile, ability, kind,
+                    damage_types.damage(projectile.damage_type), nullptr, owner);
+                entry.spawned->countdown_frames = entry.land_payload->fuse;
+            }
             // WLAB-40/41: a bomb whose projectile has no arc of its own is set down at its target instead.
             if (tactical::thrown_bomb_kind(kind) && entry.land_payload && ability.throw_point
                 && ability.spawned_projectile_index < tables.projectiles.size()) {
@@ -969,7 +985,7 @@ core::Result<tactical::AbilityTable> land_ability_table(const UnitTables& tables
         // Passive impacts follow their own carrier rules. Healing and Sight require a skirmish body.
         for (const auto& handler : unit.special_abilities) {
             if (tactical::takes_blaster_damage(handler.kind)) {
-                if (handler.initially_enabled == false && (tables.campaign_scene || !core::iequals(unit.xml_type, "GroundVehicle")
+                if (handler.initially_enabled == false && (tables.campaign_scene || !detail::land_block_class(unit.xml_type)
                     || handler.kind != tactical::SpecialAbilityKind::redirect_blaster)) continue;
                 if (profile && std::any_of(profile->abilities.begin(), profile->abilities.end(), [&](const auto& ability) {
                         return core::iequals(ability.gui_activated_ability_name, handler.name);

@@ -107,6 +107,7 @@ new order or its own scan. A ship that can move would lock the target its standi
 and on land; the state is derived each frame from the living bearers, so it is neither saved nor hashed. On land its
 energy pool is emptied on its next recharge frame (EN-02). The base shield and ability-enabled gates are not wired, nor
 the energy pool in space (no loaded space object needs it). A turret object plays its power-down clip and, when the power is
-back, its power-up clip (UA-05). The original's turret waits for the power-up clip to end before it works again (FC-61); ours
-aims and fires as soon as the power is back. The reinforcement prevention radius still counts every land base as powered (LR-POWER).
+back, its power-up clip (UA-05). Only the turret's own later turn waits for the power-up clip to end (FC-61): the return to rest,
+with its delay, starts after it. Targeting and fire test neither the clip nor base power (debug build), so in the original and in
+ours a tower can take a target, aim and fire while its gun still rises. The reinforcement prevention radius still counts every land base as powered (LR-POWER).
 

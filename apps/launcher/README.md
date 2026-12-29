@@ -118,6 +118,12 @@ dialog and entry-point layers. The JSON and KeyValues parsers, the UTF-8 and cas
 sources itself with its static C runtime instead of linking `eawr_mods`, and `src/text_formats.hpp` and
 `src/paths.hpp` keep the launcher's names for them.
 
+**Helper role (Windows).** The game starts `EAWR.exe` a second time as the process that translates shaders, and again as the one that
+plays a film with the game's own library ([SHP-10 to SHP-15](../../docs/behaviour/shader-helper.md)). `helper_role.cpp` decides it in
+the first statement of `wWinMain`, and such a start never becomes the launcher. The launcher passes its own file as
+`--eawr-helper-program`. Nothing of the launcher may run in a static object, because those come first, and advapi32, ole32, shell32 and
+user32 are loaded at their first use.
+
 ## Tests
 
 - `launcher_core_contracts` (`launcher_tests`): discovery against VDF and registry fixtures, Unicode
@@ -164,8 +170,8 @@ recreate the desktop shortcut after moving the kit. No script host is required.
 
 A `launch-profile` request may carry `"debug_console":true` or `false`, the manager's own "Debug console" switch
 (not a profile option). EAWR passes it to the game as `--eawr-debug-console=on` or `=off`; without the member
-nothing is passed. Off makes the [console](../../docs/debug-console.md) unavailable for that run, on leaves
-Options > Tweaks in charge. An extra instance, which starts without a request, takes the same argument on its
+nothing is passed. Off makes the [console](../../docs/debug-console.md) unavailable for that run, on changes
+nothing (the console is always available). The current manager sends neither. An extra instance, which starts without a request, takes the same argument on its
 command line, as does any start by hand (`EAWR.exe -- --eawr-debug-console=off`).
 
 ### Stay-open launch contract
@@ -231,7 +237,7 @@ is lower, owner decision: 4) get a folder of their own and a redirected `APPDATA
 - Shared with the first instance, by flags: saves (`--eawr-save-dir <primary user://>\saves`), the font cache
   (`--eawr-font-cache <primary user://>\fonts`), the mod digest cache
   (`--eawr-digest-cache <primary user://>\mods\cache\content`), a mod's prepared shaders
-  (`--eawr-shader-store <primary user://>`, for its `shader-cache` and `shader-attempts`) and the mod profile (`--eawr-mod-profile`, full path under the
+  (`--eawr-shader-store <primary user://>`, for its `translated-shaders` and `translated-shaders-attempts`) and the mod profile (`--eawr-mod-profile`, full path under the
   first instance's `mods\profiles`; `launcher.json` and the profiles stay in the first instance's folder).
   Per instance: logs, replays, LAN desync dumps, the engine's shader cache.
 - The LAN game port of instance n is `47624 + 2*(n-1)` (47624, 47626, ...); EAWR.exe passes it as

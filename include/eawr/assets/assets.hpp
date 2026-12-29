@@ -149,7 +149,7 @@ struct AnimationTrack final {
     Interpolation rotation_interpolation{Interpolation::spherical};
     Interpolation visibility_interpolation{Interpolation::step};
     // UA-15: the exporter marked this bone as resting in its base pose for the whole clip. Playing the clip on its own
-    // ignores the mark; a clip played as a layer leaves such a bone to the clip below. Version 2 clips only.
+    // ignores the mark. A clip played as a layer leaves such a bone to the clip below.
     bool rests_in_base_pose{};
     std::vector<AnimationSample> samples;
 };

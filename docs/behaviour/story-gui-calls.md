@@ -1,7 +1,7 @@
-# Story GUI calls of the galactic story host (`GUI_Component_Visibility`, `GUI_Component_Enable`, `GUI_Component_Text`, `GUI_Button_Icon`)
+# Story GUI calls of the galactic story host (`GUI_Component_Visibility`, `GUI_Component_Enable`, `GUI_Component_Text`, `GUI_Button_Icon`, `GUI_Component_Stop_Flash`)
 
-The four Lua calls a galactic story script uses to change a named command-bar component: show or hide it, enable or disable it, set its text,
-set a button's icon. Tactics Reborn's campaign selector (`GCMenu_Rebel`, about thirty call sites plus `Start_GC`) drives every button of its
+The five Lua calls a galactic story script uses to change a named command-bar component: show or hide it, enable or disable it, set its text,
+set a button's icon or stop a flash. Tactics Reborn's campaign selector (`GCMenu_Rebel`, about thirty call sites plus `Start_GC`) drives every button of its
 faction, era, map and difficulty pages with them (legacy EAWR-8791). Before this rule the story host did not register them: the
 first call of the menu thread raised `EAWR-SCRIPT-0211` (call of a nil value) at tick 8 and the selector never showed.
 
@@ -19,7 +19,7 @@ retail selector capture of the TR campaign. Retail validates, then applies:
 |---|---|---|
 | SGC-01 | **Valid name.** The call resolves the component by name (case-insensitive) among the components of the active command bar that are linked, then applies the update. `Visibility` and `Enable` take a Boolean and show/hide or enable/disable the component; `Text` takes a text ID or literal string and sets the component's text; `Icon` takes a texture name and four numbers (red, green, blue, alpha) and sets the button's icon and tint. The calls return nothing. | debug build (call sites), TR retail capture |
 | SGC-02 | **Unknown or unlinked name.** A name that no linked component carries, including a name that exists in the XML catalog but has no linked instance in the active bar, takes the engine's script-error path (lua-script-model L-61): the call answers nothing, the calling thread runs on to its yield or return, and the script then ends (the error handler sets the script's exit flag whether or not an error callback is installed). The rest of the game and the other scripts go on. A host with no command-bar data has no linked component, so every call finds none. | debug build (script-error path, component lookup, command-bar initialisation) |
-| SGC-03 | **Bad arguments.** The call checks the argument count (two; six for `Icon`) and the type of each: the name and the text/texture are strings, the flag is a Boolean (a number is not a flag), each colour channel is a number inside the inclusive range 0..1. A failed check takes the same script-error path as SGC-02. | debug build (argument checks, channel range) |
+| SGC-03 | **Bad arguments.** The call checks the argument count (two; six for `Icon`) and the type of each: the name and the text/texture are strings, the flag is a Boolean (a number is not a flag), each colour channel is a number inside the inclusive range 0..1. A failed check takes the same script-error path as SGC-02. **Exception:** `GUI_Component_Stop_Flash` takes exactly one string, the component name, and returns nothing; a missing or extra argument and a value that is no string are script errors, and so is an unknown or unlinked name (SGC-02). Stopping an idle component does nothing and may be repeated. No form of the call stops every flash. | debug build (argument checks, channel range) |
 | SGC-04 | **Text.** The text call resolves the string through the game-text service. An entry that does not match is inserted from the supplied string and looked up again, so an ordinary unmatched string, a runtime-composed string (`Create_Linebreak` substrings, concatenations) and the empty string are all accepted. TR passes all three. | debug build (text service fallback insertion); TR selector capture |
 
 Not established (kept as unverified, the least strict behaviour is chosen): a NaN colour channel (the range check is two ordered comparisons; the
@@ -27,6 +27,17 @@ debug-build read of the branch for an unordered operand has not been done, so Na
 non-ASCII conversion of an unmatched string.
 
 ## What this project does
+
+For WST-144, `GUI_Component_Stop_Flash(name)` (SGC-03) stops the named component's current flash without pressing the
+button or opening the summary. A later quiet mission can start another flash. The request carries only the component
+name after the call name. Repeated stops coalesce and the viewer keeps no saved property for them. The presentation
+feed keeps the latest stop of each component, so a viewer that fell behind the feed still gets it. Like a quiet
+mission, the stop of a plot nobody plays reaches every human's screen. Quiet missions, `FLASH_GUI`, the build button
+of `FLASH_PRODUCTION_CHOICE` and stops are applied one after another in the order of the feed, in one pass over one
+snapshot that the story summary and the HUD share. So a stop before a new flash of the same component starts the pulse
+again at full brightness, and a stop makes room for a later flash. A second quiet mission without a stop keeps the
+running pulse. Whether a quiet mission flashes the button depends on whether the summary is closed at that mission's
+place in the feed. A button press always stops the flash.
 
 | ID | Rule |
 |---|---|

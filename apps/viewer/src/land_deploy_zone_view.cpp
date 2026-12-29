@@ -1,46 +1,42 @@
 #include "land_deploy_zone_view.hpp"
 
-#include <godot_cpp/classes/mesh.hpp>
+#include "camera_input.hpp"
+#include "ground_sheet_mesh.hpp"
+#include "ui/theme_builder.hpp"
+#include "eawr/assets/asset_name_resolver.hpp"
+#include "eawr/assets/assets.hpp"
+#include "eawr/core/diagnostic.hpp"
+#include "eawr/core/text.hpp"
+#include "eawr/data/xml.hpp"
+#include "eawr/presentation/ui/world_ui.hpp"
+#include "eawr/vfs/vfs.hpp"
+
+#include <godot_cpp/classes/image.hpp>
 #include <godot_cpp/classes/rendering_server.hpp>
 #include <godot_cpp/classes/world3d.hpp>
-#include <godot_cpp/variant/array.hpp>
-#include <godot_cpp/variant/packed_color_array.hpp>
-#include <godot_cpp/variant/packed_vector3_array.hpp>
-#include <godot_cpp/variant/string.hpp>
 
 #include <algorithm>
-#include <cmath>
-#include <numbers>
-#include <vector>
+#include <sstream>
 
 namespace eawr::presentation::godot_backend {
 namespace {
 
-using godot::Color;
+using godot::BaseMaterial3D;
+using godot::Ref;
 using godot::RenderingServer;
-using godot::Vector3;
 
-// Unshaded vertex colour that ignores depth, like the movement overlay's lines, so the ring reads through models.
-constexpr const char* zone_shader = R"GODOT(
-shader_type spatial;
-render_mode unshaded, cull_disabled, depth_test_disabled;
-void fragment() {
-    ALBEDO = COLOR.rgb;
-}
-)GODOT";
-
-constexpr float lift = 1.5F;          // above the ground, world units
-constexpr int segments_per_ring = 96; // a smooth loop at the largest stock radius
+constexpr float lift = 0.1F; // LDZ-02: above the ground, world units
+constexpr int draw_priority = -4; // LDZ-02: part of the ground, so before the occlusion silhouettes (-3, -2) and every other overlay
 constexpr double radius_limit = 1.0e6;
 
-Vector3 ground_point(const sim::tactical::LandTerrain& terrain, const double x, const double y) {
-    double z = 0.0;
-    if (const auto height = terrain.height_at(
-            sim::math::Fixed::from_raw(static_cast<std::int64_t>(x * sim::math::Fixed::scale)),
-            sim::math::Fixed::from_raw(static_cast<std::int64_t>(y * sim::math::Fixed::scale))))
-        z = static_cast<double>(height->raw()) / static_cast<double>(sim::math::Fixed::scale);
-    // Render basis (x, z, -y).
-    return Vector3(static_cast<float>(x), static_cast<float>(z) + lift, static_cast<float>(-y));
+Ref<godot::ImageTexture> load_art(const vfs::Vfs& filesystem, const std::string& name, std::string& failure) {
+    const std::string path = assets::resolve_texture(filesystem, assets::dds_first_name(name), "deploy zone");
+    if (path.empty()) { failure = "texture " + name + " not found"; return {}; }
+    const auto loaded = assets::load_texture(filesystem, path);
+    if (!loaded) { failure = path + ": " + core::format_diagnostic(loaded.error()); return {}; }
+    const auto image = texture_image(loaded.value(), failure);
+    if (image.is_null()) { failure = path + ": " + failure; return {}; }
+    return godot::ImageTexture::create_from_image(image);
 }
 
 } // namespace
@@ -51,71 +47,101 @@ LandDeployZoneView::LandDeployZoneView(godot::Node3D& host) {
 
 LandDeployZoneView::~LandDeployZoneView() { release(); }
 
-void LandDeployZoneView::clear_mesh() {
-    auto* rendering = RenderingServer::get_singleton();
-    if (rendering == nullptr) return;
-    for (godot::RID* rid : {&instance_, &mesh_}) {
-        if (rid->is_valid()) rendering->free_rid(*rid);
-        *rid = godot::RID();
+void LandDeployZoneView::prepare(const vfs::Vfs& filesystem, const data::Catalog& catalog,
+    const std::span<const std::pair<sim::tactical::TypeId, std::string>> types) {
+    materials_.clear();
+    art_.clear();
+    unresolved_.clear();
+    std::map<std::string, Ref<godot::StandardMaterial3D>> shared; // several point types name one material
+    for (const auto& [type, name] : types) {
+        const auto object = catalog.resolve(name, data::Category::game_object);
+        const data::EffectiveValue* value = object ? object.value().value("Reinforcement_Region_Blob_Name") : nullptr;
+        const std::string blob = value ? core::trim(value->value.raw_text) : std::string{};
+        if (blob.empty()) { unresolved_.push_back(name + ": no Reinforcement_Region_Blob_Name"); continue; }
+        const auto texture = ui::selection_blob_texture(filesystem, blob, "Texture_Name");
+        if (!texture) { unresolved_.push_back(name + ": material " + blob + " names no texture"); continue; }
+        if (const auto known = shared.find(blob); known != shared.end()) {
+            materials_[type] = known->second;
+            art_[name] = *texture;
+            continue;
+        }
+        std::string failure;
+        const auto art = load_art(filesystem, *texture, failure);
+        if (art.is_null()) { unresolved_.push_back(name + ": " + failure); continue; }
+        Ref<godot::StandardMaterial3D> material;
+        material.instantiate();
+        material->set_shading_mode(BaseMaterial3D::SHADING_MODE_UNSHADED);
+        material->set_transparency(BaseMaterial3D::TRANSPARENCY_ALPHA);
+        // LDZ-03: the material's own blend; a material that names none multiplies.
+        const std::string mode = ui::selection_blob_texture(filesystem, blob, "Render_Mode").value_or("MODULATE");
+        if (core::iequals(mode, "MODULATE")) material->set_blend_mode(BaseMaterial3D::BLEND_MODE_MUL);
+        else if (core::iequals(mode, "ADDITIVE")) material->set_blend_mode(BaseMaterial3D::BLEND_MODE_ADD);
+        material->set_cull_mode(BaseMaterial3D::CULL_DISABLED);
+        material->set_flag(BaseMaterial3D::FLAG_DISABLE_FOG, true);
+        material->set_flag(BaseMaterial3D::FLAG_USE_TEXTURE_REPEAT, false);
+        material->set_texture(BaseMaterial3D::TEXTURE_ALBEDO, art);
+        material->set_render_priority(draw_priority);
+        shared.emplace(blob, material);
+        materials_[type] = material;
+        art_[name] = *texture;
     }
+}
+
+void LandDeployZoneView::clear_meshes() {
+    auto* rendering = RenderingServer::get_singleton();
+    if (rendering != nullptr) {
+        for (const Drawn& drawn : drawn_) {
+            if (drawn.instance.is_valid()) rendering->free_rid(drawn.instance);
+            if (drawn.mesh.is_valid()) rendering->free_rid(drawn.mesh);
+        }
+    }
+    drawn_.clear();
 }
 
 void LandDeployZoneView::frame(const std::span<const Ring> rings, const sim::tactical::LandTerrain& terrain) {
     if (rings.size() == rings_.size() && std::equal(rings.begin(), rings.end(), rings_.begin())) return;
-    clear_mesh();
+    clear_meshes();
     auto* rendering = RenderingServer::get_singleton();
     // A list that cannot be drawn yet is not remembered, so the next frame tries again.
     if (rendering == nullptr || !scenario_.is_valid()) { rings_.clear(); return; }
     rings_.assign(rings.begin(), rings.end());
-    if (rings_.empty()) return;
-    std::vector<Vector3> positions;
-    std::vector<Color> colours;
-    const Color colour(0.2F, 1.0F, 0.3F);
     for (const Ring& ring : rings_) {
-        if (!(ring.radius > 0.0) || ring.radius > radius_limit) continue;
-        for (int step = 0; step < segments_per_ring; ++step) {
-            const double from = 2.0 * std::numbers::pi * step / segments_per_ring;
-            const double to = 2.0 * std::numbers::pi * (step + 1) / segments_per_ring;
-            positions.push_back(ground_point(terrain, ring.x + ring.radius * std::cos(from), ring.y + ring.radius * std::sin(from)));
-            positions.push_back(ground_point(terrain, ring.x + ring.radius * std::cos(to), ring.y + ring.radius * std::sin(to)));
-            colours.push_back(colour);
-            colours.push_back(colour);
+        const auto material = materials_.find(ring.type);
+        if (material == materials_.end() || !(ring.radius > 0.0) || ring.radius > radius_limit) continue;
+        Drawn drawn;
+        drawn.mesh = rendering->mesh_create();
+        if (!set_ground_sheet(*rendering, drawn.mesh, terrain, {static_cast<float>(ring.x), static_cast<float>(ring.y)},
+                static_cast<float>(2.0 * ring.radius), lift)) {
+            rendering->free_rid(drawn.mesh);
+            continue;
         }
+        rendering->mesh_surface_set_material(drawn.mesh, 0, material->second->get_rid());
+        drawn.instance = rendering->instance_create2(drawn.mesh, scenario_);
+        rendering->instance_geometry_set_cast_shadows_setting(drawn.instance, RenderingServer::SHADOW_CASTING_SETTING_OFF);
+        drawn_.push_back(drawn);
     }
-    if (positions.empty()) return;
-    if (!shader_.is_valid()) {
-        shader_ = rendering->shader_create();
-        rendering->shader_set_code(shader_, godot::String(zone_shader));
-        material_ = rendering->material_create();
-        rendering->material_set_shader(material_, shader_);
+    most_drawn_ = std::max(most_drawn_, drawn_.size());
+}
+
+std::string LandDeployZoneView::report() const {
+    std::ostringstream output;
+    const auto text = [](const std::string& value) { return eawr::viewer::camera_input::json_string_literal(value); };
+    output << "{\"most_drawn\":" << most_drawn_ << ",\"art\":{";
+    bool first = true;
+    for (const auto& [type, texture] : art_) {
+        output << (first ? "" : ",") << text(type) << ':' << text(texture);
+        first = false;
     }
-    godot::PackedVector3Array vertex;
-    godot::PackedColorArray colour_array;
-    vertex.resize(static_cast<int64_t>(positions.size()));
-    colour_array.resize(static_cast<int64_t>(colours.size()));
-    for (std::size_t i = 0; i < positions.size(); ++i) {
-        vertex.set(static_cast<int64_t>(i), positions[i]);
-        colour_array.set(static_cast<int64_t>(i), colours[i]);
-    }
-    godot::Array arrays;
-    arrays.resize(godot::Mesh::ARRAY_MAX);
-    arrays[godot::Mesh::ARRAY_VERTEX] = vertex;
-    arrays[godot::Mesh::ARRAY_COLOR] = colour_array;
-    mesh_ = rendering->mesh_create();
-    rendering->mesh_add_surface_from_arrays(mesh_, RenderingServer::PRIMITIVE_LINES, arrays);
-    rendering->mesh_surface_set_material(mesh_, 0, material_);
-    instance_ = rendering->instance_create2(mesh_, scenario_);
+    output << "},\"unresolved\":[";
+    for (std::size_t n = 0; n < unresolved_.size(); ++n) output << (n ? "," : "") << text(unresolved_[n]);
+    output << "]}";
+    return output.str();
 }
 
 void LandDeployZoneView::release() {
-    clear_mesh();
+    clear_meshes();
     rings_.clear();
-    auto* rendering = RenderingServer::get_singleton();
-    if (rendering == nullptr) return;
-    for (godot::RID* rid : {&material_, &shader_}) {
-        if (rid->is_valid()) rendering->free_rid(*rid);
-        *rid = godot::RID();
-    }
+    materials_.clear();
 }
 
 } // namespace eawr::presentation::godot_backend

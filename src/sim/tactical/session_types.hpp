@@ -134,7 +134,7 @@ struct LiveUnit {
     std::optional<AbilityState> abilities{}; // #76: a type with abilities
     std::optional<Approach> approach{};
     std::optional<IonStunState> ion_stun{}; // #561: while an ion stun runs (IS-03)
-    std::optional<std::uint64_t> arrival_vulnerable_until{}; // WR-41: independent of movement release
+    std::optional<std::uint64_t> arrival_vulnerable_until{}; // WR-41, LR5-22: independent of movement release
     CombatBonuses upgrade_bonuses{}; // WPR-51, recomputed from held objects
     std::optional<DurabilityProfile> upgraded_durability{};
     std::optional<PlacementCache> placement_cache{}; // tick scratch, carried through staging
@@ -210,6 +210,11 @@ template <typename Notify>
         unit.combat->attack_target = invalid_entity_id;
         unit.combat->attack_hardpoint = no_hardpoint;
         unit.combat->direct = false;
+        unit.combat->handed_target = invalid_entity_id; // T-10
+        unit.combat->handed_hardpoint = no_hardpoint;
+        unit.combat->ordered_split = false; // A-02
+        unit.combat->ordered_target = invalid_entity_id;
+        unit.combat->ordered_hardpoint = no_hardpoint;
         for (auto& weapon : unit.combat->weapons) {
             weapon.opportunity.target = invalid_entity_id;
             if (weapon.manual) {

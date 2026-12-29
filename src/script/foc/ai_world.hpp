@@ -51,6 +51,7 @@ struct ViewUnit {
     bool moving{};                       // a planned path or turn
     bool formation_moving{};             // formation point travel for Lua order queries
     bool escort_underway{};              // FH-23b: an escort or guard not yet on station (no idle cell held)
+    bool combat_cell{};                  // PL-21: the squadron records a combat (dogfight) cell
     tactical::OrderKind order{tactical::OrderKind::none};
     sim::EntityId order_target{};
     std::uint64_t order_issued{};        // the tick the current order was issued: names the order a lock holds (WTA-24)
@@ -61,6 +62,8 @@ struct ViewUnit {
     LuaNumber health{LuaNumber(1)};      // Get_Health_Percent: hull over maximum, 1 without durability
     LuaNumber shield{};                  // Get_Shield_Percent: shield over maximum, 0 without shields
     bool engines_online{true};
+    bool in_tractor_beam{};              // WHE-27: a tractor beam holds the object
+    bool ion_stunned{};                  // IS-03: an ion stun is running on the object
     std::vector<bool> hardpoint_destroyed; // HardPoints order
     std::vector<std::pair<math::Fixed, math::Fixed>> hardpoint_health; // health and current maximum, HardPoints order (FH-23, PE-38)
     // WTA-30, WTA-32 (#733): a DAMAGE_TRACKING unit's rate of damage taken per second (WCC-82)
@@ -160,6 +163,22 @@ struct WorldView {
     }
 };
 
+// FH-23: a team object has no health of its own; its health share is its live members' average, 0 with none left.
+inline LuaNumber team_health(const WorldView& view, const ViewUnit& team) {
+    LuaNumber total(0);
+    std::int64_t count = 0;
+    for (const sim::EntityId id : team.members)
+        if (const ViewUnit* member = view.find(id)) { total += member->health; ++count; }
+    return count == 0 ? LuaNumber(0) : total / LuaNumber(count);
+}
+
+// FH-23, PL-21, PL-30: every reader of a team object's health share (the free store's low-health threshold, plan and
+// TaskForce power, perception) reads its members' average, as the original's health query does for a team.
+inline void apply_team_health(WorldView& view) {
+    for (ViewUnit& unit : view.units)
+        if (unit.is_team()) unit.health = team_health(view, unit);
+}
+
 // WNO-11/13: forced object queries consume requester-specific raw fog, including AI.
 // WNO-45: an object whose type fog never hides is never fogged.
 inline bool object_fogged(const WorldView& view, const ViewUnit& unit, tactical::PlayerId player, bool never_fogged) {
@@ -196,6 +215,9 @@ public:
     [[nodiscard]] virtual std::vector<Target> new_targets(const Engine&) const = 0;
     [[nodiscard]] virtual bool target_alive(const Target&) const = 0;
     [[nodiscard]] virtual std::string_view goal_mode() const noexcept = 0;
+    // The type Lua's Get_Type wraps for a live object whose view row has type `shown`. A battle shows an object as what it is; the
+    // galaxy shows a company as its transport, and the script still gets the company (WGA-312).
+    [[nodiscard]] virtual sim::tactical::TypeId script_type(sim::EntityId, sim::tactical::TypeId shown) const { return shown; }
     [[nodiscard]] virtual std::span<const sim::tactical::Player> players() const noexcept = 0;
     [[nodiscard]] virtual const sim::tactical::EconomyRules& economy() const noexcept = 0;
     [[nodiscard]] virtual const sim::tactical::EconomyView* account(sim::tactical::PlayerId) const = 0;

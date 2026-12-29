@@ -10,6 +10,8 @@
 #include <charconv>
 #include <cmath>
 #include <cstddef>
+#include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -37,7 +39,7 @@ struct StoryLockGate final {
 class StoryHudState final {
 public:
     // WST-75/144: a FLASH_GUI reward flashes its component for three pulses of 0.5 s; a quiet mission flashes the story
-    // button in the same pulses until the player presses it.
+    // button in the same pulses until pressed or stopped by script.
     static constexpr double flash_period_seconds = 0.5;
     static constexpr int flash_pulses = 3;
     // A safety cap, not a rule of the original: a plot cannot grow the list without bound.
@@ -49,14 +51,22 @@ public:
         bool until_pressed{};
     };
 
-    // Applies one request published for this seat. Returns false for a request that is not a story HUD one.
+    // Applies one request published for this seat. Returns false for a request that is not a story HUD one. The flash
+    // changes count in the order of the calls: StoryFeedPass makes them in the order of the feed.
     bool apply(const sim::galactic::story::ConsumerRequest& request) {
         using sim::galactic::story::Consumer;
+        // WST-145: one forced planet per slot type; "0" clears that type wherever it was.
+        if (request.consumer == Consumer::gui && request.reward_name == "SHOW_SPECIAL_SLOT" && request.parameters.size() == 3) {
+            if (request.parameters[2] == "0") special_slots_.erase(request.parameters[1]);
+            else special_slots_[request.parameters[1]] = request.parameters[0];
+            return true;
+        }
+        if (request.consumer == Consumer::gui && request.reward_name == "GUI_Component_Stop_Flash" && request.parameters.size() == 1) {
+            stop_flash(request.parameters.front());
+            return true;
+        }
         if (request.consumer == Consumer::gui && request.reward_name == "FLASH_GUI" && !request.parameters.empty()) {
-            const auto& component = request.parameters.front();
-            const auto same = find_flash(component);
-            if (same != flashes_.end()) { same->elapsed = 0.0; same->until_pressed = false; } // a new request restarts the pulse
-            else if (flashes_.size() < max_flashes) flashes_.push_back({component, 0.0, false});
+            flash(request.parameters.front());
             return true;
         }
         // legacy #6634: Letter_Box_In(seconds) / Letter_Box_Out(seconds) from a story script: the bands slide in or out over
@@ -81,10 +91,18 @@ public:
                 return true;
             }
             if (request.reward_name == "SCROLL_LOCK") { scroll_locked_ = on; return true; }
+            if (request.reward_name == "ENABLE_FLEET_COMBINE") { fleet_combine_ = on; return true; }
+            if (request.reward_name == "LOCK_PLANET_SELECTION") { planet_selection_locked_ = on; return true; }
         }
         return false;
     }
 
+    // WST-75: three pulses; a new request restarts the pulse and makes a flash without an end a finite one.
+    void flash(const std::string_view component) {
+        const auto same = find_flash(component);
+        if (same != flashes_.end()) { same->elapsed = 0.0; same->until_pressed = false; }
+        else if (flashes_.size() < max_flashes) flashes_.push_back({std::string(component), 0.0, false});
+    }
     // WST-144: flashes the component without an end of its own; a flash already running keeps its phase.
     void flash_until_pressed(const std::string_view component) {
         const auto same = find_flash(component);
@@ -125,11 +143,23 @@ public:
     }
     [[nodiscard]] const std::vector<Flash>& flashes() const noexcept { return flashes_; }
     [[nodiscard]] std::vector<std::string> take_finished() { return std::exchange(finished_, {}); }
+    // Writes the look of every control that changed: write(component, level), no level for the resting look. The finished
+    // ones come first, so a control that was stopped and flashes again shows its new flash.
+    template <class Write> void draw(Write&& write) {
+        for (const auto& name : take_finished()) write(name, std::optional<double>{});
+        for (const auto& flash : flashes_) write(flash.component, std::optional<double>{intensity(flash)});
+    }
 
     [[nodiscard]] bool controls_locked() const noexcept { return controls_locked_; }
     [[nodiscard]] bool scroll_locked() const noexcept { return scroll_locked_; }
     // True once after the controls became locked: the drag in progress is dropped then (HCB-69).
     [[nodiscard]] bool take_lock_started() noexcept { return std::exchange(lock_started_, false); }
+    // WST-142: whether the human may merge fleets and land a fleet on an own planet (on until a plot switches it off).
+    [[nodiscard]] bool fleet_combine() const noexcept { return fleet_combine_; }
+    // WST-145: the forced ability slots, slot keyword to planet type name.
+    [[nodiscard]] const std::map<std::string, std::string>& special_slots() const noexcept { return special_slots_; }
+    // WST-147: whether a plot holds the planet selection (the map input's selection lock).
+    [[nodiscard]] bool planet_selection_locked() const noexcept { return planet_selection_locked_; }
     // The letterbox a story script asked for: whether it is on (the target) and how far the bands have slid (0..1).
     // While it is on the game GUI is hidden (HCB-11c); the HUD owns the drawing and the authored band height.
     [[nodiscard]] bool letterbox_on() const noexcept { return letterbox_on_ || tour_on_; }
@@ -156,8 +186,10 @@ private:
     }
 
     std::vector<Flash> flashes_;
+    std::map<std::string, std::string> special_slots_;
     std::vector<std::string> finished_;
     bool controls_locked_{}, scroll_locked_{}, lock_started_{};
+    bool fleet_combine_{true}, planet_selection_locked_{};
     bool letterbox_on_{};
     bool tour_on_{};
     double letterbox_seconds_{};

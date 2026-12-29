@@ -103,6 +103,13 @@ void test_orders_approach() {
             return tactical::detail::open_approach_slot(slot, centre, centre, position, units(120), avoidance,
                 footprint, world, 1, 1, false, &candidates);
         };
+        footprint.parking_room = units(120);
+        layer.windows.front().front().parking_room = units(120);
+        const auto grouped = search();
+        expect(grouped && grouped.value() && planar(*grouped.value(), slot) >= 240.0,
+            "two equal attackers at one target do not share parking room");
+        footprint.parking_room = {};
+        layer.windows.front().front().parking_room = {};
         const auto displaced = search();
         expect(displaced && displaced.value() && *displaced.value() != slot,
             "blocked approach chooses another point around the target");
@@ -1379,6 +1386,150 @@ void test_ship_hardpoint_handoff() {
     expect(replaced && all_at(after, replaced->attack_hardpoint), "T-10: every later shot goes to the replacement");
     static_cast<void>(run(restored, 200));
     expect(restored.canonical_state_bytes() == live.canonical_state_bytes(), "T-10: the restored run follows the live run");
+}
+
+void test_ship_attack_order_handoff() {
+    // A-01/A-02: a ship's attack order out of its reach leaves the ship unlocked and hands the target only to the
+    // weapon hardpoint without opportunity fire while targeting, which fires at it from its own range. The ship
+    // and its other hardpoint take it when the formation locks it in reach (OR-12). The split is checkpointed
+    // (+524288 on the child-state domain).
+    const auto ship_motion = [] {
+        auto motion = turning_motion();
+        motion.hyperspace_cancel_types = {shooter_type};
+        return motion;
+    };
+    const auto combat = [] {
+        auto result = hardpoint_table();
+        for (auto& profile : result.profiles) {
+            if (profile.type_id != shooter_type) continue;
+            profile.max_attack_distance = units(300);
+            auto held = profile.weapons.front();
+            held.hardpoint = 1;
+            held.range = units(1200);
+            held.min_recharge_hundredths = held.max_recharge_hundredths = 50; // its spawn countdown ends inside the window
+            held.opportunity_when_targeting = false;
+            profile.weapons.push_back(held);
+            profile.hardpoints.push_back({1, at(5, 0), true});
+        }
+        return result;
+    };
+    const auto make = [&] {
+        auto created = tactical::TacticalSession::create(
+            setup({unit(1, shooter_type, 1, at(0, 0)), unit(2, capital_type, 2, at(1000, 0))}),
+            hardpoint_sensors(), hardpoint_durability(), ship_motion(), std::nullopt, combat());
+        expect(static_cast<bool>(created), "A-02: the ship session is created");
+        return std::move(created).value();
+    };
+    auto live = make();
+    expect(static_cast<bool>(live.submit({{0, 1, 0}, {1}, tactical::AttackPayload{2}})), "A-02: the attack is queued");
+    const auto early = fired(run(live, 60));
+    expect(!early.empty() && std::all_of(early.begin(), early.end(), [](const Shot& shot) { return shot.target == 2; }),
+        "A-02: the hardpoint without opportunity fire while targeting fires at the order's target out of the ship's reach");
+    const auto split = live.combat_state(1);
+    expect(split && !split->direct && split->attack_target != 2, "A-01: out of reach the order does not lock the ship's target");
+    expect(split && split->ordered_split && split->ordered_target == 2 && split->ordered_hardpoint == tactical::no_hardpoint
+            && split->handed_target == 0,
+        "A-02: the order's target is handed only to the hardpoints without opportunity fire while targeting");
+    const auto saved = live.save_checkpoint_state();
+    expect(saved && saved.value().size() >= 4, "A-02: the checkpoint is saved");
+    if (!saved || saved.value().size() < 4) return;
+    const auto& bytes = saved.value();
+    const auto domain = static_cast<std::uint32_t>(bytes[0]) | (static_cast<std::uint32_t>(bytes[1]) << 8U)
+        | (static_cast<std::uint32_t>(bytes[2]) << 16U) | (static_cast<std::uint32_t>(bytes[3]) << 24U);
+    expect(domain >= 38U + 524288U, "A-02: an order's handoff selects the +524288 child-state domain");
+    auto fresh = tactical::TacticalSession::from_replay(live.record(), hardpoint_sensors(), hardpoint_durability(),
+        ship_motion(), std::nullopt, combat());
+    expect(static_cast<bool>(fresh), "A-02: a fresh session exists");
+    if (!fresh) return;
+    auto restored = std::move(fresh).value();
+    expect(static_cast<bool>(restored.load_checkpoint_state(bytes)), "A-02: the checkpoint loads");
+    expect(restored.combat_state(1) == live.combat_state(1), "A-02: the restored handoff matches");
+    const auto resaved = restored.save_checkpoint_state();
+    expect(resaved && resaved.value() == bytes, "A-02: the checkpoint round-trips");
+    expect(restored.canonical_state_bytes() == live.canonical_state_bytes(), "A-02: the restored state hashes alike");
+    const auto with_domain = [&](const std::uint32_t value) {
+        auto copy = bytes;
+        for (std::size_t i = 0; i < 4; ++i) copy[i] = static_cast<std::uint8_t>((value >> (8U * i)) & 255U);
+        auto target = tactical::TacticalSession::from_replay(live.record(), hardpoint_sensors(), hardpoint_durability(),
+            ship_motion(), std::nullopt, combat());
+        return target && static_cast<bool>(target.value().load_checkpoint_state(copy));
+    };
+    expect(!with_domain(domain + 262144U), "A-02: a claimed arrival hold (+262144) with none is refused");
+
+    static_cast<void>(run(live, 600));
+    static_cast<void>(run(restored, 600));
+    const auto locked = live.combat_state(1);
+    expect(locked && locked->direct && locked->attack_target == 2 && locked->handed_target == 2 && !locked->ordered_split
+            && locked->ordered_target == 0,
+        "OR-12: in reach the formation locks the target and hands it to every weapon hardpoint, ending the split");
+    expect(restored.canonical_state_bytes() == live.canonical_state_bytes(), "A-02: the restored run follows the live run");
+}
+
+void test_handed_target_owner_change() {
+    // T-10, TL-12: a handed target goes when the ship changes owner, also to a player who is still an
+    // enemy of that target, and when the target joins the ship's side. The gun may fire on its own only
+    // while it has no target, so a stale one silences it.
+    // The target has hardpoints: a ship hands its guns only a target it can take a hardpoint of.
+    auto combat = hardpoint_table();
+    auto& gun = combat.profiles[0].weapons[0];
+    gun.opportunity_when_idle = true;
+    gun.opportunity_when_targeting = false;
+    gun.cone_width = gun.cone_height = units(170);
+    auto motion = turning_motion();
+    motion.hyperspace_cancel_types = {shooter_type}; // a ship, not an object without a locomotor (T-08)
+    struct Case {
+        std::string_view name;
+        eawr::sim::EntityId moved;
+        tactical::PlayerId new_owner;
+        tactical::PlayerId fighter_owner;
+    };
+    for (const auto& entry : {Case{"the ship changes owner", 1, 2, 1}, Case{"the target changes owner", 2, 1, 2},
+             Case{"the ship goes to a third player", 1, 3, 3}}) {
+        const bool still_enemy = entry.new_owner == 3; // player 3 is in a team of its own, so hostile to player 2
+        const std::string name = "T-10, " + std::string(entry.name) + ": ";
+        std::string first_hash;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            auto battle = setup({unit(1, shooter_type, 1, at(0, 0)), unit(2, capital_type, 2, at(300, 0)),
+                unit(3, fighter_type, entry.fighter_owner, at(250, 60))});
+            if (still_enemy) battle.players.push_back({3, 3, 3, tactical::player_flag_commandable});
+            auto created = tactical::TacticalSession::create(battle, hardpoint_sensors(), hardpoint_durability(),
+                motion, std::nullopt, combat);
+            expect(static_cast<bool>(created), name + "the session is created");
+            if (!created) return;
+            auto value = std::move(created).value();
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            // Steps `ticks` frames and counts the ship's shots at `target`.
+            const auto shots = [&](const int ticks, const eawr::sim::EntityId target) {
+                std::size_t count = 0;
+                for (int tick = 0; tick < ticks; ++tick) {
+                    const auto stepped = value.step(executor);
+                    expect(static_cast<bool>(stepped), name + "the step succeeds");
+                    if (!stepped) break;
+                    for (const auto& event : stepped.value().snapshot->combat_events())
+                        count += event.kind == tactical::CombatEventKind::weapon_fired && event.shooter == 1 && event.target == target;
+                }
+                return count;
+            };
+            expect(static_cast<bool>(value.submit({{0, 1, 0}, {1}, tactical::AttackPayload{2}})), name + "the attack is queued");
+            expect(shots(60, 2) > 0, name + "the gun fires at the ordered target");
+            expect(value.combat_state(1)->handed_target == 2, name + "the lock hands the target to the gun");
+            expect(static_cast<bool>(value.submit({{60, 1, 1}, {entry.moved}, tactical::ScriptChangeOwnerPayload{entry.new_owner}})),
+                name + "the change of owner is queued");
+            if (still_enemy) {
+                static_cast<void>(shots(1, 2)); // read before the ship picks a new target, one step later
+                expect(value.combat_state(1)->attack_target == eawr::sim::invalid_entity_id, name + "the ship has no new target yet");
+            } else {
+                expect(shots(3, 2) == 0, name + "the gun does not fire at its own side");
+            }
+            const auto after = value.combat_state(1);
+            expect(after && after->handed_target == eawr::sim::invalid_entity_id
+                && after->handed_hardpoint == tactical::no_hardpoint, name + "the handed target is dropped");
+            const auto later = shots(300, 3);
+            if (!still_enemy) expect(later > 0, name + "the gun fires at the remaining enemy");
+            if (first_hash.empty()) first_hash = value.state_sha256();
+            else expect(first_hash == value.state_sha256(), name + "1, 2, 4 and 8 workers end on the same state");
+        }
+    }
 }
 
 void test_hardpoint_orders_replay() {

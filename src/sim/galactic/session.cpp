@@ -294,6 +294,11 @@ core::Result<void> GalacticSession::load_checkpoint_state(std::span<const std::u
     }
 }
 
+bool GalacticSession::Impl::human_controls(const PlayerId player) const {
+    if (!seat_control) return false;
+    const auto& controllers = seat_control->control.controllers;
+    return std::any_of(controllers.begin(), controllers.end(), [&](const auto& row) { return row.player == player && row.kind == FactionControl::human; });
+}
 const Seat* GalacticSession::Impl::seat(const SeatId id) const noexcept {
     const auto found = std::lower_bound(
         seats.begin(), seats.end(), id, [](const Seat& row, const SeatId value) { return row.seat_id < value; });
@@ -355,6 +360,7 @@ void GalacticSession::Impl::execute(const GameCommand& command, const std::uint6
         const auto team = std::lower_bound(teams.begin(), teams.end(), admit->human_side,
             [](const TeamLead& row, const HumanSideId value) { return row.side < value; });
         if (team == teams.end() || team->side != admit->human_side) teams.insert(team, TeamLead{admit->human_side, SeatId{}, false});
+        const bool human_before = human_controls(admit->player);
         update_seat_control_policy(*seat_control, seats);
         // The faction's AI issuer acts only while its controller is the AI: a taken-over faction freezes it in place
         // (its configuration and state stay in seat_control), and the last human leaving wakes the same AI again.
@@ -364,7 +370,7 @@ void GalacticSession::Impl::execute(const GameCommand& command, const std::uint6
             row.active = controller != controllers.end() && controller->kind == FactionControl::ai;
         }
         events.push_back(event);
-        follow_faction_control(admit->player, tick, events);
+        follow_faction_control(admit->player, human_before, tick, events);
         admit_observer(admit->player);
         // TM-04/#5355: a second active human lowers a faster shared clock to the multiplayer maximum, as a rejoin does.
         if (std::count_if(seats.begin(), seats.end(), [](const Seat& row) { return row.active && row.kind == SeatKind::human; }) > 1)
@@ -397,6 +403,7 @@ void GalacticSession::Impl::execute(const GameCommand& command, const std::uint6
         if (!active && multiplayer_flag() && std::none_of(seats.begin(), seats.end(), [](const auto& row) {
             return row.active && row.kind == SeatKind::human;
         })) clock.pause_depth = pending_local_conflict ? std::min(clock.pause_depth, 1U) : 0U;
+        const bool human_before = human_controls(issuer->player);
         update_seat_control_policy(*seat_control, seats);
         // Only the departing/rejoining faction's fallback issuers change activity.
         for (auto& row : seats) if (row.kind == SeatKind::ai && row.player == issuer->player) {
@@ -405,7 +412,7 @@ void GalacticSession::Impl::execute(const GameCommand& command, const std::uint6
             row.active = controller != controllers.end() && controller->kind == FactionControl::ai;
         }
         events.push_back(event);
-        follow_faction_control(issuer->player, tick, events);
+        follow_faction_control(issuer->player, human_before, tick, events);
         // TM-04/#5355: a rejoin that makes the session multi-human lowers a faster strategic or tactical speed to the
         // shared multiplayer maximum (2x) here, in order (strategic first, as subject 0, then tactical, subject 1).
         if (active && std::count_if(seats.begin(), seats.end(), [](const Seat& row) { return row.active && row.kind == SeatKind::human; }) > 1)
@@ -583,7 +590,7 @@ void GalacticSession::Impl::execute(const GameCommand& command, const std::uint6
         if (control && std::any_of(control->planets.begin(), control->planets.end(), [&](const auto& row) { return row.planet == order->planet; })) {
             // Unlike the story gift, a console change of hands records a conquest (WGP-101).
             record_planet_change(order->planet, data.owner, order->owner);
-            if (auto changed = story_planet_faction(order->planet, order->owner, tick, events); !changed) { failed = true; return; }
+            if (auto changed = story_planet_faction(order->planet, order->owner, tick, events); !changed) return stop(changed.error());
             // #9970: the new control can leave opposing forces in the orbit; the planet form of the orbit test (WGM-154) queues the battle.
             if (movement_inputs) if (auto tested = recheck_movement_orbit(order->planet, tick, events); !tested) reject(GalacticRejectReason::unknown_value);
             return;
@@ -599,7 +606,7 @@ void GalacticSession::Impl::execute(const GameCommand& command, const std::uint6
             row.ground_layout.clear(); dirty[static_cast<std::size_t>(StateSection::control)] = true;
             invalidate_observer_projection(); break;
         }
-        if (auto refreshed = refresh_planet_technology_price(order->planet, true); !refreshed) { failed = true; return; }
+        if (auto refreshed = refresh_planet_technology_price(order->planet, true); !refreshed) return stop(refreshed.error());
         transfer_planet_spies(order->planet, previous_owner, data.owner);
         invalidate_income_inputs();
         reconcile_income_source_order();
@@ -794,6 +801,10 @@ bool GalacticSession::native_journal_can_take(std::size_t entries) const noexcep
 void GalacticSession::set_command_journal_bound(std::uint64_t bound) noexcept {
     impl_->journal_bound = std::min(bound, galactic_max_commands);
 }
+void GalacticSession::set_live_object_bound(const std::size_t bound) noexcept {
+    impl_->live_object_bound = std::min<std::size_t>(bound, galactic_max_objects);
+}
+std::size_t GalacticSession::live_objects() const noexcept { return impl_->live_object_count; }
 
 core::Result<void> GalacticSession::append_native_effect(NativeEffectKind kind, std::vector<std::uint8_t> payload,
     NativeEffectPhase phase) {
@@ -819,6 +830,8 @@ core::Result<void> GalacticSession::append_native_effect(NativeEffectKind kind, 
 void GalacticSession::set_native_effect_replayer(NativeEffectKind kind, NativeEffectReplayer replay) {
     if (replay) impl_->native_replayers[kind] = std::move(replay); else impl_->native_replayers.erase(kind);
 }
+void GalacticSession::set_script_technology_rule(ScriptTechnologyRule rule) { impl_->script_technology_rule = std::move(rule); }
+const GalacticSession::ScriptTechnologyRule& GalacticSession::script_technology_rule() const noexcept { return impl_->script_technology_rule; }
 core::Result<void> GalacticSession::stage_native_replay(std::span<const NativeEffect> effects, std::uint64_t final_tick) {
     return stage_native_replay(effects, final_tick, 0);
 }
@@ -834,16 +847,19 @@ core::Result<void> GalacticSession::stage_native_replay(std::span<const NativeEf
     if (auto valid = validate_replay(probe); !valid) return valid;
     for (auto& effect : probe.native_effects) effect.sequence += sequence_base;
     impl.native_replay = std::move(probe.native_effects); impl.native_replay_cursor = 0;
+    impl.repeated_rows.clear(); impl.repeated_passed.clear(); impl.repeated_changes.clear(); ++impl.repeated_revision;
     impl.native_replay_end = final_tick; impl.native_replaying = !impl.native_replay.empty();
     return core::Result<void>::success();
 }
 bool GalacticSession::replaying_native_effects() const noexcept { return impl_->native_replaying; }
 void GalacticSession::mark_repeated_step(const bool repeated) noexcept {
-    impl_->repeated_step = repeated; impl_->repeated_frontier = impl_->completed_tick;
+    impl_->repeated_step = repeated; impl_->repeated_frontier = impl_->completed_tick; ++impl_->repeated_revision;
 }
 std::uint64_t GalacticSession::repeated_frontier() const noexcept { return impl_->repeated_frontier; }
 std::uint64_t GalacticSession::repeated_order() const noexcept { return impl_->repeated_order; }
-void GalacticSession::pass_repeated_order(const std::uint64_t sequence) noexcept { impl_->repeated_order = sequence; }
+void GalacticSession::pass_repeated_order(const std::uint64_t sequence) noexcept {
+    impl_->repeated_order = sequence; ++impl_->repeated_revision;
+}
 bool GalacticSession::repeats_recording() const noexcept { return impl_->repeated_step || impl_->native_replaying; }
 std::span<const NativeEffect> GalacticSession::repeated_native_effects() const noexcept {
     const auto& impl = *impl_;
@@ -881,6 +897,18 @@ core::Result<std::vector<std::uint8_t>> GalacticSession::consume_native_effect(N
     impl.native_effects.push_back(effect); impl.native_sequence = effect.sequence + 1; ++impl.native_replay_cursor;
     return Result::success(effect.payload);
 }
+namespace {
+// The entries that a script or the story can have written after a script read the world. The AI's other kinds all come before the scripts.
+bool read_by_scripts(const NativeEffectKind kind) {
+    using Kind = NativeEffectKind;
+    switch (kind) {
+    case Kind::magic: case Kind::cash: case Kind::object_despawn: case Kind::launch: case Kind::fleet: case Kind::orbit_recheck:
+    case Kind::story_ai_usage: case Kind::player_stance: case Kind::script_deploy: case Kind::ability_lifecycle: case Kind::technology:
+    case Kind::production_lock: case Kind::story_reward: case Kind::story_changes: return true;
+    default: return false;
+    }
+}
+} // namespace
 core::Result<void> GalacticSession::replay_native_barrier(const PartitionExecutor& executor) {
     auto& impl = *impl_;
     if (!impl.native_replaying) return core::Result<void>::success();
@@ -897,6 +925,10 @@ core::Result<void> GalacticSession::replay_native_barrier(const PartitionExecuto
             explicit Applying(bool& value) : flag(value) { flag = true; }
             ~Applying() { flag = false; }
         } applying(impl.native_applying);
+        auto before = impl.repeated_rows_before(effect); // #12995
+        const auto world_before = impl.repeated_step && read_by_scripts(effect.kind) ? snapshot() : nullptr; // #13295
+        Impl::RepeatedChange change; change.sequence = effect.sequence;
+        change.next_id = impl.next_id; change.live_objects = impl.live_object_count;
         auto applied = [&]() -> core::Result<void> {
             if (effect.kind != NativeEffectKind::identity_reservation) return handler->second(*this, effect, executor);
             if (effect.payload.size() != 32)
@@ -914,6 +946,8 @@ core::Result<void> GalacticSession::replay_native_barrier(const PartitionExecuto
             return reserve_native_frontiers_rewindable(read(0), read(8), read(16), read(24));
         }();
         if (!applied) { impl.failed = true; return applied; }
+        impl.keep_repeated_rows(effect.sequence, std::move(before));
+        if (world_before) impl.keep_repeated_change(std::move(change), *world_before, *snapshot());
         impl.native_effects.push_back(effect); impl.native_sequence = effect.sequence + 1; ++impl.native_replay_cursor;
     }
     if (impl.completed_tick >= impl.native_replay_end && impl.native_replay_cursor == impl.native_replay.size())
@@ -1257,7 +1291,14 @@ core::Result<void> GalacticSession::Impl::commit_tick_commands(const PartitionEx
             impl.failed = true; return core::Result<void>::failure(refreshed.error());
         }
         impl.execute(command, executing, events, pending_local_conflict);
-        if (impl.failed) return fail<void>(diagnostic_codes::resource_limit, "credit victory admission failed during command commit");
+        if (impl.failed) {
+            // #13514: the step names the order and what stopped it.
+            auto cause = impl.failure_cause ? *impl.failure_cause
+                : detail::diagnostic(diagnostic_codes::resource_limit, "no cause was recorded");
+            cause.message = "order " + std::to_string(command.key.sequence) + " of seat " + std::to_string(command.key.seat.value)
+                + " could not be carried out: " + cause.message;
+            return core::Result<void>::failure(std::move(cause));
+        }
         impl.executed.push_back(std::move(command));
     }
 
@@ -1559,7 +1600,238 @@ core::Result<void> GalacticSession::despawn_script_object(EntityId id, bool empt
         if (auto saved = append_native_effect(NativeEffectKind::object_despawn, std::move(payload)); !saved) return saved;
     }
     const auto family = script_removal_family(id, emptied_transports);
-    return remove_actors(family, {}, false);
+    auto& impl = *impl_;
+    const auto* repeated = impl.repeated_effect();
+    if (!repeated || repeated->kind != NativeEffectKind::object_despawn) return remove_actors(family, {}, false);
+    // #12995: the script that made this call runs later in the step and still names these objects.
+    Impl::RepeatedRows rows;
+    std::set<EntityId> kept(family.begin(), family.end());
+    for (const auto member : family)
+        if (const auto holder = impl.actor_records.at(member).container; impl.fleets.contains(holder)) kept.insert(holder);
+    for (const auto row : kept) impl.add_repeated_row(rows, row, true);
+    if (auto removed = remove_actors(family, {}, false); !removed) return removed;
+    // A fleet that this leaves without a ship goes too, but the script has not removed the fleet.
+    for (auto& [row, before] : rows) before.gone = std::binary_search(family.begin(), family.end(), row);
+    impl.keep_repeated_rows(repeated->sequence, std::move(rows));
+    return core::Result<void>::success();
+}
+const NativeEffect* GalacticSession::Impl::repeated_effect() const noexcept {
+    return native_replaying && native_applying && native_replay_cursor < native_replay.size() ? &native_replay[native_replay_cursor] : nullptr;
+}
+void GalacticSession::Impl::add_repeated_row(RepeatedRows& rows, const EntityId id, const bool late) const {
+    GalacticSession::RepeatedRow row; row.late = late;
+    if (const auto at = actor_records.find(id); at != actor_records.end()) row.object = at->second;
+    if (const auto at = fleets.find(id); at != fleets.end()) {
+        const auto& data = registry.get<session_detail::FleetData>(at->second);
+        row.fleet = Fleet{id, data.owner, data.orbit, data.members, data.orbit_slot, data.motion, data.raid_destination, data.retreats};
+    }
+    if (row.object || row.fleet) rows.emplace_back(id, std::move(row));
+}
+GalacticSession::Impl::RepeatedRows GalacticSession::Impl::repeated_rows_before(const NativeEffect& effect) const {
+    // Fields as journal_native_receipt and deploy_script_ability write them: a player, an actor, then an order's opcode and bytes.
+    RepeatedRows rows;
+    const auto read = [&](const std::size_t at, const unsigned width) {
+        std::uint64_t value{};
+        if (at + width <= effect.payload.size()) for (unsigned i = 0; i < width; ++i) value |= std::uint64_t{effect.payload[at + i]} << (i * 8);
+        return value;
+    };
+    constexpr std::size_t actor_at = 4, opcode_at = 4 + 8 + 8 + 1, length_at = opcode_at + 2, body_at = length_at + 4;
+    if (effect.kind == NativeEffectKind::launch) {
+        add_repeated_row(rows, read(actor_at, 8), false);
+    } else if (effect.kind == NativeEffectKind::script_deploy) {
+        // The ships deploy when the service publishes.
+        const auto actor = actor_records.find(read(actor_at, 8));
+        if (actor == actor_records.end()) return rows;
+        add_repeated_row(rows, actor->first, true);
+        if (movement_inputs) {
+            const auto& contents = movement_inputs->contents;
+            const auto at = std::lower_bound(contents.begin(), contents.end(), actor->first, [](const auto& row, auto id) { return row.container < id; });
+            if (at != contents.end() && at->container == actor->first) for (const auto& child : at->children) add_repeated_row(rows, child.id, true);
+        }
+        if (fleets.contains(actor->second.container)) add_repeated_row(rows, actor->second.container, true);
+    } else if (effect.kind == NativeEffectKind::fleet) {
+        const auto length = read(length_at, 4);
+        if (effect.payload.size() < body_at || length > effect.payload.size() - body_at) return rows;
+        const auto body = effect.payload.begin() + static_cast<std::ptrdiff_t>(body_at);
+        const auto order = decode_payload(CommandLayer::galactic, static_cast<std::uint16_t>(read(opcode_at, 2)),
+            std::vector<std::uint8_t>(body, body + static_cast<std::ptrdiff_t>(length)));
+        if (!order) return rows;
+        if (const auto* merge = std::get_if<MergeFleets>(&*order)) {
+            add_repeated_row(rows, merge->source, false);
+            if (const auto at = fleets.find(merge->source); at != fleets.end())
+                for (const auto& member : registry.get<session_detail::FleetData>(at->second).members) add_repeated_row(rows, member.id, false);
+        } else if (const auto* move = std::get_if<MoveFleet>(&*order); move && (move->straight || move->path.size() > 2)) {
+            // A script's block orders one hop straight from planet to planet, or a run through held planets; the AI's one-hop orders
+            // are not straight.
+            add_repeated_row(rows, move->fleet, false);
+            if (const auto at = fleets.find(move->fleet); at != fleets.end())
+                for (const auto& member : registry.get<session_detail::FleetData>(at->second).members) add_repeated_row(rows, member.id, false);
+        }
+    }
+    return rows;
+}
+void GalacticSession::Impl::keep_repeated_rows(const std::uint64_t sequence, RepeatedRows rows) {
+    if (rows.empty()) return;
+    open_repeated_frontier();
+    for (auto& [id, row] : rows) { row.sequence = sequence; repeated_rows[id].push_back(std::move(row)); }
+}
+void GalacticSession::Impl::open_repeated_frontier() {
+    if (repeated_rows_frontier == completed_tick) return;
+    repeated_rows_frontier = completed_tick; repeated_rows.clear(); repeated_passed.clear(); repeated_changes.clear(); ++repeated_revision;
+}
+std::span<const GalacticSession::RepeatedRow> GalacticSession::repeated_rows(const EntityId id) const noexcept {
+    if (impl_->repeated_rows_frontier != impl_->completed_tick) return {};
+    const auto at = impl_->repeated_rows.find(id);
+    return at == impl_->repeated_rows.end() ? std::span<const RepeatedRow>{} : std::span<const RepeatedRow>(at->second);
+}
+std::vector<EntityId> GalacticSession::repeated_losses(const std::uint64_t sequence) const {
+    std::vector<EntityId> lost;
+    if (impl_->repeated_rows_frontier == impl_->completed_tick)
+        for (const auto& [id, rows] : impl_->repeated_rows)
+            if (std::any_of(rows.begin(), rows.end(), [&](const auto& row) { return row.sequence == sequence && row.gone; })) lost.push_back(id);
+    return lost;
+}
+std::vector<EntityId> GalacticSession::repeated_births(const std::uint64_t sequence) const {
+    if (impl_->repeated_rows_frontier != impl_->completed_tick) return {};
+    std::vector<EntityId> born;
+    for (const auto& change : impl_->repeated_changes) if (change.sequence == sequence)
+        for (const auto& [id, before] : change.actors) if (!before) born.push_back(id);
+    return born;
+}
+namespace {
+// What differs between two tables of a snapshot, as the first one holds it. Tables that publications share are not walked.
+template<class Row, class Kept> void keep_rows(Kept& kept, const std::span<const Row> before, const std::span<const Row> after) {
+    if (before.data() == after.data() && before.size() == after.size()) return;
+    if (before.size() != after.size()) { kept.whole.emplace(before.begin(), before.end()); return; }
+    for (std::size_t at = 0; at < before.size(); ++at) if (!(before[at] == after[at])) kept.rows.emplace_back(at, before[at]);
+}
+EntityId identity(const CensusObject& row) { return row.id; }
+EntityId identity(const Fleet& row) { return row.id; }
+EntityId identity(const MovementContents& row) { return row.container; }
+// The same for tables in ascending identity whose rows come and go.
+template<class Row> void keep_identities(std::vector<std::pair<EntityId, std::optional<Row>>>& kept, const std::span<const Row> before,
+    const std::span<const Row> after) {
+    if (before.data() == after.data() && before.size() == after.size()) return;
+    auto old = before.begin();
+    auto now = after.begin();
+    while (old != before.end() || now != after.end()) {
+        if (now == after.end() || (old != before.end() && identity(*old) < identity(*now))) { kept.emplace_back(identity(*old), *old); ++old; }
+        else if (old == before.end() || identity(*now) < identity(*old)) { kept.emplace_back(identity(*now), std::nullopt); ++now; }
+        else { if (!(*old == *now)) kept.emplace_back(identity(*old), *old); ++old; ++now; }
+    }
+}
+template<class Row, class Kept> void put_back(std::vector<Row>& table, const Kept& kept) {
+    if (kept.whole) { table = *kept.whole; return; }
+    for (const auto& [at, row] : kept.rows) if (at < table.size()) table[at] = row;
+}
+template<class Kept> bool holds(const Kept& kept) { return kept.whole || !kept.rows.empty(); }
+template<class Row> std::vector<Row> merged(const std::span<const Row> now, const std::map<EntityId, const std::optional<Row>*>& before) {
+    std::vector<Row> rows; rows.reserve(now.size() + before.size());
+    auto kept = before.begin();
+    const auto add = [&] { if (*kept->second) rows.push_back(**kept->second); ++kept; };
+    for (const auto& row : now) {
+        while (kept != before.end() && kept->first < identity(row)) add();
+        if (kept != before.end() && kept->first == identity(row)) add(); else rows.push_back(row);
+    }
+    while (kept != before.end()) add();
+    return rows;
+}
+} // namespace
+void GalacticSession::Impl::keep_repeated_change(RepeatedChange change, const GalacticSnapshot& before, const GalacticSnapshot& after) {
+    const auto sequence = change.sequence;
+    keep_identities(change.actors, before.actor_records(), after.actor_records());
+    keep_identities(change.fleets, before.fleets(), after.fleets());
+    if (const auto *was = before.movement(), *now = after.movement(); was && now && was != now)
+        keep_identities<MovementContents>(change.contents, was->contents, now->contents);
+    keep_rows<Planet>(change.planets, before.planets(), after.planets());
+    if (const auto &was = before.player_economy(), &now = after.player_economy(); was && now)
+        keep_rows<GalacticPlayerEconomy>(change.accounts, was->players, now->players);
+    if (const auto &was = before.production(), &now = after.production(); was && now && &*was != &*now) {
+        keep_rows<PlanetProduction>(change.production_planets, was->planets, now->planets);
+        keep_rows<ProductionPlayer>(change.production_players, was->players, now->players);
+        if (was->nested_creation && now->nested_creation)
+            keep_rows<NestedCreationRelation>(change.creation_relations, was->nested_creation->relations, now->nested_creation->relations);
+    }
+    if (const auto *was = before.control(), *now = after.control(); was && now && was != now) {
+        keep_rows<ControlPlanet>(change.control_planets, was->planets, now->planets);
+        keep_rows<PlanetControl>(change.control_state, was->state, now->state);
+        keep_rows<ControlRelation>(change.control_relations, was->relations, now->relations);
+    }
+    open_repeated_frontier();
+    // Before the entry that created it an object was not there.
+    std::set<EntityId> born;
+    for (const auto& [id, row] : change.actors) if (!row) born.insert(id);
+    for (const auto& [id, row] : change.fleets) if (!row) born.insert(id);
+    for (const auto id : born) {
+        GalacticSession::RepeatedRow row; row.sequence = sequence; row.absent = true;
+        repeated_rows[id].push_back(std::move(row));
+    }
+    repeated_changes.push_back(std::move(change)); ++repeated_revision;
+}
+std::shared_ptr<const GalacticSnapshot> GalacticSession::Impl::snapshot_after(const std::shared_ptr<const GalacticSnapshot> now,
+    const std::uint64_t last) const {
+    std::map<EntityId, const std::optional<CensusObject>*> actors;
+    std::map<FleetId, const std::optional<Fleet>*> fleets;
+    std::map<EntityId, const std::optional<MovementContents>*> contents;
+    NativeSnapshotChanges view;
+    // From the last entry back to the first one that the service had not seen: the earliest row stays.
+    for (auto change = repeated_changes.rbegin(); change != repeated_changes.rend() && change->sequence > last; ++change) {
+        for (const auto& [id, row] : change->actors) actors.insert_or_assign(id, &row);
+        for (const auto& [id, row] : change->fleets) fleets.insert_or_assign(id, &row);
+        for (const auto& [id, row] : change->contents) contents.insert_or_assign(id, &row);
+        if (holds(change->planets)) {
+            if (!view.planets) view.planets.emplace(now->planets().begin(), now->planets().end());
+            put_back(*view.planets, change->planets);
+        }
+        if (holds(change->accounts)) {
+            if (!view.economy) view.economy = now->player_economy();
+            put_back(view.economy->players, change->accounts);
+        }
+        if (holds(change->production_planets) || holds(change->production_players) || holds(change->creation_relations)) {
+            if (!view.production) view.production = now->production();
+            put_back(view.production->planets, change->production_planets);
+            put_back(view.production->players, change->production_players);
+            if (view.production->nested_creation) put_back(view.production->nested_creation->relations, change->creation_relations);
+        }
+        if (holds(change->control_planets) || holds(change->control_state) || holds(change->control_relations)) {
+            if (!view.control) view.control = *now->control();
+            put_back(view.control->planets, change->control_planets);
+            put_back(view.control->state, change->control_state);
+            put_back(view.control->relations, change->control_relations);
+        }
+    }
+    const bool columns = view.planets || view.economy || view.production || view.control;
+    if (!actors.empty()) view.actors = std::make_shared<const std::vector<CensusObject>>(merged(now->actor_records(), actors));
+    if (!fleets.empty()) view.fleets = merged(now->fleets(), fleets);
+    if (!contents.empty()) {
+        auto movement = std::make_shared<MovementSetup>(*now->movement());
+        movement->contents = merged<MovementContents>(now->movement()->contents, contents);
+        view.movement = std::move(movement);
+    }
+    if (actors.empty() && fleets.empty() && contents.empty() && !columns) return now;
+    // A reader takes one generation object for one economy and keeps the rows that it has bound: this view needs an object of its own.
+    if (const auto& generation = now->economy_input_generation()) view.economy_generation = std::make_shared<const EconomyInputGeneration>(*generation);
+    return GalacticSnapshot::native_view(now, std::move(view));
+}
+std::shared_ptr<const GalacticSnapshot> GalacticSession::repeated_snapshot(const std::function<std::uint64_t()>& reached) const {
+    const auto now = snapshot();
+    const auto& impl = *impl_;
+    if (!repeats_recording() || impl.repeated_rows_frontier != impl.completed_tick || impl.repeated_changes.empty()) return now;
+    auto& cache = impl.repeated_view;
+    const std::lock_guard lock(cache.guard);
+    if (cache.view && cache.of == now && cache.revision == impl.repeated_revision) return cache.view;
+    cache.view = impl.snapshot_after(now, reached());
+    cache.of = now; cache.revision = impl.repeated_revision;
+    return cache.view;
+}
+std::shared_ptr<const GalacticSnapshot> GalacticSession::repeated_snapshot_before(const std::uint64_t sequence) const {
+    return impl_->repeated_rows_frontier == impl_->completed_tick ? impl_->snapshot_after(snapshot(), sequence - 1) : snapshot();
+}
+void GalacticSession::pass_repeated_entry(const std::uint64_t sequence) {
+    impl_->open_repeated_frontier(); impl_->repeated_passed.insert(sequence); ++impl_->repeated_revision;
+}
+bool GalacticSession::repeated_entry_passed(const std::uint64_t sequence) const noexcept {
+    return impl_->repeated_rows_frontier == impl_->completed_tick && impl_->repeated_passed.contains(sequence);
 }
 
 std::vector<EntityId> GalacticSession::script_removal_family(EntityId id, bool emptied_transports) const {
@@ -1870,6 +2142,7 @@ void GalacticSession::set_feedback_notice_handler(FeedbackNoticeHandler handler)
     impl_->feedback_notice_handler = std::move(handler);
 }
 
+void GalacticSession::set_faction_taken_handler(FactionTakenHandler handler) { impl_->faction_taken_handler = std::move(handler); }
 void GalacticSession::set_native_production_outcome_handler(NativeProductionOutcomeHandler handler) {
     impl_->native_production_outcome_handler = std::move(handler);
 }
@@ -1948,8 +2221,27 @@ core::Result<bool> GalacticSession::send_planet_forces_away(PlanetId planet, Pla
     const auto& rows = impl_->control->planets;
     const auto at = std::find_if(rows.begin(), rows.end(), [&](const auto& row) { return row.planet == planet; });
     if (at == rows.end()) return core::Result<bool>::success(false);
+    // #12995: in a replay the script whose owner change this was runs later in the step and still names the forces that leave.
+    const auto* repeated = impl_->repeated_effect();
+    Impl::RepeatedRows before;
+    if (repeated && repeated->kind == NativeEffectKind::story_reward) {
+        std::set<EntityId> here;
+        for (const auto& [id, row] : impl_->actor_records) if (row.planet == planet) here.insert(id);
+        for (const auto& [id, handle] : impl_->fleets)
+            if (impl_->registry.get<session_detail::FleetData>(handle).orbit == planet) here.insert(id);
+        for (const auto id : here) impl_->add_repeated_row(before, id, true);
+    }
     if (auto left = impl_->depart_planet_forces(planet, static_cast<std::size_t>(at - rows.begin()), previous, events); !left) {
         impl_->failed = true; return core::Result<bool>::failure(left.error());
+    }
+    if (!before.empty()) {
+        std::erase_if(before, [&](auto& kept) {
+            Impl::RepeatedRows after;
+            impl_->add_repeated_row(after, kept.first, true);
+            kept.second.gone = after.empty();
+            return !after.empty() && after.front().second.object == kept.second.object && after.front().second.fleet == kept.second.fleet;
+        });
+        impl_->keep_repeated_rows(repeated->sequence, std::move(before));
     }
     impl_->snapshot = impl_->publish_native_snapshot(std::move(events));
     return core::Result<bool>::success(true);

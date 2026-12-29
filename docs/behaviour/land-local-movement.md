@@ -229,8 +229,12 @@ using grid pitch and the pair radii, then resumes the retained base tracker.
 Finishing that lateral path cannot mark the base order reached. Search success,
 installation and later observed motion are independently retained (LR3-13).
 Another contact involving an already-routed squad observes existing-path rather
-than replacing its lock. Replacement/drop invalidates related contacts and
-routes (WLPA-45). No zone-cache preparation runs in either movement phase.
+than replacing its lock. A Stop or other drop invalidates related contacts
+and routes (WLPA-45). A replacement order keeps them: a squad on a contact
+route keeps it under a new order to the same end, and a moving pair routed
+round the re-ordered squad restarts two ticks later (WLPA-105). A re-order
+no longer ends a deadlock escape stand; a Stop still does. No zone-cache
+preparation runs in either movement phase.
 
 LR3-11 deadlock tracks remaining qualifications, initially/reset 30, and a
 recorded pair member. A qualified visit requires valid pair inputs, no observed
@@ -248,6 +252,19 @@ introduces no elapsed-time timeout or invented periodic retry clock.
 Facing difference of at least a quarter turn selects the opposed escape
 admission; aligned and opposed options are retained distinctly. Recovery keeps
 its temporary tracker and speed roles until completion or invalidation.
+
+On a failed moving-stopped retry (WLPA-70, WLPA-97), the two dynamic
+footprints can close every neighbour of a single hard vehicle's start.
+The relaxed pass can leave that overlap on a straight leg to an open
+centre within three cells on each axis. The leg must clear the terrain
+and other bodies, allowing a touching pair to separate. The planner
+minimises leg length plus straight distance to the goal, breaking ties
+in row order. Other parked hard containers still in contact with the
+mover also close centres along the detour, but only centres nearer to
+them than the destination's own cell. A vehicle parked beside the
+destination therefore refuses no detour: only the blocker's cells decide
+whether the destination is taken. This is a project choice within the
+existing two search passes.
 
 Every holding contact ends (WLPA-97), and every pair the sweep holds owns a contact
 row, also where the prediction (which stops at the next path node) misses it. A failed resolution attempt is

@@ -33,13 +33,13 @@ private:
 };
 
 struct StoryGuiRequest {
-    enum class Kind { visibility, enable, text, icon } kind{};
+    enum class Kind { visibility, enable, text, icon, stop_flash } kind{};
     std::string component, value;
     bool flag{};
     std::array<script::numeric::LuaNumber, 4> color{};
 };
 
-// One request kind for one component supersedes an earlier one: the viewer applies each kind (visibility, enable, text, icon) as
+// Repeated stops are idempotent. For other calls, the viewer applies each kind (visibility, enable, text, icon) as
 // a state, so only the last value of a call for a component (names compared case-insensitively, as the lookup does) can be seen.
 // The story host coalesces its requests on this key per script instance and service, and the session per instance and tick;
 // the last value wins and the first appearance keeps its place.

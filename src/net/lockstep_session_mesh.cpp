@@ -17,9 +17,10 @@ MeshSeats LockstepSession::mesh_active() const noexcept {
         // A seat never leaves its own set; the exclusions below are reported to the others in every link report.
         if (peer != self_) {
             if (quit_seen_[peer]) continue;
-            if (lost_guest_ == peer) continue; // its own match is over: an ordinary departure
+            if (lost_peer_ == peer) continue; // its own match is over: an ordinary departure
             if (agreement_ && agreement_->target == peer && !agreement_->pair_loss) continue;
             if (held_ && held_->target == peer) continue;
+            if (stream_closed(peer) && vote_joins_now(peer)) continue;
         }
         active = static_cast<MeshSeats>(active | mesh_seat(peer));
     }
@@ -55,8 +56,8 @@ core::Result<void> LockstepSession::queue_mesh_departure(const Received& receive
 core::Result<void> LockstepSession::send_mesh_control(PeerIndex peer, const Bytes& frame) {
     if (!(mesh_ && mesh_->owns_closed_link(peer))) {
         auto sent = transport_->send(peer, frame);
-        // Only the host of two goes on without the frame: it departs that guest.
-        return !sent && keeps_campaign() && send_lost(peer) ? core::Result<void>::success() : sent;
+        // Only the two seats of a pair go on without the frame: the host departs the guest, the guest's match ends as a lost connection.
+        return !sent && (keeps_campaign() || (awaits_host() && pair().other == peer)) && send_lost(peer) ? core::Result<void>::success() : sent;
     }
     auto [entry, inserted] = mesh_replay_.try_emplace(peer, transport_->edge_identity(peer), next_seal_);
     static_cast<void>(inserted);
@@ -181,7 +182,7 @@ core::Result<void> LockstepSession::service_mesh(std::uint64_t now_ms, bool rece
         if (result->kind == MeshIncidentResult::Kind::leave) {
             // The two ends never agreed on the state of their pair (three short losses that only the guest saw). The host keeps the
             // campaign whatever happened: the guest departs and can come back.
-            if (host_of_two() && holds_pair()) { lost_guest_ = pair().other; mesh_->abandon_pair(); continue; }
+            if (host_of_two() && holds_pair()) { lost_peer_ = pair().other; mesh_->abandon_pair(); continue; }
             if (awaits_host()) connection_lost_peer_ = pair().other; // the guest of two keeps its choice
             return refused<void>(result->code, result->message);
         }

@@ -164,8 +164,8 @@ void GodotRenderer::Impl::reset_fog_stream(const std::uint64_t stream) {
         return core::Result<GodotRenderer::ExternalFogHandle>::failure(make_diagnostic(
             fog_diagnostic_codes::unsupported_consumer, "external fog material or shader RID is invalid"));
     }
-    // The caller owns this shader and may have set its code since any earlier read.
-    forget_shader_parameter_list(shader);
+    // The caller owns this shader. Only the check below reads it: attaching, now or when fog is enabled again, uses the material.
+    const ForeignShaderRead reading(shader);
     if (const auto problem = fog_uniform_problem(*rendering, shader)) {
         return core::Result<GodotRenderer::ExternalFogHandle>::failure(make_diagnostic(
             fog_diagnostic_codes::unsupported_consumer, "external fog material " + *problem));
@@ -337,7 +337,10 @@ void GodotRenderer::Impl::apply_fog() {
             return "declares fog uniform " + std::string(name) + " as a '" + hint_string
                 + "' resource (hint " + std::to_string(hint) + "), not a sampler2D (Texture2D)";
         }
-        if (const auto problem = sampler2d_declaration_problem(utf8(rendering.shader_get_code(shader)), name)) {
+        const std::string_view texture = name;
+        const auto problem = fog_declaration_problem(rendering, shader,
+            [texture](const String& code) { return sampler2d_declaration_problem(utf8(code), texture); });
+        if (problem) {
             return "declares fog uniform " + std::string(name) + " that is not verifiably a sampler2D: "
                 + *problem;
         }

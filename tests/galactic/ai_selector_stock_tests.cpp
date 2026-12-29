@@ -487,6 +487,47 @@ int main(int argc, char** argv) {
         }
         expect(orbital_types > 0, "stock selection regression exercises authored orbital structures");
         {
+            // WTA-36 (#13359): the type rows answer Is_Hero for the galactic free store script, by the first unit the type builds.
+            const auto row = [&](const auto& rows, const std::string_view name) {
+                return std::find_if(rows.begin(), rows.end(), [&](const auto& type) { return type.name == name; });
+            };
+            const auto& stock = content->ai.types;
+            const auto company = row(stock, "FLEET_COM_EMPIRE_TEAM");
+            expect(company != stock.end() && !company->hero, "WTA-36 a generic hero company is no hero for Is_Hero");
+            const auto named = std::find_if(content->types.begin(), content->types.end(), [](const auto& entry) {
+                return entry.second.company && entry.second.named_hero;
+            });
+            expect(named != content->types.end(), "stock named hero company available");
+            const auto& first = named->second.original->company_units.front();
+            for (const bool hero : {true, false}) {
+                const auto modified = must(eawr::data::with_overrides(loaded.catalog, std::array{
+                    eawr::data::ValueOverride{first, "Is_Named_Hero", {hero ? "Yes" : "No"}},
+                    eawr::data::ValueOverride{first, "Is_Special_Weapon_In_Space", {"No"}}}));
+                const auto result = must(cp::prepare_ai_selection_content(fs, modified, data, types, planned));
+                const auto found = row(result->ai.types, named->second.name);
+                expect(found != result->ai.types.end() && found->hero == hero,
+                    "WTA-36 a company is a hero for Is_Hero exactly when its first unit is a named hero");
+            }
+            // The same for a GroundCompany variant whose own flag says the opposite of its first unit; the story scripts agree.
+            const std::string squad = "Imperial_Medium_Stormtrooper_Squad";
+            const auto* variant = types.find(squad);
+            expect(variant && variant->object_class == "GroundCompany" && !variant->company_units.empty(), "stock ground company variant available");
+            for (const bool hero : {true, false}) {
+                const auto modified = must(eawr::data::with_overrides(loaded.catalog, std::array{
+                    eawr::data::ValueOverride{squad, "Is_Named_Hero", {hero ? "No" : "Yes"}},
+                    eawr::data::ValueOverride{variant->company_units.front(), "Is_Named_Hero", {hero ? "Yes" : "No"}}}));
+                const auto result = must(cp::prepare_ai_selection_content(fs, modified, data, types, planned));
+                const auto found = row(result->ai.types, ai::upper_case(squad));
+                expect(found != result->ai.types.end() && found->hero == hero,
+                    "WTA-36 a ground company variant answers Is_Hero by its first unit, not by its own flag");
+                eawr::units::UnitTables tables; tables.units.emplace_back().id = squad;
+                const auto modified_types = eawr::units::galactic_type_table(modified);
+                const auto query = must(cp::make_galactic_object_query_catalog(tables,
+                    std::vector<std::pair<std::string, gc::TypeId>>{{squad, 1}}, {}, &modified_types));
+                expect(query.types.at(1).hero == hero, "WTA-36 a story script gets the same answer");
+            }
+        }
+        {
             // WGA-489: exercise the loader with a generic hero squadron and a scripted first craft.
             const auto squadron = std::find_if(content->types.begin(), content->types.end(), [](const auto& entry) {
                 const auto& row = entry.second;

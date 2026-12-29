@@ -141,6 +141,14 @@ twice what the match speed, our own tick cost and the link's one-way time over t
 picked from one owner log (peer ticks of 68 to 504 ms at RTT 85 to 94 ms). Any other wait reads "network", also one for a peer
 whose inputs stopped altogether.
 
+For tactical LAN and online matches, start the viewer with `--eawr-perf-trace <csv>` to also write
+`EAWR net event=desync-encode` to godot.log on each completed world tick used for a desync check.
+`tick` is the world tick, `state_bytes` is the size of its canonical world encoding before network controls,
+and `encode_ms` adds the trace's canonical worker barrier and serial encoding phases, excluding hashing.
+The check reuses the bytes and timings from the step. Setup and paused control ticks have no stepped world
+encoding to report. This line is off by default. The overlay alone and the cadence-only
+`--eawr-sim-cadence-profile` mode leave it off.
+
 While a match runs, godot.log gets one line every 5 s whether or not the overlay is shown:
 `EAWR net summary seat=0 verdict=ok wait_peer=- wait_ms=0 stalls_per_s=0 stalled_ms_1s=0 longest_ms_10s=0 frame_ms=8.0 sim_ms=5.0 peers=1:route=direct,rtt_ms=80,jitter_ms=5,loss_pct=0.0`.
 Map reports carry the latest numbers as a `net_perf` object (the last match's numbers; `null` if no match ran). The model is

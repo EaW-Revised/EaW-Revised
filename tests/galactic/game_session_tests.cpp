@@ -635,7 +635,7 @@ void story_battle_clicks_follow_their_player() {
         "neither an uninvolved seat nor the other side clicks the plot owner's button");
     expect(triggered(game.story_engine(), "OUTSIDE"), "the uninvolved seat's click still reaches its galaxy plot");
 
-    // The plot's first service comes after the battle's first tick, so a pause and a click on that tick stay pending over it.
+    // A pause and a click on the battle's first tick, then a save of the paused battle: the click still has its reward.
     auto early = GameSession::create(setup).value();
     install(early);
     attach_story_battles(early, content);
@@ -1044,6 +1044,129 @@ end
             "WST-55/56: the reward reads the parameter the object script set just before its Story_Event");
         if (reference.empty()) reference = game.battle()->state_sha256();
         else expect(reference == game.battle()->state_sha256(), "the object script's story event agrees on 1 and 8 workers");
+    }
+}
+
+// WST-11/53: a battle's plot is first serviced on the battle's first tick, both a plot a galactic event asked for (WST-35) and
+// a story mission's own plot (WST-50): an elapsed event of 0 s fires there. Its script hears the trigger behind its first pump,
+// as in the original, which pumps a story script before any trigger reaches it; also over a save made on that first tick. That
+// pump is the original's of mode frame 0, so the next one, which starts the triggered state, comes on frame 6 as there.
+void battle_plot_first_service_is_the_first_tick() {
+    namespace st = galactic::story;
+    namespace foc = eawr::script::foc;
+    auto campaign = coop_campaign();
+    campaign.galaxy.coop_seat = false;
+    const auto setup = eawr::campaign::build_synthetic_campaign(campaign).value();
+    const auto content = battle_content(conflict_record(setup));
+    st::EventDef begin; begin.name = "BEGIN"; begin.authored_name = "Begin"; begin.type = "STORY_ELAPSED"; begin.params[0] = {"0"};
+    st::EventDef heard; heard.name = "HEARD"; heard.type = "STORY_AI_NOTIFICATION"; heard.params[1] = {"HEARD"};
+    st::EventDef early; early.name = "EARLY"; early.authored_name = "Early"; early.type = "STORY_AI_NOTIFICATION"; early.params[1] = {"EARLY"};
+    st::EventDef heard_early; heard_early.name = "HEARD_EARLY"; heard_early.type = "STORY_AI_NOTIFICATION"; heard_early.params[1] = {"HEARD_EARLY"};
+    st::EventDef entered; entered.name = "ENTERED"; entered.type = "STORY_AI_NOTIFICATION"; entered.params[1] = {"ENTERED"};
+    st::SubPlotDef battle_plot; battle_plot.name = "B.xml"; battle_plot.active = true; battle_plot.script = "First_Probe";
+    battle_plot.events = {begin, heard, early, heard_early, entered};
+    st::Config config; config.factions = {{"REBEL", 1}, {"EMPIRE", 2}};
+    foc::AiSetup host;
+    host.players = {{1, "REBEL", false, false, ""}, {2, "EMPIRE", false, false, ""}};
+    // As in the story library's state machine: a trigger before the first pump is lost, and the state it asks for starts on
+    // the pump after it.
+    const std::map<std::string, std::string> modules{
+        {"Data/Scripts/Story/First_Probe.lua", R"LUA(
+function Base_Definitions() ServiceRate = 0.2; Story_Event("EARLY") end
+function Story_Event_Trigger(name)
+    if not Pumped then return end
+    if name == "Begin" then Begun = true; Story_Event("HEARD") elseif name == "Early" then Story_Event("HEARD_EARLY") end
+end
+function main()
+    Pumped = true
+    while true do
+        coroutine.yield(true)
+        if Begun and not Entered then Entered = true; Story_Event("ENTERED") end
+    end
+end
+)LUA"},
+        {"Data/Scripts/Library/PGAICommands.lua", "function Base_Definitions() EnemyContrastTypes={}; FriendlyContrastTypes={} end"}};
+    const eawr::sim::InlineExecutor executor;
+    for (const bool mission : {false, true}) {
+        const std::string label = mission ? "the mission plot" : "the asked plot";
+        auto record = conflict_record(setup);
+        host.seed = record.tactical.seed;
+        if (mission) { record.story_plot = "B.xml"; record.tactical.story = tactical::StoryBattleSetup{}; }
+        const auto install = [&](GameSession& game) {
+            st::EventDef space; space.name = "SPACE"; space.type = "STORY_SPACE_TACTICAL"; space.params[0] = {"B.xml"};
+            st::EventDef idle; idle.name = "IDLE"; idle.type = "STORY_ELAPSED"; idle.params[0] = {"100000"};
+            st::SubPlotDef galaxy; galaxy.name = "G.xml"; galaxy.owner = 1; galaxy.active = true; galaxy.events = {mission ? idle : space};
+            expect(bool(game.install_story(config, {{1, "g.xml"}}, {galaxy})), label + ": the galaxy plot installs");
+            game.set_story_missions({{"B.XML", {battle_plot}}});
+            auto bind = std::make_shared<GameSession::ChildConfigurator>();
+            GameSession::ConflictLayerServices services;
+            services.content = [content](const campaign::ConflictRecord&) {
+                return eawr::core::Result<tactical::TacticalContent>::success(content);
+            };
+            services.scripts = [bind, host, modules, ask = game.story_battle_hook_provider()](const campaign::ConflictRecord& entered) {
+                using Result = eawr::core::Result<eawr::script::authoritative::ScriptScheduler>;
+                auto hooks = ask(entered);
+                if (!hooks) return Result::failure(hooks.error());
+                auto battle = host;
+                if (hooks.value()) { battle.story_plots = hooks.value()->link; battle.wrap_engine = hooks.value()->wrap; }
+                auto prepared = foc::prepare_session(battle, modules);
+                if (!prepared) return Result::failure(prepared.error());
+                *bind = std::move(prepared.value().bind);
+                return Result::success(std::move(prepared.value().scripts));
+            };
+            services.configure = [bind](eawr::script::authoritative::ScriptedTacticalSession& child) { return (*bind)(child); };
+            services.script_requirement = eawr::campaign::ScriptRequirement::none;
+            expect(bool(game.install_conflict_layer(campaign::BattleLayer::space, std::move(services))), label + ": the battle layer installs");
+        };
+        auto game = GameSession::create(setup).value();
+        install(game);
+        const auto staged = game.stage_battle(record, content, eawr::campaign::ScriptRequirement::none);
+        expect(bool(staged), label + ": the battle stages");
+        if (!staged) { std::cerr << staged.error().code << ": " << staged.error().message << '\n'; continue; }
+        for (int i = 0; i < 8 && !(game.battle() && game.battle()->completed_tick() >= 1); ++i) {
+            const auto stepped = game.step(executor);
+            expect(bool(stepped), label + ": the game steps");
+            if (!stepped) { std::cerr << stepped.error().code << ": " << stepped.error().message << '\n'; break; }
+        }
+        const auto* plot = game.battle_story_engine();
+        expect(game.battle() && game.battle()->completed_tick() == 1 && plot, label + ": the battle has run its first tick");
+        if (!game.battle() || !plot) {
+            std::cerr << label << ": battle " << (game.battle() ? std::to_string(game.battle()->completed_tick()) : "none")
+                      << ", plot " << (plot ? "yes" : "no") << ", story battle "
+                      << (game.conflict() && game.conflict()->tactical.story ? "yes" : "no") << '\n';
+            continue;
+        }
+        expect(plot->triggered("B.xml", "Begin"), label + ": WST-11: the elapsed event of 0 s fires on the battle's first tick");
+        expect(!plot->triggered("B.xml", "HEARD"), label + ": the script has not heard it yet");
+        expect(plot->triggered("B.xml", "Early") && !plot->triggered("B.xml", "HEARD_EARLY"),
+            label + ": the first tick's Story_Event triggers its event, whose call waits too");
+        const auto saved = game.save_checkpoint_state();
+        expect(bool(saved), label + ": a save on the battle's first tick");
+        if (!saved) continue;
+        auto loaded = GameSession::create(setup).value();
+        install(loaded);
+        const auto restored = loaded.load_checkpoint_state(saved.value());
+        expect(bool(restored), label + ": the save loads");
+        if (!restored) { std::cerr << restored.error().code << ": " << restored.error().message << '\n'; continue; }
+        for (auto* side : {&game, &loaded}) {
+            for (int i = 0; i < 3; ++i) expect(bool(side->step(executor)), label + ": the battle steps");
+            const auto* story = side->battle_story_engine();
+            expect(story && story->triggered("B.xml", "HEARD"),
+                label + (side == &game ? "" : " (reloaded)") + ": WST-53: the script hears the first tick's trigger after its first pump");
+            expect(story && story->triggered("B.xml", "HEARD_EARLY"),
+                label + (side == &game ? "" : " (reloaded)") + ": and the call of the first tick's Story_Event after it too");
+            const std::string side_label = label + (side == &game ? "" : " (reloaded)");
+            const auto entered_after = [&](std::uint64_t tick) {
+                expect(bool(side->step(executor)) && side->battle() && side->battle()->completed_tick() == tick,
+                    side_label + ": the battle steps to tick " + std::to_string(tick));
+                const auto* now = side->battle_story_engine();
+                return now && now->triggered("B.xml", "ENTERED");
+            };
+            expect(!entered_after(5), side_label + ": the triggered state has not started on tick 5");
+            expect(entered_after(6), side_label + ": WST-11/54: it starts with the second pump, on tick 6 as on mode frame 6");
+        }
+        expect(game.battle() && loaded.battle() && game.battle()->state_sha256() == loaded.battle()->state_sha256(),
+            label + ": the reloaded battle agrees with the one that ran on");
     }
 }
 
@@ -1829,6 +1952,7 @@ int case_galactic_game_session_tests() {
     story_event_rewards_keep_the_scripts_order();
     battle_plots_keep_their_player();
     object_script_story_events_reach_the_plot();
+    battle_plot_first_service_is_the_first_tick();
     story_battle_script_reads_its_plots_flag();
     campaign_battle_debug_permission();
     multiplayer_boolean_pause_and_child();

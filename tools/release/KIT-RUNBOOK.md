@@ -3,14 +3,18 @@
 An owner kit is a local player-layout artifact, not a release. Prepare an exact source commit, a label, a changes file, the pinned engine directory containing both executables, the pinned launcher zip, the reviewed Revised layer and an accepted player folder for layout comparison.
 Use Python 3.10 or newer for these maintainer tools. Linux and Windows pool hosts require PowerShell 7.6.0 or newer; verify `pwsh --version` during host setup. The Windows provisioning script checks the machine-wide installation and fails with an update instruction if it is too old.
 
-1. Cut on the Windows pool: `python tools/release/cut_kit.py --sha <commit> --suffix <suffix> --changes <file> --engine-dir <dir> --launcher-artifact <zip> --work <new-dir> --host any`. The kit label is the release version (`config/release-version.json`) plus `--suffix` (for example `c`); `--label <full label>` is accepted when it starts with the release version, and is the only choice for a game head older than the version file. An optional `--pin` selects the committed launcher pin; repeat `--extra <file>=<repo-path>` for additional files. A game head older than the host scripts needs `--extra` for `tools/release/host_package.py` too (see below). The cut creates an isolated kit commit without modifying the checkout, queues the relay build, stages inputs after a slot is acquired and verifies the fetched archive against the package receipt. Repeat `--host` to narrow the eligible pool when a proof requires it.
-   - **Owner kits: `--short-name`.** Opt-in. The delivered folder, `<label>.zip` and the zip's top folder all become one label, `<version><suffix>-<sha8>` (for example `0.3.8-M1130-fa83ad10`), at most 22 characters (the cut refuses a longer one before building; shorten `--suffix`). `finish_kit.py` renames the host's long folder, and `kit_manifest.py verify` checks the folder, the zip name and the top folder against the plan's `short_name`. A release package (`--release-tag`) never takes it and keeps the `eaw-revised-v<version>-...` names.
+1. Cut on the Windows pool: `python tools/release/cut_kit.py --sha <commit> --label <version>-preview.<P>.kit.<N> --changes <file> --engine-dir <dir> --launcher-artifact <zip> --work <new-dir> --host any`. The kit label is the release version (`config/release-version.json`), the last published preview of it and the kit number, for example `0.3.16-preview.2.kit.6` (`preview.0` when no preview of that version is published yet). The launcher's header shows it, and any other label is refused, because the launcher would show the plain version. A game head whose `game_release()` does not know kit labels is refused too: cut from a newer main. An optional `--pin` selects the committed launcher pin; repeat `--extra <file>=<repo-path>` for additional files. A game head older than the host scripts needs `--extra` for `tools/release/host_package.py` too (see below). The cut creates an isolated kit commit without modifying the checkout, queues the relay build, stages inputs after a slot is acquired and verifies the fetched archive against the package receipt. Repeat `--host` to narrow the eligible pool when a proof requires it.
+   - **Owner kits: `--short-name`.** Opt-in. The delivered folder, `<label>.zip` and the zip's top folder all become one label, `<label>-<sha8>` (for example `0.3.16-preview.2.kit.6-fa83ad10`), at most 36 characters. `finish_kit.py` renames the host's long folder, and `kit_manifest.py verify` checks the folder, the zip name and the top folder against the plan's `short_name`. A release package (`--release-tag`) never takes it and keeps the `eaw-revised-v<version>-...` names.
 2. Finish: `python tools/release/finish_kit.py --work <dir> --out-root <new-output> --layer <reviewed-layer> --reference <accepted-player-folder>`. It verifies the patched engine, embedded identities, PDB links, launcher pin, checksums and layout; adds the Revised layer and kit notes; and refuses delivery if a check fails. Review `finish-report.txt` and the final archive hash.
 3. Run the fresh-user and GPU verification on the exact finished bytes through the rig queue before delivery. That verification requires Windows and a GPU. Owner kits can be compiled and packaged on the Windows pool or on the Linux cross host (see "Linux and Windows kits" for what the two routes share and where they differ).
-4. Publish to invited testers (only when the owner asks for the private channel): `python tools/release/publish_kit.py --kit <out-root>/<kit>.zip --notes <changes file> --dry-run`, read what it prints, then run it again without `--dry-run`. It checks the zip against its `.sha256` and sidecar, refuses a public repository or an existing tag, and creates a `kit-<version>-kit.<n>` release of the private repository (never latest, never a pre-release). See [Private test kits](../../docs/releasing.md#private-test-kits).
+4. Publish to invited testers (only when the owner asks for the private channel): `python tools/release/publish_kit.py --kit <out-root>/<kit>.zip --notes <changes file> --dry-run`, read what it prints, then run it again without `--dry-run`. It checks the zip against its `.sha256` and sidecar, refuses a public repository or an existing tag, and creates a `kit-<label>` release of the private repository (never latest, never a pre-release). See [Private test kits](../../docs/releasing.md#private-test-kits).
 
 Kit numbering restarts after every public release: once `v<X.Y.Z>` is published, main's `config/release-version.json` moves to the
-next patch version and the next kits are `<X.Y.Z+1>-kit1`, `-kit2`, ... (the `--suffix` counter starts again at `-kit1`).
+next patch version and the next kits are `<X.Y.Z+1>-preview.0.kit.1`, `.kit.2`, ... After `v<X.Y.Z+1>-preview.1` is published they are
+`<X.Y.Z+1>-preview.1.kit.<N>`; the kit number goes on counting.
+
+Before a kit is handed over, start its launcher on a test host and keep a screenshot: the header must read `Game <label>`
+(`tools/preview/smoke_mods_kit.py --release-tag kit-<label>` checks the same value without a window).
 
 Owner kits are cut with land skirmish ON (`EAWR_ENABLE_LAND_SKIRMISH`) until it ships on by default: the cut adds an overlay of the
 root and viewer `CMakeLists.txt` (a `set(EAWR_ENABLE_LAND_SKIRMISH ON)` line after the option, recorded as overlay files in the plan and
@@ -62,11 +66,9 @@ allowances and `--allow-diff` patterns, and the
 engine, launcher and library files must be byte-equal to the reference. `--allow-diff` refuses a pattern that could hide an exe,
 dll, engine or launcher file (`--allow-binary-diff` names those explicitly); every pattern used, every hidden name and every file
 whose bytes differ is recorded in the `finish` section. Name-specific patterns are refused too: an `--allow-diff` pattern that matches any exe, dll, `.pck`/`.so`, engine, launcher, `project/bin` or
-`Revised` file in the kit or a reference is rejected (`--allow-binary-diff '*'` as well). Three rebuilt files cannot carry the build identity
-(`EAWR.exe`, `Revised Launcher.exe`, `eawr_steam_start.exe`, the Bink helper); finish records their SHA-256 and whatever identities they embed under
-`identityless_binaries`, so the exemption is visible, but their bytes are not compared with anything beyond the name. The two helper
-programs (`project/common/`) may need only `kernel32.dll`; finish refuses one that needs more, such as
-the compiler's own runtime, one that loads libraries late, and one that is cut short. Pass
+`Revised` file in the kit or a reference is rejected (`--allow-binary-diff '*'` as well). Two rebuilt files cannot carry the build identity
+(`Revised Launcher.exe`, `eawr_steam_start.exe`); finish records their SHA-256 and whatever identities they embed under
+`identityless_binaries`, so the exemption is visible, but their bytes are not compared with anything beyond the name. Pass
 `--expect-base <commit or ref>` to refuse a kit cut from anything else.
 
 `cut_kit.py --movie-decoder <folder>` puts the Windows movie decoder package (`third_party/ffmpeg/README.md`) into the kit. The first
@@ -79,7 +81,13 @@ by itself, because the game translates by default. It takes the one that fits th
 `shaderRuntimeRoot` and refuses the cut when there is none; `--shader-runtime <folder>` names one, `--no-shader-runtime` leaves it out.
 Finish then compares every file of it with
 `third_party/shader_runtime/lock.json` of the kit commit: a missing, extra or changed library, licence text or source is refused, and
-so is a package the cut did not name, or a kit without the helper program `project/common/eawr_shader_helper.exe`. No `--allow` pattern is needed for the first kit that has it.
+so is a package the cut did not name.
+
+The translator's libraries and the film library of the player's game run in `EAWR.exe`, which the game starts a second time as its helper
+([SHP-10 to SHP-15](../../docs/behaviour/shader-helper.md)). Finish refuses every kit whose `EAWR.exe` does not offer that role for the kit's own
+label and commit, needs more than `kernel32.dll` at its start, or is cut short. Kits up to 0.3.16-preview.2 had programs of their own for it
+(`project/common/eawr_shader_helper.exe` and `eawr_bink_helper.exe`); a kit that still holds one is refused, and against a reference that has them
+no `--allow` pattern is needed.
 
 The delivered kit gets a sidecar `<kit>.zip.manifest.json` beside `.zip` and `.zip.sha256`; the kit folder itself is unchanged.
 Check a delivered kit with
@@ -157,3 +165,7 @@ engines in `tools/engine_pins.json` (see the module docstring of `godot_linux_im
 the inputs only after the VM slot is acquired, builds and packages under that slot, and fetches a hash-verified bundle
 containing the archives and private symbols. The host must have that editor, its cross compiler, and its
 normal queue and toolchain setup. See `docs/releasing.md` for packaging an already completed cross-build tree.
+
+### Keep fleets together
+
+Each owner kit sets EAWR_ENABLE_KIT_FLEET_GROUPING ON in both CMake trees, including kits built with --no-land-skirmish. Both fleet_grouping counts in the host receipt must be positive. Public preview and release cuts require zero counts in both trees. The shipped XML leaves Default unset so the kit can change it. Player choices and mod rules still apply.

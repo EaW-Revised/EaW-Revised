@@ -84,6 +84,9 @@ struct Siphon {
     Id recipient{};
     Fixed fraction;
     Frame end{};
+    // WGCH-105: the consumed source's current type and its transport's original (company) type. Neutralization prices and
+    // names the siphon by them (WGCH-20/94); both are zero for a siphon that was installed without a source.
+    std::uint64_t source_type{}, company_type{};
     friend bool operator==(const Siphon&, const Siphon&) = default;
 };
 struct IncomeInput {

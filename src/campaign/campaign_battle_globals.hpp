@@ -41,4 +41,17 @@ private:
     mutable std::optional<Values> battle_; // runtime only: a restored battle publishes again at its restore
 };
 
+// #13067: a rejoin or a load restores a running battle before the campaign owner installs its link (the owner state loads
+// first, the AI services after). A battle prepared before that publishes here; `bind` hands the last registry published
+// until then to the owner's link and forwards everything after it.
+class LateCampaignGlobals final : public script::foc::CampaignGlobals {
+public:
+    [[nodiscard]] Values seed() const override;
+    void publish(Values battle) override;
+    void bind(std::shared_ptr<script::foc::CampaignGlobals> link);
+private:
+    std::shared_ptr<script::foc::CampaignGlobals> link_;
+    std::optional<Values> waiting_; // runtime only, as the link's own copy
+};
+
 } // namespace eawr::campaign

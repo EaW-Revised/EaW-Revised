@@ -733,6 +733,7 @@ std::optional<int> MapMode::State::process_comparison_capture() {
             }
         }
         state.captures[phase.name] = std::move(capture.value().png_bytes);
+        state.note_left_out_casters(phase.name);
         state.phases.pop_front();
         if (!state.phases.empty()) return std::nullopt;
         return state.finish();
@@ -927,6 +928,7 @@ std::optional<int> MapMode::State::capture_map_frame() {
     }
     state.capture_hashes["configured"] = state.capture_hash;
     state.captures["configured"] = capture.value().png_bytes;
+    state.note_left_out_casters("configured");
     if (state.map_camera && state.options.capture_path.empty()) {
         state.release_particles();
         const bool checks = !state.map_camera_selftest ||
@@ -1226,6 +1228,11 @@ std::optional<int> MapMode::process(const double delta) {
         // WGP-212: the holocron shows or hides the objective list, and is disabled while there is none.
         hud->set_story_arc_handler([text = state.battle_story_text.get()] { text->toggle_objectives(); });
         hud->set_story_arc_enabled(state.battle_story_text->has_objectives());
+        // WGT-31: once the battle objectives plot lists its objectives, they are the panel (#9404's line stands in without it).
+        if (state.options.campaign_objective && state.battle_story_text->has_objectives()) {
+            state.options.campaign_objective.reset();
+            hud->set_objective({});
+        }
         if (state.battle) state.battle->set_holocron_key([text = state.battle_story_text.get()] {
             if (text->has_objectives()) text->toggle_objectives();
         });

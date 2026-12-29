@@ -1,6 +1,7 @@
 #include "shader_activation_owner.hpp"
 #include "environment_texture.hpp"
 #include "compose_texture_cache.hpp"
+#include "helper_program.hpp"
 #include "shader_prewarm_diagnostics.hpp"
 #include "viewer_path.hpp"
 #include "eawr/core/json_text.hpp"
@@ -20,11 +21,12 @@
 #include "eawr/presentation/space/environment_scene.hpp"
 #include "eawr/presentation/space/space.hpp"
 #include <godot_cpp/classes/os.hpp>
-#include <godot_cpp/classes/project_settings.hpp>
 #include <godot_cpp/classes/rendering_server.hpp>
 #include <algorithm>
 #include <chrono>
 #include <ostream>
+#include <thread>
+#include <utility>
 
 namespace eawr::presentation::godot_backend {
 namespace {
@@ -35,26 +37,22 @@ constexpr std::array<std::uint32_t, 2U> desktop_detail_policy{3U, 2U};
 std::string utf8(const godot::String& value) { return value.utf8().get_data(); }
 std::optional<GodotRenderer::ShaderTexture> resolve_shader_texture(const vfs::Vfs& mounted, std::string_view declared,
     const bool environment_texture, ComposeTextureCache* compose) {
-    auto path = assets::resolve_texture_name("data/art/textures/", declared,
-        [&](std::string_view name) { return bool(mounted.stat(name)); });
+    auto path = ComposeTextureCache::shader_path(mounted, declared);
     if (path.empty()) return {};
     if (environment_texture && compose) {
         auto held = compose->shader_texture(mounted, path);
         if (!held) return {};
-        // Block-compressed pixels already have the exact layout normalize_texture returns.
-        if (held->format == assets::PixelFormat::bgra8 || held->format == assets::PixelFormat::bgr8
-            || held->format == assets::PixelFormat::l8 || held->format == assets::PixelFormat::rgba8) {
-            if (auto normal = space::normalize_texture(*held))
-                held = std::make_shared<const assets::Texture>(std::move(normal.value()));
-        }
+        // Keep the exact reloadable image shared with the adapter. The ordinary mesh
+        // uploader flips bottom-up rows and swizzles BGR in its staging buffer. Converting
+        // here would give the same file a second GPU key and fail the recipe's reread.
         return std::pair{std::move(path), std::move(held)};
     }
     auto loaded = environment_texture ? load_environment_texture(mounted, path) : assets::load_texture(mounted, path);
     if (!loaded) return {};
-    // RGBA rows top-left where the decoder kept BGRA/BGR channels or bottom-left rows: the renderer uploads the bytes as they
-    // are, and the hand adapters normalize the same textures first.
-    if (auto normal = space::normalize_texture(loaded.value())) return std::pair{std::move(path), std::make_shared<const assets::Texture>(std::move(normal.value()))};
-    return std::pair{std::move(path), std::make_shared<const assets::Texture>(std::move(loaded).value())};
+    auto normal = space::normalize_texture(loaded.value());
+    auto texture = std::make_shared<assets::Texture>(normal ? std::move(normal.value()) : std::move(loaded.value()));
+    if (!environment_texture) name_missing_levels(*texture); // an environment texture has them already
+    return std::pair{std::move(path), std::shared_ptr<const assets::Texture>(std::move(texture))};
 }
 void log_shader_note(const std::string& note) {
     godot::UtilityFunctions::print(godot::String::utf8(("EAWR shader translation: " + note).c_str()));
@@ -126,13 +124,12 @@ void log_refused(const shader_activation::Generation& generation, const ShaderSe
 }
 // A step waits this long for an effect that is still being prepared, so stored effects cost no extra frame each.
 constexpr std::chrono::milliseconds prepare_wait{5};
-// Where a release keeps the two parts: <release>/shader-runtime beside <release>/godot/Godot.exe, and the helper in the project.
-// No drive search, mod-owned DLL path or mutable package manifest is trusted.
-struct TranslatorFiles final { std::filesystem::path package, helper; };
+// Where a release keeps the package: <release>/shader-runtime beside <release>/godot/Godot.exe. No drive search, mod-owned DLL path or
+// mutable package manifest is trusted.
+struct TranslatorFiles final { std::filesystem::path package; HelperProgram helper; };
 TranslatorFiles translator_files() {
     const auto executable = ViewerPath(utf8(godot::OS::get_singleton()->get_executable_path())).native();
-    return {executable.parent_path().parent_path() / "shader-runtime",
-        ViewerPath(utf8(godot::ProjectSettings::get_singleton()->globalize_path("res://common/eawr_shader_helper.exe"))).native()};
+    return {executable.parent_path().parent_path() / "shader-runtime", helper_program("res://common/eawr_shader_helper.exe")};
 }
 shader_activation::TranslatorState& translator_state() {
     static shader_activation::TranslatorState state;
@@ -141,6 +138,19 @@ shader_activation::TranslatorState& translator_state() {
 void say_off(const std::string& problem) {
     translator_state().off(problem);
     if (const auto line = translator_state().take_line(); !line.empty()) log_shader_note(line);
+}
+// SAC-42: how many programs the graphics driver may work on at the same time. One at a time after a start that ended meanwhile.
+std::size_t programs_together(const bool ended_before) {
+    const auto arguments = godot::OS::get_singleton()->get_cmdline_user_args();
+    for (std::int64_t index = 0; index + 1 < arguments.size(); ++index) // evidence runs only
+        if (utf8(arguments[index]) == "--eawr-shaders-together") return static_cast<std::size_t>(std::clamp<std::int64_t>(arguments[index + 1].to_int(), 1, 32));
+    return ended_before ? 1U : std::clamp<std::size_t>(std::thread::hardware_concurrency() / 2U, 2U, 8U);
+}
+template <typename Total, typename Work> auto timed(Total& total_us, const Work& work) {
+    const auto started = std::chrono::steady_clock::now();
+    auto result = work();
+    total_us += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - started).count());
+    return result;
 }
 } // namespace
 std::optional<scene::TranslationPolicy> named_shader_policy() {
@@ -164,7 +174,11 @@ scene::TranslationPolicy requested_shader_policy() {
     if (!found) say_off("the translator package is not installed");
     return found ? scene::default_translation_policy : scene::TranslationPolicy::off;
 }
-// SAC-16: the folder that holds `shader-cache` and `shader-attempts`. Normally this window's own user data; the launcher names the
+// SAC-16, SAC-23: what is kept between two starts. The engine has a `shader_cache` of its own beside them, which is never touched.
+constexpr const char* translated_folder = "translated-shaders";
+constexpr const char* attempts_folder = "translated-shaders-attempts";
+constexpr shader_cache::Limits stored_limits{256U * 1024U * 1024U, 32U * 1024U * 1024U, 4096U, 8192U};
+// The folder that holds the two. Normally this window's own user data; the launcher names the
 // first window's for its extra windows (--eawr-shader-store), so a mod is prepared once for all of them.
 static std::filesystem::path shader_store_root() {
     auto* os = godot::OS::get_singleton();
@@ -173,6 +187,33 @@ static std::filesystem::path shader_store_root() {
         if (utf8(arguments[index]) == "--eawr-shader-store" && !arguments[index + 1].is_empty())
             return ViewerPath(utf8(arguments[index + 1])).native();
     return ViewerPath(utf8(os->get_user_data_dir())).native();
+}
+// SAC-25: files are moved and deleted only in a store that is a real folder itself. What lies above it is the player's own choice.
+static bool real_store(const std::filesystem::path& store) {
+    std::error_code error;
+    const auto status = std::filesystem::symlink_status(store, error);
+    return !error && std::filesystem::is_directory(status) && !std::filesystem::is_symlink(status);
+}
+// SAC-44: up to 0.3.16-kit.7 the two folders had other names. Once per start the stored shaders move over; the attempts do not count.
+static void take_over_old_folders(const std::filesystem::path& store) {
+    static bool done = false;
+    if (std::exchange(done, true) || !real_store(store)) return;
+    const auto moved = shader_cache::Cache(store / translated_folder, stored_limits).adopt(store / "shader-cache", std::chrono::seconds(1));
+    if (moved != 0U) log_shader_note(std::to_string(moved) + " stored shaders moved from shader-cache to " + translated_folder);
+    platform::EffectAttempts::discard_old(ViewerPath::utf8(store / "shader-attempts"));
+}
+// SAC-43: `--eawr-shaders-again` empties the two folders once, before the first work of this start. An extra window leaves the
+// folders of the first one alone.
+static void prepare_again(const std::filesystem::path& store) {
+    static bool asked = false;
+    const auto arguments = godot::OS::get_singleton()->get_cmdline_user_args();
+    if (std::exchange(asked, true) || !arguments.has("--eawr-shaders-again") || arguments.has("--eawr-shader-store")) return;
+    const bool real = real_store(store);
+    const auto stored = real ? shader_cache::Cache(store / translated_folder, stored_limits).clear() : shader_cache::Status::io_error;
+    const bool forgotten = real && platform::EffectAttempts::forget(ViewerPath::utf8(store / attempts_folder));
+    const bool emptied = stored == shader_cache::Status::invalidated || stored == shader_cache::Status::miss;
+    log_shader_note(emptied && forgotten ? "everything is prepared again, as this start was asked to"
+        : "this start was asked to prepare everything again, but not all of the old results could be removed");
 }
 ShaderSelection select_mod_shaders(const scene::TranslationPolicy policy, const vfs::Vfs& mounted) {
     ShaderSelection selection{.policy = policy, .gaps = {}, .unchecked = {}, .effects_read = {}, .elapsed_us = {}};
@@ -200,17 +241,11 @@ core::Result<void> ShaderActivationOwner::begin(const ShaderSelection& selection
     const auto files = translator_files();
     // SAC-26: this process only checks the package's files; the libraries are loaded by the helper program.
     shader_runtime::Runtime runtime;
-    if (runtime.verify(files.package) != shader_runtime::Status::verified) {
-        if (gaps_only) {
-            // SAC-41: a damaged package or one of another version is like none, also for the texture filters; said once, not for each effect.
-            say_off("the translator package cannot be used (" + runtime.diagnostic() + ")");
-            return core::Result<void>::success();
-        }
-        static std::string said; // the same reason is not repeated at the next load
-        if (said != runtime.diagnostic()) {
-            said = runtime.diagnostic();
-            log_shader_note("the translator package cannot be used, our own shaders draw everything they can: " + said);
-        }
+    const std::string package_problem = runtime.verify(files.package) == shader_runtime::Status::verified ? std::string{} : runtime.diagnostic();
+    if (!package_problem.empty() && gaps_only) {
+        // SAC-41: a damaged package or one of another version is like none, also for the texture filters; said once, not for each effect.
+        say_off("the translator package cannot be used (" + package_problem + ")");
+        return core::Result<void>::success();
     }
     if (!selection.filters.empty()) {
         auto receipt = std::make_shared<ShaderActivationReceipt>();
@@ -242,30 +277,43 @@ core::Result<void> ShaderActivationOwner::begin(const ShaderSelection& selection
     id_ = publisher_.begin();
     auto* os = godot::OS::get_singleton();
     helper_ = std::make_shared<shader_runtime::Helper>(shader_runtime::HelperSettings{
-        .program = files.helper.wstring(), .package = files.package.wstring()});
+        .program = files.helper.path.wstring(), .package = files.package.wstring(), .role_build = files.helper.role_build});
     shader_runtime::CompilerSession session(std::move(runtime), helper_);
     const auto verified = shader_runtime::compiler_identity(session);
     shader_activation::Identity key;
     shader_activation::Guard guard;
     std::function<void(const shader_activation::Input&)> remember;
-    const auto cache_folder = shader_store_root() / "shader-cache"; // shader-attempts lies beside it (SAC-23)
+    bool ended_together{};
+    const auto store = shader_store_root();
     if (verified) {
-        const auto attempts = std::make_shared<const platform::EffectAttempts>(ViewerPath::utf8(cache_folder.parent_path() / "shader-attempts"));
+        take_over_old_folders(store);
+        prepare_again(store);
+        const auto attempts = std::make_shared<const platform::EffectAttempts>(ViewerPath::utf8(store / attempts_folder));
         can_store_ = attempts->usable();
-        if (!can_store_) log_shader_note("the folder shader-attempts cannot be written; an effect that stops the game would be tried again at the next start");
-        // Work that did not finish may be our own fault: a change of our rules tries it again, like another package (SAC-24).
-        const auto package = shader_material::stored_stage_identity(*verified, {}).package_sha256 + ":" + std::to_string(shader_material::policy_version);
+        if (!can_store_) log_shader_note("the folder " + std::string(attempts_folder) + " cannot be written; an effect that stops the game would be tried again at the next start");
+        // A trial that did not end may be our own fault: a change of our rules tries it again, like another package (SAC-24).
+        const auto package = shader_material::stored_stage_identity(*verified, {}).package_sha256 + ":" + std::to_string(shader_material::policy_version)
+            + "." + std::to_string(shader_lowering::policy_version);
         guard.failed_before = [attempts, package](const shader_activation::Input& input) {
             return attempts->failed(platform::EffectAttempts::key(input.sha256, package));
         };
         guard.running = [attempts, package](const shader_activation::Input& input) {
             return attempts->begin(platform::EffectAttempts::key(input.sha256, package));
         };
+        const auto together = platform::EffectAttempts::key("programs-together", package);
+        ended_together = attempts->failed(together);
+        guard.together = [attempts, together] { return attempts->begin(together); };
         remember = [attempts, package](const shader_activation::Input& input) {
             attempts->remember(platform::EffectAttempts::key(input.sha256, package));
         };
         const auto base = shader_material::stored_stage_identity(*verified, utf8(os->get_name()));
         key = [base](const shader_activation::Input&) { return std::optional(base); };
+    } else {
+        // SAC-15. The rig viewer tool fails a run that asked for translation on this line (RigHosts.ps1, Test-RigTranslatorMissing).
+        static std::string said; // the same reason is not repeated at the next load
+        const auto reason = package_problem.empty() ? std::string("the translator does not say which version it is") : package_problem;
+        if (said != reason) log_shader_note("not available, our own shaders draw everything they can: " + reason);
+        said = reason;
     }
     shader_activation::Cancellation cancellation;
     auto snapshot = shader_activation::capture(mounted, std::move(chain_identity), layers, {},
@@ -285,13 +333,12 @@ core::Result<void> ShaderActivationOwner::begin(const ShaderSelection& selection
     snapshot_bytes_ = snapshot.value().input_bytes;
     effects_ = snapshot.value().inputs.size();
     auto renderer = std::make_shared<GodotRenderer>(host, std::move(shaders), false);
-    auto cache = std::make_shared<shader_cache::Cache>(cache_folder,
-        shader_cache::Limits{256U * 1024U * 1024U, 32U * 1024U * 1024U, 4096U, 8192U});
+    auto cache = std::make_shared<shader_cache::Cache>(store / translated_folder, stored_limits);
     compiler_ = std::make_unique<shader_material::Compiler>(std::move(session), std::move(cache),
         [this, renderer](const shader_material::Program& program) -> std::shared_ptr<const shader_activation::Artifact> {
             if (trace_) godot::UtilityFunctions::printerr(godot::String::utf8(("EAWR-PREWARM " + std::to_string(++prewarm_count_) + " pass="
                 + std::to_string(static_cast<int>(program.material.pass)) + "\n" + program.material.program_text()).c_str()));
-            auto warmed = renderer->prewarm_shader_material(program.material);
+            auto warmed = renderer->begin_shader_prewarm(program.material);
             if (!warmed) {
                 append_prewarm_refusal(prewarm_refusals_, warmed.error());
                 return nullptr;
@@ -299,7 +346,24 @@ core::Result<void> ShaderActivationOwner::begin(const ShaderSelection& selection
             return std::move(warmed).value();
         }, selection_);
     compiler_->set_capture_glsl(trace_);
+    times_ = std::make_shared<Times>();
+    times_->together = programs_together(ended_together);
+    if (ended_together) log_shader_note("an earlier start ended while several programs were tried at the same time; they are tried one at a time");
+    compiler_->set_confirm([this, renderer](const shader_activation::Artifact& begun) {
+        const auto drawn = renderer->finish_shader_prewarm(begun);
+        if (!drawn) append_prewarm_refusal(prewarm_refusals_, drawn.error());
+        return static_cast<bool>(drawn);
+    }, times_->together);
     auto operations = shader_activation::guarded_operations(compiler_->operations(), guard);
+    operations.prepare = [times = times_, inner = std::move(operations.prepare)](const auto& input, const auto& cancellation) {
+        return timed(times->translate_us, [&] { return inner(input, cancellation); });
+    };
+    operations.admit = [times = times_, inner = std::move(operations.admit)](const auto& input, const auto& prepared, const auto variant, const auto& cancellation) {
+        return timed(times->make_us, [&] { return inner(input, prepared, variant, cancellation); });
+    };
+    operations.confirm = [times = times_, inner = std::move(operations.confirm)](const auto& input, const auto& artifact, const auto& cancellation) {
+        return timed(times->draw_us, [&] { return inner(input, artifact, cancellation); });
+    };
     helper_problem_ = std::make_shared<std::string>();
     if (helper_) operations.prepare = [helper = helper_, gaps_only, problem = helper_problem_, remember = std::move(remember), inner = std::move(operations.prepare)](
         const shader_activation::Input& input, const shader_activation::Cancellation& cancellation) {

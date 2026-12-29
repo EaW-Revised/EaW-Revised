@@ -251,6 +251,7 @@ public:
     // the view mutex. An unchanged revision lets the child HUD keep its cached text without locking or copying.
     [[nodiscard]] std::uint64_t pause_notice_revision() const noexcept;
     [[nodiscard]] sim::SeatId local_seat() const;
+    [[nodiscard]] bool is_host() const;
     // The match chat hub (null until the match chat starts), for the window and for tests. Safe from any thread.
     [[nodiscard]] std::shared_ptr<net::MatchChatHub> chat_hub() const;
     // Call before handing the driver to the live thread. Empty paths leave the ordinary path untouched.

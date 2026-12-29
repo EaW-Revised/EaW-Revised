@@ -2,6 +2,7 @@
 #include "live_save_transport.hpp"
 #include "eawr/checkpoint/save_file.hpp"
 #include "eawr/checkpoint/checkpoint.hpp"
+#include "eawr/checkpoint/game.hpp"
 #include "eawr/platform/publish_files.hpp"
 
 #include <algorithm>
@@ -117,6 +118,14 @@ LiveSaveSlot describe_unlocked(const std::string& directory, std::string_view na
     auto campaign = decode_campaign(parsed.value());
     if (!campaign) slot.diagnostic = campaign.error();
     else slot.campaign = std::move(campaign).value();
+    // DC-7 #8374: a multiplayer game whose host allowed cheats is marked from its start. Its setup says so; only a multiplayer
+    // save is opened that far. A setup this build cannot read changes nothing here: the load itself refuses such a save.
+    if (slot.campaign) {
+        if (const auto setup = checkpoint::inspect_game_setup(parsed.value())) {
+            slot.space_fleet_grouping = setup.value().space_fleet_grouping;
+            if (!slot.cheated && slot.campaign->multiplayer) slot.cheated = host_allowed_cheats(setup.value());
+        }
+    }
     return slot;
 }
 } // namespace

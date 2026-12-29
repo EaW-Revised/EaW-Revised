@@ -848,6 +848,7 @@ int main() {
     test_staged_source_removal();
     test_upgrade_holder_loss();
     test_skirmish_upgrade_rehoming();
+    test_tech_card_loss();
     test_respawn_inherits_upgrade();
     test_hero_command_ledger();
     test_hero_worker_determinism();

@@ -1,5 +1,6 @@
 #include "eawr/scene/scene.hpp"
 #include "map_mode_internal.hpp"
+#include "backdrop_depth.hpp" // include-guard: keep (the depth bands)
 #include "particle_texture_load.hpp"
 
 namespace eawr::presentation::godot_backend {
@@ -322,7 +323,7 @@ bool MapParticleProvider::sync_attached(const particles::MapEffectPlan& before,
                 const particles::MapEffectRecord& record = after.records[found->second];
                 if (record.effect_logical_path == old.effect_logical_path && record.seed == old.seed
                     && record.capacity == old.capacity && record.scale_raw == old.scale_raw
-                    && record.emitter_frame == old.emitter_frame) {
+                    && record.emitter_frame == old.emitter_frame && record.backdrop == old.backdrop) {
                     placement.effect_plan_index = found->second;
                     running[found->second] = true;
                     kept.push_back(std::move(placement));
@@ -381,6 +382,8 @@ void MapParticleProvider::start_attached(const particles::MapEffectPlan& plan, c
     auto system = particles::load_alo(bytes.value(), effect.effect_logical_path);
     if (!system) { fail(core::format_diagnostic(system.error())); return; }
     if (system.value().emitters.empty()) { fail("particle system declares no emitters"); return; }
+    // The haze round a planet lies where its planet lies: the body hides the part behind it, and the world shows over both.
+    if (effect.backdrop) system.value().depth_scale = backdrop_depth_scale;
     const bool needs_mesh = std::any_of(system.value().emitters.begin(), system.value().emitters.end(),
         [&](const auto& emitter) {
             return system.value().version == particles::AloParticleVersion::legacy_v1

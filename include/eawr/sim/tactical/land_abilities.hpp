@@ -139,11 +139,16 @@ struct AbilityRangeContext {
     std::optional<math::Fixed> activation_min, activation_max; // Activation_Min_Range, Activation_Max_Range
     friend constexpr bool operator==(const AbilityRangeContext&, const AbilityRangeContext&) noexcept = default;
 };
+// WLAB-70: a mine order aims at a marker that faces zero. Like any target it widens the range by its half size on the side
+// the order comes from (AT-10). `dx` and `distance` run from the holder to the marker.
+[[nodiscard]] math::Fixed land_mark_reach(const LandPayloadProfile& payload, math::Fixed dx, math::Fixed distance) noexcept;
 // A physical land body binds a named attack to its own Unit_Ability, independently of
 // the command card on the company wrapper.
 inline constexpr std::uint32_t land_attack_activation_slot = 0xfffe0016U;
 inline constexpr std::uint32_t land_confusion_destination_slot = 0xfffe0017U;
 inline constexpr std::uint32_t land_burning_slot = 0xfffe0018U; // LR11-39/41, coordinator-reserved
+inline constexpr std::uint32_t land_mine_scatter_slot = 0xfffe001cU; // WLAB-70, coordinator-reserved
+inline constexpr std::uint32_t land_converted_decay_slot = 0xfffe001eU; // WLAB-83, coordinator-reserved
 // LR11-38..42: Burning_Damage_Per_Second, On_Fire_Speed_Modifier, Targeting_Allowed_When_Burning,
 // Can_Indigenous_Unit_Stop of a combustible type. `walks` is false for LAND_TEAM_INFANTRY_LOCOMOTOR.
 struct LandBurnRule {
@@ -152,6 +157,17 @@ struct LandBurnRule {
     friend bool operator==(const LandBurnRule&, const LandBurnRule&) = default;
 };
 inline constexpr std::uint32_t land_burn_interval = 30; // LR11-39: frames, code value
+// WLEN-46/52: a type with the INDIGENOUS_UNIT behaviour wanders. Without Can_Indigenous_Unit_Stop (absent: yes) it never stands.
+struct LandWanderRule {
+    bool can_stop{true};
+    friend bool operator==(const LandWanderRule&, const LandWanderRule&) = default;
+};
+// WLEN-48: a body's Death_Explosions entry count and the ascending indices of the entries with the EXPLOSION behaviour.
+struct LandDeathBlast {
+    std::uint32_t count{};
+    std::vector<std::uint32_t> fleeing;
+    friend bool operator==(const LandDeathBlast&, const LandDeathBlast&) = default;
+};
 enum class LandAttackStyle : std::uint8_t { manual, earthquake, generic, eat, sweep };
 struct LandAttackProfile {
     LandAttackStyle style{};
@@ -168,14 +184,16 @@ struct LandAttackProfile {
     std::uint32_t charge_frames{}; // WLAB-55: how long a directed drain rests after it ends
     std::uint32_t attach_frame{}, damage_frame{}, toss_release_frame{};
     math::Fixed heal_amount{}, arc_width{}, arc_min{}, arc_max{}, speed{};
+    math::Fixed arc_step{}; // WLAB-48: turns the sweep advances per service; `travel` counts the slices
     math::Fixed catch_distance{}, periodic_damage{};
     std::string projectile_damage;
     std::uint32_t damage_type{no_type_index};
     bool shield_damage{true}, hitpoint_damage{true};
     bool reverse_sweep{};
     DamageKind damage_kind{DamageKind::unspecified}; // UA-07: a creature attack's authored Damage_Type; presentation only
-    // WLAB-55: Drain_Effect_Name between the caster's and the victim's bones, and the cue of the activation. Presentation only.
-    std::string beam_effect, source_bone, target_bone, activate_sfx;
+    // WLAB-42: how long the Force lightning clip holds its caster, and how far into it the bolts start.
+    std::uint32_t cast_frames{}, bolt_frames{};
+    AbilityLook look{}; // WLAB-42, WLAB-55: the lightning between the caster's and the victims' bones, and its effects
 };
 
 // LR11-25: coordinates relative to the caster. Activation limits do not bound collateral.

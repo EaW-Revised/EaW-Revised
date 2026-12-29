@@ -33,6 +33,23 @@ namespace eawr::viewer::galactic {
     return row != rows.end() && row->player == player && row->planet == id && row->discovered;
 }
 
+// WGUI-18/28: whether `player` sees a unit of `owner` and `type` at a planet. The unit may be used up already, so this applies the
+// map's orbit marker rule to its facts: an allied unit, or a nonstealth one while fleet presence there is known. The planet
+// itself must be discovered, for the owner too. An unknown type or planet fails closed.
+[[nodiscard]] inline bool unit_seen_at(const sim::galactic::GalacticSnapshot& snapshot, const PlayerId player,
+    const PlayerId owner, const sim::galactic::TypeId type, const ObjectId planet) {
+    if (!observer_discovery(snapshot, player, planet).value_or(false)) return false;
+    const auto& observer = *snapshot.observer();
+    if (owner == player) return true;
+    for (const auto& row : observer.players)
+        if (row.player == player && std::find(row.allies.begin(), row.allies.end(), owner) != row.allies.end()) return true;
+    const auto traits = std::find_if(observer.types.begin(), observer.types.end(), [&](const auto& row) { return row.type == type; });
+    if (traits == observer.types.end() || traits->stealth_object || traits->stealth_hero) return false;
+    const auto rows = snapshot.observations();
+    return std::any_of(rows.begin(), rows.end(), [&](const auto& row) {
+        return row.player == player && row.planet == planet && row.knowledge.fleet_presence; });
+}
+
 // WGUI-05/60/62: the alternate surface set one planet draws. An undiscovered galaxy planet shows the
 // authored grid shell (alternate 2) in whatever scene layer it sits, but only when its model has one;
 // a model with no alternate-2 surface (a mod planet) keeps the camera's rule so it never vanishes.
@@ -603,6 +620,9 @@ public:
     std::optional<PointerPoint> box_start, box_end;
     ObjectId dragged{};
     std::vector<ObjectId> multiselection;
+    // WST-142: while a plot has switched fleet combining off, this player's merges, launches into the same planet's
+    // orbit and landings on a planet it owns are refused.
+    std::optional<PlayerId> combine_off_for;
     // WGUI-52: these describe the rectangle only, never widget drag activation.
     static constexpr float rectangle_outline = 3.0F, rectangle_alpha = 0.2F;
 
@@ -784,11 +804,11 @@ public:
             if (intent.destination_slot && *intent.destination_slot > 2) return std::nullopt;
             return MoveFleet{intent.source, intent.path, intent.destination_slot, false, intent.destination_actor};
         case DropKind::merge:
-            if (!intent.target || intent.source == intent.target) return std::nullopt;
+            if (!intent.target || intent.source == intent.target || combine_off_for) return std::nullopt;
             return MergeFleets{intent.source, intent.target};
         case DropKind::land: {
             const auto* target = planet(planets, intent.planet);
-            if (!target || !target->discovered) return std::nullopt;
+            if (!target || !target->discovered || (combine_off_for && target->allegiance == *combine_off_for)) return std::nullopt;
             return LandFleet{intent.source, intent.planet};
         }
         case DropKind::orbit_slot: return SetFleetOrbitSlot{intent.source, intent.slot};
@@ -817,13 +837,13 @@ public:
                 }
                 return LaunchFleet{std::move(order.units), intent.path, intent.destination_slot, intent.destination_actor};
             }
-            if (intent.land_on_arrival) return std::nullopt;
+            if (intent.land_on_arrival || combine_off_for) return std::nullopt;
             return order;
         }
         case DropKind::ability: {
             // WGUI-172: preserve the producer's typed capability. The sim revalidates
             // eligibility, ownership, price and preparation identity at execution.
-            if (!gates.hud_enabled || gates.action_menu || gates.selection_locked || !intent.ability) return std::nullopt;
+            if (!gates.hud_enabled || gates.action_menu || !intent.ability) return std::nullopt;
             return std::visit([&](const auto& order) -> std::optional<CommandPayload> {
                 using Order = std::decay_t<decltype(order)>;
                 if constexpr (std::is_same_v<Order, MoveFleet>) {

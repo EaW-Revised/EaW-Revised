@@ -99,6 +99,7 @@ class ReleaseVersionTests(unittest.TestCase):
         lines = ['cmake_minimum_required(VERSION 3.25)',
                  'include("${CMAKE_CURRENT_LIST_DIR}/cmake/EawrReleaseVersion.cmake")',
                  'project(Stand VERSION ${EAWR_RELEASE_VERSION} LANGUAGES NONE)', version_lines,
+                 'set(EAWR_LAUNCHER_VERSION "${PROJECT_VERSION}-preview.2.kit.6")',
                  'foreach(name eawr_launcher.rc mods_start.rc eawr_launcher.manifest)',
                  '    configure_file(${name}.in ${CMAKE_CURRENT_BINARY_DIR}/out/${name} @ONLY)',
                  'endforeach()']
@@ -110,7 +111,7 @@ class ReleaseVersionTests(unittest.TestCase):
             self.assertIn("FILEVERSION " + fields.replace(".", ","), text)
             self.assertIn("PRODUCTVERSION " + fields.replace(".", ","), text)
             self.assertIn(f'VALUE "FileVersion", "{version}"', text)
-            self.assertIn(f'VALUE "ProductVersion", "{version}"', text)
+            self.assertIn(f'VALUE "ProductVersion", "{version}-preview.2.kit.6"', text)
             self.assertNotIn("@", text)
         manifest = (tree / "b/out/eawr_launcher.manifest").read_text(encoding="utf-8")
         self.assertIn(f'version="{fields}"', manifest)
@@ -144,12 +145,37 @@ class ReleaseVersionTests(unittest.TestCase):
                 self.assertEqual(rv.read(path), good)
 
     def test_kit_label_is_version_plus_suffix(self):
-        self.assertEqual(rv.kit_label("", "0.3.3"), "0.3.3")
-        self.assertEqual(rv.kit_label("c-clang", "0.3.3"), "0.3.3c-clang")
-        self.assertEqual(rv.kit_label("c", "0.3.14.1"), "0.3.14.1c")
-        for bad in ("a b", "x" * 25, "../x", "é", "1", ".1"):
+        self.assertEqual(rv.kit_label("-preview.2.kit.6", "0.3.3"), "0.3.3-preview.2.kit.6")
+        self.assertEqual(rv.kit_label("-preview.0.kit.999", "0.3.14.1"), "0.3.14.1-preview.0.kit.999")
+        for bad in ("a b", "x" * 25, "../x", "é", "1", ".1", "", "c", "-kit.6", "-kit6", "-preview.2", "-rc1", "-preview.2.kit.0",
+                    "-preview.02.kit.6", "-preview.2.kit.06", "-preview.2.kit.6c", "-preview.2.kit.1000"):
             with self.subTest(suffix=bad), self.assertRaises(ValueError):
                 rv.kit_label(bad, "0.3.3")
+
+    def test_the_python_rule_reports_what_the_game_reports(self):
+        """Every game_release() expectation of tests/core/main.cpp, run through reported_release()."""
+        source = (ROOT / "tests/core/main.cpp").read_text(encoding="utf-8")
+        cases = re.findall(r'game_release\("([^"]*)"(?: \+ sha)?(?: \+ "[^"]*")?, "([^"]+)"\) == "([^"]*)"', source)
+        self.assertEqual(len(cases), source.count("core::game_release(") - 1)  # all but the empty project version
+        for identity, version, reported in cases:
+            with self.subTest(identity=identity):
+                self.assertEqual(rv.reported_release(identity.split("+")[0], version), reported)
+        self.assertTrue(rv.reports_kit_labels((ROOT / rv.BUILD_LABEL).read_text(encoding="utf-8")))
+
+    def test_an_identity_must_show_its_label(self):
+        commit = "+" + "a" * 40 + "+gcsync2"
+        self.assertIsNone(rv.identity_problem("0123456789abcdef0.3.16-preview.2" + commit, "0.3.16-preview.2"))
+        self.assertIsNone(rv.identity_problem("0.3.16" + commit, "0.3.16"))
+        self.assertEqual(rv.identity_problem("0.3.16" + commit, "0.3.16-preview.2"), "calls itself 0.3.16, not 0.3.16-preview.2")
+        self.assertEqual(rv.identity_problem("0.3.16-kit.6" + commit, "0.3.16-kit.6"), "is labelled 0.3.16-kit.6, which the launcher shows as 0.3.16")
+
+    def test_the_order_is_the_launchers(self):
+        """Checked against update_version.gd of the launcher 0.3.4: previews, their kits, the release, the next version."""
+        order = ["0.3.15.1", "0.3.16-kit.6", "0.3.16-preview.0.kit.1", "0.3.16-preview.1", "0.3.16-preview.1.kit.9", "0.3.16-preview.2",
+                 "0.3.16-preview.2.kit.6", "0.3.16-preview.2.kit.10", "0.3.16-preview.3", "0.3.16-preview.10", "0.3.16", "0.3.16.1",
+                 "0.3.17-preview.0.kit.1", "0.3.17-preview.1"]
+        self.assertEqual(sorted(reversed(order), key=rv.order_key), order)
+        self.assertEqual(len({rv.order_key(version) for version in order}), len(order))
 
     def test_label_must_start_with_the_version_without_extending_it(self):
         self.assertEqual(rv.check_label("0.3.3c", "0.3.3"), "c")
@@ -230,7 +256,8 @@ class ReleaseVersionTests(unittest.TestCase):
         self.assertEqual(run("check-tag", "v0.0.1").returncode, 1)
         self.assertEqual(run("check-tag", "v" + rv.read() + "-rc1").returncode, 1 if rv.is_hotfix(rv.read()) else 0)
         self.assertEqual(run("check-tag", "v" + rv.read() + "-rc0").returncode, 1)
-        self.assertEqual(run("label", "c").stdout.strip(), rv.read() + "c")
+        self.assertEqual(run("label", "-preview.2.kit.6").stdout.strip(), rv.read() + "-preview.2.kit.6")
+        self.assertEqual(run("label", "c").returncode, 1)
         self.assertEqual(run("bogus").returncode, 2)
 
     def test_release_docs_point_at_the_file(self):

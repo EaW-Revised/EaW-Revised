@@ -1,19 +1,29 @@
 #include "galactic/command_control_state.hpp"
+#include "galactic/story_feed_pass.hpp"
 #include "galactic/story_hud_state.hpp"
 #include "galactic/story_click_gate.hpp"
 #include "galactic/story_gui_properties.hpp"
 #include "galactic/story_text_layout.hpp"
 #include "galactic/story_text_state.hpp"
+#include "galactic/tutorial_arrow_list.hpp"
 #include "galactic/text_reveal.hpp"
 #include "eawr/platform/live_story_feed.hpp"
 
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include <algorithm>
+#include <array>
 #include <cassert>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <map>
+#include <memory>
+#include <optional>
 #include <set>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -161,6 +171,11 @@ int case_galactic_story_hud_state_tests() {
         assert(hud.flashes().empty() && (hud.take_finished() == std::vector<std::string>{"b_mission"}));
         hud.stop_flash("b_mission");
         assert(hud.take_finished().empty());
+        const st::ConsumerRequest stop{st::Consumer::gui, "GUI_Component_Stop_Flash", {"B_MISSION"}};
+        hud.flash_until_pressed("b_mission");
+        assert(hud.apply(stop) && hud.flashes().empty());
+        assert(hud.apply(stop) && hud.take_finished() == std::vector<std::string>{"b_mission"}); // an idle one: nothing
+        assert(hud.apply(flash("b_mission")) && hud.apply(stop) && hud.flashes().empty());
         // A FLASH_GUI for the same button makes the flash a finite one again.
         hud.flash_until_pressed("b_mission");
         hud.advance(5.0);
@@ -220,6 +235,32 @@ int case_galactic_story_hud_state_tests() {
         static_assert(!StoryLockGate{false, true, false}.drops_button(true, false)); // no lock
         static_assert(!StoryLockGate{true, false, false}.drops_button(true, false)); // a battle or a loading screen
         static_assert(!StoryLockGate{true, true, true}.drops_button(true, false));   // a menu or the battle prompt is open
+    }
+    {
+        // WST-142: fleet combining is on until a plot switches it off, and on again when one switches it on.
+        StoryHudState hud;
+        assert(hud.fleet_combine());
+        assert(hud.apply(control("ENABLE_FLEET_COMBINE", "0")) && !hud.fleet_combine() && !hud.controls_locked());
+        assert(hud.apply(control("ENABLE_FLEET_COMBINE", "1")) && hud.fleet_combine());
+    }
+    {
+        // WST-147: a plot's planet-selection lock, apart from the control lock.
+        StoryHudState hud;
+        assert(!hud.planet_selection_locked());
+        assert(hud.apply(control("LOCK_PLANET_SELECTION", "1")) && hud.planet_selection_locked() && !hud.controls_locked());
+        assert(hud.apply(control("LOCK_PLANET_SELECTION", "0")) && !hud.planet_selection_locked());
+    }
+    {
+        // WST-145: one forced planet per slot type; a later show moves it, "0" clears the type wherever it was.
+        StoryHudState hud;
+        const auto slot = [](std::string planet, std::string type, std::string flag) {
+            return st::ConsumerRequest{st::Consumer::gui, "SHOW_SPECIAL_SLOT", {std::move(planet), std::move(type), std::move(flag)}};
+        };
+        assert(hud.apply(slot("Alpha", "CORRUPTION_SLOT", "1")) && hud.special_slots().at("CORRUPTION_SLOT") == "Alpha");
+        assert(hud.apply(slot("Beta", "CORRUPTION_SLOT", "1")) && hud.special_slots().at("CORRUPTION_SLOT") == "Beta");
+        assert(hud.apply(slot("Alpha", "RAID_SLOT", "1")) && hud.special_slots().size() == 2);
+        assert(hud.apply(slot("Alpha", "CORRUPTION_SLOT", "0")) && hud.special_slots().size() == 1 && hud.special_slots().contains("RAID_SLOT"));
+        assert(!hud.apply({st::Consumer::gui, "SHOW_SPECIAL_SLOT", {"Alpha"}}));
     }
     {
         // Requests that are not this class's are left alone, never an abort.
@@ -427,6 +468,365 @@ int case_galactic_story_hud_state_tests() {
         batch = {{1, control("LOCK_CONTROLS", "0")}};
         publish(0);
         assert(read(true) == eawr::platform::LiveStoryFeed::retention && !hud.controls_locked());
+
+        // #13349 (WST-142/145/147): so do the planet-selection lock, fleet combining and the forced slots, each slot keyword by itself.
+        const auto slot = [](const char* planet, const char* keyword, const char* on) {
+            return st::ConsumerRequest{st::Consumer::gui, "SHOW_SPECIAL_SLOT", {planet, keyword, on}}; };
+        using Slots = std::map<std::string, std::string>;
+        batch = {{1, control("LOCK_PLANET_SELECTION", "1")}, {1, control("ENABLE_FLEET_COMBINE", "0")},
+            {1, slot("Kessel", "RAID_SLOT", "1")}, {1, slot("Kessel", "STEAL_SLOT", "1")}};
+        publish(0);
+        assert(read(false) == 4 && hud.planet_selection_locked() && !hud.fleet_combine() && hud.special_slots().size() == 2);
+        batch = {{1, control("LOCK_PLANET_SELECTION", "0")}, {1, control("ENABLE_FLEET_COMBINE", "1")}, {1, slot("Kessel", "RAID_SLOT", "0")},
+            {1, slot("Byss", "CORRUPTION_SLOT", "1")}, {1, slot("Ryloth", "CORRUPTION_SLOT", "1")}, {2, control("LOCK_PLANET_SELECTION", "1")}};
+        publish(300);
+        assert(read(true) == eawr::platform::LiveStoryFeed::retention + 4); // the latest Corruption request only
+        assert(!hud.planet_selection_locked() && hud.fleet_combine()
+            && (hud.special_slots() == Slots{{"CORRUPTION_SLOT", "Ryloth"}, {"STEAL_SLOT", "Kessel"}}));
+        batch = {{1, control("ENABLE_FLEET_COMBINE", "0")}, {1, control("LOCK_PLANET_SELECTION", "1")}};
+        publish(300);
+        assert(read(true) == eawr::platform::LiveStoryFeed::retention + 2 && hud.planet_selection_locked() && !hud.fleet_combine());
+
+        // The music a script stopped, and the command-bar movie, whoever owns its plot: the latest request of each comes first.
+        const auto bar = [](const char* name, std::vector<std::string> parameters) {
+            return st::ConsumerRequest{st::Consumer::movie, name, std::move(parameters)}; };
+        const auto before = cursor;
+        batch = {{1, {st::ConsumerRequest{st::Consumer::control, "STOP_ALL_MUSIC", {}}}}, {7, bar("COMMANDBAR_MOVIE", {"Speaker_Loop", "1"})},
+            {1, {st::ConsumerRequest{st::Consumer::control, "RESUME_MODE_BASED_MUSIC", {}}}}, {7, bar("STOP_COMMANDBAR_MOVIE", {})}};
+        publish(300);
+        const auto lost = feed.after(before, 1);
+        const auto name_of = [&](const std::size_t at) { return std::get<st::ConsumerRequest>(lost.events[at].event.payload).reward_name; };
+        assert(lost.incomplete && lost.events.size() == eawr::platform::LiveStoryFeed::retention + 2
+            && name_of(0) == "RESUME_MODE_BASED_MUSIC" && name_of(1) == "STOP_COMMANDBAR_MOVIE");
+    }
+    {
+        // #12261 (WST-144): a script's stop survives a reader falling behind, and every flash change counts in feed order.
+        // StoryFeedPass is the viewer's own pass; the summary's window is stood in for by a flag.
+        const auto none = [](st::Player) -> const st::GoalsState* { return nullptr; };
+        const auto quiet = [] { return st::SummaryRequest{st::SummaryAction::refresh_or_flash, {}, {}}; };
+        const auto open = [] { return st::SummaryRequest{st::SummaryAction::open, {}, {}}; };
+        const auto stop = [](std::string name) { return st::ConsumerRequest{st::Consumer::gui, "GUI_Component_Stop_Flash", {std::move(name)}}; };
+        struct Seat {
+            eawr::platform::LiveStoryFeed feed;
+            StoryHudState hud;
+            StoryFeedPass pass;
+            bool window_open{};
+            std::map<std::string, double> buttons; // what the HUD last wrote to each control
+            std::size_t frame(const bool incomplete, const std::set<st::Player>& humans = {1}) {
+                pass.read(hud, "b_story", [&](const std::uint64_t cursor) { return feed.after(cursor, 1, humans); },
+                    [&](const auto& published) { assert(published.incomplete == incomplete); },
+                    [&](const auto& row) {
+                        const auto* summary = std::get_if<st::SummaryRequest>(&row.event.payload);
+                        if (summary && summary->action == st::SummaryAction::open) window_open = true;
+                        return summary && summary->action == st::SummaryAction::refresh_or_flash && !window_open;
+                    },
+                    [](const st::ConsumerRequest& request) {
+                        return request.reward_name == "FLASH_PRODUCTION_CHOICE" ? std::vector<std::string>{"b_build"} : std::vector<std::string>{};
+                    });
+                const auto requests = pass.take_requests().size();
+                draw();
+                return requests;
+            }
+            void draw() {
+                hud.draw([&](const std::string& name, const std::optional<double> level) { buttons[name] = level.value_or(0.0); });
+            }
+            [[nodiscard]] bool flashing(const std::string_view name = "b_story") const {
+                return std::any_of(hud.flashes().begin(), hud.flashes().end(), [&](const auto& row) { return row.component == name; });
+            }
+        };
+        const auto publish = [&](Seat& seat, std::vector<st::PresentationEvent> batch, const int fillers) {
+            for (int i = 0; i < fillers; ++i) batch.push_back({1, flash("filler")});
+            seat.feed.publish(batch, none);
+        };
+        Seat seat;
+        publish(seat, {{1, quiet()}}, 0);
+        seat.frame(false);
+        assert(seat.flashing());
+        // The stop is in the lost part. It is found under any spelling of the name.
+        publish(seat, {{1, stop("B_STORY")}}, 300);
+        seat.frame(true);
+        assert(!seat.flashing());
+        // The flash that ended before the next overflow does not come back.
+        publish(seat, {}, 300);
+        seat.frame(true);
+        assert(!seat.flashing());
+        // The mission and its stop are both lost: no flash is left. A later mission keeps its flash.
+        publish(seat, {{1, quiet()}, {1, stop("b_story")}}, 300);
+        seat.frame(true);
+        assert(!seat.flashing());
+        publish(seat, {{1, stop("b_story")}, {1, quiet()}}, 300);
+        seat.frame(true);
+        assert(seat.flashing());
+        // The press always ends it, and an older stop is not told again.
+        seat.hud.stop_flash("b_story");
+        publish(seat, {{1, quiet()}}, 0);
+        seat.frame(false);
+        assert(seat.flashing());
+        publish(seat, {}, 300);
+        seat.frame(true);
+        assert(seat.flashing());
+        // Another human's stop is not this seat's. The stop of a plot nobody plays is, like its missions.
+        publish(seat, {{2, stop("b_story")}}, 300);
+        seat.frame(true, {1, 2});
+        assert(seat.flashing());
+        publish(seat, {{3, stop("b_story")}}, 0);
+        seat.frame(false, {1, 2});
+        assert(!seat.flashing());
+        publish(seat, {{3, quiet()}}, 0);
+        seat.frame(false, {1, 2});
+        assert(seat.flashing());
+        publish(seat, {{3, stop("b_story")}}, 300);
+        seat.frame(true, {1, 2});
+        assert(!seat.flashing());
+        {
+            // A quiet mission and its stop are published after the summary has read the frame's feed. Both parts of the HUD
+            // share that read, so the pair stays together for the next frame.
+            Seat split;
+            assert(split.frame(false) == 0);
+            publish(split, {{1, quiet()}, {1, stop("B_Story")}}, 0);
+            assert(split.pass.take_requests().empty()); // the HUD's part of the same frame
+            split.draw();
+            assert(!split.flashing());
+            assert(split.frame(false) == 1 && !split.flashing());
+            assert(split.frame(false) == 0 && !split.flashing());
+            publish(split, {{1, quiet()}}, 0);
+            split.frame(false);
+            assert(split.flashing());
+            // The press ends any flash.
+            split.hud.stop_flash("b_story");
+            split.frame(false);
+            assert(!split.flashing() && split.buttons.at("b_story") == 0.0);
+        }
+        {
+            // One frame: a finite flash, its stop, then a quiet mission. The mission's flash is the last change.
+            Seat order;
+            publish(order, {{1, flash("b_story")}, {1, stop("b_story")}, {1, quiet()}}, 0);
+            order.frame(false);
+            order.hud.advance(2.0);
+            assert(order.flashing());
+            // A finite flash after the mission: three pulses, then the end.
+            publish(order, {{1, quiet()}, {1, flash("b_story")}}, 0);
+            order.frame(false);
+            assert(order.flashing());
+            order.hud.advance(2.0);
+            assert(!order.flashing());
+        }
+        {
+            // The button is lit, a quarter second into a pulse. A stop or a finite start before the new mission starts the
+            // pulse again; a mission alone keeps its phase.
+            const auto lit = [&](Seat& reset) {
+                publish(reset, {{1, quiet()}}, 0);
+                reset.frame(false);
+                reset.hud.advance(0.25);
+                assert(std::abs(reset.hud.intensity(reset.hud.flashes().front()) - 0.5) < 1e-9);
+            };
+            const auto finite = [] { return flash("b_story"); };
+            for (const auto& first : {stop("b_story"), finite()}) {
+                Seat reset;
+                lit(reset);
+                publish(reset, {{1, first}, {1, quiet()}}, 0);
+                reset.frame(false);
+                assert(reset.hud.flashes().size() == 1 && reset.hud.intensity(reset.hud.flashes().front()) > 0.999);
+                assert(reset.buttons.at("b_story") > 0.999);
+                reset.hud.advance(2.0);
+                assert(reset.flashing());
+            }
+            Seat kept;
+            lit(kept);
+            publish(kept, {{1, quiet()}}, 0);
+            kept.frame(false);
+            assert(std::abs(kept.buttons.at("b_story") - 0.5) < 1e-9);
+        }
+        {
+            // At the limit of flashes a stop makes room for the next start of the same frame.
+            Seat full;
+            std::vector<st::PresentationEvent> batch{{1, quiet()}, {1, flash("b_a")}};
+            for (std::size_t i = 2; i < StoryHudState::max_flashes; ++i) batch.push_back({1, flash("b_" + std::to_string(i))});
+            publish(full, std::move(batch), 0);
+            full.frame(false);
+            assert(full.hud.flashes().size() == StoryHudState::max_flashes);
+            publish(full, {{1, stop("b_story")}, {1, flash("b_b")}, {1, stop("b_a")}, {1, quiet()}}, 0);
+            full.frame(false);
+            assert(full.hud.flashes().size() == StoryHudState::max_flashes);
+            assert(full.flashing("b_b") && full.flashing() && !full.flashing("b_a"));
+            assert(full.buttons.at("b_b") > 0.999 && full.buttons.at("b_a") == 0.0);
+        }
+        {
+            // A stop and a new flash in one frame, frame after frame: the button shows the new flash, not the resting look.
+            Seat again;
+            publish(again, {{1, flash("b_x")}}, 0);
+            again.frame(false);
+            for (int i = 0; i < 3; ++i) {
+                again.hud.advance(0.25);
+                publish(again, {{1, stop("b_x")}, {1, flash("b_x")}}, 0);
+                again.frame(false);
+                assert(again.buttons.at("b_x") > 0.999);
+            }
+            // The build button of a production choice is flashed at its row too.
+            publish(again, {{1, st::ConsumerRequest{st::Consumer::gui, "FLASH_PRODUCTION_CHOICE", {"Unit"}}}, {1, stop("b_build")}}, 0);
+            again.frame(false);
+            assert(!again.flashing("b_build"));
+        }
+        {
+            // The window opens at its row: a mission before it flashes the button, one after it does not. A new session reads
+            // its own feed from the start.
+            Seat window;
+            publish(window, {{1, open()}, {1, quiet()}}, 0);
+            window.frame(false);
+            assert(!window.flashing());
+            Seat before;
+            publish(before, {{1, quiet()}, {1, open()}}, 0);
+            before.frame(false);
+            assert(before.flashing());
+            before.feed = {};
+            before.pass.reset();
+            before.hud.reset();
+            before.window_open = false;
+            publish(before, {{1, flash("b_x")}}, 0);
+            assert(before.frame(false) == 1 && !before.flashing() && before.flashing("b_x") && before.buttons.at("b_story") == 0.0);
+        }
+    }
+    {
+        // #13464 (WST-124): the tutorial arrows of a display that fell behind, or that read nothing during a battle, are those of one
+        // that read every request. `rules` takes the requests without any feed, and each battle tick drops what it must.
+        using Feed = eawr::platform::LiveStoryFeed;
+        using Arrows = TutorialArrowList;
+        const auto none = [](st::Player) -> const st::GoalsState* { return nullptr; };
+        const auto is_button = [](const std::string& name) { return name.starts_with("b_"); };
+        const auto gui = [](const char* name, std::vector<std::string> parameters) {
+            return st::ConsumerRequest{st::Consumer::gui, name, std::move(parameters)}; };
+        const auto button = [&](const char* name, std::string label) { return gui("FLASH_GUI", {name, std::move(label)}); };
+        const auto planet = [&](const char* region, const char* index, std::string label, const char* keep) {
+            return gui("FLASH_PLANET_GUI", {"Kessel", region, index, std::move(label), keep}); };
+        const auto hide = [&](std::string label) { return gui("HIDE_TUTORIAL_CURSOR", {std::move(label)}); };
+        struct Display {
+            StoryHudState hud; StoryFeedPass pass; Arrows arrows; unsigned resyncs{}, moves{}; std::size_t lost{};
+        };
+        struct Scene {
+            Feed feed; Display steady, late, away; Arrows rules; std::vector<st::PresentationEvent> batch;
+            void add(st::ConsumerRequest request, const st::Player owner = 1) { batch.push_back({owner, std::move(request)}); }
+        };
+        const auto read = [&](Scene& scene, Display& display) {
+            display.pass.read(display.hud, "b_story", [&](const std::uint64_t cursor) { return scene.feed.after(cursor, 1, {1, 2}); },
+                [&](const auto& published) { display.resyncs += published.incomplete; display.lost = published.lost_arrows.size(); },
+                [](const auto&) { return false; }, [](const auto&) { return std::vector<std::string>{}; });
+            for (const auto& request : display.pass.take_requests())
+                static_cast<void>(display.arrows.apply(request, is_button, [&](const auto&) { ++display.moves; }));
+        };
+        const auto tick = [&](Scene& scene, const bool battle = false) { // the steady display reads after every one
+            const auto still = [](const auto&) {};
+            for (const auto& event : scene.batch)
+                if (const auto* request = std::get_if<st::ConsumerRequest>(&event.payload); request && event.owner == 1)
+                    static_cast<void>(scene.rules.apply({*request, StoryFeedPass::Request::Kind::live}, is_button, still));
+            if (battle) static_cast<void>(scene.rules.apply({{st::Consumer::control, std::string(eawr::platform::story_battle_request), {}},
+                StoryFeedPass::Request::Kind::live}, is_button, still));
+            scene.feed.publish(scene.batch, none, Feed::Clock::time_point{}, battle ? std::set<st::Player>{1} : std::set<st::Player>{});
+            read(scene, scene.steady);
+            if (!battle) read(scene, scene.away);
+            assert(scene.steady.resyncs == 0 && scene.steady.arrows.arrows() == scene.rules.arrows());
+        };
+        const auto fill = [&](Scene& scene, const int rows, const bool battle = false) {
+            for (int i = 0; i < rows; ++i) {
+                scene.batch.push_back({1, st::SoundRequest{"other rows"}});
+                if (i % 100 == 99) tick(scene, battle);
+            }
+            tick(scene, battle);
+        };
+        const auto labels = [](const Display& display) {
+            std::string all;
+            for (const auto& arrow : display.arrows.arrows()) all += (arrow.label.empty() ? "-" : arrow.label) + " ";
+            return all;
+        };
+        const auto same = [&](Scene& scene) {
+            read(scene, scene.late);
+            return scene.late.arrows.arrows() == scene.steady.arrows.arrows() && scene.away.arrows.arrows() == scene.steady.arrows.arrows();
+        };
+
+        // Two arrows with one label, one without, a flashed picture and a planet without a valid slot; a lost hide of each, and one
+        // that finds nothing. The lost requests neither flash nor move the camera.
+        Scene scene;
+        scene.add(button("b_a", "L")); scene.add(button("b_b", "")); scene.add(button("b_c", "L"));
+        tick(scene); assert(same(scene) && labels(scene.late) == "L - L ");
+        scene.late.hud.advance(60.0);
+        scene.add(hide("L")); scene.add(hide("ABSENT")); scene.add(hide("")); scene.add(button("picture", "P"));
+        scene.add(planet("FLASH_FLEET", "3", "F", "")); scene.add(planet("FLASH_PLANET", "", "N", ""));
+        scene.add(gui("FLASH_PRODUCTION_CHOICE", {"Unit", "U"})); scene.add(button("b_d", "D")); scene.add(button("b_other", "O"), 2);
+        fill(scene, 300);
+        assert(same(scene) && labels(scene.late) == "L N U D " && scene.late.arrows.arrows()[0].name == "b_c");
+        assert(scene.late.resyncs == 1 && scene.late.moves == 0 && scene.steady.moves == 1 && scene.late.hud.flashes().empty());
+
+        // A battle drops all but the kept planet arrow: the ones from before it, whose request the late display had read or lost, and
+        // the ones asked for while it ran. A hide after it cannot hit a dropped one. What comes when it is over stays.
+        scene.add(planet("FLASH_PLANET", "", "L", "keep")); tick(scene);
+        fill(scene, 10, true);
+        scene.add(button("b_e", "L")); scene.add(planet("FLASH_TROOPS", "", "K", "1")); fill(scene, 10, true);
+        assert(labels(scene.steady) == "L K ");
+        scene.add(button("b_f", "L")); scene.add(hide("L")); scene.add(button("b_g", "G")); tick(scene);
+        assert(labels(scene.steady) == "K L G " && scene.away.arrows.arrows() == scene.steady.arrows.arrows()); // without an overflow
+        fill(scene, 300);
+        assert(same(scene) && labels(scene.late) == "K L G " && scene.late.resyncs == 2);
+        // A battle that is the only news, inside the window and lost.
+        for (const int rows : {0, 300}) {
+            Scene only;
+            only.add(button("b_a", "")); tick(only); assert(same(only) && labels(only.late) == "- ");
+            fill(only, 0, true); fill(only, rows);
+            assert(same(only) && only.late.arrows.arrows().empty() && only.late.resyncs == (rows ? 1U : 0U));
+        }
+
+        // Mixed requests, many times the window, on the map and across battles. The late display reads after every 300th to 900th row.
+        std::uint32_t seed = 13464;
+        const auto pick = [&](const std::uint32_t of) { seed = seed * 1664525U + 1013904223U; return (seed >> 16U) % of; };
+        for (const bool battles : {false, true}) {
+            Scene mixed;
+            std::size_t most{}, checks{};
+            bool battle = false;
+            for (int round = 0; round < 40; ++round) {
+                const auto rows = 300 + pick(600);
+                for (std::uint32_t row = 0; row < rows; ++row) {
+                    const std::string label = std::array<const char*, 4>{"", "A", "B", "C"}[pick(4)];
+                    switch (pick(12)) {
+                    case 0: case 1: mixed.add(button(pick(2) ? "b_a" : "b_b", label)); break;
+                    case 2: mixed.add(button("picture", label)); break;
+                    case 3: mixed.add(planet("FLASH_FLEET", pick(2) ? "1" : "7", label, pick(2) ? "keep" : "")); break;
+                    case 4: mixed.add(planet(pick(4) ? "FLASH_PLANET" : "nothing", "", label, pick(2) ? "keep" : "")); break;
+                    case 5: mixed.add(gui("FLASH_PRODUCTION_CHOICE", {"Unit", label})); break;
+                    case 6: case 7: case 8: mixed.add(hide(label)); break;
+                    case 9: mixed.add(button("b_other", label), 2); break;
+                    default: mixed.batch.push_back({1, st::SoundRequest{"other rows"}});
+                    }
+                    if (pick(20) == 0) {
+                        tick(mixed, battle);
+                        most = std::max(most, mixed.steady.arrows.arrows().size());
+                        if (battles && pick(6) == 0) battle = !battle;
+                    }
+                }
+                battle = false;
+                tick(mixed);
+                assert(same(mixed));
+                checks += !mixed.steady.arrows.arrows().empty();
+            }
+            assert(mixed.late.resyncs == 40 && most == Arrows::capacity && checks > 10);
+        }
+
+        // The memory. A script that repeats one request fills nothing: ten of it are enough. Beyond the bound the oldest requests are
+        // forgotten; a display that missed those shows what the remembered ones leave, so no arrow stays up for good.
+        Scene bound;
+        const auto repeat = [&](const st::ConsumerRequest& request) {
+            for (int i = 0; i < 3000; ++i) { bound.add(request); if (i % 100 == 99) tick(bound); }
+        };
+        repeat(gui("FLASH_PRODUCTION_CHOICE", {"Unit", "U"})); repeat(button("picture", "U")); fill(bound, 300);
+        assert(same(bound) && bound.late.arrows.arrows().size() == Arrows::capacity && bound.late.lost == 2 * Arrows::capacity);
+        repeat(hide("U")); fill(bound, 300);
+        assert(same(bound) && bound.late.arrows.arrows().empty() && bound.late.lost == Arrows::capacity);
+        bound.add(button("b_old", "OLD")); bound.add(button("b_stays", "STAYS")); tick(bound); assert(same(bound));
+        bound.add(hide("OLD"));
+        for (int i = 0; i < 1000; ++i) {
+            bound.add(button("b_a", std::to_string(i))); bound.add(hide(std::to_string(i)));
+            if (i % 50 == 49) tick(bound);
+        }
+        bound.add(button("b_last", "LAST")); fill(bound, 300);
+        read(bound, bound.late);
+        assert(bound.late.lost == Feed::arrow_retention && labels(bound.steady) == "STAYS LAST " && labels(bound.late) == "LAST ");
     }
     {
         // A disabled shell is hidden; re-enabling does not show it. A later
@@ -647,6 +1047,317 @@ int case_galactic_story_hud_state_tests() {
         assert(feed.finish_movie(6) && feed.after(5, 1).incomplete && feed.after(5, 1).through == feed.through());
     }
     {
+        // #10786: a reader that falls behind the bounded feed ends with the lines of one that read every row: a redrawn panel, one
+        // that was removed, timed lines and lines it already showed.
+        using st::Consumer;
+        using Feed = eawr::platform::LiveStoryFeed;
+        const auto none = [](st::Player) { return static_cast<const st::GoalsState*>(nullptr); };
+        // Two clocks: a line's life counts the time drawn, its letters the wall clock (GFC-39/40). Each text is 100 letters long,
+        // and one of WRAP_ is three wrapped lines of 40.
+        constexpr float rate = 120.0F;
+        struct Reader {
+            StoryTextState view; std::uint64_t cursor{}; double last{-1.0}; unsigned resyncs{};
+            std::shared_ptr<eawr::platform::LiveStoryTextWatch> watch{std::make_shared<eawr::platform::LiveStoryTextWatch>()};
+            std::map<std::uint64_t, TextReveal> letters;
+            void show(const double now) { // as the widget does: a known line goes on, a new one starts where it stands by now
+                const auto wall = static_cast<float>(now + 10.0);
+                auto before = std::exchange(letters, {});
+                for (const auto& line : view.lines()) {
+                    auto& reveal = letters[line.cursor];
+                    if (const auto old = before.find(line.cursor); old != before.end()) reveal = old->second;
+                    else {
+                        const std::vector<std::size_t> lengths = line.text_id.starts_with("WRAP_") ? std::vector<std::size_t>{40, 40, 40} : std::vector<std::size_t>{100};
+                        reveal.begin(lengths, line.teletype, wall, static_cast<float>(line.shown_seconds), rate);
+                    }
+                    reveal.advance(wall, rate);
+                }
+            }
+            [[nodiscard]] double visible(const std::uint64_t row) const {
+                double units{};
+                for (const auto& line : letters.at(row).lines()) units += line.progress;
+                return units;
+            }
+            [[nodiscard]] std::size_t letters_of(const std::string& id) const {
+                for (const auto& line : view.lines()) if (line.text_id == id) return letters.at(line.cursor).visible(0);
+                return 0;
+            }
+        };
+        struct Scene {
+            Feed feed; Reader steady, behind; std::vector<st::PresentationEvent> batch; double now{};
+            bool drawn{true}; // off: the wall clock runs, but no drawn time passes
+            static Feed::Clock::time_point at(const double seconds) {
+                return Feed::Clock::time_point{} + std::chrono::duration_cast<Feed::Clock::duration>(std::chrono::duration<double>(1000.0 + seconds));
+            }
+            void read(Reader& reader) {
+                const auto got = feed.read(reader.watch, reader.view.shown(), reader.cursor, 1, {}, at(now));
+                reader.resyncs += got.incomplete;
+                reader.view.read(got, reader.cursor, reader.last < 0.0 || !drawn ? 0.0 : now - reader.last);
+                reader.last = now;
+                reader.show(now);
+            }
+            void text(const std::string& id, const std::string& seconds, const bool remove = false) {
+                batch.push_back({7, st::ConsumerRequest{Consumer::text, "SCREEN_TEXT", {id, seconds, "", remove ? "remove" : ""}}});
+            }
+            void sounds(const int rows) { for (int i = 0; i < rows; ++i) batch.push_back({1, st::SoundRequest{"other rows"}}); }
+            void publish() { feed.publish(batch, [](st::Player) { return static_cast<const st::GoalsState*>(nullptr); }, at(now)); }
+            void panel(const std::string& prefix, const int lines, const bool show = true) {
+                for (int i = 0; i < lines; ++i) { text(prefix + std::to_string(i), "", true); if (show) text(prefix + std::to_string(i), "-1"); }
+            }
+        };
+        const auto step = [&](Scene& scene, const int frames = 1) { // the steady reader never misses a frame of 0.1 s
+            for (int i = 0; i < frames; ++i) {
+                do { // a long batch in parts that fit the window
+                    const auto end = scene.batch.begin() + static_cast<std::ptrdiff_t>(std::min<std::size_t>(scene.batch.size(), 200));
+                    std::vector<st::PresentationEvent> part(scene.batch.begin(), end);
+                    scene.batch.erase(scene.batch.begin(), end);
+                    scene.feed.publish(part, none, Scene::at(scene.now));
+                    scene.read(scene.steady);
+                } while (!scene.batch.empty());
+                scene.now += 0.1;
+            }
+        };
+        const auto same = [](const Scene& scene) {
+            const auto& a = scene.steady.view.lines(); const auto& b = scene.behind.view.lines();
+            return a.size() == b.size() && std::equal(a.begin(), a.end(), b.begin(), [&](const auto& x, const auto& y) {
+                // The steady reader is up to one frame off, and its letters up to one frame for each wrapped line.
+                return x.text_id == y.text_id && x.cursor == y.cursor && std::abs(x.seconds_left - y.seconds_left) < 0.15
+                    && std::abs(scene.steady.visible(x.cursor) - scene.behind.visible(y.cursor)) < 3.0 * 0.1 * rate + 0.5; });
+        };
+        const auto catch_up = [&](Scene& scene) {
+            const auto before = scene.behind.resyncs;
+            scene.read(scene.behind);
+            assert(scene.behind.resyncs == before + 1 && scene.steady.resyncs == 0 && same(scene));
+        };
+        const auto shows = [](const Scene& scene, const std::string& id) {
+            const auto& lines = scene.behind.view.lines();
+            return std::any_of(lines.begin(), lines.end(), [&](const auto& line) { return line.text_id == id; });
+        };
+
+        Scene scene;
+        scene.panel("PLANET_A_", 100); scene.text("KEPT", "-1"); scene.text("RUNS_OUT", "3"); scene.text("GOES_ON", "60");
+        step(scene); scene.read(scene.behind);
+        assert(scene.behind.resyncs == 0 && scene.behind.view.lines().size() == 103 && same(scene));
+        const auto identity = [&](const std::string& id) {
+            for (const auto& line : scene.behind.view.lines()) if (line.text_id == id) return line.identity;
+            return std::uint64_t{};
+        };
+        const auto kept = identity("KEPT"), goes_on = identity("GOES_ON"), redrawn = identity("PLANET_A_0");
+        // Two redraws of the panel between two reads, one timed line that starts and ends in the gap, and one that is still up.
+        scene.panel("PLANET_A_", 100); scene.text("MISSED", "1"); scene.text("HALF_WAY", "10");
+        step(scene, 30);
+        scene.panel("PLANET_A_", 99);
+        step(scene, 20);
+        catch_up(scene);
+        assert(scene.behind.view.lines().size() == 103 && !shows(scene, "RUNS_OUT") && !shows(scene, "MISSED") && shows(scene, "HALF_WAY"));
+        assert(identity("KEPT") == kept && identity("GOES_ON") == goes_on); // what it already showed does not start again
+        assert(identity("PLANET_A_0") != redrawn);
+        assert(scene.behind.letters_of("PLANET_A_0") == 100); // up for two seconds: the steady reader has shown it all
+        // The panel makes way for another one, and that one goes too.
+        scene.panel("PLANET_A_", 100, false); scene.panel("PLANET_B_", 90); step(scene, 2);
+        catch_up(scene);
+        assert(!shows(scene, "PLANET_A_0") && shows(scene, "PLANET_B_89"));
+        scene.panel("PLANET_B_", 90, false); for (int i = 0; i < 300; ++i) scene.text("ABSENT", "", true);
+        step(scene, 2);
+        catch_up(scene);
+        assert(scene.behind.view.lines().size() == 3 && shows(scene, "KEPT"));
+        // #13363: 200 lines at once cost none of the older ones its place.
+        scene.panel("LONG_", 200); step(scene);
+        catch_up(scene);
+        assert(scene.behind.view.lines().size() == 203 && shows(scene, "LONG_0") && identity("KEPT") == kept && identity("GOES_ON") == goes_on);
+        scene.batch.push_back({7, st::ConsumerRequest{Consumer::text, "Remove_All_Text", {}}}); scene.panel("AFTER_", 2);
+        scene.sounds(300); // an overflow without text
+        step(scene);
+        catch_up(scene);
+        assert(scene.behind.view.lines().size() == 2);
+        // After the resync ordinary rows apply again.
+        scene.text("AFTER_0", "", true); step(scene); scene.read(scene.behind);
+        assert(same(scene) && scene.behind.view.lines().size() == 1);
+        // A reader that joins late gets every line that no row took off. Its display has drawn nothing yet, so a timed one has its
+        // whole life, as for a late reader whose rows are all still in the window; the letters are long there.
+        scene.text("OLD", "2"); step(scene, 50);
+        scene.behind = {};
+        scene.read(scene.behind);
+        assert(scene.behind.resyncs == 1 && scene.behind.view.lines().size() == 2 && shows(scene, "AFTER_1"));
+        assert(scene.behind.view.lines().back().text_id == "OLD" && scene.behind.view.lines().back().seconds_left == 2.0
+            && scene.behind.letters_of("OLD") == 100);
+        // An unknown seat gets no text either way; every known one gets the text of all plots (they belong to player 7 here).
+        const auto unknown = scene.feed.after(0, std::nullopt);
+        assert(unknown.incomplete && unknown.events.empty() && unknown.text_lines.empty());
+        for (const st::Player seat : {1U, 2U, 7U}) assert(scene.feed.after(0, seat).text_lines.size() == 2);
+
+        // A timed line that ran out leaves a permanent one its place.
+        Scene cap;
+        for (int i = 0; i < 127; ++i) cap.text("P" + std::to_string(i), "-1");
+        cap.publish(); cap.read(cap.steady); cap.read(cap.behind);
+        cap.now = 0.5; cap.text("T", "0.25");
+        cap.publish(); cap.read(cap.steady); cap.read(cap.behind);
+        assert(cap.steady.view.lines().size() == 127 && cap.behind.view.lines().size() == 127);
+        cap.now = 0.55; cap.text("K", "-1");
+        cap.publish(); cap.read(cap.steady);
+        cap.sounds(256); cap.publish(); cap.read(cap.steady);
+        catch_up(cap);
+        assert(cap.behind.view.lines().size() == 128 && shows(cap, "P0") && shows(cap, "K") && !shows(cap, "T"));
+        // Lines that ran out never put out one that is up, however many there were: through ordinary reads, and for a reader that
+        // read only the first line, or none, before the feed overflowed. The feed forgets a line whose time is over first.
+        for (const bool knows_it : {false, true}) for (const int others : {128, 1100}) {
+            Scene brief;
+            brief.publish(); brief.read(brief.steady); brief.read(brief.behind);
+            brief.text("L", "600"); step(brief);
+            if (knows_it) brief.read(brief.behind);
+            for (int i = 0; i < others; ++i) {
+                brief.text("SHORT_" + std::to_string(i), "0.05");
+                if (others == 128 || i % 50 == 49) step(brief);
+                assert(brief.steady.view.lines().size() == 1);
+            }
+            brief.sounds(256); step(brief);
+            assert(brief.feed.after(0, 1).text_lines.size() == std::min<std::size_t>(static_cast<std::size_t>(others) + 1, Feed::timed_text_retention));
+            catch_up(brief);
+            assert(brief.behind.view.lines().size() == 1 && shows(brief, "L"));
+        }
+        // #13363: more lines on a busy display, over an overflow. Every older line is still up, before and after the others go.
+        Scene mixed;
+        for (int i = 0; i < 100; ++i) mixed.text("P" + std::to_string(i), "-1");
+        mixed.publish(); mixed.read(mixed.steady); mixed.read(mixed.behind);
+        for (int i = 0; i < 60; ++i) mixed.text("TIMED_" + std::to_string(i), "60");
+        mixed.sounds(256); step(mixed); catch_up(mixed);
+        assert(mixed.behind.view.lines().size() == 160 && shows(mixed, "P0") && shows(mixed, "TIMED_59"));
+        for (int i = 0; i < 10; ++i) mixed.text("TIMED_" + std::to_string(i), "", true);
+        mixed.sounds(256); step(mixed); catch_up(mixed);
+        assert(mixed.behind.view.lines().size() == 150 && shows(mixed, "P0"));
+        // One short line, and one that stays until it is removed again, both inside a gap and read by the steady reader only.
+        for (const char* seconds : {"0.05", "-1"}) {
+            mixed.text("GUEST", seconds); step(mixed);
+            assert(mixed.steady.view.lines().size() == (seconds[0] == '-' ? 151U : 150U));
+            mixed.text("GUEST", "", true); mixed.sounds(256); step(mixed); catch_up(mixed);
+            assert(mixed.behind.view.lines().size() == 150 && shows(mixed, "P0"));
+        }
+
+        // At the safety cap the oldest line that stays goes, for both readers, and does not come back when a later one is removed.
+        // Timed lines do not count there. Of those the one with the least time left makes room.
+        Scene limit;
+        constexpr int most = static_cast<int>(StoryTextState::max_lines);
+        for (int i = 0; i < most; ++i) limit.text("P" + std::to_string(i), "-1");
+        step(limit); catch_up(limit);
+        assert(limit.behind.view.lines().size() == StoryTextState::max_lines);
+        limit.text("GUEST", "-1"); limit.text("GUEST", "", true); limit.sounds(256); step(limit); catch_up(limit);
+        assert(limit.behind.view.lines().size() == StoryTextState::max_lines - 1 && !shows(limit, "P0") && shows(limit, "P1"));
+        for (int i = 0; i < most; ++i) limit.text("TIMED_" + std::to_string(i), i == 500 ? "30" : "60");
+        step(limit); catch_up(limit);
+        assert(limit.behind.view.lines().size() == 2 * StoryTextState::max_lines - 1 && shows(limit, "P1") && shows(limit, "TIMED_500"));
+        limit.text("GUEST", "60"); limit.sounds(256); step(limit); catch_up(limit);
+        assert(limit.behind.view.lines().size() == 2 * StoryTextState::max_lines - 1 && shows(limit, "P1") && shows(limit, "TIMED_0")
+            && !shows(limit, "TIMED_500") && shows(limit, "GUEST"));
+
+        // The full record of timed lines forgets one that is still up. A display keeps it all the same over an overflow, and loses
+        // it when a lost row really took it off. The record is filled by one burst, or by nine batches without an overflow.
+        enum class Lost { sounds, removal, replacement, all, removal_later };
+        for (const bool batches : {false, true})
+            for (const auto lost : {Lost::sounds, Lost::removal, Lost::replacement, Lost::all, Lost::removal_later}) {
+                Scene full;
+                const auto both = [&] { full.read(full.steady); full.read(full.behind); };
+                full.publish(); both();
+                int next = 0;
+                const auto ended = [&](const int lines, const int life) {
+                    full.now += life;
+                    for (int i = 0; i < lines; ++i) full.text("ENDED_" + std::to_string(next++), std::to_string(life));
+                    full.publish(); both();
+                    assert(full.steady.view.lines().empty() && full.behind.view.lines().empty());
+                };
+                if (batches) for (const int life : {256, 128, 64, 32, 16, 8, 4, 2, 1}) ended(life == 1 ? 111 : 114, life);
+                else ended(1023, 1);
+                assert(full.behind.resyncs == (batches ? 0U : 1U));
+                const double start = full.now;
+                full.now = start + 0.125; full.text("L", "0.5"); full.publish(); both();
+                full.now = start + 0.25; full.text("M", "1"); full.publish(); both();
+                const auto record = full.feed.after(0, 1).text_lines;
+                assert(record.size() == Feed::timed_text_retention && std::none_of(record.begin(), record.end(), [](const auto& line) {
+                    return std::get<st::ConsumerRequest>(line.row.event.payload).parameters.front() == "L"; }));
+                const auto rows_of = [](const Reader& reader) {
+                    std::string all;
+                    for (const auto& line : reader.view.lines()) all += line.text_id + "=" + std::to_string(line.seconds_left) + "@" + std::to_string(line.cursor) + " ";
+                    return all;
+                };
+                const auto before = full.behind.view.lines();
+                assert(before.size() == 2 && before[0].text_id == "L" && before[0].seconds_left == 0.25 && before[1].seconds_left == 0.875);
+                if (lost == Lost::removal) full.text("L", "", true);
+                if (lost == Lost::replacement) full.text("L", "2");
+                if (lost == Lost::all) full.batch.push_back({7, st::ConsumerRequest{Consumer::text, "Remove_All_Text", {}}});
+                full.publish(); full.read(full.steady);
+                const auto overflow = [&] {
+                    const auto resyncs = full.behind.resyncs;
+                    full.sounds(256); full.publish(); full.read(full.steady);
+                    full.sounds(1); full.publish(); both();
+                    assert(full.behind.resyncs == resyncs + 1 && rows_of(full.behind) == rows_of(full.steady));
+                };
+                overflow();
+                const auto& lines = full.behind.view.lines();
+                if (lost == Lost::sounds || lost == Lost::removal_later) {
+                    assert(lines.size() == 2 && lines[0].identity == before[0].identity && lines[0].seconds_left == 0.25);
+                    overflow(); // once more: it still stands
+                    assert(lines.size() == 2 && lines[0].identity == before[0].identity);
+                }
+                if (lost == Lost::removal_later) { full.text("L", "", true); full.publish(); full.read(full.steady); overflow(); }
+                if (lost == Lost::removal || lost == Lost::removal_later) assert(lines.size() == 1 && lines[0].text_id == "M");
+                if (lost == Lost::replacement) assert(lines.size() == 2 && lines[1].text_id == "L" && lines[1].seconds_left == 2.0);
+                if (lost == Lost::all) assert(lines.empty());
+            }
+        // A seat without a view gets no text, but its own lines stay until a row takes them off.
+        Scene seat;
+        seat.text("A", "-1"); seat.text("B", "-1"); seat.publish(); seat.read(seat.behind);
+        seat.text("B", "", true); seat.sounds(256); seat.publish();
+        const auto blind = seat.feed.read(seat.behind.watch, seat.behind.view.shown(), seat.behind.cursor, std::nullopt);
+        assert(blind.incomplete && blind.events.empty() && blind.text_lines.empty() && blind.standing_text == std::vector<std::uint64_t>{1});
+
+        // A line is charged the whole time drawn since the last read, also when it came at the end of it: one unrelated row more,
+        // so an overflow, does not change that.
+        for (const int sounds : {255, 256}) for (const bool outlives : {false, true}) {
+            Scene frame;
+            frame.publish(); frame.read(frame.steady); frame.read(frame.behind);
+            frame.now = 0.5; frame.text("T", outlives ? "0.75" : "0.25"); frame.publish(); frame.read(frame.steady);
+            frame.sounds(sounds); frame.publish(); frame.read(frame.steady); frame.read(frame.behind);
+            assert(frame.behind.resyncs == (sounds == 256 ? 1U : 0U) && frame.steady.resyncs == 0 && same(frame));
+            assert(frame.behind.view.lines().size() == (outlives ? 1U : 0U));
+            if (outlives) assert(frame.behind.view.lines()[0].seconds_left == 0.25 && frame.behind.letters_of("T") == 0);
+        }
+
+        // The life counts the time drawn, the letters the wall clock. Without drawn time a line of 0.25 s is alive after 0.25 s.
+        Scene still;
+        still.drawn = false;
+        still.publish(); still.read(still.behind);
+        still.text("SHORT", "0.25"); still.publish(); still.read(still.steady);
+        still.sounds(256); still.publish();
+        still.now = 0.25; still.read(still.steady);
+        catch_up(still);
+        assert(shows(still, "SHORT") && still.behind.view.lines()[0].seconds_left == 0.25);
+        assert(still.steady.letters_of("SHORT") == 30 && still.behind.letters_of("SHORT") == 30);
+        // And the letters of a line that is new to the reader start where the other reader's stand.
+        Scene late;
+        late.publish(); late.read(late.behind);
+        late.text("ONE_SECOND", "1"); late.text("WRAP_1", "-1"); late.publish(); late.read(late.steady);
+        late.sounds(256); late.publish();
+        for (int frame = 1; frame <= 6; ++frame) { late.now = 0.125 * frame; late.read(late.steady); }
+        catch_up(late);
+        assert(late.steady.letters_of("ONE_SECOND") == 90 && late.behind.letters_of("ONE_SECOND") == 90);
+        assert(std::abs(late.behind.view.lines()[0].seconds_left - 0.25) < 0.001);
+        assert(late.behind.visible(late.behind.view.lines()[1].cursor) == 90.0); // 40, 40 and 10 of the three wrapped lines
+        late.now = 0.8; late.read(late.steady); late.read(late.behind);
+        assert(late.behind.letters_of("ONE_SECOND") == 96 && late.steady.letters_of("ONE_SECOND") == 96);
+
+        // Behind a full-screen movie nobody sees a line: its life and its letters start when the movie ends.
+        Scene film;
+        film.feed.play_movies(true);
+        film.batch.push_back({7, st::ConsumerRequest{Consumer::movie, std::string(st::full_movie_request), {"intro"}}});
+        film.text("TIMED", "5"); film.panel("PANEL_", 128 + 10); film.text("TIMED", "5");
+        film.publish(); film.read(film.behind);
+        film.now = 60.0; film.read(film.behind);
+        assert(film.behind.resyncs == 0 && film.behind.view.lines().empty() && film.feed.after(0, 1, {}, Scene::at(film.now)).text_lines.empty());
+        assert(film.feed.finish_movie(1, Scene::at(film.now)));
+        film.now = 60.5; film.read(film.behind);
+        const auto& last = film.behind.view.lines().back();
+        assert(film.behind.resyncs == 1 && film.behind.view.lines().size() == 139 && last.text_id == "TIMED"
+            && std::abs(last.seconds_left - 4.5) < 0.01 && film.behind.letters_of("TIMED") == 60);
+    }
+    {
         // SCREEN_TEXT: defaults, until-removed, the removal form, colour and style, and the bound.
         using st::Consumer;
         StoryTextState view;
@@ -671,8 +1382,22 @@ int case_galactic_story_hud_state_tests() {
         assert(text({"TEXT_D", "", "", "remove"}) && view.lines().empty());
         assert(text({"TEXT_B", "", "", "remove", "", "", ""}) && view.lines().empty()); // the removal form shows nothing
         assert(text({"", "3"}) && view.lines().empty()); // no text id: nothing
+        // #13363: in a battle too, a short line costs no older one its place; only the safety cap does, for a line that stays.
         for (int i = 0; i < 200; ++i) text({"TEXT_" + std::to_string(i), "-1"});
-        assert(view.lines().size() == StoryTextState::max_lines);
+        assert(text({"SHORT", "1"}) && view.lines().size() == 201);
+        view.advance(1.0);
+        assert(view.lines().size() == 200 && view.lines()[0].text_id == "TEXT_0");
+        for (std::size_t i = 200; i < StoryTextState::max_lines; ++i) text({"TEXT_" + std::to_string(i), "-1"});
+        assert(text({"SHORT", "1"}) && view.lines().size() == StoryTextState::max_lines + 1 && view.lines()[0].text_id == "TEXT_0");
+        assert(text({"TEXT_LAST", "-1"}) && view.lines().size() == StoryTextState::max_lines + 1 && view.lines()[0].text_id == "TEXT_1");
+        // #10786: a battle uses this state without a feed. Lines that ran out never put out one that is up.
+        view = StoryTextState{};
+        assert(text({"L", "60"}));
+        for (int i = 0; i < 128; ++i) {
+            assert(text({"SHORT_" + std::to_string(i), "0.05"}) && view.lines().size() == 2);
+            view.advance(0.1);
+        }
+        assert(view.lines().size() == 1 && view.lines()[0].text_id == "L" && std::abs(view.lines()[0].seconds_left - 47.2) < 0.001);
         assert(!view.apply({1, st::ConsumerRequest{Consumer::gui, "FLASH_GUI", {"b"}}}) && !view.apply({1, st::SoundRequest{"x"}}));
     }
     {

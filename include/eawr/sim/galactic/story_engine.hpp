@@ -27,6 +27,17 @@ namespace eawr::sim::galactic::story {
 // #10359: the GuiClick component that stands for the story summary closing (WST-84 STORY_GENERIC CLOSE_STORY_DIALOG). No HUD
 // control can carry the name; click_listeners() lists it when a plot has a STORY_GENERIC event naming CLOSE_STORY_DIALOG.
 inline constexpr std::string_view close_story_dialog_click = "STORY_GENERIC:CLOSE_STORY_DIALOG";
+// WST-140: the command bar's own STORY_GENERIC names ride the click the same way: a mouse press (CLICK) and the start of a
+// planet's fleet icon drag (START_FLEET_DRAG). click_listeners() lists each when a plot has a STORY_GENERIC event naming it.
+inline constexpr std::string_view click_generic = "STORY_GENERIC:CLICK";
+inline constexpr std::string_view start_fleet_drag_generic = "STORY_GENERIC:START_FLEET_DRAG";
+inline constexpr std::array<std::string_view, 3> generic_clicks{close_story_dialog_click, click_generic, start_fleet_drag_generic};
+// The STORY_GENERIC name a click component stands for (its text after the colon), or empty for an ordinary click.
+[[nodiscard]] constexpr std::string_view generic_click_name(const std::string_view component) noexcept {
+    for (const auto token : generic_clicks)
+        if (component == token) return token.substr(token.find(':') + 1);
+    return {};
+}
 // WST-38: a seat selecting a planet, sent as this prefix and the planet's id in decimal. No authored control carries it;
 // click_listeners() lists the bare prefix when a plot has a STORY_SELECT_PLANET event.
 inline constexpr std::string_view select_planet_click = "STORY_SELECT_PLANET:";
@@ -304,6 +315,9 @@ struct Config {
     // WST-34: the engine runs a tactical battle's own plot, not the galaxy's: STORY_TACTICAL_DESTROY keeps its tactical
     // meaning there (an object destroyed in the battle) and is not fed from the galaxy's removals.
     bool tactical_plot{};
+    // WGT-31: what SET_SANDBOX_OBJECTIVES writes into the battle objectives plot, in order (its objective texts and the
+    // faction its win objective waits for). Empty: no such plot is loaded and the reward does nothing.
+    std::vector<PlotCommand> sandbox_objectives;
 };
 
 // WST-56/68: one event's extra dialog lines, as the goals of its dialog show them.

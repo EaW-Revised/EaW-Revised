@@ -140,6 +140,13 @@ struct BattleResult {
     friend bool operator==(const BattleResult&, const BattleResult&) = default;
 };
 
+// WGT-84, WBP-19/27/32: the planet records that one battle step changes. `built` holds the pad children finished in the step, in
+// completion order, with the pad's map enable level. `removed` holds the children that were sold or killed, also by the death of
+// their pad; one that a script despawned, or whose pad it despawned, was only detached, which removes no record.
+struct TacticalBuiltChanges {
+    std::vector<sim::galactic::TacticalBuiltStructure> removed, built;
+};
+
 // Replaceable deterministic solver seam (WAR-28/51). The model owns its bounded progress and
 // checkpoint encoding; GameSession never supplies a wall clock or invents a FoC solver here.
 class AutoResolveModel {

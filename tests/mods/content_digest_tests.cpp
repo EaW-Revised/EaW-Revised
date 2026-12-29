@@ -2,6 +2,7 @@
 // Per-mod content digest (include/eawr/mods/content_digest.hpp) against synthetic trees made by the test.
 #include "eawr/core/abandoned_work.hpp"
 #include "eawr/mods/content_digest.hpp"
+#include "eawr/mods/digest_progress.hpp"
 #include "eawr/mods/discovery.hpp"
 #include "eawr/mods/fingerprint.hpp"
 #include "eawr/platform/native_read.hpp"
@@ -949,6 +950,63 @@ void test_shared_partial_between_processes() {
     }
 }
 
+// #9009: the log lines while mods are hashed. A look never holds up a hashing thread, and the digest is the same with and without.
+void test_progress_lines() {
+    Scratch scratch;
+    const auto mod = scratch.path() / "mod", cache = scratch.path() / "cache";
+    make_tiny(mod);
+    auto record = record_for(mod);
+    const std::string where = steam::path_to_utf8(scratch.path());
+    std::atomic<bool> release{false};
+    std::atomic<int> opened{0};
+    auto options = fast(cache);
+    options.worker_count = 1;
+    options.on_open = [&](std::string_view) {   // the second file is held open
+        if (++opened == 2) while (!release) std::this_thread::sleep_for(2ms);
+    };
+    const auto start = std::chrono::steady_clock::now();
+    std::vector<std::string> lines;
+    DigestProgressLog log;
+    {
+        ContentDigests digests(options);
+        digests.apply(record, true);
+        while (opened < 2) std::this_thread::sleep_for(2ms);
+        for (int second = 0; second < 25; ++second)
+            if (auto line = log.step(start + std::chrono::seconds(second), digest_progress(digests, {&record, 1}, start))) lines.push_back(*line);
+        CHECK(lines.size() == 3);   // 0 s, 10 s, 20 s
+        CHECK(lines.front().find("mod hashing: 1 of 3 files, ") == 0);
+        CHECK(lines.front().find("0 of 1 mods done, now " + record.key) != std::string::npos);
+        release = true;
+        CHECK(finished(digests, record).sha256 == kTinyDigest);
+        const auto progress = digest_progress(digests, {&record, 1}, start + 1h);
+        CHECK(progress.settled() && progress.files_done == 3 && progress.files_reused == 0 && progress.mods_failed == 0);
+        CHECK(progress.bytes_done == progress.bytes_total && progress.bytes_total == 38);
+        CHECK(progress.elapsed < 30min);   // until the job ended, not until somebody looked
+        const auto last = log.step(start + 21s, progress);
+        CHECK(last && last->find("mod hashing done in ") == 0 && last->find("3 of 3 files") != std::string::npos
+              && last->find(" 0 files reused, 1 mods") != std::string::npos);
+        CHECK(log.finished() && !log.step(start + 2h, progress));
+        if (last) lines.push_back(*last);
+    }
+    for (const auto& line : lines) CHECK(line.find(where) == std::string::npos);
+    // The next start finds the finished digest: one line, everything reused, nothing read.
+    ContentDigests next(fast(cache));
+    auto again = record_for(mod);
+    next.apply(again, true);
+    const auto cached = digest_progress(next, {&again, 1}, start);
+    CHECK(cached.settled() && cached.files_reused == 3 && cached.files_done == 3 && cached.elapsed == 0ms);
+    // A mod that cannot be hashed ends the wait too and is named as such; no mods, no line.
+    auto missing = record_for(mod);
+    missing.key = "mods:gone";
+    missing.state = ModState::missing;
+    next.apply(missing, true);
+    DigestProgressLog failed;
+    const auto line = failed.step(start, digest_progress(next, {&missing, 1}, start));
+    CHECK(line && line->find("1 of them without a result") != std::string::npos);
+    DigestProgressLog none;
+    CHECK(!none.step(start, digest_progress(next, {}, start)) && none.finished());
+}
+
 void test_background_io_off_same_digest() {
     Scratch scratch;
     const auto mod = scratch.path() / "mod";
@@ -1011,6 +1069,7 @@ void test_quit_leaves_a_stuck_job_running() {
 
 int main() {
     test_pause_and_adopt();
+    test_progress_lines();
     test_background_io_off_same_digest();
     test_shared_partial_between_processes();
     test_reader_selection_by_media();

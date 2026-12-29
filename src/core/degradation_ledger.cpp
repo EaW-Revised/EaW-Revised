@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <chrono>
 #include <ctime>
+#include <iterator>
 #include <map>
 #include <mutex>
 #include <random>
@@ -23,6 +24,7 @@ struct Tally {
     std::string example_detail;
     bool has_example{};
     Severity severity{Severity::info};
+    std::map<std::string, std::string> listed; // object -> detail, at most listed_limit
 };
 
 void fill_defaults(SessionInfo& info);
@@ -173,8 +175,9 @@ std::string commit_of_build(const std::string_view build) {
     return {};
 }
 
-void record(const std::string_view code, const std::string_view source, const std::string_view object,
-            const std::string_view detail, const Severity severity) {
+namespace {
+void add(const std::string_view code, const std::string_view source, const std::string_view object,
+         const std::string_view detail, const Severity severity, const bool list) {
     if (code.empty()) return;
     auto key_code = bounded(code, code_limit);
     auto key_source = source.empty() ? std::string(unknown_source) : bounded(source, source_limit);
@@ -194,6 +197,22 @@ void record(const std::string_view code, const std::string_view source, const st
         tally.has_example = true;
     }
     tally.severity = std::max(tally.severity, severity);
+    if (!list) return;
+    const auto [entry, added] = tally.listed.try_emplace(key_object, key_detail);
+    if (!added && key_detail < entry->second) entry->second = key_detail;
+    // The smallest names stay, whatever order they came in.
+    if (tally.listed.size() > listed_limit) tally.listed.erase(std::prev(tally.listed.end()));
+}
+} // namespace
+
+void record(const std::string_view code, const std::string_view source, const std::string_view object,
+            const std::string_view detail, const Severity severity) {
+    add(code, source, object, detail, severity, false);
+}
+
+void record_listed(const std::string_view code, const std::string_view source, const std::string_view object,
+                   const std::string_view detail, const Severity severity) {
+    add(code, source, object, detail, severity, true);
 }
 
 std::string source_for_layer(const std::string_view layer_id) {
@@ -317,7 +336,8 @@ LedgerSnapshot snapshot() {
     result.classes.reserve(s.tallies.size());
     for (const auto& [key, tally] : s.tallies) {
         result.classes.push_back({key.first, key.second, tally.object_hashes.size(), tally.occurrences,
-                                  tally.example_object, tally.example_detail, tally.severity});
+                                  tally.example_object, tally.example_detail, tally.severity, {}});
+        for (const auto& [object, detail] : tally.listed) result.classes.back().listed.push_back({object, detail});
     }
     return result;
 }
@@ -351,7 +371,13 @@ std::string summary_json(const LedgerSnapshot& snap) {
             + ",\"severity\":" + json_quote(core::to_string(entry.severity))
             + ",\"objects\":" + std::to_string(entry.objects) + ",\"occurrences\":" + std::to_string(entry.occurrences)
             + ",\"first_example\":{\"object\":" + json_quote(entry.example_object)
-            + ",\"detail\":" + json_quote(entry.example_detail) + "}}";
+            + ",\"detail\":" + json_quote(entry.example_detail) + '}';
+        // Only a class that names its objects has the field.
+        for (std::size_t at = 0; at < entry.listed.size(); ++at) {
+            out += (at ? "," : ",\"listed\":[") + std::string("{\"object\":") + json_quote(entry.listed[at].object)
+                + ",\"detail\":" + json_quote(entry.listed[at].detail) + '}';
+        }
+        out += entry.listed.empty() ? "}" : "]}";
     }
     return out + "]}\n";
 }

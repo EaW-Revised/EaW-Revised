@@ -1,17 +1,26 @@
 """Keep benchmark summaries honest when a rig output is missing or incomplete."""
 import argparse
+import contextlib
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
+import struct
+import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location("remake_bench", ROOT / "tools/performance/remake_bench.py")
 bench = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(bench)
+sys.path.insert(0, str(ROOT / "tools/performance"))
+import build_toolset  # noqa: E402
 
 
 class RemakeBenchTests(unittest.TestCase):
@@ -589,6 +598,197 @@ class RemakeBenchTests(unittest.TestCase):
         self.assertEqual(heavy.SAVE_TICKS, {"heavy-anaxes": 20310, "heavy-anaxes-ai": 20310, "raw-heavy-yavin": 19700})
         for scene in heavy.SAVE_TICKS:
             self.assertEqual(bench.from_save_tick(scene, None), heavy.SAVE_TICKS[scene])
+
+
+def pe_file(rows=None, linker=(14, 44)):
+    """The start of an .exe; `rows` = (product id, build, objects) of its Rich header, None for no header (lld-link)."""
+    rich = b""
+    if rows is not None:
+        key = 0x5AC31F07
+        words = [0x536E6144, 0, 0, 0]
+        for product, build, count in rows:
+            words += [product << 16 | build, count]
+        rich = b"".join(struct.pack("<I", word ^ key) for word in words) + b"Rich" + struct.pack("<I", key) + bytes(8)
+    offset = 0x80 + len(rich)
+    dos = b"MZ" + bytes(0x3A) + struct.pack("<I", offset) + bytes(0x40)
+    return dos + rich + b"PE\0\0" + bytes(20) + b"\x0b\x02" + bytes(linker) + bytes(64)
+
+
+def msvc_file(build=35211, *more):
+    # The static C runtime's objects come from another build of the same toolset; imports carry product 1.
+    return pe_file([(0x0105, 35207, 140), (0x0001, 0, 101), (0x0105, build, 60), (0x0102, build, 1), *more])
+
+
+def elf_file(*comments):
+    names = b"\0.comment\0.shstrtab\0"
+    comment = b"\0".join(text.encode() for text in comments) + b"\0"
+    header = b"\x7fELF\x02\x01\x01" + bytes(9) + struct.pack("<HHIQQQIHHHHHH", 2, 62, 1, 0, 0, 64 + len(names) + len(comment),
+                                                              0, 64, 0, 0, 64, 3, 2)
+    sections = bytes(64)
+    for name, offset, size in ((1, 64 + len(names), len(comment)), (10, 64, len(names))):
+        sections += struct.pack("<IIQQQQIIQQ", name, 1, 0, 0, offset, size, 0, 0, 1, 0)
+    return header + names + comment + sections
+
+
+GCC = "GCC: (Ubuntu 14.2.0-4ubuntu2~24.04) 14.2.0"
+CLANG = "Ubuntu clang version 18.1.3 (1ubuntu1)"
+
+
+class BuildToolsetTests(unittest.TestCase):
+    """#3681: a matched-pair timing names the compiler of both binaries."""
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+
+    def write(self, name, data):
+        path = self.root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(data if isinstance(data, bytes) else json.dumps(data).encode())
+        return path
+
+    def test_the_marks_in_a_binary_name_its_compiler(self):
+        for data, expected in ((msvc_file(), "MSVC 14.44.35211"), (elf_file(GCC), "GNU 14.2.0"),
+                               (elf_file(GCC, CLANG), "Clang 18.1.3")):
+            toolset = build_toolset.read(self.write("binary", data))
+            self.assertEqual(build_toolset.label(toolset), expected)
+            self.assertEqual((toolset["source"], toolset["sha256"]), ("binary", hashlib.sha256(data).hexdigest()))
+
+    def test_a_binary_that_does_not_prove_its_compiler_is_unknown(self):
+        cases = {"no mark": pe_file(), "clang-cl objects beside the C runtime": msvc_file(35211, (0, 0, 400)),
+                 "only the C runtime is MSVC": pe_file([(0x0105, 35207, 140), (0x0102, 35211, 1)]),
+                 "two compilers": elf_file(GCC, GCC.replace("14.2.0", "13.3.0")), "no comment": elf_file(),
+                 "truncated": msvc_file()[:0x90], "stub": b"MZ", "text": b"hello", "empty": b""}
+        for name, data in cases.items():
+            with self.subTest(name):
+                toolset = build_toolset.read(self.write("binary", data))
+                self.assertEqual(build_toolset.label(toolset), "unknown")
+                self.assertTrue(toolset["reason"])
+
+    def test_the_builds_record_names_a_compiler_the_binary_does_not(self):
+        data = pe_file()
+        exe = self.write("sim/sim_headless.exe", data)
+        record = dict(schemaVersion=1, preset="windows-clang-ninja", sha256=hashlib.sha256(data).hexdigest(),
+                      toolset={"name": "Clang", "version": "20.1.2"})
+        provenance = self.write("sim/provenance.json", record)
+        for path in (exe, provenance):
+            toolset = build_toolset.read(path)
+            self.assertEqual((build_toolset.label(toolset), toolset["source"]), ("Clang 20.1.2", "build record"))
+        # A record from before the field, and one of another file, leave it unknown.
+        self.write("sim/provenance.json", {k: v for k, v in record.items() if k != "toolset"})
+        self.assertEqual(build_toolset.label(build_toolset.read(exe)), "unknown")
+        self.write("sim/provenance.json", dict(record, sha256="0" * 64))
+        toolset = build_toolset.read(exe)
+        self.assertEqual(build_toolset.label(toolset), "unknown")
+        self.assertIn("another file", toolset["reason"])
+
+    def test_an_msvc_preset_in_the_record_explains_unmarked_objects(self):
+        data = msvc_file(35211, (0, 0, 3))
+        exe = self.write("sim_headless.exe", data)
+        self.write("provenance.json", dict(preset="windows-msvc-ninja", sha256=hashlib.sha256(data).hexdigest()))
+        self.assertEqual(build_toolset.label(build_toolset.read(exe)), "MSVC 14.44.35211")
+
+    def test_the_build_tree_names_the_compiler_in_the_toolsets_form(self):
+        self.write("tree/CMakeCache.txt", b"")
+        cmake = self.write("tree/CMakeFiles/3.31.0/CMakeCXXCompiler.cmake",
+                           b'set(CMAKE_CXX_COMPILER_ID "MSVC")\nset(CMAKE_CXX_COMPILER_VERSION "19.44.35211.0")\n')
+        exe = self.write("tree/apps/sim_bench.exe", pe_file())
+        os.utime(cmake, (1000, 1000))
+        toolset = build_toolset.read(exe)
+        self.assertEqual((build_toolset.label(toolset), toolset["source"]), ("MSVC 14.44.35211", "build tree"))
+        os.utime(exe, (500, 500))  # built before the tree was set up with this compiler
+        self.assertEqual(build_toolset.label(build_toolset.read(exe)), "unknown")
+
+    def test_a_pair_says_same_different_or_unknown(self):
+        old, new = msvc_file(35207), msvc_file(35211)
+        read = {name: build_toolset.read(self.write(name, data)) for name, data in
+                (("old", old), ("new", new), ("none", pe_file()))}
+        same = build_toolset.compare(read["new"], read["new"])
+        self.assertEqual(same["verdict"], "same")
+        different = build_toolset.compare(read["old"], read["new"])
+        self.assertEqual(different["verdict"], "different")
+        self.assertIn("TOOLSETS DIFFER (before MSVC 14.44.35207, after MSVC 14.44.35211)", different["note"])
+        self.assertEqual(different["before"]["sha256"], hashlib.sha256(old).hexdigest())
+        for before, after, side in (("none", "new", "before"), ("new", "none", "after"), ("none", "none", "before and after")):
+            block = build_toolset.compare(read[before], read[after])
+            self.assertEqual(block["verdict"], "unknown")  # two unknown compilers are not the same compiler
+            self.assertIn(f"TOOLSET UNKNOWN for {side} ", block["note"])
+
+    def test_pair_command_writes_the_receipt_and_old_receipts_read_as_unknown(self):
+        receipt = self.write("receipt.json", {"rows": [1, 2]})
+        self.assertEqual(build_toolset.receipt_toolsets(json.loads(receipt.read_text()))["verdict"], "unknown")
+        for old in ([], None, {"toolsets": None}, {"toolsets": {}}):
+            self.assertEqual(build_toolset.receipt_toolsets(old)["verdict"], "unknown")
+        before, after = self.write("before", elf_file(GCC)), self.write("after", elf_file(GCC, CLANG))
+        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as errors:
+            code = build_toolset.main(["pair", "--before", str(before), "--after", str(after), "--receipt", str(receipt)])
+        self.assertEqual(code, 0)
+        self.assertIn("TOOLSETS DIFFER", errors.getvalue())
+        written = json.loads(receipt.read_text())
+        self.assertEqual(written["rows"], [1, 2])
+        self.assertEqual(build_toolset.receipt_toolsets(written), written["toolsets"])
+        self.assertEqual([build_toolset.label(written["toolsets"][k]) for k in ("before", "after")], ["GNU 14.2.0", "Clang 18.1.3"])
+
+    def bench_run(self, name, manifest):
+        directory = self.root / name
+        self.write(f"{name}/_spec.json", {"runs": [{"name": "stock-menu"}]})
+        path = self.write(f"{name}-artifact.json", manifest)
+        self.write(f"{name}/viewer-artifact-source.json", dict(manifest=str(path), commit="a" * 40, sha256=manifest["sha256"]))
+        with contextlib.redirect_stdout(io.StringIO()):
+            bench.analyse(directory, {"id": name})
+        return directory / "results.json", path
+
+    def test_bench_results_name_the_viewers_compiler(self):
+        recorded = {"sha256": "1" * 64, "dllSha256": "1" * 64, "toolset": {"name": "Clang", "version": "20.1.2"}}
+        results, manifest = self.bench_run("after", recorded)
+        self.assertEqual(json.loads(results.read_text())["meta"]["viewer_toolset"]["version"], "20.1.2")
+        self.assertIn("(compiler Clang 20.1.2)", results.with_name("results.md").read_text())
+        manifest.unlink()  # analysed again after the build's folder is gone
+        with contextlib.redirect_stdout(io.StringIO()):
+            bench.analyse(results.parent, {})
+        self.assertEqual(build_toolset.label(build_toolset.read(results)), "Clang 20.1.2")
+        # A manifest without the field: the DLL in its zip answers for an MSVC build.
+        dll = msvc_file()
+        archive = self.root / "viewer.zip"
+        with zipfile.ZipFile(archive, "w") as zipped:
+            zipped.writestr("bin/" + build_toolset.VIEWER_DLL, dll)
+        before, _ = self.bench_run("before", {"sha256": hashlib.sha256(dll).hexdigest(), "localZip": str(archive)})
+        block = build_toolset.compare(build_toolset.read(before), build_toolset.read(results))
+        self.assertIn("before MSVC 14.44.35211, after Clang 20.1.2", block["note"])
+        old, _ = self.bench_run("old", {"sha256": "2" * 64})
+        self.assertIn("(compiler unknown)", old.with_name("results.md").read_text())
+        document = json.loads(old.read_text())
+        del document["meta"]["viewer_toolset"]
+        self.assertEqual(build_toolset.label(build_toolset.read(self.write("results.json", document))), "unknown")
+
+    def test_the_base_and_head_viewer_suite_keeps_both_compilers_with_its_timings(self):
+        # The suite's galaxy generator is not needed for the receipt (and is not in the tree).
+        stubs = {name: types.ModuleType(name) for name in ("gc_scale_probe_gen", "gc_scale_probe_gpu")}
+        spec = importlib.util.spec_from_file_location("hud_facts_suite", ROOT / "tools/performance/gc_render_hud_facts_suite.py")
+        suite = importlib.util.module_from_spec(spec)
+        with mock.patch.dict(sys.modules, stubs):
+            spec.loader.exec_module(suite)
+        head = pe_file()
+        case = suite.HudFactsPair("test_cost")
+        case.directory, case.mod = self.root, None
+        case.libraries = {"base": self.write("base.dll", msvc_file()), "head": self.write("head.dll", head)}
+        record = self.write("head.json", {"dllSha256": hashlib.sha256(head).hexdigest(), "toolset": {"name": "Clang", "version": "20.1.2"}})
+
+        def measure(label, campaign, mod, reveal, ai, repeat):
+            return {"label": label, "campaign": campaign, "reveal": reveal, "ai": ai, "repeat": repeat,
+                    "frame_ms": {"avg": 1.0, "p50": 1.0}, "hud_work": {}, "session": {"session_tick": 1},
+                    "phases": {name: {"avg_ms": 1.0, "calls": 1, "total_ms": 1.0} for name in ("hud_facts", "hud_commands")}}
+
+        for records, verdict in (({"base": None, "head": str(record)}, "different"), ({"base": None, "head": None}, "unknown")):
+            with mock.patch.multiple(suite, RECORDS=records, HEAD_ONLY=False), mock.patch.object(case, "measure", measure), \
+                    contextlib.redirect_stdout(io.StringIO()) as output:
+                case.test_cost()
+            toolsets = json.loads((self.root / "cost-toolsets.json").read_text())
+            self.assertEqual((toolsets["verdict"], build_toolset.label(toolsets["before"])), (verdict, "MSVC 14.44.35211"))
+            for line in json.loads((self.root / "cost-summary.json").read_text()):
+                self.assertEqual(line["toolsets"], toolsets)
+            self.assertIn(toolsets["note"], output.getvalue())
 
 
 if __name__ == "__main__":

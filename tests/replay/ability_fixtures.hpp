@@ -31,6 +31,8 @@ inline void expect(const bool condition, const std::string_view message) {
 
 
 inline constexpr std::int64_t one = std::int64_t{1} << 24;
+// FC-06: a unit's first scan is due 30 + 0..15 frames after its creation, so an opening unit has scanned by frame 46.
+inline constexpr unsigned first_scan_done = 46;
 
 
 [[nodiscard]] inline Fixed units(const std::int64_t value) { return Fixed::from_raw(value * one); }

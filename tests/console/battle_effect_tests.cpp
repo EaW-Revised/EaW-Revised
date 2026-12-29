@@ -181,6 +181,191 @@ void test_kill_takes_every_selected_unit() {
     }
 }
 
+// #13483: `heal` puts hull and shields back to full for the named units only, whoever owns them; the refusals; the replay format.
+void test_heal() {
+    auto fixture = battle(true);
+    if (!fixture) return;
+    auto& game = *fixture;
+    std::uint64_t sequence = 1000;
+    for (const eawr::sim::EntityId id : {1U, 2U}) {
+        const auto tick = game.session.completed_tick();
+        expect(static_cast<bool>(game.session.submit(command(tick, 1, sequence++, id, tactical::DamagePayload{units(2000)}))), "the damage submits");
+        expect(static_cast<bool>(game.session.step(eawr::sim::InlineExecutor{})), "the damage steps");
+    }
+    const auto full = game.session.durability_state(3).value();
+    const auto hurt = [&](const eawr::sim::EntityId id) {
+        const auto state = game.session.durability_state(id).value();
+        return state.hull < full.hull && state.shields < full.shields;
+    };
+    expect(hurt(1) && hurt(2), "both ships lost hull and shields");
+    game.counter.sequences[1] = sequence;
+    game.selection = {2};
+    game.run("heal");
+    expect(game.session.durability_state(2)->hull == full.hull && game.session.durability_state(2)->shields == full.shields
+        && !game.session.durability_state(2)->depleted_frame && hurt(1), "heal restores the selection and nothing else");
+    game.run("heal 1");
+    expect(game.session.durability_state(1)->hull == full.hull && game.session.durability_state(1)->shields == full.shields, "heal takes a named unit");
+    const auto records = game.session.debug_use_records(0);
+    expect(records.size() == 2 && records.front().verb == "heal" && records.front().accepted && records.back().accepted, "heal is announced");
+
+    const auto order = [&](std::vector<eawr::sim::EntityId> list, const std::uint32_t value, const tactical::TypeId type) {
+        tactical::PlayerCommand made{{game.session.completed_tick(), 1, game.counter.next(1)}, std::move(list),
+            tactical::BattleCheatPayload{tactical::BattleCheatKind::heal, value, type}};
+        made.debug = true;
+        return made;
+    };
+    expect(!game.session.submit(order({}, 0, 0)) && !game.session.submit(order({1}, 1, 0)) && !game.session.submit(order({1}, 0, corvette_type)),
+        "heal lists units and carries nothing else");
+    expect(static_cast<bool>(game.session.submit(order({999}, 0, 0))), "a heal for a unit that is gone submits");
+    expect(static_cast<bool>(game.session.step(eawr::sim::InlineExecutor{})) && !game.session.debug_use_records(0).back().accepted,
+        "and is refused when it runs");
+    const auto bytes = tactical::write_replay(game.session.record());
+    const auto parsed = bytes ? tactical::parse_replay(bytes.value()) : tactical::parse_replay({});
+    expect(parsed && parsed.value() == game.session.record(), "heal survives the replay format");
+
+    // #13537: what full means with hardpoints: a destroyed one and one that waits for its repair come back as well.
+    tactical::DurabilityProfile ship;
+    ship.max_hull = units(1000); ship.max_shields = units(500);
+    ship.hardpoints.resize(5);
+    for (auto& point : ship.hardpoints) { point.destroyable = true; point.max_health = units(100); }
+    ship.hardpoints[1].role = tactical::HardpointRole::shield_generator;
+    ship.hardpoints[3].max_health = {};    // HD-06: nothing to restore
+    ship.hardpoints[4] = {};               // not destroyable
+    auto state = tactical::full_durability(ship);
+    state.hull = units(10); state.shields = {}; state.depleted_frame = 5;
+    state.hardpoints = {units(40), Fixed{}, units(1), Fixed{}, Fixed{}};
+    state.disabled = {false, false, true, false, false};
+    state.repairing_players = {{}, {}, {1}, {}, {}};
+    const auto restored = tactical::restore_full_health(ship, state);
+    expect(state.hull == ship.max_hull && state.shields == ship.max_shields && !state.depleted_frame
+        && state.hardpoints == std::vector<Fixed>{units(100), units(100), units(100), Fixed{}, Fixed{}}, "every hardpoint with health is filled");
+    expect(restored == std::vector<std::uint32_t>{1, 2} && !tactical::hardpoint_disabled(state, 2) && state.repairing_players[2].empty(),
+        "the destroyed one and the one under repair are reported as working again");
+    expect(tactical::restore_full_health(ship, state).empty(), "a whole ship has nothing that comes back");
+}
+
+// #13537: a ship that lost its gun, engine, shield generator and radar hardpoint is whole again after `heal`, live, in the
+// replay and after a save, on 1, 2, 4 and 8 workers. A battle without the command keeps the bytes of its save.
+void test_heal_restores_destroyed_hardpoints() {
+    using Role = tactical::HardpointRole;
+    auto world = setup();
+    world.debug_permitted = true;
+    auto health = durability();
+    const auto type = std::find_if(health.profiles.begin(), health.profiles.end(), [](const auto& row) { return row.type_id == frigate_type; });
+    for (const auto role : {Role::weapon, Role::engine, Role::shield_generator, Role::other, Role::other}) {
+        tactical::HardpointProfile point;
+        point.role = role; point.destroyable = true; point.max_health = units(100);
+        type->hardpoints.push_back(point);
+    }
+    tactical::SpecialAbilityProfile radar;
+    radar.name = "Comm_Radar"; radar.kind = tactical::SpecialAbilityKind::enable_radar;
+    radar.style = tactical::SpecialActivationStyle::skirmish_automatic;
+    radar.initially_enabled = true;
+    type->hardpoints[3].special_ability_name = radar.name;
+    tactical::UnitAbilityProfile source;
+    source.type_id = frigate_type; source.special = {radar};
+    tactical::AbilityTable table;
+    table.profiles = {source};
+    const auto full = tactical::full_durability(*type);
+
+    const auto view = [](const tactical::TacticalSession& session) {
+        std::optional<tactical::InstanceDurability> found;
+        const auto frame = session.snapshot();
+        for (const auto& instance : frame->instances()) if (instance.entity_id == 2) found = instance.durability;
+        return found;
+    };
+    const auto radar_on = [](const tactical::TacticalSession& session) { return session.snapshot()->players().front().radar_enabled; };
+    const auto wrecked = [&](const tactical::TacticalSession& session) {
+        const auto seen = view(session);
+        if (!seen || seen->hardpoints.size() != 5) return false;
+        for (std::size_t slot = 0; slot < 4; ++slot)
+            if (seen->hardpoints[slot].state != tactical::HardpointState::destroyed || seen->hardpoints[slot].enabled) return false;
+        return !seen->engines_online && !seen->shields_online && !radar_on(session);
+    };
+    const auto whole = [&](const tactical::TacticalSession& session) {
+        const auto seen = view(session);
+        const auto state = session.durability_state(2);
+        return seen && state && state->hull == full.hull && state->shields == full.shields && state->hardpoints == full.hardpoints
+            && std::all_of(seen->hardpoints.begin(), seen->hardpoints.end(), [](const auto& point) {
+                   return point.enabled && point.state == tactical::HardpointState::intact; })
+            && seen->engines_online && seen->shields_online && radar_on(session);
+    };
+    const auto replayed = [&](const tactical::TacticalReplay& record) {
+        return tactical::TacticalSession::from_replay(record, {}, health, motion(), std::nullopt, {}, {}, table);
+    };
+
+    constexpr std::uint64_t wreck_tick = 1, heal_tick = 4, last_tick = 12;
+    std::vector<std::string> baseline;
+    std::vector<std::uint8_t> clean_save;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto created = tactical::TacticalSession::create(world, {}, health, motion(), std::nullopt, {}, {}, table);
+        auto untouched = tactical::TacticalSession::create(world, {}, health, motion(), std::nullopt, {}, {}, table);
+        expect(created && untouched, "the hardpoint battle creates: " + (created ? std::string() : created.error().message));
+        if (!created || !untouched) return;
+        auto session = std::move(created).value();
+        expect(radar_on(session), "the ship's radar starts on");
+        for (std::uint32_t slot = 0; slot < 4; ++slot)
+            // The shield (700) takes the first hit's share; what a hardpoint cannot lose is dropped.
+            expect(static_cast<bool>(session.submit(command(wreck_tick, 1, slot, 2, tactical::DamagePayload{units(900), slot}))), "the damage submits");
+        auto heal = command(heal_tick, 1, 4, 2, tactical::BattleCheatPayload{tactical::BattleCheatKind::heal, 0, 0});
+        heal.debug = true;
+        expect(static_cast<bool>(session.submit(heal)), "the heal submits");
+
+        std::vector<std::string> hashes;
+        std::vector<std::uint8_t> before, after;
+        while (session.completed_tick() < last_tick) {
+            const auto stepped = session.step(executor);
+            expect(static_cast<bool>(stepped) && static_cast<bool>(untouched.value().step(executor)), "the hardpoint battle steps");
+            if (!stepped) return;
+            hashes.push_back(stepped.value().state_sha256);
+            const auto done = session.completed_tick();
+            if (done == heal_tick) {
+                expect(wrecked(session), "four hardpoints are destroyed before the heal");
+                before = session.save_checkpoint_state().value();
+            }
+            if (done == heal_tick + 1) {
+                expect(whole(session), "heal brings back every hardpoint with its gun, engine, shield and radar");
+                after = session.save_checkpoint_state().value();
+            }
+        }
+        expect(whole(session), "the restored hardpoints stay");
+        if (baseline.empty()) baseline = hashes;
+        else expect(hashes == baseline, "the healed battle hashes the same with " + std::to_string(workers) + " workers");
+
+        const auto bytes = tactical::write_replay(session.record());
+        const auto parsed = bytes ? tactical::parse_replay(bytes.value()) : tactical::parse_replay({});
+        expect(parsed && parsed.value() == session.record(), "the healed battle survives the replay format");
+        if (!parsed) return;
+        // From the start, from a save before the heal, and from a save after it.
+        for (const auto* saved : std::array<const std::vector<std::uint8_t>*, 3>{nullptr, &before, &after}) {
+            auto other = replayed(parsed.value());
+            expect(static_cast<bool>(other), "the replay creates");
+            if (!other) return;
+            if (saved) {
+                expect(static_cast<bool>(other.value().load_checkpoint_state(*saved)), "the save loads");
+                expect(other.value().save_checkpoint_state().value() == *saved, "a loaded save writes the same bytes");
+                expect(saved == &before ? wrecked(other.value()) : whole(other.value()), "the save keeps the hardpoints");
+            }
+            bool same = true;
+            while (other.value().completed_tick() < last_tick) {
+                const auto at_tick = static_cast<std::size_t>(other.value().completed_tick());
+                const auto stepped = other.value().step(executor);
+                if (!stepped || stepped.value().state_sha256 != hashes[at_tick]) { same = false; break; }
+            }
+            expect(same && whole(other.value()), "live == replay == restore for a healed ship");
+        }
+
+        // The command leaves nothing behind in a battle that never used it.
+        const auto clean = untouched.value().save_checkpoint_state().value();
+        if (clean_save.empty()) clean_save = clean;
+        auto reloaded = replayed(untouched.value().record());
+        expect(clean == clean_save && reloaded && reloaded.value().load_checkpoint_state(clean)
+            && reloaded.value().save_checkpoint_state().value() == clean && untouched.value().debug_use().count == 0,
+            "a clean save keeps its bytes");
+    }
+}
+
 void test_creation_that_cannot_be_made() {
     // A type the factory has no footprint for: the console offers it (the host filter is not trusted), the battle rejects it.
     auto fixture = battle(true);
@@ -366,6 +551,15 @@ void test_remove_squadrons_carriers_variants() {
     }
 }
 
+// The same line typed by the battle's second player.
+tactical::PlayerCommand execute_other(Battle& game, const std::string& line) {
+    auto facts = game.facts();
+    facts.me = 2;
+    auto result = console::execute_battle_line(line, facts);
+    expect(result.commands.size() == 1 && result.commands.front().key.player_id == 2, "the second player types: " + line);
+    return result.commands.empty() ? tactical::PlayerCommand{} : result.commands.front();
+}
+
 // Both switches flip INSIDE the session, in command order: two presses before the next tick are the original state again, and a
 // switch the console left on or off is never read back from a snapshot.
 void test_switches_flip_in_the_session() {
@@ -385,6 +579,19 @@ void test_switches_flip_in_the_session() {
     expect(static_cast<bool>(game.session.step(eawr::sim::InlineExecutor{})), "the two presses step");
     expect(!game.session.debug_use().objects_off && game.session.debug_use().cease_fire,
         "two damage presses in one tick are back to damage on; three ceasefire presses are on");
+    // #13443, #13444: the issuer's own switches flip the same way, each player's apart.
+    press("recharge");
+    press("instantbuild on");
+    press("instantbuild");
+    press("instantbuild");
+    auto other = execute_other(game, "recharge on");
+    expect(static_cast<bool>(game.session.submit(other)), "the other side's switch submits");
+    expect(static_cast<bool>(game.session.step(eawr::sim::InlineExecutor{})), "the players' switches step");
+    using Players = std::vector<tactical::PlayerId>;
+    expect(game.session.debug_use().instant_recharge == Players{1, 2} && game.session.debug_use().instant_build == Players{1},
+        "each player holds its own switch and two flips cancel out");
+    game.run("recharge off");
+    expect(game.session.debug_use().instant_recharge == Players{2}, "off clears the issuer's switch only");
     game.run("damage");
     expect(game.session.debug_use().objects_off, "a press with no word flips damage off");
     game.run("kill 3");
@@ -485,7 +692,7 @@ void test_battle_cheat_shape_and_replay() {
     expect(!game.session.submit(make(1, {Kind::cease_fire, 1, 0}, false)), "a battle console command needs the debug wrapper");
     expect(!game.session.submit(make(2, {Kind::cease_fire, 1, 0}, true, {1})), "a battle console command lists no unit");
     expect(!game.session.submit(make(3, {Kind::cease_fire, 3, 0}, true)), "a toggle is 0, 1 or 2 (flip)");
-    expect(!game.session.submit(make(4, {static_cast<Kind>(9), 0, 0}, true)), "an unknown kind is refused");
+    expect(!game.session.submit(make(4, {static_cast<Kind>(tactical::battle_cheat_kind_count), 0, 0}, true)), "an unknown kind is refused");
     expect(!game.session.submit(make(5, {Kind::victory, 9, 0}, true)), "a winner must be a playing faction");
     expect(!game.session.submit(make(6, {Kind::remove_type, 0, 0}, true)), "remove names a type");
     expect(!game.session.submit(make(7, {Kind::remove_type, 1, corvette_type}, true)), "remove carries no value");
@@ -579,6 +786,8 @@ int main() {
     test_effects();
     test_creation_that_cannot_be_made();
     test_kill_takes_every_selected_unit();
+    test_heal();
+    test_heal_restores_destroyed_hardpoints();
     test_remove_victory_endbattle();
     test_remove_squadrons_carriers_variants();
     test_switches_flip_in_the_session();

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "unit_internal.hpp"
+#include "eawr/units/revised_fixes.hpp"
 
 #include "eawr/assets/map.hpp"
 #include "eawr/data/tag_trace.hpp"
@@ -112,6 +113,7 @@ class DecodeCrew;
 
 [[nodiscard]] bool is_weapon(const HardpointType type) noexcept;
 [[nodiscard]] bool has_behavior(Object& object, const std::string_view behavior);
+[[nodiscard]] bool land_behavior(Object& object, const std::string_view behavior);
 [[nodiscard]] bool has_reveal(Object& object);
 [[nodiscard]] bool has_space_obstacle(Object& object);
 [[nodiscard]] std::vector<std::string> mask(const std::string_view text);
@@ -124,6 +126,7 @@ class DecodeCrew;
 struct AbilityFields final {
     const data::XmlNode& node;
     std::string operator()(std::string_view tag) const;
+    void record_source(UnitType& unit, std::string_view tag, std::size_t slot) const;
     [[nodiscard]] bool only_unique_fields(std::initializer_list<std::string_view> names) const;
 };
 
@@ -149,6 +152,9 @@ public:
     void run(const std::vector<std::string>& types, const std::vector<std::string>& obstacles);
     void read_land_statics(std::span<const std::string> types) {
         for (const auto& type : types) load_obstacle(type);
+    }
+    void read_projectiles(std::span<const std::string> ids) {
+        for (const auto& id : ids) load_projectile(id);
     }
 
 private:
@@ -234,6 +240,9 @@ private:
         std::uint32_t frame);
     void load_land_reflectors(Object& object, UnitType& unit);
     void load_land_attacks(Object& object, UnitType& unit);
+    void load_land_ability_sounds(Object& object, UnitType& unit); // WLAB-85
+    // WLAB-87: the effects every land handler can author. The caller adds the lightning's own tags.
+    [[nodiscard]] sim::tactical::AbilityLook ability_look(const std::string& owner, const AbilityFields& read);
     void load_land_weapon_swap(Object& object, UnitType& unit); // WLAB-71 (#3239)
 
     // #530 (docs/behaviour/space-purchasing.md PU-10 to PU-21, PU-31): what a station builds for
@@ -242,6 +251,7 @@ private:
 
     void load_body(Object& object, UnitType& unit);
     void read_object_turret(Object& object, UnitType& unit, const Frames* model);
+    [[nodiscard]] std::uint32_t turret_power_up_frames(const UnitType& unit, Object& object) const; // FC-61
     // The object weapon of a body (Projectile_Types and its recharge, pulse, scatter, cone and muzzle rows).
     // `object_damage` also reads the object's own Projectile_Damage (land objects).
     void read_object_weapon(Object& object, UnitType& unit, const Frames* model, bool object_damage);
@@ -258,6 +268,7 @@ private:
 
     // L2a (#1450): a land company object into tables_.land_companies; land loads only.
     void load_land_company(Object& object, bool starting_unit = false);
+    void load_indigenous_spawner(Object& object, UnitType& unit);
     void load_land_placement_body(Object& object); // #10887
     void name_land_release_roots();
     LandLandingData land_landing(Object& company_object, const std::string& company_id, Object* cargo);
@@ -268,6 +279,7 @@ private:
     LandGarrisonData land_garrison(Object& object);
     LandLocomotionData land_locomotion(Object& object);
     void load_land_duels();
+    bool load_land_duel_side(const UnitType& unit, std::size_t side, sim::tactical::LandDuelRule& rule);
     void load_land_movement_classes();
     void load_land_static(Object& object);
     // LE-LOADER: a land build pad or construction child (TACTICAL_BUILD_OBJECTS / TACTICAL_UNDER_CONSTRUCTION): the pad
@@ -315,6 +327,7 @@ private:
     bool placement_index_{};
     bool helper_{};
     ModelDesk* desk_{}; // helper only
+    std::shared_ptr<const RevisedFixes> fixes_;
     std::shared_ptr<const std::map<std::string, std::string>> xml_digests_;
     std::shared_ptr<FrameCache> models_;
     std::set<std::string> asked_models_; // whose input row or failure this loader has reported

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "eawr/core/text.hpp"
 #include "eawr/units/unit_tables_common.hpp"
 #include "eawr/sim/tactical/abilities.hpp"
 
@@ -55,6 +56,7 @@ struct Ability final {
     std::string replenish_particle;
     // WHE-78: presentation only; not part of the simulation content identity.
     std::string concentrate_particle;
+    std::string mine_activate_sfx; // WLAB-70: presentation only, the sound of a mine that arms
     // WLU-01: LURE's pulse data as authored (Target_Types names, the pulse period and count, the
     // Is_Pulsing flag the service never reads, and the presentation particle).
     std::vector<std::string> target_types;
@@ -72,9 +74,10 @@ struct Ability final {
     bool operator==(const Ability&) const = default;
 };
 
-// AB-73, WLAB-82: the armor type an ability puts in place of the unit's own; empty for none or Armor_Default.
+// AB-73, WLAB-82: the armor type an ability puts in place of the unit's own; empty for none or Armor_Default,
+// which matches without case like every other armor name.
 [[nodiscard]] inline std::string_view ability_armor_name(const Ability& ability) noexcept {
-    return ability.armor_type == "Armor_Default" ? std::string_view{} : std::string_view{ability.armor_type};
+    return core::iequals(ability.armor_type, "Armor_Default") ? std::string_view{} : std::string_view{ability.armor_type};
 }
 
 // WAB-70/71: a nested Buzz_Droids_Ability as authored (the droid object it creates at a point,
@@ -126,6 +129,9 @@ struct BattlefieldBonus final {
     bool special_weapons{};
     bool reverse{}; // WBR-04: the effect belongs to the source's removal, not its presence
     Fixed deploy_delta{}; // LR5-10: Reinforcement_Deploy_Time_Multiplier minus one (held land upgrades)
+    bool spares_landed_squads{}; // LR5-23: Disable_Reinforcement_Vulnerability (held land upgrades)
+    bool base_shield_upgrade{}; // LBS-01: Base_Shield_Upgrade of a held land upgrade
+    bool planetary_bombardment{}; // LC-68: Enable_Planetary_Bombardment (held land upgrades)
     bool operator==(const BattlefieldBonus&) const = default;
 };
 

@@ -767,6 +767,34 @@ void test_complete_structure() {
     for (std::size_t index = 2; index < hashes.size(); ++index)
         expect(hashes[index] == hashes[index % 2], "complete: the same hashes at 1/2/4/8 workers");
 }
+// #13444: with the standing switch on, a structure is finished by the pad service on the tick after its site appears.
+void test_instant_build_structure() {
+    std::vector<std::vector<std::string>> hashes;
+    for (const unsigned workers : {1U, 2U, 4U, 8U}) {
+        auto start = setup();
+        start.units.back().owner = 1;
+        start.debug_permitted = true;
+        auto value = session(start);
+        t::PlayerCommand cheat{{0, 3, 0}, {}, t::BattleCheatPayload{t::BattleCheatKind::instant_build, 1, 0}};
+        cheat.debug = true;
+        expect(value.submit(cheat).has_value() && value.submit({{2, 3, 1}, {3}, t::PadBuildPayload{30}}).has_value(),
+            "instant build fixture: the switch and the build submit");
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        std::vector<std::string> row;
+        while (value.completed_tick() < 6) {
+            const auto stepped = value.step(executor);
+            expect(static_cast<bool>(stepped), "instant build fixture: steps");
+            if (!stepped) return;
+            row.push_back(stepped.value().state_sha256);
+        }
+        expect(value.construction().empty() && value.pads().at(3).under_construction == 0 && value.pads().at(3).constructed == 5,
+            "instant build: the structure stands long before its 30 frames");
+        expect(value.durability_state(5) && value.durability_state(5)->hull == q(600), "instant build: it comes out whole");
+        hashes.push_back(std::move(row));
+    }
+    for (std::size_t index = 1; index < hashes.size(); ++index)
+        expect(hashes[index] == hashes[0], "instant build: the same hashes at 1/2/4/8 workers");
+}
 void test_construction() {
     eawr::sim::InlineExecutor executor;
     auto start = setup();
@@ -901,7 +929,7 @@ void test_construction() {
 
     {
         // WTA-45 (#735): an AI player's Space_Build_Time_Multiplier scales its pad construction time (whole seconds,
-        // truncated) and its queue frames (rounded); Normal's 1 leaves both as authored.
+        // truncated) and its queue ticks (rounded); Normal's 1 leaves both as authored.
         auto slow_rules = rules();
         slow_rules.players.front().ai = true;
         slow_rules.pads.construction.front().seconds = 2;
@@ -912,14 +940,14 @@ void test_construction() {
         expect(slow.construction().at(4).finish_frame == 90,
             "WTA-45: 2 authored seconds at a 1.5 multiplier finish after 3 whole seconds");
         expect(t::scaled_ai_frames(3, Fixed::from_raw(one / 2)) == 2,
-            "WTA-45: an exact half frame rounds up");
+            "WTA-45: an exact half tick rounds up");
         expect(t::scaled_ai_seconds(0, Fixed::from_raw(one / 2)) == 0
                 && t::scaled_ai_seconds(1, Fixed::from_raw(one / 2)) == 0,
             "WBP-15: zero and subsecond durations remain zero");
         expect(t::scaled_ai_frames(30, Fixed::from_raw(one)) == 30 && t::scaled_ai_frames(30, Fixed::from_raw(one * 3 / 2)) == 45
                 && t::scaled_ai_frames(1, Fixed::from_raw(one * 2 / 5)) == 1 && t::scaled_ai_seconds(7, Fixed::from_raw(one)) == 7
                 && t::scaled_ai_seconds(7, Fixed::from_raw(one * 9 / 10)) == 6,
-            "WTA-45: frames round to nearest and stay at least 1; seconds truncate; 1 is the identity");
+            "WTA-45: ticks round to nearest and stay at least 1; seconds truncate; 1 is the identity");
         // The largest multiplier the rules admit on a long build time: the product does not fit the number format (#4134).
         const auto largest = Fixed::from_raw((std::int64_t{1} << 32) * one);
         expect(t::scaled_ai_frames(50000 * 30, largest) == 86400 * 30 && t::scaled_ai_seconds(50000, largest) == 86400
@@ -962,13 +990,22 @@ void test_construction() {
         queue_state.credits = q(1000);
         expect(t::queue_build(queue_state, queue_player, normal_rules, option, 3, 10) == t::RejectReason::none
                 && queue_state.queues[0].front().frames == 2 && queue_state.queues[0].front().complete_frame == 12,
-            "WTA-45: queue_build applies the AI multiplier and rounds a half frame up");
+            "WTA-45: queue_build applies the AI multiplier and rounds a half tick up");
         queue_player.ai = false;
         t::PlayerEconomy human_queue;
         human_queue.credits = q(1000);
         expect(t::queue_build(human_queue, queue_player, normal_rules, option, 3, 10) == t::RejectReason::none
                 && human_queue.queues[0].front().frames == 7 && human_queue.queues[0].front().complete_frame == 17,
-            "WTA-45: human queue_build uses authored human frames despite an AI multiplier");
+            "WTA-45: human queue_build uses authored human ticks despite an AI multiplier");
+        // WST-146: the galaxy's tutorial player, human or AI, queues every item for 5 s.
+        for (const bool ai : {false, true}) {
+            queue_player.ai = ai; queue_player.tutorial = true;
+            t::PlayerEconomy tutorial_queue;
+            tutorial_queue.credits = q(1000);
+            expect(t::queue_build(tutorial_queue, queue_player, normal_rules, option, 3, 10) == t::RejectReason::none
+                    && tutorial_queue.queues[0].front().frames == 150 && tutorial_queue.queues[0].front().complete_frame == 160,
+                "WST-146: a tutorial player's queued item takes 5 s whatever its authored frames");
+        }
     }
 
     auto lethal_finish = session(start);
@@ -1685,6 +1722,25 @@ void test_script_despawn_pad_child() {
     }
 }
 
+void test_standing_pad_children() {
+    // WGT-84: a campaign setup links a pad and the finished structure that stands exactly at its attachment, whoever owns them.
+    auto content = rules();
+    content.pads.capture.front().attachment = {{}, {}, q(7)};
+    auto start = setup();
+    const auto pad = start.units.back();
+    auto child = pad; child.entity_id = pad.entity_id + 1; child.type_id = 40; child.owner = 2;
+    child.position = t::pad_attachment_position(content.pads.capture.front(), pad.position, pad.rotation).value();
+    start.units.push_back(child);
+    expect(t::standing_pad_children(content.pads, start.units) == std::vector<t::PadChild>{{pad.entity_id, child.entity_id}},
+        "a finished structure at the attachment belongs to its pad");
+    auto raised = start; raised.units.back().position.z = Fixed::from_raw(child.position.z.raw() + one / 10);
+    auto turned = start; turned.units.back().rotation = {Fixed{}, Fixed{}, q(1), Fixed{}};
+    auto unfinished = start; unfinished.units.back().type_id = 30;
+    for (const auto& other : {raised, turned, unfinished})
+        expect(t::standing_pad_children(content.pads, other.units).empty(), "another height, facing or type is no pad child");
+    expect(session(start, content).pads().at(pad.entity_id).constructed == 0, "outside a campaign battle a setup links nothing");
+}
+
 // SCP-01: Lua Disable_Capture counts. While a point's counter is above zero it runs no capture service (no progress, no
 // transfer); false takes one off and never goes below zero; the counter is checkpointed and hashed.
 void test_script_capture_disable() {
@@ -1954,6 +2010,7 @@ int main() {
     test_captured_producer();
     test_construction();
     test_complete_structure();
+    test_instant_build_structure();
     test_mine_income();
     test_event_income_streams();
     test_sourced_hit_starts_no_stream();
@@ -1967,6 +2024,7 @@ int main() {
     test_sale_victory();
     test_respawn();
     test_script_despawn_pad_child();
+    test_standing_pad_children();
     test_occupied_respawn();
     test_bulk_child_death_work();
     test_respawn_rollback();

@@ -1237,20 +1237,39 @@ void object_weapon_muzzles() {
 void economy_tag_sources() {
     TempTree stock;
     TempTree mod;
-    write_fixture(stock.root, units_xml("3600", "Unit_Select_Test"));
-    std::filesystem::create_directories(mod.root / "XML");
-    std::ofstream(mod.root / "XML" / "GameObjectFiles.xml")
-        << "<Game_Object_Files><File>Mod_Objects.xml</File></Game_Object_Files>";
     auto objects = units_xml("3600", "Unit_Select_Test");
     const std::string ship = "<SpaceUnit Name=\"Test_Frigate\">";
     const auto at = objects.find(ship);
     expect(at != std::string::npos, "#5382: the fixture has the frigate");
     if (at == std::string::npos) return;
-    objects.insert(at + ship.size(), "\n<Tactical_Respawn_Time_In_Secs>90</Tactical_Respawn_Time_In_Secs>\n");
+    objects.insert(at + ship.size(), R"xml(
+<Tactical_Respawn_Time_In_Secs>90</Tactical_Respawn_Time_In_Secs>
+<Tactical_Build_Cost_Multiplayer>12</Tactical_Build_Cost_Multiplayer>
+<Abilities SubObjectList="Yes"><Income_Stream_Ability Name="Stream">
+<Base_Income_Value>30</Base_Income_Value><Base_Interval_In_Secs>1</Base_Interval_In_Secs>
+</Income_Stream_Ability>
+<Income_Stream_Mod_Ability Name="Skipped"><Income_Multiplier>1</Income_Multiplier></Income_Stream_Mod_Ability>
+<Income_Stream_Mod_Ability Name="Applied"><Income_Additive_Value>-60</Income_Additive_Value></Income_Stream_Mod_Ability>
+<Bounty_On_Faction_Ability Name="First"><Bounty_Percentage_Amount>1</Bounty_Percentage_Amount></Bounty_On_Faction_Ability>
+<Bounty_On_Faction_Ability Name="Second"><Bounty_Percentage_Amount>2</Bounty_Percentage_Amount></Bounty_On_Faction_Ability>
+</Abilities>)xml");
     const auto line = static_cast<std::uint64_t>(std::count(objects.begin(), objects.begin() + static_cast<std::ptrdiff_t>(at), '\n')) + 2;
-    objects.insert(objects.rfind("</Objects>"), "\n<SpaceUnit Name=\"Test_Late_Frigate\"><Variant_Of_Existing_Type>Test_Frigate"
-        "</Variant_Of_Existing_Type><Capture_Point_Radius>5</Capture_Point_Radius></SpaceUnit>");
-    std::ofstream(mod.root / "XML" / "Mod_Objects.xml") << objects;
+    write_fixture(stock.root, objects);
+    write(stock.root / "XML" / "GameObjectFiles.xml",
+        "<Game_Object_Files><File>eawr_units.xml</File><File>variant.xml</File></Game_Object_Files>");
+    write(stock.root / "XML" / "variant.xml", R"xml(<Objects><SpaceUnit Name="Test_Late_Frigate">
+<Variant_Of_Existing_Type>Test_Frigate</Variant_Of_Existing_Type>
+<Capture_Point_Radius>5</Capture_Point_Radius></SpaceUnit></Objects>)xml");
+
+    // The later layer replaces the parent file. The variant still comes from the base layer.
+    objects.replace(objects.find(">12</Tactical_Build_Cost"), 3, ">-7");
+    objects.replace(objects.find(">30</Base_Income_Value>", at), 3, ">-30");
+    objects.replace(objects.find(">50</Shield_Refresh_Rate>"), 3, ">-5");
+    objects.insert(objects.find("SIMPLE_SPACE_LOCOMOTOR"), "SHIELDED, ");
+    write(mod.root / "XML" / "eawr_units.xml", objects);
+    auto parts = std::string(hardpoints_xml);
+    parts.insert(parts.find("<Health>170.0"), "<Repair_Cost_Per_Frame>-2</Repair_Cost_Per_Frame>");
+    write(mod.root / "XML" / "eawr_hardpoints.xml", parts);
     const std::array mounts{eawr::vfs::MountSpec{"mod", mod.root, "data", {}}, eawr::vfs::MountSpec{"base", stock.root, "data", {}}};
     const auto filesystem = eawr::vfs::Vfs::mount(mounts);
     expect(static_cast<bool>(filesystem), "#5382: two layers mount");
@@ -1261,22 +1280,68 @@ void economy_tag_sources() {
     eawr::units::LoadInput input;
     input.catalog = &catalog.value().catalog;
     input.filesystem = &filesystem.value();
+    input.campaign_scene = true;
     input.types = {"Test_Late_Frigate"};
-    const auto loaded = eawr::units::load_unit_tables(input);
+    auto loaded = eawr::units::load_unit_tables(input);
     expect(static_cast<bool>(loaded), "#5382: the variant loads");
     if (!loaded) return;
     const auto* type = loaded.value().find("Test_Late_Frigate");
     expect(type != nullptr, "#5382: the variant is in the tables");
     if (type == nullptr) return;
     const auto& inherited = eawr::units::economy_source(*type, "Tactical_Respawn_Time_In_Secs");
-    expect(inherited.layer == "mod" && inherited.file.ends_with("mod_objects.xml") && inherited.line == line,
+    expect(inherited.layer == "mod" && inherited.file.ends_with("eawr_units.xml") && inherited.line == line,
         "#5382: an inherited tag names the base's own node (got '" + inherited.file + "' line " + std::to_string(inherited.line)
             + ", expected line " + std::to_string(line) + ")");
     const auto& own = eawr::units::economy_source(*type, "Capture_Point_Radius");
-    expect(own.layer == "mod" && own.line > line, "#5382: the variant's own tag names the variant's node");
+    expect(own.layer == "base" && own.file.ends_with("variant.xml") && own.line == 3, "#5382: the variant's own tag names the variant's node");
     const auto& omitted = eawr::units::economy_source(*type, "Tactical_Build_Time_Seconds");
     expect(omitted.file == type->source.file && omitted.line == type->source.line,
         "#5382: an omitted tag names the type's definition");
+
+    for (auto& unit : loaded.value().units)
+        if (unit.id == type->id) unit.production.buildable.push_back({"Rebel", {type->id}});
+    const auto rules = eawr::skirmish::economy_rules({}, {}, loaded.value());
+    expect(static_cast<bool>(rules), "#5382: the layered economy builds");
+    if (!rules) return;
+    const auto sourced = [&](const auto& notes, std::string_view tag, std::string_view file, std::uint64_t row) {
+        return std::any_of(notes.begin(), notes.end(), [&](const auto& note) {
+            return note.object.starts_with(type->id) && note.tag == tag && note.layer.mod_id == "mod"
+                && note.file == file && note.line == row;
+        });
+    };
+    expect(type->production.build_cost_multiplayer == Fixed::from_raw(raw(-7))
+        && sourced(rules.value().load_notes.pending, "purchase", "data/xml/eawr_units.xml", line + 1),
+        "#5382: the rejected price names the overriding cost node");
+    expect(sourced(rules.value().load_notes.pending, "income", "data/xml/eawr_units.xml", line + 3),
+        "#5382: inherited income names the overriding ability field");
+
+    expect(sourced(rules.value().load_notes.pending, "income_bonus", "data/xml/eawr_units.xml", line + 6),
+        "#5382: a skipped bonus does not shift the source of a later clamp");
+
+    // Negative bounty percentages are already zero at decode. Exercise the validator with a synthetic
+    // negative value in the second decoded row, retaining both rows' distinct XML locations.
+    for (auto& unit : loaded.value().units) if (unit.id == type->id && unit.production.bounties.size() == 2) {
+        unit.production.upgrade_object = true;
+        unit.production.bounties.back().percentage = Fixed::from_raw(raw(-2));
+    }
+    const auto campaign = eawr::skirmish::economy_rules({}, {}, loaded.value(), true);
+    expect(campaign && sourced(campaign.value().load_notes.pending, "Bounty_Percentage", "data/xml/eawr_units.xml", line + 8),
+        "#5382: a bounty clamp names the affected ability row");
+
+    eawr::core::LoadNoteBuffer buffer;
+    const auto durability = eawr::units::durability_table(loaded.value(), nullptr, &buffer);
+    expect(static_cast<bool>(durability), "#5297: the layered durability table builds");
+    eawr::core::LoadNoteCollector collector;
+    collector.merge(buffer);
+    const auto notes = collector.snapshot();
+    const auto line_of = [](const std::string& xml, std::string_view tag) {
+        const auto prefix = std::string_view(xml).substr(0, xml.find(tag));
+        return 1 + std::count(prefix.begin(), prefix.end(), '\n');
+    };
+    expect(sourced(notes, "Shield_Refresh_Rate", "data/xml/eawr_units.xml", line_of(objects, ">-5</Shield")),
+        "#5297: inherited shield refresh names the parent's field");
+    expect(sourced(notes, "Repair_Cost_Per_Frame", "data/xml/eawr_hardpoints.xml", line_of(parts, ">-2</Repair")),
+        "#5297: a repair clamp names the hardpoint field");
 }
 
 void presentation_admission() {

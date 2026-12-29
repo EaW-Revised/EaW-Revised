@@ -208,11 +208,17 @@ inline void damage_path() {
                 start.squadrons.push_back({2, {craft_id}});
             }
             if (scan_case) start.units.push_back(unit(4, 5, 2, at(50, 0)));
-            // This fixture seed gives the attacker a ready first shot, then 150 frames
-            // of recharge. The contract checks the initial state rather than relying on it.
-            if (scan_case) start.seed = 362;
             const std::array<tactical::SensorProfile, 5> sight{{{1, units(2000)}, {2, units(2000)},
                 {3, units(2000)}, {4, units(2000)}, {5, units(2000)}}};
+            // The retention case needs a seed that gives the attacker a ready first shot, then 150 frames of
+            // recharge, and the receiver its first scan (FC-06) before the attacker's own. The contract checks
+            // the initial state rather than relying on it.
+            for (start.seed = 362; scan_case; ++start.seed) {
+                const auto probe = tactical::TacticalSession::create(start, sight, health_content, flight, std::nullopt, content);
+                if (!probe || (probe.value().combat_state(3)->weapons[0].countdown == 0
+                        && probe.value().combat_state(firing_id)->next_scan_frame < probe.value().combat_state(3)->next_scan_frame))
+                    break;
+            }
             auto created = tactical::TacticalSession::create(start, sight, health_content,
                 flight, std::nullopt, content);
             expect(static_cast<bool>(created), created ? "WTA-29: damage acceptance fixture creates"
@@ -221,7 +227,9 @@ inline void damage_path() {
             auto value = std::move(created).value();
             if (scan_case) expect(value.combat_state(3)->weapons[0].countdown == 0,
                 "WTA-29/WSQ-45: isolated attacker begins with one ready shot");
-            expect(static_cast<bool>(value.submit({{0, 2, 0}, {2}, tactical::AttackPayload{1}})),
+            // The retention case attacks once the receiver's first scan (FC-06) holds the worse alternative.
+            const std::uint64_t attack_at = scan_case ? value.combat_state(firing_id)->next_scan_frame + 1 : 0;
+            expect(static_cast<bool>(value.submit({{attack_at, 2, 0}, {2}, tactical::AttackPayload{1}})),
                 "WTA-29: enemy corvette attacks the human Empire frigate");
             if (moving) expect(static_cast<bool>(value.submit({{0, 1, 0}, {1}, tactical::MovePayload{at(0, 0)}})),
                 "WMV-17: same-position move installs a retained completed formation");
@@ -232,7 +240,7 @@ inline void damage_path() {
             std::uint64_t scan_deadline{};
             bool crossed_scan = false;
             unsigned accepted_hits = 0;
-            for (unsigned tick = 0; tick < (scan_case ? 64U : 8U); ++tick) {
+            for (std::uint64_t tick = 0; tick < attack_at + (scan_case ? 64U : 8U); ++tick) {
                 const auto before = team_receiver ? value.squadron_state(1)->target : value.combat_state(1)->attack_target;
                 auto stepped = value.step(executor);
                 expect(static_cast<bool>(stepped), "WTA-29: damage acceptance tick succeeds");
@@ -245,7 +253,8 @@ inline void damage_path() {
                     hit = true;
                     scan_deadline = value.combat_state(firing_id)->next_scan_frame;
                     expect(before == (scan_case ? 4U : 0U),
-                        "WTA-29: before damage the attacker is outside the scan, with a worse alternative in the retention case");
+                        "WTA-29: before damage the attacker is outside the scan, with a worse alternative in the retention case, held "
+                            + std::to_string(before) + " at tick " + std::to_string(tick) + ", attack at " + std::to_string(attack_at));
                     const auto target = team_receiver ? value.squadron_state(1)->target : value.combat_state(1)->attack_target;
                     expect(target == (admitted && !moving && !(restricted && team_attacker) ? 2U : 0U),
                         std::string("WTA-29/WMV-17: hit-frame target ") + std::to_string(target)

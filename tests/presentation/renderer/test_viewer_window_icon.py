@@ -293,7 +293,7 @@ class ViewerWindowIconGpu(unittest.TestCase):
 
     def test_layer_off_still_shows_the_revised_icon(self):
         self.check("layer-off", REVISED_ICON, ROOT / "third_party" / "lua" / "etc" / "lua.ico", revised_layer=False,
-                   log_marker="apps/viewer/project/revised.ico")
+                   log_marker="EAWR window icon: revised res://revised.ico")
 
     def check_bitmap_mod(self, name, mod_root):
         output = self.out(name)

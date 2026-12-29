@@ -96,7 +96,7 @@ void GalacticMode::State::update_destruction_hud() {
     const auto& gates = map_input.gates;
     // WGCH-220: pause is not a preview gate; each release asks slot_release_allows for its own order (WGCH-221).
     state.enabled = gates.galactic && gates.hud_enabled && gates.world_allowed() && !gates.tutorial_locked
-        && !gates.action_menu && !gates.selection_locked && !tactical && !loading
+        && !gates.action_menu && !tactical && !loading
         && !retreat_dialog_open && !battle_prompt_holds_orders();
     // The prepared destruction slot (copied or host fact) wins; otherwise the dragged hero fleet's authored action.
     const bool prepared_slot = state.facts && destruction_source(dragged_fleet);
@@ -135,13 +135,17 @@ void GalacticMode::State::update_destruction_hud() {
         state.slot->set_tooltip_text(state.text->get_text());
     }
     state.slot->set_visible(state.projected && state.enabled && state.raids.empty() && (prepared_slot || (state.drop && state.abilities.empty())));
+    const auto forced = [&](const auto planet, const bool raid) {
+        const auto at = state.forced.find(planet);
+        return at != state.forced.end() && at->second.has_value() != raid;
+    };
     for (auto& [planet, slot] : state.raid_slots) {
-        const bool candidate = std::any_of(state.raids.begin(), state.raids.end(),
+        const bool candidate = forced(planet, true) || std::any_of(state.raids.begin(), state.raids.end(),
             [&](const auto& raid) { return raid.planet == planet; });
         slot.button->set_visible(candidate && slot.projected && state.enabled);
     }
     for (auto& [planet, slot] : state.ability_slots) {
-        const bool candidate = std::any_of(state.abilities.begin(), state.abilities.end(),
+        const bool candidate = forced(planet, false) || std::any_of(state.abilities.begin(), state.abilities.end(),
             [&](const auto& ability) { return ability.planet == planet; });
         slot.button->set_visible(candidate && slot.projected && state.enabled);
     }
@@ -171,8 +175,9 @@ void GalacticMode::State::position_destruction_hud(galactic_view::ObjectId plane
         text->set_position(Vector2(state.right_justified ? edge - text->get_size().x : edge,
             size.y * 0.5F + state.text_offset.y * scale - text->get_size().y * 0.5F));
     };
+    const auto forced = state.forced.find(planet);
     const auto raid = std::find_if(state.raids.begin(), state.raids.end(), [&](const auto& row) { return row.planet == planet; });
-    if (raid != state.raids.end()) {
+    if ((forced != state.forced.end() && !forced->second) || (forced == state.forced.end() && raid != state.raids.end())) {
         auto& slot = state.raid_slots[planet];
         if (!slot.button) {
             const auto* style = command_catalog.find("g_special_ability");
@@ -208,7 +213,9 @@ void GalacticMode::State::position_destruction_hud(galactic_view::ObjectId plane
         return;
     }
     const auto ability = std::find_if(state.abilities.begin(), state.abilities.end(), [&](const auto& row) { return row.planet == planet; });
-    if (ability != state.abilities.end()) {
+    const auto kind = forced != state.forced.end() ? forced->second
+        : ability != state.abilities.end() ? std::optional(ability->kind) : std::nullopt;
+    if (kind) {
         auto& slot = state.ability_slots[planet];
         if (!slot.button) {
             const auto* style = command_catalog.find("g_special_ability");
@@ -233,9 +240,9 @@ void GalacticMode::State::position_destruction_hud(galactic_view::ObjectId plane
             slot.text->add_theme_color_override("font_color", Color(tint.r/255.0F,tint.g/255.0F,tint.b/255.0F,tint.a/255.0F));
             slot.text->set_horizontal_alignment(state.right_justified ? HORIZONTAL_ALIGNMENT_RIGHT : HORIZONTAL_ALIGNMENT_LEFT);
         }
-        if (slot.kind != ability->kind) {
-            slot.kind = ability->kind;
-            slot.text->set_text(String::utf8(battle_text(ability_slot_text(ability->kind)).c_str()));
+        if (slot.kind != *kind) {
+            slot.kind = *kind;
+            slot.text->set_text(String::utf8(battle_text(ability_slot_text(*kind)).c_str()));
             slot.button->set_tooltip_text(slot.text->get_text());
         }
         slot.projected = alpha > 0;

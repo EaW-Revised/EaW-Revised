@@ -1099,6 +1099,15 @@ void campaign_end_owner() {
             && multi->consume_campaign_result({1}, true, true).value() == quit
             && multi->consume_campaign_result({3}, false, false).value() == quit,
             "WGS-177 ordinary multiplayer bypasses dialog/movie gates and deduplicates local quit independent of winner");
+        // DC-7 #8374: the result carries the host's agreed cheats switch, used or not.
+        for (const bool switch_on : {false, true}) {
+            auto agreed = ending_setup(true); agreed.debug_commands = switch_on;
+            auto match = LiveGameSession::start(agreed, {.workers = n, .pacing = LiveGameSession::Pacing::driven}).value();
+            const auto result = match->consume_campaign_result({1}, true, true).value();
+            expect(result && result->cheats_allowed == switch_on && !result->cheated,
+                "a multiplayer result says whether the host allowed cheats although none was used");
+            match->stop();
+        }
         multi->advance_to(1); expect(multi->wait_for(1, 5s), "ordinary multiplayer insertion alone does not invent network shutdown"); multi->stop();
     }
 }

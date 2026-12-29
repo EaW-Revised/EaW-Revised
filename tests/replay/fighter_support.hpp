@@ -1,6 +1,7 @@
 #pragma once
 
 #include "eawr/platform/sim_workers.hpp"
+#include "eawr/sim/tactical/combat.hpp"
 #include "eawr/sim/tactical/fighters.hpp"
 #include "eawr/sim/tactical/motion.hpp"
 #include "eawr/sim/tactical/replay.hpp"
@@ -28,6 +29,24 @@ constexpr tactical::TypeId squadron_a = 300;   // two craft
 constexpr tactical::TypeId squadron_b = 310;   // one craft
 constexpr tactical::TypeId frigate_type = 400; // priority 1
 constexpr tactical::TypeId corvette_type = 410; // priority 3
+// FC-06: a unit's first scan is due 30 + 0..15 frames after its creation, so an opening unit has scanned by tick 46.
+constexpr int first_scan_done = 46;
+
+// FC-06: the frame of the first scan of a unit created at `frame` in a battle with this seed.
+[[nodiscard]] inline std::uint64_t first_scan(const std::uint64_t battle_seed, const eawr::sim::EntityId id,
+    const std::uint64_t frame = 0) {
+    tactical::CombatRandom draw(battle_seed, frame, id, tactical::first_scan_slot);
+    return frame + 30 + draw.uniform(0, 15);
+}
+
+// The first seed from `from` on whose draws give every opening unit in `ids` its first scan in one frame.
+[[nodiscard]] inline std::uint64_t seed_scanning_together(std::uint64_t from, const std::vector<eawr::sim::EntityId>& ids) {
+    for (;; ++from) {
+        bool together = true;
+        for (const auto id : ids) together = together && first_scan(from, id) == first_scan(from, ids.front());
+        if (together) return from;
+    }
+}
 
 
 void expect(const bool condition, const std::string_view message);

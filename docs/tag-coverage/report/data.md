@@ -4,12 +4,12 @@
 
 | Status | Pairs |
 |---|---:|
-| applied | 130 |
+| applied | 155 |
 | &nbsp;&nbsp;applied: consumer found for the same tag elsewhere, not reviewed | 23 |
 | partial | 154 |
-| todo | 2100 |
-| &nbsp;&nbsp;todo: checked and missing | 25 |
-| &nbsp;&nbsp;todo: not checked yet | 2075 |
+| todo | 2075 |
+| &nbsp;&nbsp;todo: checked and missing | 3 |
+| &nbsp;&nbsp;todo: not checked yet | 2072 |
 | presentation-later | 0 |
 | foc-ignores | 58 |
 | deferred | 0 |
@@ -329,7 +329,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Encyclopedia_Text | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | IsDeathClone | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | LandBehavior | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
-| Presence_Range | todo | application not recorded | — | 11896 | — | No reader: the clip names are known, but nothing requests them.; basis: reviewed |
+| Presence_Range | applied | whole class (apps/viewer/src/live_session_presence.cpp); whole class (src/presentation/animation/land_presence.cpp) | WLAN-15, WLAN-19; WLAN-15 | — | apps/viewer/src/live_session_presence.cpp; src/presentation/animation/land_presence.cpp | WLAN-15: an IMPOSING_PRESENCE source reaches the reacting units inside the box of half-width Presence_Range; the land viewer services it (WLAN-19).; basis: reviewed |
 | Ship_Class | applied | whole class (apps/viewer/src/world_ui_prepare.cpp) | none recorded | 6215 | apps/viewer/src/world_ui_prepare.cpp | consumer-auto: the same tag path is applied for another class; that consumer is copied here and has not been read for this class.; basis: consumer-auto |
 | Unit_Abilities_Data/Unit_Ability/Alternate_Description_Text | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Unit_Abilities_Data/Unit_Ability/Type | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
@@ -348,7 +348,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | IsDeathClone | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | LandBehavior | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Lua_Script | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Presence_Range | todo | application not recorded | — | 11896 | — | No reader: the clip names are known, but nothing requests them.; basis: reviewed |
+| Presence_Range | applied | whole class (apps/viewer/src/live_session_presence.cpp); whole class (src/presentation/animation/land_presence.cpp) | WLAN-15, WLAN-19; WLAN-15 | — | apps/viewer/src/live_session_presence.cpp; src/presentation/animation/land_presence.cpp | WLAN-15: an IMPOSING_PRESENCE source reaches the reacting units inside the box of half-width Presence_Range; the land viewer services it (WLAN-19).; basis: reviewed |
 | Variant_Of_Existing_Type | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 
 ## Deathclone
@@ -515,7 +515,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Object_Importance_Decay_Factor | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Overrun_Auto_Resolve_Multiple | applied | whole class (src/campaign/auto_resolve_live.cpp) | WAR-04, WAR-05, WAR-50, WAR-69, WGM-45, WGM-93 | — | src/campaign/auto_resolve_live.cpp | Admission reads the WAR-05 powers and weaker-side hero blocks only for a nonzero multiple in single player; the overrun loser retreats every round and the result screen is skipped. Omitted: EAR-61 zero.; debug build EAR-35, EAR-36, EAR-61, GUV-13: single-player arbitration compares weaker power x multiple with stronger power (strict); stock comments the entry out and the code default 0.0 disables it (docs/behaviour/walks/gc-autoresolve.md WAR-04, WAR-05; gc-movement-control.md WGM-45, WGM-93); basis: reviewed |
 | Stealth_Detection_Time | applied | whole class (include/eawr/sim/tactical/abilities.hpp); whole class (src/units/unit_abilities.cpp) | WST-09; SKP-12, WST-09 | — | include/eawr/sim/tactical/abilities.hpp; src/units/unit_abilities.cpp | src/units/unit_support.cpp validates the optional seconds; unit_abilities.cpp binds trunc(seconds x 30) to the ability profile; stealth_invisible uses that hold (absent = 30 frames, the debug-build 1.0 s default). Stock data does not author it.; debug build EST-09; basis: reviewed |
-| Unit_Presence_Relaxation_Time | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
+| Unit_Presence_Relaxation_Time | applied | whole class (apps/viewer/src/live_session_presence.cpp); whole class (apps/viewer/src/presentation_constants.hpp) | WLAN-15, WLAN-19; WLAN-15 | — | apps/viewer/src/live_session_presence.cpp; apps/viewer/src/presentation_constants.hpp | WLAN-15: a presence record lasts this many seconds as logical frames, truncated; the land viewer reads it from GameConstants.; basis: reviewed |
 
 ## GameObjectType
 
@@ -588,15 +588,15 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Destruction_Survivors | partial | space destruction survivors (src/sim/tactical/session_destruction_survivors.cpp); missing: land GenericHeroUnit | DS-01, DS-02, DS-03, DS-04, DS-05, DS-06, DS-08, DS-11 | 6215 | src/sim/tactical/session_destruction_survivors.cpp | docs/behaviour/destruction-survivors.md DS-11: read for every space body, whatever its class; the rules name no class condition, not checked class by class against the original.; basis: reviewed |
 | Fire_Category_Restrictions | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Has_Land_Evaluator | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Holster_Disable_Engine_Loops | todo | application not recorded | — | 11895 | — | No reader: weapons are never drawn or holstered.; basis: reviewed |
-| Holster_Minimum_Drawn_Time_In_Secs | todo | application not recorded | — | 11895 | — | No reader: weapons are never drawn or holstered.; basis: reviewed |
-| Holster_Transition_Time_In_Secs | todo | application not recorded | — | 11895 | — | No reader: weapons are never drawn or holstered.; basis: reviewed |
+| Holster_Disable_Engine_Loops | applied | whole class (apps/viewer/src/battle_audio_events.cpp); whole class (src/presentation/animation/land_holster.cpp); whole class (src/presentation/animation/land_holster.cpp) | WLAN-25; WLAN-20; WLAN-23, WLAN-25 | — | apps/viewer/src/battle_audio_events.cpp; src/presentation/animation/land_holster.cpp | WLAN-23, WLAN-25: a holster stops the engine loops and the end of a draw lets them play again.; basis: reviewed |
+| Holster_Minimum_Drawn_Time_In_Secs | applied | whole class (src/presentation/animation/land_holster.cpp); whole class (src/presentation/animation/land_holster.cpp) | WLAN-20; WLAN-21, WLAN-22 | — | src/presentation/animation/land_holster.cpp | WLAN-22: a drawn weapon stays out this long after the last decision frame the unit fought.; basis: reviewed |
+| Holster_Transition_Time_In_Secs | applied | whole class (src/presentation/animation/land_holster.cpp); whole class (src/presentation/animation/land_holster.cpp) | WLAN-20; WLAN-21, WLAN-23 | — | src/presentation/animation/land_holster.cpp | WLAN-21, WLAN-23: the length of a draw or holster in logical frames, rounded.; basis: reviewed |
 | Is_Force_Sensitive | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Is_Named_Hero | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Is_Sellable | applied | whole class (src/campaign/setup.cpp) | none recorded | — | src/campaign/setup.cpp | Sale permission at galactic production setup (GHUD-S84): Sellable_Never refuses, Sellable_Always overrides the hero and super weapon default. No numbered rule names the tag.; basis: reviewed |
 | Is_Stationary_When_Attacking | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Moniker | foc-ignores | application not recorded | — | — | — | SG-CLS-04: no original object-definition handler or game tag consumer exists for this authored legacy name; fresh table/string/symbol checks are negative. This is not an alias for a similarly named supported behavior or field.; DCL-LEGACY; basis: reviewed |
-| Presence_Range | todo | application not recorded | — | 11896 | — | No reader: the clip names are known, but nothing requests them.; basis: reviewed |
+| Presence_Range | applied | whole class (apps/viewer/src/live_session_presence.cpp); whole class (src/presentation/animation/land_presence.cpp) | WLAN-15, WLAN-19; WLAN-15 | — | apps/viewer/src/live_session_presence.cpp; src/presentation/animation/land_presence.cpp | WLAN-15: an IMPOSING_PRESENCE source reaches the reacting units inside the box of half-width Presence_Range; the land viewer services it (WLAN-19).; basis: reviewed |
 | Property_Flags | partial | loaded tactical object category/property queries (src/script/foc/tactical_ai_bindings.cpp); loaded space target priority candidates (src/units/unit_priority.cpp); selected loaded space type closure (src/units/unit_tables_decode.cpp); resolved masks of eligible loaded space types (src/units/unit_tables_profiles.cpp); missing: distinct runtime-container and logical purchase mask representation, land and galactic consumers outside this source audit, objects and behavior shapes outside the loaded space type closure | EX-56, SG-CLS-03; R-09, SG-CLS-03; SG-CLS-01, SG-CLS-03; SG-CLS-03 | 4532 | src/script/foc/tactical_ai_bindings.cpp; src/units/unit_priority.cpp; src/units/unit_tables_decode.cpp; src/units/unit_tables_profiles.cpp | SG-CLS-03 source audit: the shared space decoder and existing target/query consumers use resolved type data without a mod element-label gate. This qualifies only eligible loaded types, not arbitrary object admission or current/purchase container identity parity.; basis: reviewed |
 | Sensor_Range | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Stealth_Capable | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
@@ -843,12 +843,12 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Can_Be_Neutralized_By_Major_Heroes | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | Can_Be_Neutralized_By_Minor_Heroes | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | Converted_To_Enemy_Die_Time_Seconds | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
-| Execute_Script_On_Type | partial | galactic AI hero scoring (src/campaign/ai_selection_content.cpp); missing: running the type script's own answers, tactical AI hero candidates | WGA-489 | 6215 | src/campaign/ai_selection_content.cpp | Gates the script of the type itself (SOS-34, WGA-489); the object attachment of Lua_Script does not read it.; basis: reviewed |
+| Execute_Script_On_Type | partial | galactic AI hero scoring (src/campaign/ai_selection_content.cpp); tactical AI hero candidates (src/units/unit_tables_land.cpp); missing: running the type script's own answers | WGA-489; HA-03, SOS-34 | 6215 | src/campaign/ai_selection_content.cpp; src/units/unit_tables_land.cpp | Gates the script of the type itself (SOS-34, WGA-489); the object attachment of Lua_Script does not read it.; basis: reviewed |
 | Fire_Category_Restriction | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | Has_Land_Evaluator | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
-| Holster_Disable_Engine_Loops | todo | application not recorded | — | 11895 | — | No reader: weapons are never drawn or holstered.; basis: reviewed |
-| Holster_Minimum_Drawn_Time_In_Secs | todo | application not recorded | — | 11895 | — | No reader: weapons are never drawn or holstered.; basis: reviewed |
-| Holster_Transition_Time_In_Secs | todo | application not recorded | — | 11895 | — | No reader: weapons are never drawn or holstered.; basis: reviewed |
+| Holster_Disable_Engine_Loops | applied | whole class (apps/viewer/src/battle_audio_events.cpp); whole class (src/presentation/animation/land_holster.cpp); whole class (src/presentation/animation/land_holster.cpp) | WLAN-25; WLAN-20; WLAN-23, WLAN-25 | — | apps/viewer/src/battle_audio_events.cpp; src/presentation/animation/land_holster.cpp | WLAN-23, WLAN-25: a holster stops the engine loops and the end of a draw lets them play again.; basis: reviewed |
+| Holster_Minimum_Drawn_Time_In_Secs | applied | whole class (src/presentation/animation/land_holster.cpp); whole class (src/presentation/animation/land_holster.cpp) | WLAN-20; WLAN-21, WLAN-22 | — | src/presentation/animation/land_holster.cpp | WLAN-22: a drawn weapon stays out this long after the last decision frame the unit fought.; basis: reviewed |
+| Holster_Transition_Time_In_Secs | applied | whole class (src/presentation/animation/land_holster.cpp); whole class (src/presentation/animation/land_holster.cpp) | WLAN-20; WLAN-21, WLAN-23 | — | src/presentation/animation/land_holster.cpp | WLAN-21, WLAN-23: the length of a draw or holster in logical frames, rounded.; basis: reviewed |
 | Is_Generic_Hero | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | Is_Minor_Hero | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | IS_Named_Hero | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
@@ -856,7 +856,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Is_Sprite | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | IsDeathClone | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | PathFrameDelay | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
-| Presence_Range | todo | application not recorded | — | 11896 | — | No reader: the clip names are known, but nothing requests them.; basis: reviewed |
+| Presence_Range | applied | whole class (apps/viewer/src/live_session_presence.cpp); whole class (src/presentation/animation/land_presence.cpp) | WLAN-15, WLAN-19; WLAN-15 | — | apps/viewer/src/live_session_presence.cpp; src/presentation/animation/land_presence.cpp | WLAN-15: an IMPOSING_PRESENCE source reaches the reacting units inside the box of half-width Presence_Range; the land viewer services it (WLAN-19).; basis: reviewed |
 | Ranking_In_Category | partial | eligible live land skirmish speakers (apps/viewer/src/battle_audio_events.cpp); missing: unbound definitions and objects outside local land selection | BA-L-02 | 10870 | apps/viewer/src/battle_audio_events.cpp | The local land roster supplies one eligible member per selected squad for ranking and event selection.; basis: reviewed |
 | Spin_Away_On_Death | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
 | Spin_Away_On_Death_Chance | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: LS.; basis: auto |
@@ -2878,7 +2878,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Unit_Ability/Expiration_Seconds | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Unit_Ability/Must_Be_Bought_On_Black_Market | partial | campaign space tactical abilities (src/sim/tactical/abilities.cpp); missing: land and other unqualified consumers | WGEP-145 | 6241 | src/sim/tactical/abilities.cpp | WGEP-145: campaign space uses the authored market identity and owner purchase state; other domains remain open.; basis: auto |
 | Unit_Ability/Type | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
-| Use_Special_Submit_Rules | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
+| Use_Special_Submit_Rules | applied | ship (src/sim/tactical/session_tracking.cpp) | AV-24 | — | src/sim/tactical/session_tracking.cpp | In space the type never enters a tracking layer: other units' searches do not see it; its own searches are unchanged. |
 | Vehicle_Thief_Inside_Clone | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 
 ## SpawnBuilding
@@ -2898,10 +2898,10 @@ and are plain numbers. Code locations are repository paths without identifier an
 |---|---|---|---|---|---|---|
 | Disable_Force_Abilities_Range | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Harass_Enemy_Exclusion_Range | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
-| Holster_Disable_Engine_Loops | todo | application not recorded | — | 11895 | — | No reader: weapons are never drawn or holstered.; basis: reviewed |
-| Holster_Minimum_Drawn_Time_In_Secs | todo | application not recorded | — | 11895 | — | No reader: weapons are never drawn or holstered.; basis: reviewed |
-| Holster_Transition_Time_In_Secs | todo | application not recorded | — | 11895 | — | No reader: weapons are never drawn or holstered.; basis: reviewed |
-| Presence_Range | todo | application not recorded | — | 11896 | — | No reader: the clip names are known, but nothing requests them.; basis: reviewed |
+| Holster_Disable_Engine_Loops | applied | whole class (apps/viewer/src/battle_audio_events.cpp); whole class (src/presentation/animation/land_holster.cpp); whole class (src/presentation/animation/land_holster.cpp) | WLAN-25; WLAN-20; WLAN-23, WLAN-25 | — | apps/viewer/src/battle_audio_events.cpp; src/presentation/animation/land_holster.cpp | WLAN-23, WLAN-25: a holster stops the engine loops and the end of a draw lets them play again.; basis: reviewed |
+| Holster_Minimum_Drawn_Time_In_Secs | applied | whole class (src/presentation/animation/land_holster.cpp); whole class (src/presentation/animation/land_holster.cpp) | WLAN-20; WLAN-21, WLAN-22 | — | src/presentation/animation/land_holster.cpp | WLAN-22: a drawn weapon stays out this long after the last decision frame the unit fought.; basis: reviewed |
+| Holster_Transition_Time_In_Secs | applied | whole class (src/presentation/animation/land_holster.cpp); whole class (src/presentation/animation/land_holster.cpp) | WLAN-20; WLAN-21, WLAN-23 | — | src/presentation/animation/land_holster.cpp | WLAN-21, WLAN-23: the length of a draw or holster in logical frames, rounded.; basis: reviewed |
+| Presence_Range | applied | whole class (apps/viewer/src/live_session_presence.cpp); whole class (src/presentation/animation/land_presence.cpp) | WLAN-15, WLAN-19; WLAN-15 | — | apps/viewer/src/live_session_presence.cpp; src/presentation/animation/land_presence.cpp | WLAN-15: an IMPOSING_PRESENCE source reaches the reacting units inside the box of half-width Presence_Range; the land viewer services it (WLAN-19).; basis: reviewed |
 
 ## Special_Unit
 
@@ -2921,7 +2921,7 @@ and are plain numbers. Code locations are repository paths without identifier an
 | LandBehavior | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Lua_Script | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | MaxJiggleDistance | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
-| Presence_Range | todo | application not recorded | — | 11896 | — | No reader: the clip names are known, but nothing requests them.; basis: reviewed |
+| Presence_Range | applied | whole class (apps/viewer/src/live_session_presence.cpp); whole class (src/presentation/animation/land_presence.cpp) | WLAN-15, WLAN-19; WLAN-15 | — | apps/viewer/src/live_session_presence.cpp; src/presentation/animation/land_presence.cpp | WLAN-15: an IMPOSING_PRESENCE source reaches the reacting units inside the box of half-width Presence_Range; the land viewer services it (WLAN-19).; basis: reviewed |
 | Property_Flags | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Ranking_In_Category | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Sensor_Range | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
@@ -3193,9 +3193,9 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Force_Strength | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Has_Land_Evaluator | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Has_Space_Evaluator | partial | ordinary live space goal targets (src/script/foc/tactical_ai_world.hpp); new ordinary live space goal targets (src/script/foc/tactical_ai_world.hpp); admitted ordinary live space body evaluator metadata (src/skirmish/ai.cpp); missing: deployment of this definition into the live space view when it is map-only, abstract or carried | GS-10, SG-AI-01; GS-10, SG-AI-01; GS-10, SG-AI-01 | 6215 | src/script/foc/tactical_ai_world.hpp; src/skirmish/ai.cpp | The shared effective flag reader, AI type adapter and goal-target providers do not look at the XML element label (SG-CLS-01/02), so a template body that is already admitted to the live space view is covered (SG-AI-01). Whether this definition is admitted at all is a separate qualification; an authored flag alone does not deploy it. Owning lane: SK.; basis: reviewed |
-| Holster_Disable_Engine_Loops | todo | application not recorded | — | 11895 | — | No reader: weapons are never drawn or holstered.; basis: reviewed |
-| Holster_Minimum_Drawn_Time_In_Secs | todo | application not recorded | — | 11895 | — | No reader: weapons are never drawn or holstered.; basis: reviewed |
-| Holster_Transition_Time_In_Secs | todo | application not recorded | — | 11895 | — | No reader: weapons are never drawn or holstered.; basis: reviewed |
+| Holster_Disable_Engine_Loops | applied | whole class (apps/viewer/src/battle_audio_events.cpp); whole class (src/presentation/animation/land_holster.cpp); whole class (src/presentation/animation/land_holster.cpp) | WLAN-25; WLAN-20; WLAN-23, WLAN-25 | — | apps/viewer/src/battle_audio_events.cpp; src/presentation/animation/land_holster.cpp | WLAN-23, WLAN-25: a holster stops the engine loops and the end of a draw lets them play again.; basis: reviewed |
+| Holster_Minimum_Drawn_Time_In_Secs | applied | whole class (src/presentation/animation/land_holster.cpp); whole class (src/presentation/animation/land_holster.cpp) | WLAN-20; WLAN-21, WLAN-22 | — | src/presentation/animation/land_holster.cpp | WLAN-22: a drawn weapon stays out this long after the last decision frame the unit fought.; basis: reviewed |
+| Holster_Transition_Time_In_Secs | applied | whole class (src/presentation/animation/land_holster.cpp); whole class (src/presentation/animation/land_holster.cpp) | WLAN-20; WLAN-21, WLAN-23 | — | src/presentation/animation/land_holster.cpp | WLAN-21, WLAN-23: the length of a draw or holster in logical frames, rounded.; basis: reviewed |
 | Include_In_UI_Map_Header | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Is_Asteroid_Field | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Is_Branched_Map_Discardable | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
@@ -3442,9 +3442,9 @@ and are plain numbers. Code locations are repository paths without identifier an
 | Disable_Force_Abilities_Range | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Exit_Door_Angle_Degrees | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Exit_Door_Distance | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
-| Holster_Disable_Engine_Loops | todo | application not recorded | — | 11895 | — | No reader: weapons are never drawn or holstered.; basis: reviewed |
-| Holster_Minimum_Drawn_Time_In_Secs | todo | application not recorded | — | 11895 | — | No reader: weapons are never drawn or holstered.; basis: reviewed |
-| Holster_Transition_Time_In_Secs | todo | application not recorded | — | 11895 | — | No reader: weapons are never drawn or holstered.; basis: reviewed |
+| Holster_Disable_Engine_Loops | applied | whole class (apps/viewer/src/battle_audio_events.cpp); whole class (src/presentation/animation/land_holster.cpp); whole class (src/presentation/animation/land_holster.cpp) | WLAN-25; WLAN-20; WLAN-23, WLAN-25 | — | apps/viewer/src/battle_audio_events.cpp; src/presentation/animation/land_holster.cpp | WLAN-23, WLAN-25: a holster stops the engine loops and the end of a draw lets them play again.; basis: reviewed |
+| Holster_Minimum_Drawn_Time_In_Secs | applied | whole class (src/presentation/animation/land_holster.cpp); whole class (src/presentation/animation/land_holster.cpp) | WLAN-20; WLAN-21, WLAN-22 | — | src/presentation/animation/land_holster.cpp | WLAN-22: a drawn weapon stays out this long after the last decision frame the unit fought.; basis: reviewed |
+| Holster_Transition_Time_In_Secs | applied | whole class (src/presentation/animation/land_holster.cpp); whole class (src/presentation/animation/land_holster.cpp) | WLAN-20; WLAN-21, WLAN-23 | — | src/presentation/animation/land_holster.cpp | WLAN-21, WLAN-23: the length of a draw or holster in logical frames, rounded.; basis: reviewed |
 | Is_Force_Sensitive | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Is_Interdictor | foc-ignores | application not recorded | — | — | — | SG-CLS-04: no original object-definition handler or game tag consumer exists for this authored legacy name; fresh table/string/symbol checks are negative. This is not an alias for a similarly named supported behavior or field.; DCL-LEGACY; basis: reviewed |
 | Is_Sellable | applied | whole class (src/campaign/setup.cpp) | none recorded | — | src/campaign/setup.cpp | Sale permission at galactic production setup (GHUD-S84): Sellable_Never refuses, Sellable_Always overrides the hero and super weapon default. No numbered rule names the tag.; basis: reviewed |
@@ -3454,13 +3454,13 @@ and are plain numbers. Code locations are repository paths without identifier an
 | MoveAttackWhileStopped | todo | application not recorded | — | 7743 | — | No reader. Stopped craft flight versus idle and formation state.; basis: reviewed |
 | MP_Encyclopedia_Text | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | PathFrameDelay | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
-| Presence_Range | todo | application not recorded | — | 11896 | — | No reader: the clip names are known, but nothing requests them.; basis: reviewed |
+| Presence_Range | applied | whole class (apps/viewer/src/live_session_presence.cpp); whole class (src/presentation/animation/land_presence.cpp) | WLAN-15, WLAN-19; WLAN-15 | — | apps/viewer/src/live_session_presence.cpp; src/presentation/animation/land_presence.cpp | WLAN-15: an IMPOSING_PRESENCE source reaches the reacting units inside the box of half-width Presence_Range; the land viewer services it (WLAN-19).; basis: reviewed |
 | Reserve_Spawned_Units_Tech_0/Unit_Abilities_Data/Unit_Ability/Alternate_Description_Text | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Reserve_Spawned_Units_Tech_0/Unit_Abilities_Data/Unit_Ability/Type | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: SK.; basis: auto |
 | Sensor_Range | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Stealth_Capable | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
 | Unique_Space_Unit | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
-| Use_Special_Submit_Rules | todo | application not recorded | — | 6215 | — | Coverage backlog; authoring/recognition is not application evidence. Owning lane: MM.; basis: auto |
+| Use_Special_Submit_Rules | applied | ship (src/sim/tactical/session_tracking.cpp) | AV-24 | — | src/sim/tactical/session_tracking.cpp | In space the type never enters a tracking layer: other units' searches do not see it; its own searches are unchanged. |
 
 ## Unit_Abilities_Data
 

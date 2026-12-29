@@ -89,6 +89,9 @@ struct PickMesh {
 // Adds the nodes (triangles without a usable area move to the front). A pick gives the same answer without them, only slower,
 // so a mesh is worth this once something with it can be pointed at.
 void index_pick_mesh(PickMesh& mesh);
+// The ray parameter where the ray first meets a triangle of the placed mesh (row-major 3x4), or nothing.
+[[nodiscard]] std::optional<double> mesh_contact(const PickRay& ray, const std::array<float, 12>& model_to_world,
+                                                 const PickMesh& mesh) noexcept;
 
 // One unit the local player sees this frame. A squadron is one unit (#424, FoC's team container):
 // each of its craft is a pick volume whose `entity` and `type` are the squadron's container and
@@ -105,6 +108,7 @@ struct BattleUnit {
     // (viewer-local, never in the selection); it takes no command, build menu or ability.
     bool allied_inspectable{};
     bool selectable{true};
+    bool unloading{}; // LR5-14: not selectable for now, but a host of an unloading company can still be boarded
     bool locomotion{true}; // WSU-21: behaviour presence, independent of speed
     bool decoration{};
     UnitBox box{};

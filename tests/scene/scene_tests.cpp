@@ -209,6 +209,16 @@ void write_catalog(const std::filesystem::path& root) {
   <Land_Model_Name>Eawr_Scene_Prop.alo</Land_Model_Name>
   <LandBehavior>marker</LandBehavior>
 </GroundBuildable>
+<MiscObject Name="EAWR_SCENE_AIM">
+  <Model_Name>Eawr_Scene_Prop.alo</Model_Name>
+  <Scale_Factor>100</Scale_Factor>
+  <SpaceBehavior>REVEAL, marker</SpaceBehavior>
+</MiscObject>
+<MiscObject Name="EAWR_SCENE_PROJECTILE">
+  <Model_Name>Eawr_Scene_Prop.alo</Model_Name>
+  <LandBehavior>MARKER</LandBehavior>
+  <SpaceBehavior>PROJECTILE</SpaceBehavior>
+</MiscObject>
 <Marker Name="EAWR_SCENE_POINT">
   <Land_Model_Name>Eawr_Scene_Prop.alo</Land_Model_Name>
   <Is_Marker>Yes</Is_Marker>

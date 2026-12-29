@@ -1547,9 +1547,10 @@ void test_leech_shields() {
                 const bool admitted = scenario < 4 || scenario == 7;
                 if (frame == 0) expect(state.active == admitted && (!admitted || state.ready_tick == 12),
                     "WLS-01/03: hostile shielded range gate; recharge starts at activation");
-                if (frame == 1 && admitted) expect(world.durability_state(2)->shields == (scenario == 0 ? units(957)
+                // Scenario 0's ordered shot launches in tick 1 (no scan is due yet, FC-06), so frame 1 shows the drain alone.
+                if (frame == 1 && admitted) expect(world.durability_state(2)->shields == (scenario == 0 ? units(997)
                     : scenario == 1 ? Fixed{} : scenario == 7 ? units(98) : units(97)),
-                    "WLS-02: first drain is raw three; ordinary ten-damage shot becomes forty");
+                    "WLS-02: first drain is raw three, got " + std::to_string(world.durability_state(2)->shields.raw() / one));
                 if (scenario == 0) {
                     for (const auto& event : result.value().snapshot->combat_events())
                         if (event.kind == tactical::CombatEventKind::projectile_hit)
@@ -1745,9 +1746,9 @@ void test_targeted_autofire() {
             const eawr::platform::ThreadWorkerAdapter executor(workers);
             const bool locks = scenario == 0 || scenario == 2;
             std::vector<std::string> hashes;
-            std::optional<unsigned> locked;
+            std::optional<unsigned> locked, attacked;
             eawr::sim::EntityId locked_target{};
-            for (unsigned frame = 0; frame < 12; ++frame) {
+            for (unsigned frame = 0; frame < first_scan_done + 12; ++frame) {
                 const auto result = world.step(executor);
                 expect(static_cast<bool>(result), "WAB-36: targeted autofire tick succeeds");
                 if (!result) break;
@@ -1755,6 +1756,7 @@ void test_targeted_autofire() {
                 const auto after = world.combat_state(1);
                 const auto attack_target = after ? after->attack_target : eawr::sim::EntityId{};
                 hashes.push_back(result.value().state_sha256);
+                if (!attacked && attack_target != 0) attacked = frame;
                 const auto state = world.ability_state(1)->slots.front();
                 if (state.active && !locked) {
                     locked = frame;
@@ -1768,7 +1770,7 @@ void test_targeted_autofire() {
             expect(locked.has_value() == locks, locks ? "WAB-36: an armed ready leech locks without a command"
                 : "WAB-36: no lock without autofire, a shielded attack target in range, or an attack target");
             if (locks && locked) {
-                expect(*locked <= 2, "WAB-36: the lock follows the attack target within the attack-state pass");
+                expect(attacked && *locked <= *attacked + 2, "WAB-36: the lock follows the attack target within the attack-state pass");
                 expect(world.durability_state(locked_target)->shields < units(1000), "WLS-02: the autofired lock drains the target");
             }
             const auto record = world.record();

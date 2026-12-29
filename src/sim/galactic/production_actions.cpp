@@ -141,7 +141,7 @@ core::Result<void> GalacticSession::Impl::deliver_actor_changes() {
     auto changes = std::move(pending_actor_changes); pending_actor_changes.clear();
     if (!native_actor_changes_handler) return core::Result<void>::success();
     auto delivered = native_actor_changes_handler(*snapshot, changes);
-    if (!delivered) failed = true;
+    if (!delivered) stop(delivered.error());
     return delivered;
 }
 core::Result<void> GalacticSession::set_story_ai_usage(EntityId actor, std::optional<bool> prevent,
@@ -215,6 +215,18 @@ core::Result<void> GalacticSession::reset_player_stances() {
         const auto stance = start.allied ? PlayerStance::ally : enemy ? PlayerStance::enemy : PlayerStance::neutral;
         if (auto reset = set_player_stance(start.player, start.other, stance); !reset) return reset;
     }
+    return core::Result<void>::success();
+}
+core::Result<void> GalacticSession::set_tutorial_player(const PlayerId player) {
+    auto& impl = *impl_;
+    if (impl.failed || !impl.control) return invalid<void>("the tutorial player must be a galaxy player");
+    const auto row = std::find_if(impl.control->players.begin(), impl.control->players.end(),
+        [&](const auto& candidate) { return candidate.player == player; });
+    if (row == impl.control->players.end()) return invalid<void>("the tutorial player must be a galaxy player");
+    if (row->tutorial) return core::Result<void>::success();
+    row->tutorial = true;
+    impl.dirty[static_cast<std::size_t>(StateSection::control)] = true;
+    impl.refresh_snapshot();
     return core::Result<void>::success();
 }
 core::Result<void> GalacticSession::change_actor_current_type(EntityId actor, TypeId type) {
@@ -415,16 +427,16 @@ core::Result<std::vector<GalacticSession::NativeActorChange>> ordered_births(std
 }
 core::Result<std::vector<EntityId>> validate_native_force(const GalacticSession::NativeProductionRequest& request,
     const GalacticSession::NativeForcePlacement& placement, EntityId frontier, std::size_t live_objects,
-    const NestedCreationSetup& creation, const std::function<bool(EntityId)>& existing_source) {
+    const NestedCreationSetup& creation, const std::function<bool(EntityId)>& existing_source, const std::size_t object_bound) {
     using Result = core::Result<std::vector<EntityId>>;
     if (placement.next_id < frontier || placement.next_id >= std::numeric_limits<EntityId>::max()
-        || placement.next_id - frontier > galactic_max_objects
-        || live_objects > galactic_max_objects - (placement.next_id - frontier))
+        || placement.next_id - frontier > object_bound
+        || live_objects > object_bound - (placement.next_id - frontier))
         return invalid<std::vector<EntityId>>("native creation exceeds the object frontier");
     std::set<EntityId> identities;
     std::map<EntityId, const CensusObject*> records;
     std::vector<EntityId> actors;
-    for (const auto& object : placement.originals) {
+    const auto valid = [&](const CensusObject& object) {
         const auto bound = [&](TypeId type) {
             const auto at = std::lower_bound(creation.types.begin(), creation.types.end(), type,
                 [](const auto& row, auto id) { return row.type < id; });
@@ -436,14 +448,22 @@ core::Result<std::vector<EntityId>> validate_native_force(const GalacticSession:
             || object.combat_role > ActorCombatRole::squadron
             || object.abilities.evade_chance.raw() < 0 || object.abilities.evade_chance.raw() > math::Fixed::scale
             || (!object.abilities.present && (object.abilities.combat_skip || object.abilities.self_target || object.abilities.evade_chance.raw())))
-            return invalid<std::vector<EntityId>>("native creation returned an invalid original identity");
+            return false;
         if (object.original_type == request.type) actors.push_back(object.id);
+        return true;
+    };
+    for (const auto& object : placement.originals) {
+        if (!valid(object)) return invalid<std::vector<EntityId>>("native creation returned an invalid original identity");
         records.emplace(object.id, &object);
     }
+    // CGS-10: a cleared structure was created, so the caller gets it, but nothing that stands may refer to it: it is not in `records`.
+    for (const auto& object : placement.cleared_structures)
+        if (!placement.clear_space_structures || !valid(object))
+            return invalid<std::vector<EntityId>>("native creation returned an invalid cleared structure");
     if (identities.size() != placement.next_id - frontier)
         return invalid<std::vector<EntityId>>("native creation must describe every allocated identity");
     for (const auto& object : placement.originals)
-        if (object.generated_source && ((!identities.contains(object.generated_source) && !existing_source(object.generated_source)) || object.generated_source == object.id))
+        if (object.generated_source && ((!records.contains(object.generated_source) && !existing_source(object.generated_source)) || object.generated_source == object.id))
             return invalid<std::vector<EntityId>>("current_representation_generated_source_unqualified");
     if (auto ordered = ordered_births(placement.originals); !ordered) return Result::failure(ordered.error());
     for (const auto& object : placement.originals) {
@@ -466,7 +486,7 @@ core::Result<std::vector<EntityId>> validate_native_force(const GalacticSession:
             && actor.original_type == member.type && actor.current_type == creation.squadron_type;
     };
     for (const auto& fleet : placement.fleets) {
-        if (!identities.contains(fleet.id) || fleet.owner != request.player || fleet.orbit != request.planet)
+        if (!records.contains(fleet.id) || fleet.owner != request.player || fleet.orbit != request.planet)
             return invalid<std::vector<EntityId>>("native creation returned an invalid fleet");
         if (records.at(fleet.id)->current_type != creation.fleet_type || records.at(fleet.id)->container != request.planet)
             return invalid<std::vector<EntityId>>("current_representation_fleet_constructor_unqualified");
@@ -474,7 +494,7 @@ core::Result<std::vector<EntityId>> validate_native_force(const GalacticSession:
             return invalid<std::vector<EntityId>>("native creation returned an unresolved member");
     }
     for (const auto& row : placement.contents) {
-        if (!identities.contains(row.container)) return invalid<std::vector<EntityId>>("native creation returned an unresolved container");
+        if (!records.contains(row.container)) return invalid<std::vector<EntityId>>("native creation returned an unresolved container");
         for (const auto& child : row.children) if (!matches(child, row.container))
             return invalid<std::vector<EntityId>>("native creation returned an unresolved child");
     }
@@ -492,7 +512,8 @@ void GalacticSession::set_native_production_handler(NativeProductionHandler hand
 core::Result<session_detail::NativeProductionAdmission> session_detail::prepare_native_production(
     const GalacticSession::NativeProductionRequest& request, const ProductionSetup& state, const PlayerEconomySetup& economy,
     std::span<const Planet> planets, std::span<const Fleet> fleets, std::span<const PopulationTotal> population, bool census,
-    const IncomeSetup* sources, EntityId frontier, std::size_t live_objects, std::span<const TypeId> local_unlocks) {
+    const IncomeSetup* sources, EntityId frontier, std::size_t live_objects, std::span<const TypeId> local_unlocks,
+    std::span<const ControlPlayer> control_players) {
     using Result = core::Result<NativeProductionAdmission>;
     auto planet = std::lower_bound(state.planets.begin(), state.planets.end(), request.planet,
         [](const auto& row, auto id) { return row.planet < id; });
@@ -508,10 +529,12 @@ core::Result<session_detail::NativeProductionAdmission> session_detail::prepare_
     auto prepared = prepared_production_offer(*original, sources,
         planets, request.planet, request.player);
     if (!prepared) return Result::failure(prepared.error());
-    const auto& offer = prepared.value();
+    auto& offer = prepared.value();
     // The native request has its own ledger payment route. Reuse content,
     // ownership and population gates without pretending it is a human order.
     const auto owner = std::lower_bound(planets.begin(), planets.end(), request.planet, [](const auto& row, auto id) { return row.id < id; })->owner;
+    if (std::any_of(control_players.begin(), control_players.end(), [&](const auto& row) { return row.player == owner && row.tutorial; }))
+        offer.seconds = math::Fixed::from_raw(5 * math::Fixed::scale); // WST-146: the planet owner is the tutorial player
     // WGEP-27/28: ledger payment is explicit; the AI never adopts human queue limits.
     const auto admission = native_production_admission({state, *planet, *player, economy.players[index],
         fleets, owner, census ? &population[index] : nullptr,
@@ -527,7 +550,8 @@ core::Result<session_detail::NativeProductionAdmission> prepare_live_native_prod
     const IncomeSetup* sources = impl.income ? &impl.live_income_inputs() : nullptr;
     return session_detail::prepare_native_production(request, *impl.production, *impl.economy,
         impl.sorted_planets(), impl.sorted_fleets(), impl.population, impl.setup.census.has_value(),
-        sources, impl.next_id, impl.live_object_count, impl.corruption_local_unlocks(request.planet, request.player));
+        sources, impl.next_id, impl.live_object_count, impl.corruption_local_unlocks(request.planet, request.player),
+        impl.control ? std::span<const ControlPlayer>(impl.control->players) : std::span<const ControlPlayer>{});
 }
 }
 core::Result<GalacticSession::NativeProductionReceipt> GalacticSession::admit_native_production(const NativeProductionRequest& request, const PartitionExecutor& executor) {
@@ -615,7 +639,7 @@ core::Result<std::vector<EntityId>> GalacticSession::create_native_force(const N
     const auto& placement = staged.value();
     // Prepared replay borrows final staged columns; source validation must stay monotonic (existence only).
     auto actors = validate_native_force(request, placement, impl.next_id, impl.live_object_count,
-        *impl.production->nested_creation, [&](EntityId id) { return bool(impl.snapshot->current_type(id)); });
+        *impl.production->nested_creation, [&](EntityId id) { return bool(impl.snapshot->current_type(id)); }, impl.live_object_bound);
     if (!actors) return actors;
     auto movement = std::make_shared<MovementSetup>(*impl.movement_inputs);
     note_native_output_published(); // due-hero reward writes live owners
@@ -1180,7 +1204,7 @@ core::Result<GalacticSession::NativeActionShadow> GalacticSession::continue_nati
     data->destroys_other_forces = before.destroys_other_forces;
     data->system_hold = before.system_hold; data->human_takeovers = before.human_takeovers;
     data->inherit_reads(previous.data_);
-    data->first_id = data->next_id = before.next_id; data->live_objects = before.live_objects; data->max_requests = max_requests;
+    data->first_id = data->next_id = before.next_id; data->live_objects = before.live_objects; data->live_object_bound = before.live_object_bound; data->max_requests = max_requests;
     data->independent_player = before.independent_player; data->range_end = before.range_end;
     data->invasion_range_end = before.invasion_range_end; data->free_players = before.free_players;
     data->can_create = before.can_create; data->continuation = true; data->prelude = native_barrier() && native_barrier()->prelude; data->immediate_batch = immediate; data->tail = tail;
@@ -1483,7 +1507,7 @@ core::Result<GalacticSession::NativeActionShadow> GalacticSession::begin_native_
     state->first_id = state->next_id = impl_->next_id;
     state->first_invasion = state->next_invasion = impl_->next_native_invasion; state->invasions_enabled = impl_->native_invasions_enabled;
     state->invasion_records = impl_->native_invasions.size(); state->invasion_transports = impl_->native_invasion_transport_count;
-    state->live_objects = impl_->live_object_count; state->max_requests = max_requests;
+    state->live_objects = impl_->live_object_count; state->live_object_bound = impl_->live_object_bound; state->max_requests = max_requests;
     state->can_create = impl_->setup.census.has_value(); state->population_stale = impl_->population_stale;
     state->publication = state->base;
     if (impl_->production && state->base->production() && impl_->production->players != state->base->production()->players)
@@ -1493,6 +1517,21 @@ core::Result<GalacticSession::NativeActionShadow> GalacticSession::begin_native_
     if (state->base->movement()) state->movement = std::shared_ptr<const MovementSetup>(state->base, state->base->movement());
     if (state->base->victory()) state->victory = std::shared_ptr<const VictoryState>(state->base, &*state->base->victory());
     return core::Result<NativeActionShadow>::success(NativeActionShadow(std::move(state)));
+}
+core::Result<GalacticSession::NativeActionShadow> GalacticSession::begin_repeated_actions(const std::size_t max_requests,
+    const std::uint64_t last, std::shared_ptr<const GalacticSnapshot> found) const {
+    auto shadow = begin_native_actions(max_requests);
+    if (!shadow || !found || native_shadow() || !repeats_recording() || impl_->repeated_rows_frontier != impl_->completed_tick) return shadow;
+    const auto& changes = impl_->repeated_changes; // in the order of the entries
+    const auto next = std::find_if(changes.begin(), changes.end(), [&](const auto& change) { return change.sequence > last; });
+    if (next == changes.end()) return shadow; // no later entry: the world is as it was
+    auto& state = *shadow.value().data_;
+    state.base = state.publication = std::move(found);
+    state.first_id = state.next_id = next->next_id; state.live_objects = next->live_objects;
+    state.production_projection.reset(); state.population_projection.reset(); // of the finished step
+    state.movement = state.base->movement() ? std::shared_ptr<const MovementSetup>(state.base, state.base->movement()) : nullptr;
+    state.victory = state.base->victory() ? std::shared_ptr<const VictoryState>(state.base, &*state.base->victory()) : nullptr;
+    return shadow;
 }
 namespace {
 // Diagnostics only: the (source, target) pairs an income edge table holds; walked only while the profile is on.
@@ -2610,10 +2649,11 @@ core::Result<GalacticSession::DueHeroPlacement> GalacticSession::place_due_hero(
     const auto center = impl.registry.get<session_detail::PlanetData>(impl.planets.at(request.planet)).position;
     for (auto& fleet : placement.fleets) fleet.motion.position = center; // WGM-133/134: destination center, zero facing.
     auto validated = validate_native_force(request, placement, impl.next_id, impl.live_object_count,
-        *impl.production->nested_creation, [&](EntityId id) { return bool(impl.snapshot->current_type(id)); });
+        *impl.production->nested_creation, [&](EntityId id) { return bool(impl.snapshot->current_type(id)); }, impl.live_object_bound);
     if (!validated) return Result::failure(validated.error());
-    if (placement.primary && std::none_of(placement.originals.begin(), placement.originals.end(),
-        [&](const auto& row) { return row.id == placement.primary; }))
+    const auto primary = [&](const auto& row) { return row.id == placement.primary; };
+    if (placement.primary && std::none_of(placement.originals.begin(), placement.originals.end(), primary)
+        && std::none_of(placement.cleared_structures.begin(), placement.cleared_structures.end(), primary))
         return invalid<DueHeroPlacement>("due placement primary must belong to its committed object tree");
     if (refused) *refused = false;
     auto movement = std::make_shared<MovementSetup>(*impl.movement_inputs);

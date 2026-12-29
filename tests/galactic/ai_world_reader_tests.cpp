@@ -68,6 +68,7 @@ struct Scene {
     std::vector<gc::ObservedPlanet> observations;
     std::uint64_t observer_generation{};
     std::uint64_t frame{};
+    std::shared_ptr<const std::vector<gc::CensusObject>> originals, actors;
     std::shared_ptr<const gc::GalacticSnapshot> snapshot() {
         ++frame;
         gc::GalacticClock clock; clock.session_tick = clock.galactic_frame = frame;
@@ -79,8 +80,8 @@ struct Scene {
             std::vector<gc::GalacticPlayer>{{1, 1, 0}, {2, 2, 0}, {3, 3, 0}}, planets, std::vector<gc::Route>{{900, 10, 20, whole(1)}},
             fleets, std::vector<gc::GalacticEvent>{}, std::nullopt, std::nullopt, movement, std::nullopt, std::vector<gc::Seat>{},
             accounts, production, control, std::vector<gc::PoliticalControlEffect>{}, population, observer, income, std::nullopt,
-            std::vector<gc::ObservedProductionOffer>{}, seen, std::nullopt, std::shared_ptr<const std::vector<gc::CensusObject>>{},
-            std::nullopt, std::nullopt, std::nullopt, std::shared_ptr<const gc::PlanetAccessState>{}, observer_generation, generation);
+            std::vector<gc::ObservedProductionOffer>{}, seen, std::nullopt, originals,
+            std::nullopt, std::nullopt, std::nullopt, std::shared_ptr<const gc::PlanetAccessState>{}, observer_generation, generation, actors);
     }
 };
 
@@ -332,6 +333,27 @@ void identity_contracts() {
     expect(world.arriving(1001), "a later claim by an enroute fleet still marks the identity enroute (roster order is preserved)");
 }
 
+void script_type_contracts() {
+    // WGA-312 (#13359): the roster shows a landed or orbiting company as its transport; Get_Type wraps the company it stands for.
+    auto state = scene(false);
+    const auto record = [](eawr::sim::EntityId id, gc::TypeId original, gc::TypeId current) {
+        gc::CensusObject row; row.id = id; row.original_type = original; row.current_type = current; return row;
+    };
+    state.originals = std::make_shared<const std::vector<gc::CensusObject>>(std::vector{record(2002, 200, 100)});
+    state.actors = std::make_shared<const std::vector<gc::CensusObject>>(
+        std::vector{record(1000, 700, 700), record(1001, 400, 100), record(1002, 0, 300), record(2002, 500, 100)});
+    ai::GalacticWorld world(setup(false));
+    const eawr::sim::InlineExecutor executor;
+    must(world.bind(state.snapshot(), {}, executor, 1, 5000));
+    const auto* landed = world.view()->find(2002);
+    expect(landed && landed->type == 100, "the roster keeps the landed transport's own type");
+    expect(world.script_type(2002, 100) == 200, "a commissioned company answers its original type before the actor record's");
+    expect(world.script_type(1001, 100) == 400, "a company in orbit answers the original type of its actor record");
+    expect(world.script_type(1002, 300) == 300, "a record without an original type falls back to the shown type");
+    expect(world.script_type(2001, 500) == 500, "an object without a record keeps the shown type");
+    expect(world.script_type(1000, 0) == 0, "a fleet shell stays without a type");
+}
+
 void player_frontier_contracts() {
     const eawr::sim::InlineExecutor executor;
     auto state = scene(true);
@@ -423,6 +445,7 @@ int case_galactic_ai_world_reader_tests() {
     try {
         for (const unsigned workers : {1U, 2U, 4U, 8U}) for (const bool with_observer : {true, false}) run(workers, with_observer);
         identity_contracts();
+        script_type_contracts();
         player_frontier_contracts();
         for (const bool live : {false, true}) negative_time_offer(live);
     } catch (const std::exception& error) {

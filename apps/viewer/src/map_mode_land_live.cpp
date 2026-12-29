@@ -2,12 +2,16 @@
 #include "land_battle_camera.hpp"
 #include "land_battle_scene.hpp"
 #include "land_damage_assets.hpp"
+#include "clone_emitter_pose.hpp"
 #include "emitter_asset_inputs.hpp"
 #include "battle_effects.hpp"
 #include "frame_timer.hpp"
+#include "particle_ground.hpp"
 #include "eawr/presentation/particles/map_attachment_owner.hpp"
 #include "eawr/presentation/live/land_attack_clips.hpp"
 #include "eawr/presentation/live/live_units.hpp"
+#include "eawr/battle/start.hpp"
+#include "eawr/data/retail_values.hpp"
 #include "eawr/presentation/space/snapshot_index.hpp"
 #include "eawr/scene/scene.hpp"
 #include "eawr/skirmish/land_flag.hpp"
@@ -156,12 +160,23 @@ bool MapMode::State::ready_land_live(Node3D& host, const assets::Map& map,
         if (!posed) return std::nullopt;
         return particles::source_emitter_frame(posed->transform).origin;
     });
+    battle_effects->set_unit_light([this](const sim::EntityId unit) { return live_session->unit_light(unit); });
+    battle_effects->set_death_clone_draw([this](const sim::EntityId unit, const std::uint64_t death_tick) {
+        return live_session->death_clone_draw(unit, death_tick);
+    });
     battle_effects->prepare(*live_session->tables(), *live_session->effects_combat());
     // Reserve authored breakoffs before the projectile pool takes its slots.
     debris_props = std::make_unique<DebrisProps>(host, *filesystem, *catalog);
     debris_props->set_workers(particle_workers.get());
     if (auto detail = debris_props->set_particle_detail(live_options.particle_detail); !detail)
         return fail_ready(core::format_diagnostic(detail.error()));
+    if (auto terrain = live_session->land_terrain()) {
+        const auto ground = std::make_shared<const ParticleGround>(std::move(terrain));
+        battle_effects->set_ground(ground);
+        debris_props->set_ground(ground);
+        if (unit_emitters) unit_emitters->set_ground(ground);
+        if (particles) particles->set_ground(ground);
+    }
     live_session->attach_debris(*debris_props);
     // The land session feeds the projectile observer (fog and visibility of each shot) and the model projectile pool
     // the way a space session does: without this call no land shot ever gets a visibility entry, so every flying shot
@@ -172,10 +187,8 @@ bool MapMode::State::ready_land_live(Node3D& host, const assets::Map& map,
     population.mesh_detail = mesh_detail;
     population.policy = policy; population.shadows = shadows;
     population.environment_source = environment_choice;
-    auto scene_environment = SpacePopulation::environment(map, environment_choice, error);
-    if (!scene_environment) return fail_ready(error);
-    lighting::apply_light_scale(*scene_environment, viewer_light_scale(*filesystem));
-    population.environment = *scene_environment;
+    population.environment = environment; // the light of this battle, not the map's first
+    population.sets_light = false;
     population.animation_frames = options.particle_frames; population.live_clock = true;
     population.team_colour = [](const scene::Placement& placement) { return placement.team_colour; };
     population.placed_ships = live_session->placed_ships();
@@ -226,6 +239,7 @@ bool MapMode::State::ready_land_live(Node3D& host, const assets::Map& map,
     if (!land_fog) instances.insert(instances.end(), land_population->instances().begin(), land_population->instances().end());
     land_overlay = std::make_unique<LandOverlayView>(host);
     land_deploy_zones = std::make_unique<LandDeployZoneView>(host);
+    land_deploy_zones->prepare(*filesystem, *catalog, live_session->land_deploy_types());
     install_land_move_trace_log();
     battle = std::make_unique<BattleInput>(host);
     battle->prepare(*filesystem, *catalog, *live_session, options.shaders);
@@ -275,6 +289,80 @@ void MapMode::State::complete_land_loading() {
     sync_battle_hud();
 }
 
+// WLEN-44: each game frame, every WIND_DISTURBANCE object that moved from the frame before last to the last frame adds a
+// disturbance at its current position (debug build); the battle's particle owners read the list as they step.
+bool MapMode::State::feed_land_wind() {
+    const auto& wind_frame = live_session->battle_frame();
+    if (!wind_frame.latest || !catalog) return true;
+    const auto tick = wind_frame.latest->completed_tick();
+    if (land_wind_tick == tick) return true;
+    land_wind_tick = tick;
+    if (!land_wind_sources_read && live_session->tables()) {
+        land_wind_sources_read = true;
+        for (const auto& unit : live_session->tables()->units) {
+            std::optional<particles::WindDisturbanceSource> source;
+            const auto object = catalog->resolve(unit.id, data::Category::game_object);
+            if (object && live::wind_disturbance_behavior(object.value().single_text("Behavior"),
+                    object.value().single_text("LandBehavior"))) {
+                auto& values = source.emplace();
+                const auto authored = [&](const std::string_view tag, float& value) {
+                    const auto text = object.value().single_text(tag);
+                    if (text.empty()) return;
+                    if (const auto parsed = data::retail::float_value(text))
+                        value = static_cast<float>(static_cast<double>(parsed->value.raw()) / sim::math::Fixed::scale);
+                };
+                authored("Wind_Disturbance_Strength", values.strength);
+                authored("Wind_Disturbance_Radius", values.radius);
+                authored("Wind_Disturbance_Sphere_Alpha", values.sphere_alpha);
+            }
+            land_wind_sources.emplace(eawr::battle::type_id(unit.id), source);
+        }
+    }
+    land_wind.clear();
+    const auto previous = tick >= 1 ? live_session->snapshot_at(tick - 1) : nullptr;
+    const auto before = tick >= 2 ? live_session->snapshot_at(tick - 2) : nullptr;
+    const auto real = [](const sim::math::Fixed value) {
+        return static_cast<float>(static_cast<double>(value.raw()) / sim::math::Fixed::scale);
+    };
+    const auto column = [&](const sim::math::Mat3x4& transform, const std::size_t index) {
+        return particles::Vec3{real(transform.rows[0][index]), real(transform.rows[1][index]), real(transform.rows[2][index])};
+    };
+    if (previous && before) {
+        using Positions = std::vector<std::pair<sim::EntityId, particles::Vec3>>;
+        const auto positions = [&](const sim::tactical::TacticalSnapshot& snapshot) {
+            Positions rows;
+            for (const auto& instance : snapshot.instances()) rows.emplace_back(instance.entity_id, column(instance.fixed_transform, 3));
+            std::sort(rows.begin(), rows.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            return rows;
+        };
+        const auto find = [](const Positions& rows, const sim::EntityId id) -> const particles::Vec3* {
+            const auto at = std::lower_bound(rows.begin(), rows.end(), id, [](const auto& row, const sim::EntityId key) { return row.first < key; });
+            return at != rows.end() && at->first == id ? &at->second : nullptr;
+        };
+        std::optional<Positions> last, earlier;
+        for (const auto& instance : wind_frame.latest->instances()) {
+            const auto source = land_wind_sources.find(instance.type_id);
+            if (source == land_wind_sources.end() || !source->second) continue;
+            if (!last) { last = positions(*previous); earlier = positions(*before); }
+            const auto* moved_to = find(*last, instance.entity_id);
+            const auto* moved_from = find(*earlier, instance.entity_id);
+            if (!moved_to || !moved_from) continue;
+            if (const auto disturbance = particles::object_wind_disturbance(column(instance.fixed_transform, 3),
+                    column(instance.fixed_transform, 0), *moved_to, *moved_from, *source->second))
+                land_wind.push_back(*disturbance);
+        }
+    }
+    const auto refused = [this](const core::Result<void>& set) {
+        if (!set) failure = core::format_diagnostic(set.error());
+        return !set;
+    };
+    if (battle_effects && refused(battle_effects->set_wind_disturbances(land_wind))) return false;
+    if (unit_emitters && refused(unit_emitters->set_wind_disturbances(land_wind))) return false;
+    if (debris_props && refused(debris_props->set_wind_disturbances(land_wind))) return false;
+    if (particles && refused(particles->set_wind_disturbances(land_wind))) return false;
+    return true;
+}
+
 std::optional<int> MapMode::State::process_land_live(double delta, const core::tick_profile::Recording& ui_recording) {
     // finish() already ran (or the session never started): a later frame must not touch the closed session.
     if (completed || !live_session) return std::nullopt;
@@ -284,12 +372,17 @@ std::optional<int> MapMode::State::process_land_live(double delta, const core::t
     });
     // The trace's particle counts start over with every frame, as in the space view.
     if (perf_trace) GodotParticleBackend::begin_frame_measurement(true);
+    const assets::Vec3f eye = space::source_from_render(camera.eye);
+    live_session->set_silhouette_eye({eye.x, eye.y, eye.z});
     auto update = live_session->frame(*land_population, *renderer, delta);
     if (!update) {
         failure = core::format_diagnostic(update.error()); completed = true;
         live_session->finish(); status = "failed"; (void)write_report(); return 2;
     }
     const auto& state = update.value();
+    if (!state.error && !feed_land_wind()) {
+        completed = true; live_session->finish(); status = "failed"; (void)write_report(); return 2;
+    }
     if (perf_trace) land_submit_ms = 0.0;  // draw_map_frame adds the renderer submit to this frame's snapshot copy
     if (state.instances) {
         FrameTimer copy_timer(perf_trace ? &land_submit_ms : nullptr, true);
@@ -312,8 +405,12 @@ std::optional<int> MapMode::State::process_land_live(double delta, const core::t
             // ended, and a trail's last samples still read them.
             if (unit_emitters) {
                 unit_emitters->follow_lighting(*renderer);
+                unit_emitters->set_clone_ships(live_session->clone_ships());
                 if (!unit_emitters->frame(*land_population, battle_data.reached, snapshot_at,
-                        live_session->local_player(), *battle_data.previous, *battle_data.latest, {},
+                        live_session->local_player(), *battle_data.previous, *battle_data.latest,
+                        [this](const std::size_t ship, const double at) {
+                            return clone_emitter_pose(*live_session, *land_population, *unit_emitters, ship, at);
+                        },
                         // BP-60: a model projectile's flame and smoke ride its flight.
                         [this, &snapshot_at](const std::size_t ship, const double at) {
                             return battle_effects->projectile_model_pose_at(*land_population, ship, snapshot_at, at);
@@ -321,7 +418,8 @@ std::optional<int> MapMode::State::process_land_live(double delta, const core::t
                         [this](const ProjectileSample::Stamp posed) { battle_effects->record_projectile_pose(posed); },
                         camera, battle_data.presented_tick, live_session->reveal_all(),
                         [this](const sim::EntityId entity) { return live_session->unit_opacity(entity); }, {},
-                        [this](const std::size_t ship) { return battle_effects->projectile_model_opacity(ship); }, {},
+                        [this](const std::size_t ship) { return battle_effects->projectile_model_opacity(ship); },
+                        [this](const std::size_t ship) { return live_session->clone_birth_tick(ship); },
                         [this, &battle_data, &snapshot_at](const std::size_t ship) {
                             return battle_effects->projectile_model_birth(ship, *battle_data.latest, snapshot_at);
                         })) {
@@ -329,10 +427,27 @@ std::optional<int> MapMode::State::process_land_live(double delta, const core::t
                     live_session->finish(); status = "failed"; (void)write_report(); return 2;
                 }
             }
+            battle_effects->note_wreck_ends(live_session->wreck_ends_after(battle_effects->wreck_ends_noted()));
+            // As in space: an effect on a unit follows the bone it hangs on, and a dead unit's death clone takes it over. A
+            // clone that retires at the end of this frame counts as gone already.
+            const auto retiring = live_session->retiring_ships();
+            battle_effects->set_clones([this, retiring](const sim::EntityId unit, const std::string& bone)
+                    -> std::optional<BattleEffects::CloneBone> {
+                const auto posed = land_population->clone_bone_frame(unit, bone, retiring);
+                if (!posed) return std::nullopt;
+                return BattleEffects::CloneBone{{particles::source_emitter_frame(posed->frame.transform), posed->frame.visible},
+                    posed->named};
+            });
             const bool shown = battle_effects->frame(battle_data.reached, *battle_data.previous, *battle_data.latest,
                 battle_data.alpha,
                 [this](const sim::EntityId entity) { return live_session->unit_frame(entity); },
-                camera, battle_data.presented_tick, snapshot_at);
+                camera, battle_data.presented_tick, snapshot_at,
+                [this, retiring](const sim::EntityId entity, const std::uint32_t bone)
+                        -> std::optional<BattleEffects::ContactBoneFrame> {
+                    const auto posed = land_population->live_bone_frame(entity, bone, retiring);
+                    if (!posed) return std::nullopt;
+                    return BattleEffects::ContactBoneFrame{particles::source_emitter_frame(posed->transform), posed->visible};
+                });
             if (shown && debris_props && !debris_props->effects(camera, battle_data.presented_tick)) {
                 failure = debris_props->failure(); completed = true;
                 live_session->finish(); status = "failed"; (void)write_report(); return 2;
@@ -599,21 +714,24 @@ std::optional<int> MapMode::State::process_land_live(double delta, const core::t
     LandBattleCamera view(camera, map_camera.get());
     battle->frame(*live_session, *land_population, view, story_controls_locked);
     if (!story_controls_locked) static_cast<void>(battle->update_tether(*live_session, view)); // TT-7 (#9832)
-    // #7190: the drag of a pool entry asks the simulation about the point under the cursor (the cursor shows its verdict) and
-    // draws the ground the company may land on. Read-only; the drop itself is a Reinforce command.
+    // #7190: the drag of a pool entry asks the simulation about the point under the cursor (the cursor shows its verdict).
+    // Read-only; the drop itself is a Reinforce command.
     const auto placing = battle->placing();
     live_session->placement_preview(placing, battle->placement_point());
     if (land_deploy_zones) {
-        // The list is built when a drag starts and again once a second of game time (an allied point can change hands), not
-        // every frame.
+        // LDZ-01: the ground is marked while the reinforcement pane is open, dragging or not, and while the local player retreats.
+        const bool marked = (hud && hud->production() && hud->production()->pane_open()) || live_session->local_player_retreating();
+        // The list is built when the marking starts and again once a second of game time (an allied point can change hands),
+        // not every frame.
         const auto now = static_cast<std::uint64_t>(std::max(0.0, live_session->presented_tick()));
-        if (!placing) {
+        if (!marked) {
             land_deploy_cache.clear();
-        } else if (!land_preview_type || now >= land_deploy_cache_tick + sim::tactical::logical_frames_per_second) {
+        } else if (!land_deploy_marked || now >= land_deploy_cache_tick + sim::tactical::logical_frames_per_second) {
             land_deploy_cache_tick = now;
             land_deploy_cache.clear();
-            for (const auto& ring : live_session->land_deploy_rings()) land_deploy_cache.push_back({ring.x, ring.y, ring.radius});
+            for (const auto& ring : live_session->land_deploy_rings()) land_deploy_cache.push_back({ring.x, ring.y, ring.radius, ring.type});
         }
+        land_deploy_marked = marked;
         land_deploy_zones->frame(land_deploy_cache, *live_session->land_terrain());
         if (!land_deploy_cache.empty()) {
             ++land_deploy_zone_frames;

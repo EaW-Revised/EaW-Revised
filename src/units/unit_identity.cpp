@@ -103,6 +103,11 @@ void encode(Encoder& out, const Weapon& weapon) {
         out.flag(weapon.fire_in_rocket_mode);
         out.flag(weapon.fire_in_normal_mode);
     }
+    if (!weapon.muzzle_delay_frames.empty()) {
+        out.text("MUZZLE-DELAYS-v1");
+        out.each(weapon.muzzle_delay_frames, [&](const std::uint32_t frames) { out.u32(frames); });
+    }
+    if (weapon.holds_fire_moving) out.text("HOLDS-FIRE-MOVING-v1");
     if (weapon.appearance_delay_frames.value_or(0) != 0) {
         out.text("APPEARANCE-DELAY-v1");
         out.u32(*weapon.appearance_delay_frames);
@@ -200,6 +205,35 @@ void encode(Encoder& out, const SpaceFootprint& footprint) {
     out.flag(footprint.hazard.asteroid_damage);
     out.flag(footprint.hazard.nebula_service);
     out.vec3(footprint.hazard.obstacle_offset);
+    if (footprint.route_box != RouteBoxMode::off) {
+        out.text("space-route-box-v1");
+        out.u32(static_cast<std::uint32_t>(footprint.route_box));
+    }
+    if (footprint.special_submit) out.text("special-submit-v1");
+    if (footprint.custom_hard_x_deployed || footprint.custom_hard_y_deployed) {
+        out.text("hard-extent-deployed-v1");
+        out.fixed(footprint.custom_hard_x_deployed);
+        out.fixed(footprint.custom_hard_y_deployed);
+    }
+}
+
+// What a land ability places, throws or summons. The caller has checked that the row holds a payload.
+void encode_land_payload(Encoder& out, const Ability& ability) {
+    const auto& p = *ability.land_payload;
+    out.text("land-payload-v1"); out.u32(static_cast<std::uint32_t>(p.object)); out.u64(p.categories);
+    out.fixed(p.min_range); out.fixed(p.max_range); out.fixed(p.trigger_radius);
+    out.fixed(p.radius); out.fixed(p.damage);
+    out.u32(p.count); out.u32(p.delay); out.u32(p.fuse); out.u32(p.interval);
+    if (ability.type == "PROXIMITY_MINES") { out.text("land-mine-field-v1"); out.fixed(p.scatter);
+        out.fixed(p.mark_front); out.fixed(p.mark_side); }
+    if (p.ropes) {
+        out.text("land-troop-ropes-v1");
+        for (const auto& rope : *p.ropes) {
+            out.fixed(rope.first.x); out.fixed(rope.first.y);
+            out.fixed(rope.held.x); out.fixed(rope.held.y);
+            out.vec3(rope.release);
+        }
+    }
 }
 
 void encode(Encoder& out, const UnitType& unit) {
@@ -345,6 +379,10 @@ void encode(Encoder& out, const UnitType& unit) {
         out.fixed(turret.yaw_extent);
         out.fixed(turret.pitch_extent);
         out.flag(turret.xy_only);
+        if (turret.power_up_frames != 0) {
+            out.text("object-turret-power-up-v1");
+            out.u32(turret.power_up_frames);
+        }
     }
     if (!unit.destruction_survivors.empty()) {
         out.text("destruction-survivors-v1");
@@ -417,21 +455,7 @@ void encode(Encoder& out, const UnitType& unit) {
                 out.text(flag.modifier); out.flag(flag.value);
             });
         }
-        if (ability.land_payload) {
-            const auto& p = *ability.land_payload;
-            out.text("land-payload-v1"); out.u32(static_cast<std::uint32_t>(p.object)); out.u64(p.categories);
-            out.fixed(p.min_range); out.fixed(p.max_range); out.fixed(p.trigger_radius);
-            out.fixed(p.radius); out.fixed(p.damage);
-            out.u32(p.count); out.u32(p.delay); out.u32(p.fuse); out.u32(p.interval);
-            if (p.ropes) {
-                out.text("land-troop-ropes-v1");
-                for (const auto& rope : *p.ropes) {
-                    out.fixed(rope.first.x); out.fixed(rope.first.y);
-                    out.fixed(rope.held.x); out.fixed(rope.held.y);
-                    out.vec3(rope.release);
-                }
-            }
-        }
+        if (ability.land_payload) encode_land_payload(out, ability);
         if (ability.throw_point) {
             out.text("land-throw-v1");
             for (const auto part : {ability.throw_point->x, ability.throw_point->y, ability.throw_point->z}) out.fixed(part);
@@ -508,6 +532,14 @@ void encode(Encoder& out, const UnitType& unit) {
         out.u32(unit.max_squad_size);
     }
     out.text(unit.lua_script);
+    if (const auto& spawner = unit.indigenous_spawner) {
+        out.text("indigenous-spawner-v1");
+        out.texts(spawner->units);
+        out.text(spawner->pack);
+        out.u32(static_cast<std::uint32_t>(spawner->quantity));
+        out.fixed(spawner->delay_seconds); out.fixed(spawner->radius); out.fixed(spawner->chance); out.fixed(spawner->leash);
+        out.flag(spawner->packs);
+    }
     out.fixed(unit.strafe_distance);
     out.fixed(unit.guard_chase_range);
     out.fixed(unit.idle_chase_range);
@@ -754,9 +786,9 @@ void encode_capture_lifecycle_extensions(Encoder& out, const UnitTables& tables)
         out.flag(unit.living_projectile_collision);
     });
     // WBP-01: the optional live-pad content extension leaves tables without capture points unchanged.
-    // LE-LOADER: a land table also binds its build pads, which need no capture point.
+    // LE-LOADER: a land table also binds its build pads, which need no capture point; so does a campaign space scene (WGT-84).
     if (std::any_of(tables.units.begin(), tables.units.end(), [&](const UnitType& unit) {
-            return unit.capture_point || (tables.domain == sim::tactical::BattleDomain::land && unit.build_pad); })) {
+            return unit.capture_point || ((tables.domain == sim::tactical::BattleDomain::land || tables.campaign_scene) && unit.build_pad); })) {
         out.text("PADS-v1");
         out.fixed(tables.pad_ai_build_multiplier);
         out.each(tables.pad_neutral_factions, [&](const std::uint64_t faction) { out.u64(faction); });
@@ -1074,6 +1106,20 @@ void encode_special_ability_extensions(Encoder& out, const UnitTables& tables) {
 }
 
 void encode_production_campaign_extensions(Encoder& out, const UnitTables& tables) {
+    const auto tracked = [](const auto& row) { return row.flight_bounds.has_value(); };
+    if (std::any_of(tables.units.begin(), tables.units.end(), tracked)
+        || std::any_of(tables.land_static_objects.begin(), tables.land_static_objects.end(), tracked)) {
+        out.text("land-flight-layer-v1");
+        const auto encode = [&](const auto& row) {
+            const auto& box = row.flight_bounds;
+            out.flag(box.has_value());
+            if (!box) return;
+            out.text(row.id);
+            out.fixed(box->half_x); out.fixed(box->half_y); out.fixed(box->top); out.fixed(box->scale);
+        };
+        out.each(tables.units, encode);
+        out.each(tables.land_static_objects, encode);
+    }
     if (std::any_of(tables.units.begin(), tables.units.end(), [](const UnitType& unit) { return unit.land_obstacle; })) {
         out.text("land-obstacle-v1");
         out.each(tables.units, [&](const UnitType& unit) { out.text(unit.id); out.flag(unit.land_obstacle); });
@@ -1089,6 +1135,10 @@ void encode_production_campaign_extensions(Encoder& out, const UnitTables& table
     if (std::any_of(tables.units.begin(), tables.units.end(), [](const UnitType& unit) { return unit.production.weatherproof; })) {
         out.text("weatherproof-v1");
         out.each(tables.units, [&](const UnitType& unit) { out.text(unit.id); out.flag(unit.production.weatherproof); });
+    }
+    if (std::any_of(tables.units.begin(), tables.units.end(), [](const UnitType& unit) { return unit.production.loss_lowers_tech; })) {
+        out.text("tech-loss-v1"); // WPR-87
+        out.each(tables.units, [&](const UnitType& unit) { out.text(unit.id); out.flag(unit.production.loss_lowers_tech); });
     }
     if (std::any_of(tables.units.begin(), tables.units.end(), [](const UnitType& unit) {
             return !unit.production.retreat_prevention.empty();
@@ -1284,6 +1334,41 @@ void encode_production_campaign_extensions(Encoder& out, const UnitTables& table
                 [&](const BattlefieldBonus& bonus) { out.fixed(bonus.deploy_delta); });
         });
     }
+    if (std::any_of(tables.units.begin(), tables.units.end(), [](const UnitType& unit) {
+            return std::any_of(unit.production.battlefield_bonuses.begin(), unit.production.battlefield_bonuses.end(),
+                [](const BattlefieldBonus& bonus) { return bonus.spares_landed_squads; });
+        })) {
+        out.text("land-landing-vulnerability-v1"); // LR5-23
+        out.each(tables.units, [&](const UnitType& unit) {
+            out.text(unit.id);
+            out.each(unit.production.battlefield_bonuses,
+                [&](const BattlefieldBonus& bonus) { out.flag(bonus.spares_landed_squads); });
+        });
+    }
+    if (std::any_of(tables.units.begin(), tables.units.end(), [](const UnitType& unit) {
+            return std::any_of(unit.production.battlefield_bonuses.begin(), unit.production.battlefield_bonuses.end(),
+                [](const BattlefieldBonus& bonus) { return bonus.base_shield_upgrade; });
+        })) {
+        out.text("land-base-shield-upgrade-v1"); // LBS-01
+        out.each(tables.units, [&](const UnitType& unit) {
+            out.text(unit.id);
+            out.each(unit.production.battlefield_bonuses,
+                [&](const BattlefieldBonus& bonus) { out.flag(bonus.base_shield_upgrade); });
+        });
+    }
+    // Land only: a space battle reads neither field, so its identity and its recordings stay as they were.
+    if (tables.domain == sim::tactical::BattleDomain::land
+        && std::any_of(tables.units.begin(), tables.units.end(), [](const UnitType& unit) {
+            return unit.consume_after_bombard || std::any_of(unit.production.battlefield_bonuses.begin(),
+                unit.production.battlefield_bonuses.end(), [](const BattlefieldBonus& bonus) { return bonus.planetary_bombardment; });
+        })) {
+        out.text("land-bombard-card-v1"); // LC-68
+        out.each(tables.units, [&](const UnitType& unit) {
+            out.text(unit.id); out.flag(unit.consume_after_bombard);
+            out.each(unit.production.battlefield_bonuses,
+                [&](const BattlefieldBonus& bonus) { out.flag(bonus.planetary_bombardment); });
+        });
+    }
     if (!tables.campaign_scene && tables.domain == sim::tactical::BattleDomain::land
         && std::any_of(tables.units.begin(), tables.units.end(),
             [](const UnitType& unit) { return !unit.production.bounties.empty(); })) {
@@ -1475,12 +1560,23 @@ std::vector<std::uint8_t> canonical_encoding(const UnitTables& tables) {
                 });
             });
         }
+        // LR5-14: keep the old bytes for tables in which every unit walks off its transport.
+        const auto stays_put = [](const LandCompany& company) {
+            return std::any_of(company.locomotion.begin(), company.locomotion.end(),
+                [](const LandLocomotionData& row) { return !row.reinforcements_move; });
+        };
+        if (std::any_of(tables.land_companies.begin(), tables.land_companies.end(), stays_put)) {
+            out.text("land-reinforcements-move-v1");
+            out.each(tables.land_companies, [&](const LandCompany& company) {
+                out.each(company.locomotion, [&](const LandLocomotionData& row) { out.flag(row.reinforcements_move); });
+            });
+        }
         const auto has_loiter = [](const LandCompany& company) {
             return std::any_of(company.locomotion.begin(), company.locomotion.end(),
                 [](const LandLocomotionData& row) { return row.strafe_distance.has_value() || row.loiter_speed.has_value(); });
         };
         if (std::any_of(tables.land_companies.begin(), tables.land_companies.end(), has_loiter)) {
-            out.text("land-flyer-loiter-v6");
+            out.text("land-flyer-loiter-v7");
             out.each(tables.units, [&](const UnitType& unit) {
                 out.fixed(unit.ranged_target_z_adjust.value_or(Fixed::from_raw(6 * Fixed::scale)));
             });
@@ -1635,6 +1731,23 @@ std::vector<std::uint8_t> canonical_encoding(const UnitTables& tables) {
             out.each(company.team_abilities, row);
         });
     }
+    // WLAB-70: a squad lays its mines from the container's row, so the companies' and containers' payloads count as well.
+    // Written only when some company row holds one, so a land table without any keeps its bytes.
+    if (tables.domain == sim::tactical::BattleDomain::land) {
+        const auto holds = [](const Ability& ability) { return ability.land_payload.has_value(); };
+        if (std::any_of(tables.land_companies.begin(), tables.land_companies.end(), [&](const LandCompany& company) {
+                return std::any_of(company.abilities.begin(), company.abilities.end(), holds)
+                    || std::any_of(company.team_abilities.begin(), company.team_abilities.end(), holds); })) {
+            out.text("land-company-payload-v1");
+            const auto row = [&](const Ability& ability) {
+                out.text(ability.type); out.flag(ability.land_payload.has_value());
+                if (ability.land_payload) encode_land_payload(out, ability);
+            };
+            out.each(tables.land_companies, [&](const LandCompany& company) {
+                out.text(company.id); out.each(company.abilities, row); out.each(company.team_abilities, row);
+            });
+        }
+    }
     // WLAB-15 (#3239): STIM_PACK's self-damage share. Written only when some land row authors one, so a land table without
     // any keeps its bytes.
     if (tables.domain == sim::tactical::BattleDomain::land) {
@@ -1713,6 +1826,28 @@ std::vector<std::uint8_t> canonical_encoding(const UnitTables& tables) {
         out.each(tables.units, [&](const UnitType& unit) {
             if (!unit.force_disable_range) return;
             out.text(unit.id); out.fixed(unit.force_disable_range);
+        });
+    }
+    // LBS-01: the land base shield rows. Written only when some land row has one.
+    if (tables.domain == sim::tactical::BattleDomain::land
+        && std::any_of(tables.units.begin(), tables.units.end(), [](const UnitType& unit) { return unit.base_shield.has_value(); })) {
+        out.text("land-base-shields-v1");
+        out.each(tables.units, [&](const UnitType& unit) {
+            if (!unit.base_shield) return;
+            out.text(unit.id); out.fixed(unit.base_shield->radius);
+            out.flag(unit.base_shield->always_off); out.flag(unit.base_shield->requires_power);
+            out.u32(static_cast<std::uint32_t>(unit.base_shield->dome.triangles.size()));
+            for (const auto triangle : unit.base_shield->dome.triangles)
+                for (const auto& corner : triangle) out.vec3(corner);
+        });
+    }
+    // LBS-07: the land rows a raised enemy base shield acts on. Written only when some land row has the behaviour.
+    if (tables.domain == sim::tactical::BattleDomain::land
+        && std::any_of(tables.units.begin(), tables.units.end(), [](const UnitType& unit) { return unit.affected_by_shield; })) {
+        out.text("land-shield-affected-v1");
+        out.each(tables.units, [&](const UnitType& unit) {
+            if (!unit.affected_by_shield) return;
+            out.text(unit.id); out.text(unit.base_shield_penetration_particle);
         });
     }
     // LC-86 (#6183): the fog inputs of the placed static rows. Written only when a row reveals or samples, so a land table whose

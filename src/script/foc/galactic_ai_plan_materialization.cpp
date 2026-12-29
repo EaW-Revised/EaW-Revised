@@ -99,7 +99,7 @@ core::Result<MaterializedPlanCatalog> materialize_plan_catalog(const detail::Hos
             optional_value(source.failure_adjust), optional_value(source.minimum_contrast), optional_value(source.maximum_contrast),
             Value{std::move(required)}, optional_value(source.allow_special_weapons)};
         std::vector<std::string> notes;
-        auto plan = build_plan(host, source.name, source.module, values, notes, true);
+        auto plan = build_plan(host, source.name, source.module, values, notes, true, true);
         if (!plan) return Result::failure(plan.error());
         // RGC-62: an undefined inclusion name is logged and skipped, and a row left with no possible type is removed at
         // parse time; any other note still refuses the plan.

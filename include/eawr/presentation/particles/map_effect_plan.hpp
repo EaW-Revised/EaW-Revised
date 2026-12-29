@@ -86,6 +86,7 @@ struct MapEffectRecord final {
     std::uint32_t seed{};
     std::size_t capacity{};
     std::size_t authored_capacity{}; // EffectEvidence::authored_capacity
+    bool backdrop{}; // belongs to a planet or nebula of the background scene (BP-75); the caller of the plan says so
 };
 
 struct MapEffectPlan final {

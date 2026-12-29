@@ -29,6 +29,10 @@ cursor, prepared cues and loop state live only in the viewer. This is a
 presentation policy for the owner-reported silence (legacy EAWR-10870). Exact land
 timing and mix relative to the original remain unverified.
 
+- A proximity mine requests its ability's `Activate_SFX` once, on the frame it
+  arms (WHZ-61), when the mine is in the local player's view. A mine that
+  already stands in a loaded battle does not repeat it. A mine's blast requests
+  the blast projectile's `Projectile_SFXEvent_Detonate` (WPJ-35).
 - Read combat events from every newly completed snapshot, even on ticks
   absent from the presentation event log. The log omits ordinary shots
   and retains some ability shots. Reading both sources for fire would
@@ -46,10 +50,20 @@ timing and mix relative to the original remain unverified.
   it healed and is silent at full health (WABS-07). Ground and lifetime expiry require an admitted,
   created effect of the same projectile at the same particle pose (WPJ-31,
   WPJ-35/37/40). Each receipt is consumed once.
+- The blast of a dropped, sticky or remote bomb requests the bomb object's own
+  `Death_SFXEvent_Start_Die` at the bomb (BA-85, WLAB-26), when that place is in
+  the local player's view. The unit that left the bomb may be gone by then. A remote bomb
+  has no countdown (WLAB-39): its blast is the step in which it leaves the published spawned objects.
 - A visible death uses `Death_SFXEvent_Start_Die` on the dying body.
   Published hardpoint losses use BA-17. `SFXEvent_Unit_Lost` follows the
   exact local owner's loss ledger (BA-65). Death copies, end-of-death
   triggers and command responses are outside this event path.
+- A land `SELF_DESTRUCT` also plays its blast object's
+  `Projectile_SFXEvent_Detonate` at the body, before the death cue (WLAB-23,
+  WSD-11) (legacy EAWR-12900). The simulation applies that blast without creating the
+  object. The viewer therefore reads the body's last snapshot: a countdown at
+  zero in the tick of the death is the blast, also when a shot takes the body
+  in that tick. A body lost earlier, or after a cancel, plays only its death.
 - Attached `SFXEvent_Engine_Idle_Loop` and `SFXEvent_Engine_Moving_Loop`
   switch on horizontal displacement between consecutive body snapshots.
   Disabled engines stop both. `SFXEvent_Turret_Rotating_Loop` follows
@@ -65,10 +79,20 @@ timing and mix relative to the original remain unverified.
   included), else the `default` row; an authored `NONE` is silent (the original's
   rule for `NONE` and for a missing row is unverified). Fields of the map file
   separate on any blank (one stock row has a space). Deploy and pack-up clips
-  play their rows too, and so do death clips (ground slam, fall), at the body.
+  play their rows too, and so do death clips (ground slam, fall), at the body. A death clip's
+  sounds belong to the wreck: a row whose event has `Kills_Previous_Object_SFX` ends what the
+  same wreck's clip started before (SND-19), so an AT-ST's ground slam cuts its fall.
   The idle clip plays its rows too, but the viewer only plays `idle_00`, so
   the walker motor rows on `idle_01` stay silent until it alternates idle
   variants. Bone positions and blended outgoing clips are not read.
+- A landing transport sounds only through these rows, on its LAND and TAKEOFF
+  clips (LR5-08/18). No unit tag names a landing or takeoff sound, and the
+  engine loops are started by a locomotor, which a landing variant does not
+  have (debug build). Each row plays once at the ship while its owner sees the
+  landing point. A row that passed in the fog is not replayed. Stock rows sit
+  within the first two frames of each clip. The clips of five stock hero ships
+  have no row, so those ships land and leave silently. Unloading has no sound
+  of its own.
 - Gate a shot on its shooter and a hit on its recipient against the local
   visibility mask at delivery, including script and stealth hiding. A ground or
   lifetime impact needs its created effect. A fogged shooter, or one that died
@@ -84,6 +108,84 @@ timing and mix relative to the original remain unverified.
 The report's bounded `battle_audio.land_sfx_starts` lists actual sample
 starts. `allocations` distinguishes requests, admission and audible samples.
 These counters can advance with Master muted.
+
+## BA-L-03 What a land battle shares with the space pass
+
+A land battle runs the same code as a space battle for the sounds below, on the
+same presented tick. The rules were read from space battles or from code both
+battles use. The original's land battle was not compared.
+
+- Ability switches (BA-50, BA-51) with the land ability names, so the rows for
+  `DEPLOY`, `STIM_PACK`, `SWAP_WEAPONS` and `FORCE_CLOAK` count. Ability effects
+  that the simulation starts (BA-54), including the start sound of a
+  self-destruct countdown (WSD-08, WSD-11). The blast is not part of this.
+- Purchases, finished and cancelled builds and the caps (BA-60, BA-61, BA-63).
+  A company is bought by its company object, so that object's own lines are
+  read. "Full" compares the companies held and in flight with what the held
+  points grant at that moment (LC-46 to LC-48).
+- Pads and points: captured, lost, built, sold (WHZ-48, WBP-20, WBP-32). The
+  build pad line (`SFXEvent_HUD_Build_Pad_Captured`, `_Lost`) is asked for only
+  when the point is a build pad, and not a second time when the type's own line
+  is the same event. Without this, a reinforcement point would also be announced
+  as a build pad. This limit is a project choice; the space pass has none.
+- Sightings (BA-70, BA-71), once per body. A company's command root is skipped.
+- Low and critical health calls (SND-33). The land step returns its damage
+  deliveries for this. They are not part of the state, the hash or a save.
+- Healing and aura pulses (WSH-08) on a recipient the player sees, and the
+  warning when a detection opens a cloak (WST-14).
+
+What a loaded save or a held start already bought is not announced again.
+Shots, hits, deaths, engines, music and ambience keep their own land passes
+(BA-L-01). Buzz droids stay with the space pass.
+
+## BA-L-04 Reinforcement point lines on land
+
+Thirteen faction tags, always taken from the local player's faction and played
+without a position. Read in the debug build.
+
+**Domination countdown.** While a Domination hold runs (LC-71), a line plays when
+the remaining time is exactly 60, 30, 15 or 5 seconds. The four times are fixed
+in the original. It tests them when a hold starts and again after each service.
+
+| Who holds | Tags |
+|---|---|
+| the local player | `SFXEvent_HUD_Reinforcement_Point_Owned_60_Seconds`, `_30_`, `_15_`, `_05_` |
+| an ally | `SFXEvent_HUD_Reinforcement_Point_Ally_Owned_60_Seconds`, `_30_`, `_15_`, `_05_` |
+| an enemy | `SFXEvent_HUD_Reinforcement_Point_Enemy_Owned_60_Seconds`, `_30_`, `_15_`, `_05_` |
+
+- The stock hold lasts 30 seconds, so the 30 line comes with the handoff, before
+  the captured point's own line, and the 60 line is never due.
+- A new hold starts the lines again.
+- Stock land skirmish uses another victory condition, so a stock battle has no
+  countdown unless Domination is chosen.
+
+**Contested.** `SFXEvent_HUD_Reinforcement_Point_Contested` plays when a point with
+`REINFORCEMENT_POINT` behaviour that the local player owns starts to turn neutral:
+the first capture service that moves it from rest. If it falls back to rest and
+starts again, the line plays again. An ally's point is silent.
+
+The land step returns these as notices beside its damage deliveries, and the event
+log keeps them for the viewer. They are not part of the state, the hash, a replay
+or a save, and a loaded battle does not repeat them. The campaign does not pass
+them on yet; it has no playable land battle.
+
+## BA-L-05 Authored sound tags the original does not play
+
+The debug build parses these and then leaves them unused, so we do not play them.
+
+- `SFXEvent_Unit_Under_Attack`, `SFXEvent_HUD_Landing_Zone_Lost`,
+  `SFXEvent_HUD_Last_Landing_Zone_Lost` and `SFXEvent_HUD_Landing_Zone_Captured`
+  have no accessor, while every sound tag that is used has one. The handlers traced
+  for attacks and captures do not read them. A direct field read would not show up
+  in that search, so this is strong evidence and not proof.
+- The accessor of `SFXEvent_HUD_Special_Weapon_Charging` has no caller.
+- `SFXEvent_Activate` of `Maximum_Firepower_Attack_Ability`: this handler never
+  calls the routine that plays such a sound.
+
+The "landing zone" lines are still heard: the same events are listed under
+`SFXEvent_Tactical_Lose_Friendly_Control` and `SFXEvent_Tactical_Gain_Friendly_Control`
+(WHZ-48). Ours reads `SFXEvent_HUD_Landing_Zone_Captured` only to find the
+faction's advisor voice.
 
 ## Applicability
 
@@ -157,6 +259,8 @@ The effective FoC XML authors no nonempty `Death_SFXEvent_End_Die` for a
 belong to land death copies. The Krayt and Vengeance space death copies author
 only `Death_SFXEvent_Start_Die` and `Remove_Upon_Death`; they have no end cue.
 M2 therefore has no stock end-of-death event to schedule on this route.
+A land battle plays the cue of the wreck's type when the wreck leaves
+([unit-animation](unit-animation.md) UA-17).
 
 ### Moving ambience
 
@@ -293,7 +397,7 @@ This checks routing and repetition. Stock sample levels remain unverified.
 
 | BA-25 | An attack aimed at a hardpoint first requests the speaker's repeated `SFXEvent_Attack_Hardpoint` entry for that target hardpoint's authored type. A missing entry falls through to the group or ordinary attack response (BA-22). This includes shields, engines, hangars and weapon kinds where the speaker authors a line. | SND-20, SND-21; XML data |
 | BA-26 | Accepted stop and guard orders request the ranked speaker's `SFXEvent_Stop` and `SFXEvent_Guard`, respectively. A missing event is silent; arming or cancelling a mode alone does not request its response. Squadron speakers resolve through BA-24. | SND-23 |
-| BA-27 | Command-bar attack, attack-move, guard and move presses request the corresponding Audio `SFXEvent_Command_Bar_*` only when their mode becomes armed. Disarming and executing the world order are silent on this route. Stop requests `SFXEvent_Command_Bar_Stop` after the stop action, separately from its unit response. The mouse and order hotkey routes share this transition. | Fresh debug-build button handlers; OR-01 |
+| BA-27 | Command-bar attack, attack-move, guard and move presses request the corresponding Audio `SFXEvent_Command_Bar_*` only when their mode becomes armed. Disarming and executing the world order are silent on this route. Stop requests `SFXEvent_Command_Bar_Stop` after the stop action, separately from its unit response. The mouse and order hotkey routes share this transition. A click on a damaged hardpoint's repair reticle that issues the repair order plays the local faction's `SFXEvent_HUD_Repairing`, unattached; a refused click or a hardpoint already under repair is silent. | Fresh debug-build button handlers; OR-01; debug-build click handler for the repair line (2026-12-28) |
 | BA-28 | A left ability press with no eligible unit, or a mixed inactive/recharging group with no ready unit, requests Audio `SFXEvent_GUI_Negative_Feedback` and sends no ability. An all-active group may deactivate; one ready member permits activation without refusal feedback. Targeted abilities also refuse recharging presses before targeting. Autofire right clicks have their separate route. | Fresh debug-build ordinary and targeted ability handlers |
 | BA-29 | An admitted group move or attack response may chain one other selected unit's `SFXEvent_Assist_Move` or `SFXEvent_Assist_Attack`. Draw uniformly from the original selection, excluding the speaker with at most 51 draws; test the resulting object's different type and lack of `EJECT_VEHICLE_THIEF` once. Both lines must be 2D. The assist starts at completed primary event end and re-enters normal admission; refused or explicitly cancelled primaries cannot release it. Sample stealing and backend failure still complete the admitted loop and preserve its chain. The chain retains the assist source independently of the primary's attachment; removing that source cancels it before completion. Stop, guard and single selections add no assist. | SND-08/09/18/19/22; fresh debug-build random-selection, completion and chain-detachment cross-check |
 
@@ -425,13 +529,10 @@ publish their actual transitions before presentation can request these cues.
 | BA-64 | Hardpoint destruction warns only the local owner while the parent lives, excluding self-destruct. A weapon loss with no weapons standing prefers `SFXEvent_Hardpoint_All_Weapons_Destroyed`; absent that cue, or while another weapon class stands, the last loss of a class uses its `SFXEvent_Hardpoint_Destroyed` entry. Derived blank entries clear inherited cues. These are ordinary WAV SFX requests, subject to authored overlap/instance and voice admission, with no separate timer or speech-stream retry queue. The bounded presentation journal retains ownership, type and standing hardpoints before snapshot eviction. | WCC-63; SND-31; debug build, destruction and SFX admission cross-check; synthetic audio and journal contracts |
 | BA-65 | A unit's death requests its authored `SFXEvent_Unit_Lost` only for its exact local owner, independently of selection, visibility, camera, spin-away or the lifetime of its death effects. Space structures use the same type lookup as ships. This is an ordinary unattached SFX request after the kill sequence, with authored instance/overlap admission and no additional cooldown or retry. The bounded presentation journal retains the completed tick's ordered type/owner loss rows before snapshot eviction, outside canonical state. | SND-32; WCC-70; fresh debug-build kill caller and type lookup cross-check; synthetic listener/admission and journal contracts |
 
-`SFXEvent_Unit_Under_Attack` has a recognized event-reference parser entry,
-but its type-level space caller remains unverified (SND-U04). A fresh symbol
-lookup found only the distinct faction base-announcement accessors, whose
-SND-40 handler uses its own global timer and faction event. That does not prove
-that the type tag has no caller. Keep it unwired until a field-read/caller sweep
-settles its eligibility and throttle; substituting the faction warning would
-give an authored type cue an unsupported trigger.
+`SFXEvent_Unit_Under_Attack` has a recognized event-reference parser entry and no
+accessor (BA-L-05). The base warning (SND-40) uses its own global timer and faction
+event. The type tag stays unwired: substituting the faction warning would give it
+an unsupported trigger.
 
 The BA-25 acknowledgement and BA-64 loss warning use the same authored type
 lookup for loaded space structures, including `SpecialStructure`, as for ships
@@ -493,7 +594,7 @@ by the M2 viewer on the strength of their presence in the global registries.
 
 | ID | Rule | Evidence |
 |---|---|---|
-| BA-40 | A music event plays its `Files` in order from where that event last stopped (a per-event index from 0 at game start), at `Volume_Percent`, looping to the next file when `Loop` is Yes. | AU-28 |
+| BA-40 | A music event plays its `Files` in order from where that event last stopped (a per-event index from 0 at game start), at `Volume_Percent`, looping to the next file when `Loop` is Yes. Without `Loop` it ends after one file and its next start plays the next one (SND-53). | AU-28 |
 | BA-41 | The battle's music comes from the local player's faction: `Music_Event_List_Ambient` and `Music_Event_List_Battle` entries for `Space`, one drawn at random. | AU-27 |
 | BA-42 | Every weapon fire whose firer or target is the local player's starts the battle music unless it plays, and restarts the quiet count. | AU-25, AU-26 |
 | BA-43 | Battle music returns to ambient once the quiet count reaches `Music_Space_Battle_To_Ambient_Peace_Seconds` (15) times 30 logical frames. The battle opens with ambient music (the call at tactical start was not traced; unverified). | AU-24 |
@@ -654,8 +755,9 @@ focus events are reported and silenced.
 `SFXEvent_Tactical_Lose_Friendly_Control`. Capture completion uses the local
 faction and exact captured type, preserves first-match and blank-match silence,
 and gives an allied previous owner's loss precedence. The cue has no position.
-Build-pad HUD capture/loss playback remains a separate request. Space capture
-and the local battle camera are covered; land and enemy-control cues remain open.
+Build-pad HUD capture/loss playback remains a separate request. Space and land
+capture (BA-L-03) and the local battle camera are covered; enemy-control cues
+remain open.
 
 
 ### Mod sound-tag spelling audit

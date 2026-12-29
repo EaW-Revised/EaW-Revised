@@ -11,7 +11,7 @@ target_link_libraries(eawr_presentation PUBLIC eawr::core eawr::data eawr::sim e
 find_package(Threads REQUIRED)
 target_link_libraries(eawr_presentation PUBLIC Threads::Threads)
 if(WIN32)
-    # The translator's own process starts with a lowered token (shader_stage/helper_client.cpp).
+    # The helper processes start with a lowered token (shader_stage/child_start.cpp).
     target_link_libraries(eawr_presentation PUBLIC advapi32)
 endif()
 target_compile_features(eawr_presentation PUBLIC cxx_std_20)

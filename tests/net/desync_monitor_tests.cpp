@@ -857,7 +857,7 @@ void report_window_survives_late_note(const std::filesystem::path& directory) {
 }
 
 // Two of three peers end first and disagree about the last tick. The third, one tick behind, keeps their votes and hash rows
-// until its own end and then finds the same divergent tick. An end it plays past is reported as false.
+// until its own end and then finds the same divergent tick. An end it plays past is false when the rows up to it are equal.
 void early_ends_wait_for_our_own() {
     for (const bool plays_on : {false, true}) {
         Bus bus(3);
@@ -880,7 +880,11 @@ void early_ends_wait_for_our_own() {
         require(monitors[1].false_match_ends().empty(), "our own end at the same tick may still follow");
         if (plays_on) {
             good(monitors[1].record(6, digest(6)));
-            require(monitors[1].false_match_ends() == std::vector<net::PeerIndex>{0, 2}, "playing past an announced end proves it false");
+            require(!monitors[1].can_step() && monitors[1].false_match_ends().empty() && monitors[1].waiting_for_peers() == std::vector<net::PeerIndex>{0, 2}
+                && monitors[1].unproven_match_end(0), "playing past an announced end asks its senders for their rows first");
+            good(monitors[1].settle_match_ends()); drain();
+            require(monitors[1].false_match_ends() == std::vector<net::PeerIndex>{0, 2} && monitors[1].can_step() && !monitors[1].report(),
+                "an end after equal ticks that we played past is false");
             continue;
         }
         good(monitors[1].finish()); drain();

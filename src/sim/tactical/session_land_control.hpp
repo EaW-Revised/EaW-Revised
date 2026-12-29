@@ -2,6 +2,7 @@
 
 #include <set>
 #include "combat_internal.hpp"
+#include "eawr/sim/math/trig.hpp"
 #include "session_impl.hpp"
 #include "session_land_hunt.hpp"
 #include "session_land_garrison.hpp"
@@ -9,6 +10,15 @@
 
 namespace eawr::sim::tactical {
 namespace session_detail {
+
+// WLAB-42/67/68: the cast turns its caster to the target on the ground plane, without a turn.
+inline void face_target(LandSession& land, const LiveUnit& actor, const LiveUnit& target) {
+    math::Fixed dx, dy;
+    if (!math::try_subtract(target.state.position.x, actor.state.position.x, dx)
+        || !math::try_subtract(target.state.position.y, actor.state.position.y, dy)
+        || (dx == math::Fixed{} && dy == math::Fixed{})) return;
+    if (const auto heading = math::atan2_turn(dy, dx)) land.movement.face(actor.state.entity_id, heading.value());
+}
 
 // Only a physically independent vehicle can change sides without transferring
 // unrelated troops. Both a hit on its hull and a hit on its command card work.
@@ -117,10 +127,7 @@ inline bool TacticalSession::Impl::land_control_admit(std::vector<LiveUnit>& liv
         const auto rule = rules.bribes.find(source.state.type_id);
         if (rule == rules.bribes.end()
             || !session_detail::control_range(source, *root, rule->second.first, rule->second.second)) return false;
-        const auto amount = session_detail::bribe_price(*land, *root, *target);
-        return amount.raw() > 0 && std::any_of(ledgers.begin(), ledgers.end(), [&](const auto& account) {
-            return account.player == source.state.owner && account.credits >= amount;
-        });
+        return true; // the price is the caller's test: failing it is heard (WLAB-85)
     }
     if (use.ability == AbilityKind::eject_vehicle_thief)
         return !use.target && !use.position;
@@ -154,6 +161,17 @@ inline bool TacticalSession::Impl::land_control_admit(std::vector<LiveUnit>& liv
     CombatRandom roll(setup.seed ^ sequence, completed_tick, source.state.entity_id,
         static_cast<std::uint32_t>(use.ability));
     return roll.uniform(0, math::Fixed::scale - 1) < rule.chance.raw();
+}
+
+inline bool TacticalSession::Impl::land_bribe_payable(std::vector<LiveUnit>& live, const LiveUnit& source,
+    const EntityId target) const {
+    const auto* body = session_detail::land_live_unit(live, target);
+    const auto* root = session_detail::control_root(*land, live, target);
+    if (!body || !root) return false;
+    const auto amount = session_detail::bribe_price(*land, *root, *body);
+    return amount.raw() > 0 && std::any_of(ledgers.begin(), ledgers.end(), [&](const auto& account) {
+        return account.player == source.state.owner && account.credits >= amount;
+    });
 }
 
 inline void TacticalSession::Impl::land_control_apply(std::vector<LiveUnit>& live, LiveUnit& source,
@@ -206,6 +224,7 @@ inline void TacticalSession::Impl::land_control_apply(std::vector<LiveUnit>& liv
         const auto squads = land->movement.squads();
         for (std::size_t i = 0; i < squads.size(); ++i)
             if (squads[i].object == root) static_cast<void>(land->movement.drop_order(i));
+        if (const auto* target = session_detail::land_live_unit(live, use.target)) session_detail::face_target(*land, *member, *target);
         land->ongoing_effects.emplace_back(session_detail::LandHack{root, member->state.entity_id, use.target,
             completed_tick + rule.frames});
         return;
@@ -218,6 +237,8 @@ inline void TacticalSession::Impl::land_control_apply(std::vector<LiveUnit>& liv
             account.credits = math::Fixed::from_raw(account.credits.raw() - amount.raw());
             break;
         }
+        // WLAB-69: a cloaked briber is revealed with the 0.3 s fade.
+        if (source.abilities && source.abilities->stealth_on) land->quick_reveals.insert(source.state.entity_id);
         clear_stealth(source);
         land_transfer(live, source, use.target, true);
         return;
@@ -230,7 +251,7 @@ inline void TacticalSession::Impl::land_control_apply(std::vector<LiveUnit>& liv
             const auto* profile = combat.find(target.state.type_id);
             if (!profile || !profile->living_projectile_collision || !(profile->category_bits & blast.categories)
                 || !session_detail::control_range(source, target, {}, blast.radius)) continue;
-            land_transfer(live, source, target.state.entity_id, true);
+            land_transfer(live, source, target.state.entity_id, true, true);
         }
         return;
     }
@@ -240,6 +261,7 @@ inline void TacticalSession::Impl::land_control_apply(std::vector<LiveUnit>& liv
     const auto clone = land->content.captured_vehicles.at(vehicle.state.type_id);
     const auto& profile = *abilities.find(clone);
     const auto eject = *ability_slot(profile, AbilityKind::eject_vehicle_thief);
+    const auto deployment = land_hold_deployment(live, target.squad);
     // UNVERIFIED WLAB-34: hand control over on capture. Keep the existing movement
     // identity and footprint, replacing the type and switches in place.
     session_detail::release_land_formation_member(*land, target.root->state.entity_id);
@@ -273,6 +295,7 @@ inline void TacticalSession::Impl::land_control_apply(std::vector<LiveUnit>& liv
     auto view = source.script_view.value_or(ScriptViewState{});
     view.hidden = view.unselectable = true;
     source.script_view = view;
+    if (deployment.member) land_keep_deployment(live, deployment);
     land->ongoing_effects.emplace_back(session_detail::LandVehicleTheft{
         source.state.entity_id, vehicle.state.entity_id, original, completed_tick});
 }
@@ -286,7 +309,7 @@ inline void TacticalSession::Impl::land_owner_changed(UnitState before, const Un
 
 // Sparse ability commits run in command order. All members change ownership together.
 inline void TacticalSession::Impl::land_transfer(std::vector<LiveUnit>& live, const LiveUnit& source,
-    EntityId target, bool change_type) {
+    EntityId target, bool change_type, bool blast) {
     auto* root = session_detail::control_root(*land, live, target);
     if (!root || !players_hostile(snapshot_players, source.state.owner, root->state.owner)
         || session_detail::control_occupied(*land, live, root)) return;
@@ -332,12 +355,19 @@ inline void TacticalSession::Impl::land_transfer(std::vector<LiveUnit>& live, co
             if (!prior || prior->object != state.entity_id) continue;
             prior->owner = state.owner;
             prior->started = completed_tick;
+            prior->blast = prior->blast || blast; // WLAB-83: the mark is never cleared
             return;
         }
-        land->ongoing_effects.emplace_back(session_detail::LandConversion{state.entity_id, original, state.owner, completed_tick});
+        land->ongoing_effects.emplace_back(session_detail::LandConversion{state.entity_id, original, state.owner, completed_tick, blast});
     };
     session_detail::release_land_formation_member(*land, id);
     land->searches.erase(id);
+    session_detail::LandDeploymentHold deployment;
+    for (std::size_t index = 0; index < land->movement.squads().size(); ++index)
+        if (land->movement.squads()[index].object == id) {
+            deployment = land_hold_deployment(live, index);
+            break;
+        }
     transfer(*root);
     const auto squads = land->movement.squads();
     for (std::size_t index = 0; index < squads.size(); ++index) {
@@ -359,6 +389,69 @@ inline void TacticalSession::Impl::land_transfer(std::vector<LiveUnit>& live, co
             site.progress = {};
         }
     }
+    if (deployment.member) land_keep_deployment(live, deployment);
+}
+
+// WLAB-84: a deploying, deployed or undeploying independent member keeps its transition through an owner change.
+inline session_detail::LandDeploymentHold TacticalSession::Impl::land_hold_deployment(
+    const std::vector<LiveUnit>& live, const std::size_t squad) const {
+    if (!land->movement.builder_locked(squad)) return {};
+    constexpr auto no_slot = static_cast<std::size_t>(-1);
+    for (const auto& member : land->movement.members()) {
+        if (member.squad != squad) continue;
+        const auto* body = session_detail::land_live_unit(live, member.object);
+        const auto* profile = body && body->abilities ? abilities.find(body->state.type_id) : nullptr;
+        const auto index = profile ? ability_slot(*profile, AbilityKind::deploy).value_or(no_slot) : no_slot;
+        if (index == no_slot || index >= body->abilities->slots.size()) return {};
+        return session_detail::LandDeploymentHold{squad, member.object, body->state.type_id,
+            body->abilities->slots[index], body->state.order.issued_tick};
+    }
+    return {};
+}
+
+// The owner change dropped the orders. The new owner gets the switch's stop with the tick the transition's clock runs
+// from, as WLAB-17 issues it. A new type keeps the transition only with a DEPLOY of its own and the same clip; otherwise
+// the unit stands free.
+inline void TacticalSession::Impl::land_keep_deployment(std::vector<LiveUnit>& live, const session_detail::LandDeploymentHold& hold) {
+    const auto squads = land->movement.squads();
+    const auto members = land->movement.members();
+    const auto member = std::lower_bound(members.begin(), members.end(), hold.member,
+        [](const auto& row, const EntityId key) { return row.object < key; });
+    auto* body = session_detail::land_live_unit(live, hold.member);
+    auto* wrapper = hold.squad < squads.size() ? session_detail::land_live_unit(live, squads[hold.squad].object) : nullptr;
+    if (!body || !wrapper || member == members.end() || member->object != hold.member) return;
+    const bool entering = member->state != LandWalkState::undeploying;
+    const auto type = body->state.type_id;
+    constexpr auto no_slot = static_cast<std::size_t>(-1);
+    const auto* profile = body->abilities ? abilities.find(type) : nullptr;
+    const auto index = profile ? ability_slot(*profile, AbilityKind::deploy).value_or(no_slot) : no_slot;
+    bool keep = index != no_slot && index < body->abilities->slots.size();
+    if (keep && type != hold.type) {
+        const auto* before = land->content.deployment_clip(hold.type, entering);
+        const auto* after = land->content.deployment_clip(type, entering);
+        keep = before && after && before->almost_finished_ticks == after->almost_finished_ticks
+            && before->held_ticks == after->held_ticks
+            && land->content.combat_deployment(hold.type) == land->content.combat_deployment(type);
+        if (keep) {
+            body->abilities->slots[index] = hold.slot;
+            if (hold.slot.active) land->ability_motion[hold.member].deploy = 1;
+        }
+    }
+    if (!keep) {
+        auto gates = member->gates;
+        gates.animation_prevents_movement = false;
+        gates.deployment_almost_finished = false;
+        const auto transition = member->transition_frame;
+        static_cast<void>(land->movement.set_gates(hold.member, gates));
+        static_cast<void>(land->movement.set_walk_state(hold.member, LandWalkState::stopped));
+        static_cast<void>(land->movement.set_animation_progress(hold.member, transition, math::Fixed{}));
+        return;
+    }
+    Order order{};
+    order.kind = OrderKind::stop;
+    order.issued_tick = entering ? hold.slot.started_tick : hold.issued;
+    body->state.order = order;
+    wrapper->state.order = order;
 }
 
 namespace session_detail {

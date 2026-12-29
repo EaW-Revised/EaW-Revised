@@ -40,10 +40,13 @@ Nothing here reaches the simulation.
   `Scale_Factor` (Nebulon-B 300 x 0.7 = 210 units); a type without a positive `Select_Box_Scale`
   (a squadron's container) has none. FoC masks the ring where the unit is drawn (the stencil in
   `BlobStencilMasked.fx`); project policy: a depth-tested quad, so the hull in front hides it.
-- WU-02a (legacy EAWR-7191). On a land map the blob follows sampled terrain in a grid (two segments
-  per terrain cell, 4 to 64 a side), with a project-chosen 0.4-unit lift. To avoid rebuilding a
-  moving group's meshes every frame, samples are cached at half-cell anchors and translated with
-  the unit between anchors; the lift does not guarantee clearance on every possible terrain.
+- WU-02a (legacy EAWR-7191). On a land map the blob lies on the ground's own vertices, two triangles per
+  terrain cell on the ground's diagonal, with a project-chosen 0.4-unit lift, so it keeps the same
+  distance to the drawn ground everywhere. The sheet under a ring stays in place until the ring
+  reaches other terrain cells; between those the ring's picture moves over the sheet. Heights are
+  never moved with the unit: that put the uphill side of the ring under the ground. Every ring on
+  land uses this one sheet: selection, the ability area under the pointer (APD-01), healing ranges,
+  and the deploy zones with their own lift (LDZ-02).
   The faction's `Land_Mode_Selection_Blob_Material_Name` resolves to the material's authored
   `Texture_Name_2`; missing material or texture emits a load note and uses the space ring. The
   land material's stencil mask is WU-02b. How FoC conforms the blob
@@ -600,7 +603,9 @@ by this path: AO-02 sets the texture directly through the ability art lookup. Th
 - WU-51 (debug build; retail station-upgrade hover). A targetable reticle under the pointer
   immediately shows its hardpoint's `Tooltip_Text`, resolved through the game's text database,
   followed by ` - N%`. N is the nearest integer to 100 times current health divided by maximum
-  health, clamped to 0..100 (zero when maximum health is nonpositive). The world-reticle path
+  health, clamped to 0..100 (zero when maximum health is nonpositive). Maximum health is the object's own, with its
+  AI owner's difficulty (WTA-46) and health bonuses (WPR-51) applied; the health bar uses the same maxima, so an
+  untouched station of an Easy AI shows 100%. The world-reticle path
   does not read `Tooltip_Delay`; that tag belongs to other tooltip paths. A flash alone does
   not open a tooltip. Destroyed hardpoints have no reticle or tooltip. A disabled hardpoint
   retained by a station level-up is still standing and shows the friendly grey repair reticle

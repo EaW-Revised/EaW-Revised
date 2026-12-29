@@ -31,6 +31,7 @@
 #include "movie_library.hpp"
 #include "viewer_mounted_mods.hpp"
 #include "viewer_exit_watchdog.hpp"
+#include "viewer_log_path.hpp"
 #include "ui/dialog_builder.hpp"
 #include "ui/font_provider.hpp"
 #include "ui/kit.hpp"
@@ -42,6 +43,7 @@
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/data/ui/text_database.hpp"
 #include "eawr/data/xml.hpp"
+#include "eawr/presentation/audio/audio_degradation.hpp"
 #include "eawr/presentation/audio/sfx.hpp"
 #include "eawr/presentation/ui/campaign_setup.hpp"
 #include "eawr/presentation/ui/front_end.hpp"
@@ -206,7 +208,10 @@ public:
                 stream->set_data(data);
                 stream->set_loop(music_.loop);
                 if (stream->get_length() > 0.0) music_player_->set_stream(stream);
-                else problems_.push_back("music " + file + ": undecodable");
+                else {
+                    problems_.push_back("music " + file + ": undecodable");
+                    audio::record_refused_file(file, "Godot's MP3 decoder read no audio");
+                }
             } else {
                 problems_.push_back("music " + file + ": " + core::format_diagnostic(bytes.error()));
             }
@@ -264,6 +269,7 @@ private:
                 stream->set_data(data);
             } else {
                 problems_.push_back("sfx " + name + ": " + error);
+                audio::record_refused_file(name, error); // once: samples_ keeps the refusal
             }
         } else {
             problems_.push_back("sfx " + name + ": " + core::format_diagnostic(bytes.error()));
@@ -708,7 +714,7 @@ bool FrontEndMode::State::start_attract() {
             UtilityFunctions::print("EAWR front end attract started");
         }
         else if (!attract->failure().empty())
-            UtilityFunctions::printerr("EAWR front end attract: ", text(attract->failure()));
+            UtilityFunctions::printerr("EAWR front end attract: ", viewer_log_text(attract->failure()));
         MenuTimeline::mark("attract_start_end");
         MenuTimeline::report("attract_start_end");
     }
@@ -1042,7 +1048,12 @@ void FrontEndMode::State::show_screen() {
         context.store = ViewerPath{utf8(OS::get_singleton()->get_user_data_dir())}.native() / "replays";
         context.saves = std::make_shared<viewer::ProgressiveDirectorySavedGameStore>(save_directory());
         context.launcher = [this](const model::SavedGameRequest& request) { return restore_saved(request); };
-        if (std::exchange(resume_autosave, false)) context.resume = viewer::autosave_name;
+        if (std::exchange(resume_autosave, false)) {
+            context.resume = viewer::autosave_name;
+            context.resume_refused = [this](const std::string& reason) {
+                show_notice("TEXT_BUTTON_LOAD_GAME", reason, reason);
+            };
+        }
         // #9023: the same mods block the multiplayer dialog shows, read once off the UI thread.
         context.save_details = [block = std::make_shared<viewer::SavedGameModBlock>(save_directory())](std::string_view name) {
             return block->text(name, mounted_mod_description().value_or(mods::ModDescription{}), installed_mod_name);
@@ -1064,6 +1075,7 @@ void FrontEndMode::State::show_screen() {
         load_id = static_cast<int64_t>(load_screen->get_instance_id());
         if (!load_screen->open(*host, context)) {
             UtilityFunctions::printerr("EAWR front end load screen: ", text(load_screen->failure()));
+            if (context.resume_refused) context.resume_refused(load_screen->failure());
             memdelete(load_screen);
             load_screen = nullptr;
             static_cast<void>(nav.back());
@@ -1191,7 +1203,7 @@ bool FrontEndMode::State::notice_open() const {
 
 void FrontEndMode::State::show_notice(const char* caption_key, const std::string& reason, const std::string& scrollable) {
     if (notice_open()) {
-        UtilityFunctions::printerr("EAWR front end notice dropped (another is open): ", text(reason));
+        UtilityFunctions::printerr("EAWR front end notice dropped (another is open): ", viewer_log_text(reason));
         return;
     }
     const MessageBoxContext boxes = box_context();
@@ -1322,7 +1334,7 @@ model::PlayerProfile FrontEndMode::State::read_profile() const {
 void FrontEndMode::State::write_profile(const model::PlayerProfile& profile) {
     if (!profile_live) { scratch_profile = profile; return; }
     std::string error;
-    if (!profile_store.save(profile, error)) UtilityFunctions::printerr(text("EAWR front end profile not saved: " + error));
+    if (!profile_store.save(profile, error)) UtilityFunctions::printerr(viewer_log_text("EAWR front end profile not saved: " + error));
 }
 
 void FrontEndMode::State::ask_tutorial_question() {
@@ -1560,7 +1572,7 @@ void FrontEndMode::State::capture(const char* label) const {
         / ViewerPath{ViewerPath::utf8(options.capture_path.stem()) + "." + label + ".png"}.native();
     auto image = host->get_viewport()->get_texture()->get_image();
     if (error || image.is_null() || image->save_png(text(ViewerPath::utf8(path))) != OK)
-        UtilityFunctions::printerr("EAWR front end capture failed: ", text(ViewerPath::utf8(path)));
+        UtilityFunctions::printerr("EAWR front end capture failed: ", viewer_log_path(ViewerPath::utf8(path)));
 }
 
 // The GPU contract: real pointer events on the controls, the same handlers a player reaches.
@@ -2430,7 +2442,7 @@ std::string FrontEndMode::launch_campaign(const presentation::ui::CampaignStartR
 
 void FrontEndMode::show_refusal(const std::string& reason, const std::string_view headline) {
     const auto refusal = model::setup_start_refusal(reason, headline);
-    UtilityFunctions::printerr(String::utf8(("EAWR front end battle refused: " + refusal.first_line).c_str()));
+    UtilityFunctions::printerr(viewer_log_text("EAWR front end battle refused: " + refusal.first_line));
     state_->show_notice("TEXT_BUTTON_LOAD_GAME", refusal.lines[0],
                         refusal.lines[0] + "\n" + refusal.lines[1] + "\n" + refusal.lines[2]);
 }

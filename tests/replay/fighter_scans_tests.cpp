@@ -290,7 +290,9 @@ void test_priority_scan() {
     test_same_target_share_cell();
     test_share_search_count();
     test_direct_attack_approach();
-    const auto run_case = [](std::vector<tactical::UnitState> enemies, const bool shaped = false, const bool custom = false) {
+    std::uint64_t member_first_scan = 0;
+    const auto run_case = [&member_first_scan](std::vector<tactical::UnitState> enemies, const bool shaped = false,
+                              const bool custom = false) {
         tactical::TacticalSetup setup;
         setup.seed = seed;
         setup.players = players();
@@ -312,7 +314,9 @@ void test_priority_scan() {
         if (!created) return state;
         auto session = std::move(created).value();
         const eawr::platform::ThreadWorkerAdapter executor(1);
-        for (int tick = 0; tick < 5; ++tick) {
+        member_first_scan = session.combat_state(12)->next_scan_frame;
+        // Every member has had its first scan (FC-06).
+        for (int tick = 0; tick < first_scan_done; ++tick) {
             const auto stepped = session.step(executor);
             expect(static_cast<bool>(stepped), "C-05: steps");
             if (!stepped) return state;
@@ -322,7 +326,7 @@ void test_priority_scan() {
     };
     const auto chosen = run_case({unit(20, frigate_type, rebel, at(650, 0)), unit(21, corvette_type, rebel, at(300, 0))});
     expect(chosen && chosen->attack_target == 20 && !chosen->direct, "C-05: the priority-1 frigate is an autonomous target");
-    expect(chosen && chosen->next_scan_frame >= 30 && chosen->next_scan_frame <= 45,
+    expect(chosen && chosen->next_scan_frame >= member_first_scan + 30 && chosen->next_scan_frame <= member_first_scan + 45,
         "WSQ-43: a priority-one share preserves the receiving member's scan clock");
     const auto only_near = run_case({unit(21, corvette_type, rebel, at(300, 0))});
     expect(only_near && only_near->attack_target == 21 && !only_near->direct,
@@ -374,6 +378,10 @@ void test_priority_scan() {
         if (!created) continue;
         auto session = std::move(created).value();
         const eawr::platform::ThreadWorkerAdapter executor(workers);
+        // The scanner finds the child at its first scan (FC-06).
+        const auto found_at = session.combat_state(12)->next_scan_frame;
+        for (std::uint64_t tick = 0; tick < found_at; ++tick)
+            expect(static_cast<bool>(session.step(executor)), "FSC-75: space-parent extent control steps");
         const auto step = session.step(executor);
         expect(static_cast<bool>(step), "FSC-75: space-parent extent control steps");
         if (!step) continue;
@@ -392,16 +400,20 @@ void test_priority_scan() {
     // enemy team and immediately notifies the whole roster, even before reaching the cell.
     // FSC-75: refusal still shares/pairs, while accepted movement retention and
     // the scanner's independent deadline remain distinct from path installation.
+    // FS-18 orders the acquisitions of one frame, so both rosters take their first scans (FC-06) together.
+    const auto together = seed_scanning_together(seed, {11, 12, 21, 22});
+    const auto first = first_scan(together, 12);
     for (const bool admitted : {false, true}) {
         const bool adopted = admitted;
         std::vector<std::string> reference;
         for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
             tactical::TacticalSetup setup;
-            setup.seed = seed;
+            setup.seed = together;
             setup.players = players();
             const int leader_x = admitted ? 200 : 0;
             const int follower_x = admitted ? -200 : -650;
-            const int enemy_x = admitted ? -650 : -1100;
+            // Refused: the follower closes about 90 on its slot before its first scan, the enemy stays out of the leader's reach.
+            const int enemy_x = admitted ? -650 : -1000;
             setup.units = {unit(10, squadron_a, empire, at(0, 0)), unit(11, craft_type, empire, at(leader_x, 0)),
                 unit(12, craft_type, empire, at(follower_x, 0)), unit(20, squadron_b, rebel, at(enemy_x, 0)),
                 unit(21, craft_type, rebel, at(enemy_x, 0)), unit(22, craft_type, rebel, at(enemy_x, 10))};
@@ -415,26 +427,40 @@ void test_priority_scan() {
             const eawr::platform::ThreadWorkerAdapter executor(workers);
             std::vector<std::string> hashes;
             std::uint64_t scanner_deadline{};
-            for (int tick = 0; tick < 5; ++tick) {
+            expect(session.combat_state(12)->next_scan_frame == first, "FC-06: the fixture's first scans are the drawn ones");
+            // WMV-18 resets the base to where the team stood when its tick began.
+            math::Vec3 team_before = at(0, 0);
+            for (std::uint64_t tick = 0; tick < first + 5; ++tick) {
                 const auto stepped = session.step(executor);
                 expect(static_cast<bool>(stepped), "WSQ-42: follower acquisition steps");
                 if (!stepped) break;
                 hashes.push_back(stepped.value().state_sha256);
+                const auto* team_now = instance(*stepped.value().snapshot, 10);
+                const auto team_start = team_before;
+                if (team_now != nullptr) team_before = position(*team_now);
+                if (tick < first) continue;
                 const auto mind = session.squadron_state(10);
                 const auto scanner_now = session.combat_state(12);
-                if (tick == 0 && scanner_now) scanner_deadline = scanner_now->next_scan_frame;
+                if (tick == first && scanner_now) scanner_deadline = scanner_now->next_scan_frame;
                 expect(scanner_now && scanner_now->next_scan_frame == scanner_deadline,
                     "FSC-75: notifications/adoption/path work do not shorten the finding member's scan clock");
-                if (tick == 0) expect(mind && (adopted ? mind->attack_path.has_value() : !mind->attack_path.has_value()),
+                if (tick == first) expect(mind && (adopted ? mind->attack_path.has_value() : !mind->attack_path.has_value()),
                     "FSC-75: only the accepted formation destination can request the later attack path");
                 expect(mind && mind->target == 20 && mind->formation && mind->formation->has_reached_done
                     && mind->formation->attack_override == adopted
                     && mind->formation->attack_target == (adopted ? 20U : 0U),
-                    "WDF-03/WMV-18: team sharing and completion history survive either diversion result");
-                if (tick == 0 && adopted) {
+                    "WDF-03/WMV-18: team sharing and completion history survive either diversion result, tick "
+                        + std::to_string(tick) + " of " + std::to_string(first) + ": target "
+                        + std::to_string(mind ? mind->target : 0) + ", done "
+                        + std::to_string(mind && mind->formation && mind->formation->has_reached_done) + ", override "
+                        + std::to_string(mind && mind->formation && mind->formation->attack_override) + ", held "
+                        + std::to_string(mind && mind->formation ? mind->formation->attack_target : 0));
+                if (tick == first && adopted) {
                     expect(mind && mind->formation && !mind->formation->complete
-                        && mind->formation->base_position == at(0, 0),
-                        "WMV-18: a completed position base is reset to the split team's current position");
+                        && mind->formation->base_position == team_start,
+                        "WMV-18: a completed position base is reset to the split team's current position, "
+                            + (mind && mind->formation ? std::to_string(mind->formation->base_position.x.raw() / one) : std::string{"none"})
+                            + " for " + std::to_string(team_start.x.raw() / one) + " (end of tick " + std::to_string(team_before.x.raw() / one) + ")");
                 } else {
                     expect(mind && mind->formation && mind->formation->complete,
                         "WMV-18: a space-team attack override with completed-base history initializes as done");
@@ -442,28 +468,30 @@ void test_priority_scan() {
                 for (const eawr::sim::EntityId id : {11U, 12U}) {
                     const auto target = session.combat_state(id);
                     expect(target && target->attack_target == (adopted || id == 12 ? 20U : 0U)
-                        && (tick != 0 || !target->direct),
-                        "WSQ-43/47/WDF-02: share the normalized squadron, then retain each member within its own reach");
+                        && (tick != first || !target->direct),
+                        "WSQ-43/47/WDF-02: share the normalized squadron, then retain each member within its own reach, craft "
+                            + std::to_string(id) + " holds " + std::to_string(target ? target->attack_target : 0) + " at tick "
+                            + std::to_string(tick));
                 }
-                if (tick == 0) {
+                if (tick == first) {
                     const auto leader = session.craft_state(11), follower = session.craft_state(12);
                     const auto chased1 = session.craft_state(21), chased2 = session.craft_state(22);
                     // FS-18/20: the later-created opposing roster scans first.
                     // Its reservation prevents the older group pairing back.
                     expect(leader && follower && chased1 && chased2 && leader->chase == eawr::sim::invalid_entity_id
                             && follower->chase == eawr::sim::invalid_entity_id
-                            && leader->chase_until == 301 && follower->chase_until == 301
+                            && leader->chase_until == first + 301 && follower->chase_until == first + 301
                             && chased1->chase == 11 && chased2->chase == 12
-                            && chased1->chase_until == 301 && chased2->chase_until == 301,
+                            && chased1->chase_until == first + 301 && chased2->chase_until == first + 301,
                         "FS-18/WSQ-20: first serviced acquisition pairs in roster order and reserves both clocks");
                     const auto scanner = session.combat_state(12);
-                    expect(scanner && scanner->next_scan_frame >= 30 && scanner->next_scan_frame <= 45,
+                    expect(scanner && scanner->next_scan_frame >= first + 30 && scanner->next_scan_frame <= first + 45,
                         "WSQ-42: the member owns its 30+0..15-frame scan clock");
                 }
             }
             if (workers == 1) reference = hashes;
             else expect(hashes == reference, "WSQ-42/43/20: acquisition hashes match on 1/2/4/8 workers");
-            expect(static_cast<bool>(session.submit({{6, empire, 1}, {10}, tactical::MovePayload{at(2000, 0)}})),
+            expect(static_cast<bool>(session.submit({{first + 6, empire, 1}, {10}, tactical::MovePayload{at(2000, 0)}})),
                 "FT-07: move after autonomous acquisition submits");
             for (int tick = 0; tick < 3; ++tick) {
                 const auto stepped = session.step(executor);

@@ -16,7 +16,10 @@ ROOT = Path(__file__).resolve().parents[3]
 SOURCE = ROOT / "src/presentation/shader_lowering.cpp"
 HUGE = "3.4e+38"
 
-# name, condition. zero = 0, minus = -2.2, two = 2, four = 4, dark = -0.0049 (a green fill light slightly below zero), gamma = 2.2,
+# The squared length of (1e-20, 0, 0): below the smallest normal number, so some cards keep it and others make it 0.
+SHORT = "eawr_dot3(vec3(tiny, zero, zero), vec3(tiny, zero, zero))"
+
+# name, condition. zero = 0, tiny = 1e-20, minus = -2.2, two = 2, four = 4, dark = -0.0049 (a green fill light slightly below zero), gamma = 2.2,
 # endless = an infinity made on the card.
 CASES = [
     ("log of zero is the lowest number", f"eawr_log1(zero) <= -{HUGE} && !isinf(eawr_log1(zero))"),
@@ -41,6 +44,10 @@ CASES = [
     ("other products are unchanged", "eawr_mul1(minus, two) == minus * two && isinf(eawr_mul1(endless, two))"),
     ("dot product past an infinity", "abs(eawr_dot3(vec3(zero, two, endless), vec3(endless, two, zero)) - 4.0) < 0.001"),
     ("a zero vector normalizes to zero", "eawr_mul3(vec3(zero), vec3(eawr_rsq1(eawr_dot3(vec3(zero), vec3(zero))))) == vec3(0.0)"),
+    ("the guard takes a tiny length for zero", f"tiny > 0.0 && eawr_bits1({SHORT}) == 0u && eawr_bits1(two) == floatBitsToUint(two)"),
+    ("the guard by component", f"eawr_bits3(vec3({SHORT}, two, zero)) == uvec3(0u, floatBitsToUint(two), 0u)"),
+    ("a very short vector normalizes to zero",
+     f"abs(eawr_bits1({SHORT}) != 0u ? eawr_mul1(tiny, eawr_rsq1({SHORT})) : {SHORT}) < 0.001"),
     ("the planet's green", "abs(exp2(eawr_mul1(eawr_log1(dark), gamma)) * 1000000.0 - 8.3) < 0.2"),
 ]
 
@@ -54,7 +61,7 @@ func run():
     shader.code = FileAccess.get_file_as_string(folder.path_join("cases.gdshader"))
     var material := ShaderMaterial.new()
     material.shader = shader
-    for pair in [["zero", 0.0], ["minus", -2.2], ["two", 2.0], ["four", 4.0], ["dark", -0.0049], ["gamma", 2.2], ["large", 200.0]]:
+    for pair in [["zero", 0.0], ["minus", -2.2], ["two", 2.0], ["four", 4.0], ["dark", -0.0049], ["gamma", 2.2], ["large", 200.0], ["tiny", 1.0e-20]]:
         material.set_shader_parameter(pair[0], pair[1])
     var view := SubViewport.new()
     view.size = Vector2i(count * 4, 4)
@@ -93,21 +100,23 @@ def definitions(widths=(1, 2, 3, 4)):
     return "".join(out)
 
 
-class TranslatedZeroArithmetic(unittest.TestCase):
+class TranslatedZeroSource(unittest.TestCase):
     def test_every_operation_has_its_text(self):
         text = definitions()
-        for name, widths in {"log": 4, "rcp": 4, "rsq": 4, "mul": 4, "dot": 3, "pow": 4}.items():
+        for name, widths in {"log": 4, "rcp": 4, "rsq": 4, "mul": 4, "dot": 3, "pow": 4, "bits": 4}.items():
             self.assertEqual(len(re.findall(rf"^\w+ eawr_{name}\d\(", text, re.M)), widths, name)
         self.assertNotIn("$", text)
         # The engine writes decimal constants with 14 places: a smaller one would reach the card as 0.
         self.assertEqual(re.findall(r"\d(?:\.\d+)?e-(?:1[4-9]|[2-9]\d)", text), [])
 
+
+class TranslatedZeroArithmetic(unittest.TestCase):
     @unittest.skipUnless(os.environ.get("EAWR_GODOT_VIEWER_RUNTIME_TEST") and os.environ.get("EAWR_GODOT_EXECUTABLE"),
                          "requires the viewer GPU lane")
     def test_the_card_gives_the_defined_results(self):
         branches = "".join(f"    {'else ' if i else ''}if (index == {i}) good = {condition};\n" for i, (_, condition) in enumerate(CASES))
         shader = ("shader_type canvas_item;\nuniform float zero; uniform float minus; uniform float two; uniform float four;\n"
-                  "uniform float dark; uniform float gamma; uniform float large;\n" + definitions()
+                  "uniform float dark; uniform float gamma; uniform float large; uniform float tiny;\n" + definitions()
                   + "void fragment() {\n    float endless = exp2(large);\n"
                   + f"    int index = int(UV.x * {len(CASES)}.0);\n    bool good = false;\n" + branches
                   + "    COLOR = vec4(vec3(good ? 1.0 : 0.0), 1.0);\n}\n")

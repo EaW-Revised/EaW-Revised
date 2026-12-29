@@ -30,11 +30,21 @@ namespace eawr::core {
     return out;
 }
 
-// The release version a build reports as `game_release`: the identity's label when it is the release's own version,
-// that is the project version alone or followed by a numbered "-rc<N>" / "-preview.<N>" (the release tag rule of
-// tools/release/release_version.py, N from 1 to 999), for example "0.3.14-preview.2". Any other label (a kit such as
-// 0.3.3c, a label of another project version, an identity override) gives the project version. A prerelease label
-// matters because the updater ranks 0.3.14-preview.2 below 0.3.14: reporting the plain 0.3.14 would hide every
+// 1 to 999 (0 to 999 with `zero`), without leading zeros.
+[[nodiscard]] inline bool is_release_number(std::string_view text, bool zero = false) {
+    if (text == "0") return zero;
+    if (text.empty() || text.size() > 3 || text.front() == '0') return false;
+    for (const char c : text)
+        if (c < '0' || c > '9') return false;
+    return true;
+}
+
+// The release version a build reports as `game_release`, which is what the launcher's header shows and its update check
+// compares: the identity's label when that is the project version alone or followed by a numbered "-rc<N>",
+// "-preview.<N>" or "-preview.<P>.kit.<N>" (tools/release/release_version.py has the same rule; N from 1 to 999, P from 0,
+// the last published preview when the private kit was cut). Any other label (0.3.3c, a label of another project version,
+// an identity override) gives the project version, and the release tools refuse to cut a kit or preview with one. The
+// suffix matters because the updater ranks 0.3.14-preview.2 below 0.3.14: reporting the plain 0.3.14 would hide every
 // later preview of the same version from the players who run one. Display and update checks only.
 [[nodiscard]] inline std::string game_release(std::string_view identity, std::string_view project_version) {
     const auto label = identity.substr(0, identity.find('+'));
@@ -43,12 +53,16 @@ namespace eawr::core {
     if (rest.empty()) return std::string(project_version);
     constexpr std::string_view kRc = "-rc";
     constexpr std::string_view kPreview = "-preview.";
-    if (rest.substr(0, kRc.size()) == kRc) rest.remove_prefix(kRc.size());
-    else if (rest.substr(0, kPreview.size()) == kPreview) rest.remove_prefix(kPreview.size());
-    else return std::string(project_version);
-    if (rest.empty() || rest.size() > 3 || rest.front() == '0') return std::string(project_version);
-    for (const char c : rest)
-        if (c < '0' || c > '9') return std::string(project_version);
-    return std::string(label);
+    constexpr std::string_view kKit = ".kit.";
+    bool known = false;
+    if (rest.substr(0, kRc.size()) == kRc) known = is_release_number(rest.substr(kRc.size()));
+    else if (rest.substr(0, kPreview.size()) == kPreview) {
+        rest.remove_prefix(kPreview.size());
+        const auto kit = rest.find(kKit);
+        known = kit == std::string_view::npos
+            ? is_release_number(rest)
+            : is_release_number(rest.substr(0, kit), true) && is_release_number(rest.substr(kit + kKit.size()));
+    }
+    return std::string(known ? label : project_version);
 }
 }

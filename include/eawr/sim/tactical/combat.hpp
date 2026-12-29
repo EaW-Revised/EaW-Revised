@@ -112,6 +112,8 @@ struct ShotProfile {
 // Points are model-space offsets already scaled by the type's Scale_Factor.
 // FC-61/EFSB-06: unauthored ordinary turret rest hold, in synchronized seconds.
 inline constexpr auto default_object_turret_rest_delay = math::Fixed::from_raw(2 * math::Fixed::scale);
+inline constexpr std::uint32_t max_appearance_delay_frames = 108000; // an hour
+inline constexpr std::uint32_t max_object_turret_power_up_frames = 3600U * logical_frames_per_second;
 
 struct HolderShotProfile {
     TypeId holder{};
@@ -184,6 +186,7 @@ struct WeaponProfile {
     std::optional<ManualTurretProfile> object_turret{}; // UA-05: ordinary procedural aim, separate from manual guns
     bool object_turret_required{};
     math::Fixed object_turret_rest_delay{default_object_turret_rest_delay}; // FC-61: strict expiry
+    std::uint32_t object_turret_power_up_frames{}; // FC-61: length of the power-up clip; zero without power clips
     // WAB-80: Full_Salvo_Weapon_Delay_Multiplier, applied to this hardpoint's delays while the unit's
     // FULL_SALVO is on; 1 when the hardpoint does not author it.
     math::Fixed full_salvo_delay{math::Fixed::from_raw(math::Fixed::scale)};
@@ -217,6 +220,14 @@ struct WeaponProfile {
     }
     std::vector<HolderShotProfile> lucky_shots{}; // WLK-02: each holder keeps its authored override.
     bool fires_forward{}; // OW-04: facing-only object weapon, independent of its muzzle axis.
+    // WWP-54: frames the object weapon's shot stays hidden at each muzzle; a muzzle beyond the list has none.
+    std::vector<std::uint32_t> muzzle_delays{};
+    bool holds_fire_moving{}; // LC-31: a land body gun without a turret that plays an ATTACK clip fires only at rest
+    // LC-31: a land body gun without a turret: the body itself turns to the target.
+    [[nodiscard]] bool fixed_to_body() const noexcept {
+        return hardpoint == object_weapon && !object_turret_required && !fires_forward && shot
+            && cone_width.raw() > 0 && cone_height.raw() > 0;
+    }
     friend bool operator==(const WeaponProfile&, const WeaponProfile&) = default;
 };
 [[nodiscard]] const std::optional<ShotProfile>& lucky_shot(const WeaponProfile&, TypeId holder) noexcept;
@@ -446,6 +457,10 @@ struct CombatProfile {
     // (together with `mesh_bounds`, the box around every mesh); without, the box itself is hit.
     std::vector<CollisionMesh> meshes{};
     std::optional<CollisionBox> mesh_bounds{};
+    // LBS-05: a land base shield's dome and the box around it, tested apart from `meshes` while the shield is up: it is
+    // not part of the unit's collision box, mesh bounds or broad radius.
+    std::optional<CollisionMesh> dome{};
+    std::optional<CollisionBox> dome_bounds{};
     std::optional<CollisionBox> model_collision_box{}; // FD-10: distinct from the aggregate projectile bounds
     math::Fixed model_collision_radius{}; // conservative, rotation-independent load-time broad phase
     // #669 (DG-39): with meshes, per HardPoints index, the hardpoint a shot aimed at that
@@ -524,7 +539,8 @@ struct PrioritySet {
 // WWP-21 / AV-05: type geometry, including craft and team types without a Space_Layer. x_extent and y_extent are the
 // pair form of the hard extents (model box X and Y); bow_extent and beam_extent the single-axis form the targeting
 // range tests read (A-07, AT-10). A footprint without the single-axis form (built by hand, or a team box) uses its
-// pair for both: custom extents give the same values in both forms.
+// pair for both: custom extents give the same values in both forms. deployed_bow_extent and deployed_beam_extent replace
+// the single-axis value of their axis while the unit deploys or stands deployed (A-07); absent = the ordinary value.
 struct TargetFootprint {
     TypeId type_id{};
     math::Fixed radius{};
@@ -532,6 +548,8 @@ struct TargetFootprint {
     math::Fixed y_extent{};
     std::optional<math::Fixed> bow_extent{};
     std::optional<math::Fixed> beam_extent{};
+    std::optional<math::Fixed> deployed_bow_extent{};
+    std::optional<math::Fixed> deployed_beam_extent{};
     friend constexpr bool operator==(const TargetFootprint&, const TargetFootprint&) = default;
 };
 
@@ -618,10 +636,12 @@ private:
 inline constexpr std::uint32_t ship_slot = 0xffff0000U;          // ship-level scan
 inline constexpr std::uint32_t shield_phase_slot = 0xffff0001U;  // spawn: the shield recharge phase (DG-13)
 inline constexpr std::uint32_t energy_phase_slot = 0xffff0002U;  // spawn: the energy recharge phase (EN-02)
+inline constexpr std::uint32_t first_scan_slot = 0xffff0003U;    // spawn: the first ship-level scan (FC-06)
 inline constexpr std::uint32_t station_upgrade_phase_slot = 0xfffe0009U; // WSL-31, coordinator-reserved
 inline constexpr std::uint32_t rocket_path_slot = 0xfffe0010U; // RFL-03, coordinator-reserved
 inline constexpr std::uint32_t opening_arrival_slot = 0xfffe0014U; // OA-04: the opening arrival's head start
 inline constexpr std::uint32_t land_attack_variant_slot = 0xfffe001aU; // UA-16, coordinator-reserved: drawn by the view only
+inline constexpr std::uint32_t death_clone_slot = 0xfffe001fU; // UA-07, coordinator-reserved: drawn by the view only
 inline constexpr std::uint32_t spawn_slot_flag = 0x80000000U;    // | weapon index: initial countdown
 
 // --- Hardpoint opportunity service (space-targeting R-01 to R-15) -----------------------------
@@ -718,6 +738,7 @@ struct WeaponState {
         bool ready{};
         std::optional<std::uint64_t> rest_started_frame{};
         bool returning_to_rest{};
+        std::uint32_t power_up_left{}; // FC-61: turret services the power-up clip still holds back the return to rest
         friend constexpr bool operator==(const TurretState&, const TurretState&) noexcept = default;
     };
     OpportunityState opportunity{};
@@ -741,6 +762,13 @@ struct CombatState {
     // no_hardpoint for none. The target is dropped when it dies or leaves the session.
     EntityId handed_target{};
     std::uint32_t handed_hardpoint{no_hardpoint};
+    // A-02: a ship's attack order hands its target only to the weapon hardpoints without
+    // Allow_Opportunity_Fire_When_Targeting. While `ordered_split` is set, those hardpoints hold
+    // `ordered_target` (zero once it dies) and `ordered_hardpoint` in place of the handed pair;
+    // the next hand-off to every weapon hardpoint ends the split.
+    bool ordered_split{};
+    EntityId ordered_target{};
+    std::uint32_t ordered_hardpoint{no_hardpoint};
     // T-10: a ship a script created (Spawn_Unit, Create_Generic_Object) has no movement formation
     // until its first order.
     bool formationless{};
@@ -830,7 +858,8 @@ struct CombatEvent {
     // OW-04: facing-only creation leaves the retained flight aim and homing scatter offset zero.
     // Transient launch metadata, excluded from canonical event encoding.
     bool facing_only{};
-    // Presentation-only index in the resolved object-weapon muzzle list at the shot.
+    // Index in the resolved object-weapon muzzle list at the shot. It picks the muzzle's own delay (WWP-54).
+    // Transient launch metadata, excluded from canonical event encoding.
     std::optional<std::uint32_t> presentation_muzzle{};
     // DT-01: a projectile_hit's hull plus shield the victim lost to it (at least zero), and whether the shooter's type
     // passes the attacker filter. The AI books it as threat. Excluded from canonical event encoding.

@@ -1,6 +1,7 @@
 #include "pathfind_search_internal.hpp"
 
 #include <optional>
+#include <string>
 
 namespace eawr::sim::tactical::pathfind_detail {
 
@@ -79,7 +80,7 @@ void Search::prelude() {
         // A group's centre path first moves the target to its nearest open position (AV-19), then
         // plans to it in the unit's height (MV-11); the 40-unit rule measures the moved target.
         open_ = open_position(calc_, work_, boxes_, rules, footprint_, world_, entity_,
-            whole(static_cast<std::int64_t>(tick_)), {position_.x, position_.y}, {target_.x, target_.y}, {}, original_filter_);
+            whole(static_cast<std::int64_t>(tick_)), {position_.x, position_.y}, {target_.x, target_.y}, world_.fleet, original_filter_);
         const Vec3 end{open_.x, open_.y, position_.z};
         length_ = calc_.length(calc_.sub(end.x, position_.x), calc_.sub(end.y, position_.y));
         if (!calc_.ok()) {
@@ -94,7 +95,9 @@ void Search::prelude() {
         start_yaw_ = clamp180(yaw_);
         Config config;
         config.mask = original_filter_;
-        config.max_speed = reduced_speed(calc_, limits_, position_, start_yaw_, speed_, end);
+        config.max_speed = motion_detail::turning_speed(limits_, position_, start_yaw_, speed_, end);
+        if (config.max_speed.raw() > 0) config.straight_cap = limits_.max_speed;
+        else config.max_speed = reduced_speed(calc_, limits_, position_, start_yaw_, speed_, end);
         config.rate_of_turn = limits_.rate_of_turn;
         config.radius = footprint_.radius;
         config.x_extent = footprint_.x_extent;
@@ -110,16 +113,12 @@ void Search::prelude() {
             segments_[0] = {config, 0, rules.tries};
             segment_count_ = 1;
         } else {
-            // PC-06: FoC's first try up to bounded_first_expansions; FoC's second try as it is
-            // (it reads nothing of the first); FoC's later tries with the estimate weighted.
-            Config first = config;
-            first.max_expansions = std::min(config.max_expansions, bounded_first_expansions);
+            // PC-06: FoC's first two tries as they are; FoC's later tries with the estimate weighted.
             Config weighted = config;
             weighted.estimate_weight = bounded_estimate_weight;
-            segments_[0] = {first, 0, 1};
-            segments_[1] = {config, 1, 2};
-            segments_[2] = {weighted, bounded_weighted_try, rules.tries};
-            segment_count_ = 3;
+            segments_[0] = {config, 0, bounded_weighted_try};
+            segments_[1] = {weighted, bounded_weighted_try, rules.tries};
+            segment_count_ = 2;
         }
         start_segment();
     }
@@ -147,7 +146,16 @@ void Search::next_try() {
                 if (attempt_ > 2) {
                     config_.penalize_filtered = original_filter_ == collision_all;
                     config_.mask = static_cast<std::uint8_t>(collision_static | collision_moving);
-                    if (attempt_ > 3) config_.max_speed = calc_.mul(config_.max_speed, half);
+                    if (attempt_ > 3) {
+                        // Recover AV-17 once, then apply the usual successive speed reductions.
+                        // Checkpoint replay reaches this transition from the same frozen inputs.
+                        if (config_.straight_cap.raw()) {
+                            config_.straight_cap = {};
+                            config_.max_speed = reduced_speed(calc_, limits_, position_, start_yaw_, speed_,
+                                {open_.x, open_.y, position_.z});
+                        }
+                        config_.max_speed = calc_.mul(config_.max_speed, half);
+                    }
                 }
             }
         }
@@ -220,10 +228,12 @@ struct SlicedPathSearch::State {
         const Fixed speed, const Vec3 target, const bool through_hazards, const std::optional<Vec3> filter_destination)
         : limits(limits_in), footprint(footprint_in),
           input{limits_in, footprint_in, {}, {}, world_in.interval, false, false, entity, tick,
-              position, target, yaw, speed, through_hazards, filter_destination, 0, false, false},
+              position, target, yaw, speed, through_hazards, filter_destination, 0, false, false, search_layout},
           search(table, limits, footprint, world, entity, tick, position, yaw, speed, target, PathSearchMode::bounded,
               scratch, through_hazards, filter_destination) {
         world.interval = world_in.interval;
+        world.fleet = world_in.fleet;
+        world.ignore_fleet_in_transit = world_in.ignore_fleet_in_transit;
         world.map_bounds = world_in.map_bounds;
         if (const auto index = dynamic_layer_index(footprint.layer); index && world_in.layers[*index] != nullptr) {
             layer = *world_in.layers[*index];
@@ -279,15 +289,23 @@ std::uint64_t SlicedPathSearch::expansions() const noexcept { return state_->sea
 std::size_t SlicedPathSearch::held_bytes() const noexcept {
     std::size_t bytes = sizeof(State) + state_->statics.capacity() * sizeof(TrackedLeaf);
     for (const auto& window : state_->layer.windows) bytes += window.capacity() * sizeof(TrackedLeaf);
+    bytes += state_->world.fleet.capacity() * sizeof(EntityId);
     bytes += state_->layer.windows.capacity() * sizeof(std::vector<TrackedLeaf>);
     bytes += state_->scratch.components.capacity() * sizeof(Component);
     bytes += state_->scratch.records.held_bytes() + state_->scratch.open.held_bytes();
     return bytes;
 }
 
+bool SlicedPathSearch::uses_fleet_rules() const noexcept {
+    return !state_->world.fleet.empty() || state_->footprint.parking_room.raw() > 0
+        || state_->limits.turning_floor.raw() > 0;
+}
+
 SlicedPathSearch::Checkpoint SlicedPathSearch::checkpoint() const {
     auto saved = state_->input;
     saved.layer = state_->layer;
+    saved.fleet = state_->world.fleet;
+    saved.ignore_fleet_in_transit = state_->world.ignore_fleet_in_transit;
     saved.statics = state_->statics;
     saved.has_layer = std::any_of(state_->world.layers.begin(), state_->world.layers.end(), [](const auto* layer) { return layer != nullptr; });
     saved.has_statics = state_->world.statics != nullptr;
@@ -303,8 +321,16 @@ core::Result<SlicedPathSearch> SlicedPathSearch::from_checkpoint(const MotionTab
         return core::Result<SlicedPathSearch>::failure(core::Diagnostic{"EAWR-SIM-0305", core::Severity::error,
             "invalid sliced-search checkpoint", {}, {}, {}, {}});
     };
+    if (saved.layout != search_layout) {
+        return core::Result<SlicedPathSearch>::failure(core::Diagnostic{"EAWR-SIM-0305", core::Severity::error,
+            "sliced-search checkpoint of search layout " + std::to_string(saved.layout) + ", this build reads "
+                + std::to_string(search_layout), {}, {}, {}, {}});
+    }
     if (saved.tick > max_ticks || saved.expansions > 100000000U || saved.interval == 0) return invalid();
     CollisionWorld world;
+    if (saved.fleet.size() > max_units_per_command || !std::is_sorted(saved.fleet.begin(), saved.fleet.end())) return invalid();
+    world.fleet = saved.fleet;
+    world.ignore_fleet_in_transit = saved.ignore_fleet_in_transit;
     world.interval = saved.interval;
     world.map_bounds = map_bounds;
     if (saved.has_layer) {

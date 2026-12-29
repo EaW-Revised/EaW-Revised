@@ -293,6 +293,14 @@ void cache_contracts() {
                "the invalid file says why");
     }
 
+    // Remove a mounted file so the read fails after the cache lookup succeeds.
+    const auto mounted = mount_cache(root);
+    std::filesystem::remove(root / "EmpireAtWar-Bold.ttf");
+    const auto unreadable = fonts::load_font_cache(mounted);
+    expect(!unreadable.diagnostics.empty()
+               && unreadable.diagnostics.front().message == "Could not read fonts/EmpireAtWar-Bold.ttf",
+           "a cache read failure names only the logical font file");
+
     const fonts::FontCache empty = fonts::load_font_cache(vfs::Vfs{});
     expect(empty.faces.empty() && empty.diagnostics.size() == 4U, "an unmounted cache gives four warnings");
     if (!empty.diagnostics.empty()) {
@@ -539,6 +547,13 @@ void extraction_contracts() {
            "a corruption folder is also accepted");
     expect(fonts::locate_foc_executable(root / "nowhere").empty(), "a missing install has no executable");
 
+    // The viewer prints these failures to a log that players share publicly.
+    const std::string private_folder = root.filename().string();
+    const auto absent = fonts::ensure_font_cache(root / "nowhere", cache, false);
+    expect(absent.failure == fonts::FontExtractFailure::unreadable
+               && absent.message.find(private_folder) == std::string::npos,
+           "a missing install does not expose the game path");
+
     // An unpinned build is refused with a readable message that names the opt-in.
     const auto refused = fonts::ensure_font_cache(game, cache, false);
     expect(refused.status == fonts::FontExtractStatus::failed
@@ -547,6 +562,8 @@ void extraction_contracts() {
     expect(refused.message.find("--eawr-allow-unknown-build") != std::string::npos
                && refused.message.find(sha_of(exe)) != std::string::npos,
            "the refusal names the build and the opt-in");
+    expect(refused.message.find(private_folder) == std::string::npos,
+           "an unknown build does not expose the executable path");
     expect(!fs::exists(cache), "a refused build writes nothing");
 
     // A synthetic policy that knows this build and its faces.
@@ -559,6 +576,14 @@ void extraction_contracts() {
         pins.push_back({fonts::embedded_faces[index], face(names[index]).size(), face_hashes[index]});
     }
     const fonts::FontExtractPolicy policy{builds, pins};
+
+    // A regular file in place of a parent blocks creation even with elevated permissions.
+    write_text(root / "blocked", "file");
+    const auto blocked = fonts::ensure_font_cache(game, root / "blocked" / "fonts", false, policy);
+    expect(blocked.failure == fonts::FontExtractFailure::output
+               && blocked.message.find("font cache") != std::string::npos
+               && blocked.message.find(private_folder) == std::string::npos,
+           "a cache creation failure identifies the cache without exposing its path");
 
     // Several first launches can provision the same shared cache at once. One round rarely meets the window where
     // one instance replaces a file another is reading, so repeat it, each round in a cache of its own.
@@ -660,8 +685,11 @@ void extraction_contracts() {
                && damaged.message.find("failed validation") != std::string::npos,
            "a face failing its checksums is rejected and counted");
     write_text(other_game / "corruption" / "StarWarsG.exe", "MZ not a pe");
-    expect(fonts::ensure_font_cache(other_game, other_cache, true).failure == fonts::FontExtractFailure::unreadable,
-           "a file that is not a Windows executable is refused");
+    const auto invalid = fonts::ensure_font_cache(other_game, other_cache, true);
+    expect(invalid.failure == fonts::FontExtractFailure::unreadable
+               && invalid.message.find("StarWarsG.exe") != std::string::npos
+               && invalid.message.find(private_folder) == std::string::npos,
+           "an invalid executable is identified by file name without its path");
     expect(!fs::exists(other_cache), "failures leave no cache directory behind");
 
     // A face that differs from a pinned build's pins is an error.
@@ -704,8 +732,10 @@ void device_size_contracts() {
     };
     word(head, 18, 2048);
     word(os2, 2, 980); word(os2, 74, 1854); word(os2, 76, 434);
-    // Two ratios, wide pixels first; the second one's group holds the rows.
-    constexpr std::array<std::array<int, 3>, 5> rows{{{31, 29, -7}, {44, 40, -11}, {51, 48, -12}, {57, 53, -13}, {58, 54, -13}}};
+    // Two ratios, wide pixels first; the second one's group holds the rows. The rows below size 31 are made up, not
+    // Arial's: two sizes share a cell of 24, two one of 27 and three one of 30.
+    constexpr std::array<std::array<int, 3>, 14> rows{{{19, 18, -4}, {20, 19, -5}, {21, 19, -5}, {22, 20, -5}, {23, 21, -6}, {24, 21, -6},
+        {25, 24, -6}, {26, 24, -6}, {27, 24, -6}, {31, 29, -7}, {44, 40, -11}, {51, 48, -12}, {57, 53, -13}, {58, 54, -13}}};
     vdmx.resize(18U + 4U + rows.size() * 6U);
     word(vdmx, 4, 2);
     word(vdmx, 6, 0x0102); word(vdmx, 8, 0x0101); // 2:1
@@ -732,6 +762,14 @@ void device_size_contracts() {
     const auto plain = fonts::device_size(arial, 66);
     expect(plain && plain->pixels == 57 && plain->across == 57.0 && plain->cell.ascent == 53 && plain->cell.descent == 13,
            "a line cell of 66 pixels holds the 57 pixel size, not the 59 of the plain proportion");
+    // Line height and size: the first of the sizes whose cell is exactly that high. One size alone, or a height without an exact
+    // cell, still takes the largest that is not higher.
+    constexpr std::array<std::array<int, 2>, 11> picks{{{24, 20}, {30, 25}, {27, 23}, {22, 19}, {25, 22}, {26, 22}, {28, 24}, {31, 27}, {36, 31},
+        {51, 44}, {66, 57}}};
+    for (const auto& [height, pixels] : picks) {
+        const auto size = fonts::device_size(arial, height);
+        expect(size && size->pixels == pixels, "the first size with an exact cell wins, else the largest one below");
+    }
     const auto body = fonts::device_size(arial, 52);
     expect(body && body->pixels == 44 && body->cell.ascent + body->cell.descent == 51 && body->average == 21,
            "a cell that no size fills takes the next lower one");

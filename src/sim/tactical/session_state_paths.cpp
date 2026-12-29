@@ -159,7 +159,10 @@ void TacticalSession::Impl::append_canonical_waypoints_state(std::vector<std::ui
         if (waypoint_count != 0) {
             constexpr std::array<std::uint8_t, 4> waypoint_tag{'W', 'Y', 'P', 'T'};
             bytes.insert(bytes.end(), waypoint_tag.begin(), waypoint_tag.end());
-            sim::detail::append_u32(bytes, 2);
+            const bool fleets = std::any_of(units.begin(), units.end(), [](const auto& unit) {
+                return unit.waypoints && unit.waypoints->fleet;
+            });
+            sim::detail::append_u32(bytes, fleets ? 3U : 2U);
             sim::detail::append_u32(bytes, motion.rules.max_waypoints);
             sim::detail::append_u64(bytes, static_cast<std::uint64_t>(waypoint_count));
             for (const auto& unit : units) {
@@ -171,6 +174,19 @@ void TacticalSession::Impl::append_canonical_waypoints_state(std::vector<std::ui
                     sim::detail::append_u32(bytes, key.player_id);
                     sim::detail::append_u64(bytes, key.tick);
                     sim::detail::append_u64(bytes, key.sequence);
+                }
+                if (fleets) {
+                    const auto& route = *unit.waypoints;
+                    sim::detail::append_u32(bytes, route.fleet ? 1U : 0U);
+                    if (route.fleet) {
+                        sim::detail::append_u64(bytes, route.fleet->tick);
+                        sim::detail::append_u32(bytes, route.fleet->player_id);
+                        sim::detail::append_u64(bytes, route.fleet->sequence);
+                        append_fixed(bytes, route.fleet_offset.x);
+                        append_fixed(bytes, route.fleet_offset.y);
+                        append_fixed(bytes, route.fleet_heading);
+                        sim::detail::append_u32(bytes, route.fleet_pacing ? 1U : 0U);
+                    }
                 }
                 sim::detail::append_u32(bytes, unit.waypoints->active ? 1U : 0U);
                 sim::detail::append_u32(bytes, static_cast<std::uint32_t>(unit.waypoints->points.size()));

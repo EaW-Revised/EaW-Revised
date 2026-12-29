@@ -2,6 +2,8 @@
 #include "eawr/checkpoint/tactical.hpp"
 #include "eawr/core/object_type_crc.hpp"
 #include "eawr/core/tick_profile.hpp"
+#include "eawr/platform/campaign_service_configuration.hpp"
+#include "eawr/platform/live_game_session.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/platform/live_session.hpp"
 #include "eawr/platform/tactical_feed.hpp"
@@ -10,7 +12,9 @@
 #include "eawr/presentation/ui/battle_results.hpp"
 #include "eawr/presentation/ui/command_sink.hpp"
 #include "eawr/presentation/ui/pads.hpp"
+#include "eawr/sim/galactic/synthetic.hpp"
 #include "eawr/sim/tactical/land_abilities.hpp"
+#include "eawr/sim/tactical/motion.hpp"
 #include "eawr/skirmish/land_fog.hpp"
 #include "eawr/skirmish/land_terrain.hpp"
 #include "eawr/vfs/vfs.hpp"
@@ -759,6 +763,23 @@ void rebuilt_motion_contracts() {
     }
 }
 
+// WLPA-25, LP-21: the search for a new unit's place names no unit, so each ring starts at world +X, whatever way the unit faces.
+// The wanted cell is closed; the ring of 13 is the first that leaves it.
+void creation_ring_contract() {
+    auto picture = std::vector<std::string>(40, std::string(48, '.'));
+    picture[10][10] = '#';
+    auto field = make_field(picture);
+    const auto tables = content(field.terrain, 1);
+    for (const auto degrees : {0, 90, 180}) {
+        auto initial = setup();
+        initial.units[0].position = {whole(200), whole(200), {}};
+        initial.units[0].rotation = take(yaw_rotation(whole(degrees)));
+        const auto session = take(TacticalSession::create(initial, tables));
+        expect(distance(session.land_movement()->members()[0].position, at(213, 200)) < Fixed::from_ratio(1, 10).value(),
+            "WLPA-25: a new unit's ring starts at world +X, not at its own facing");
+    }
+}
+
 void contracts() {
     auto field = make_field(std::vector<std::string>(40, std::string(48, '.')));
     auto tables = content(field.terrain);
@@ -832,7 +853,7 @@ void contracts() {
     const auto* section = parsed.find(checkpoint::SectionId::land_state);
     expect(section && section->version == checkpoint::land_state_section_version && !section->required,
         "land services use the optional allocated section");
-    for (const auto prior_version : {24, 27, 28, 30, 31, 32}) for (const bool embedded : {false, true}) {
+    for (const auto prior_version : {24, 27, 28, 30, 31, 32, 41, 42, 43, 44, 51, 52, 53}) for (const bool embedded : {false, true}) {
         auto prior = parsed;
         for (auto& row : prior.sections) if (row.id == static_cast<std::uint16_t>(checkpoint::SectionId::land_state)) {
             if (embedded) row.bytes.at(2) = static_cast<std::uint8_t>(prior_version);
@@ -840,7 +861,7 @@ void contracts() {
         }
         expect(!checkpoint::load_tactical_checkpoint(take(checkpoint::write_checkpoint(prior)),
             checkpoint::tactical_identities(initial.content_identity), factory(tables), serial),
-            "LC-71 both the outer and embedded versions refuse land v24, v27, v28, v30, v31 and v32");
+            "LC-71 both the outer and embedded versions refuse land v24, v27, v28, v30, v31, v32, v41, v42, v43, v44, v51, v52 and v53");
     }
 
     auto missing = parsed;
@@ -1070,7 +1091,7 @@ void reorder_contracts() {
 std::map<sim::EntityId, LandSearch::Checkpoint> archived_land_searches(const TacticalSession& session) {
     const auto bytes = take(session.save_land_checkpoint_state());
     checkpoint_detail::Reader in(bytes);
-    in.fire_range_bonuses = true; in.script_invulnerable = true; // hidden garrison occupants carry whole live units (version 16)
+    checkpoint_detail::configure_land_archive(in);
     std::uint16_t id{}, version{};
     std::array<std::uint8_t, 32> terrain{};
     std::uint32_t clear_bit{};
@@ -1089,14 +1110,17 @@ std::map<sim::EntityId, LandSearch::Checkpoint> archived_land_searches(const Tac
     std::vector<session_detail::LandDuel> duels;
     std::map<sim::EntityId, std::uint64_t> force_disable_stamps;
     std::map<sim::EntityId, session_detail::LandAbilityMotion> ability_motion; // version 19: the ability motion records follow the stamps (version 20: each ends with the projectile index)
+    std::vector<session_detail::LandBaseShield> base_shields; // version 45: the shield states follow the motion records
+    std::vector<session_detail::LandShieldCrossing> shield_crossings; // version 46: the crossing units follow the shield states
+    std::vector<session_detail::LandBombardment> bombardments; // version 47: the bombardments follow the crossing units
     std::optional<session_detail::LandDominationHold> domination;
     std::uint32_t light{}; // version 33
     in(id, version, terrain, clear_bit, domination, light, occupancy, movement, requests, combat, dynamic_children, formations, landings, landed,
         next_landing, walking_formations, garrison_entries, ongoing_effects, duels);
-    for (auto& member : movement.members) in(member.walker);
+    for (auto& member : movement.members) in(member.walker, member.hover, member.settling); // hover: version 53
     for (auto& [object, entry] : garrison_entries)
-        if (entry.detached) for (auto& member : entry.detached->members) in(member.walker);
-    in(force_disable_stamps, ability_motion);
+        if (entry.detached) for (auto& member : entry.detached->members) in(member.walker, member.hover, member.settling);
+    in(force_disable_stamps, ability_motion, base_shields, shield_crossings, bombardments);
     std::map<sim::EntityId, LandSearch::Checkpoint> searches;
     const auto count = in.count();
     for (std::uint64_t i = 0; i < count; ++i) {
@@ -1961,6 +1985,9 @@ BattleResult economy_battle(const EconomyCase& input, const sim::PartitionExecut
 // project at that producer. Only the already held object can move to station 6.
 void research_holder_loss(EconomyCase input, const bool alternate, const bool income = false) {
     auto& economy = input.content.economy;
+    // WPR-87: the held card is also a tech card, whose loss lowers the level it gave.
+    for (auto& player : economy.players) player.max_tech = 2;
+    economy.upgrades.front().increments_tech = economy.upgrades.front().loss_lowers_tech = true;
     if (income) {
         // Keep the station stream alive through producer death. Its next
         // payment distinguishes reassignment from a stale attachment.
@@ -1998,6 +2025,7 @@ void research_holder_loss(EconomyCase input, const bool alternate, const bool in
         && active.queues[1].size() == 1 && active.queues[1].front().station == producer,
         "the producer holds one completion and still has work queued");
     if (active.completed.empty()) return;
+    expect(active.tech_level == 1, "WPR-22: the held tech card raised its owner");
     const auto object = active.completed.front().object;
     std::int64_t extra = 0;
     while (session.completed_tick() < 260 && session.unit_state(producer)) {
@@ -2017,6 +2045,7 @@ void research_holder_loss(EconomyCase input, const bool alternate, const bool in
     expect(object != 0 && after.lifetime.at(upgrade_type) == 1 && (alternate
         ? after.completed.size() == 1 && after.completed.front().station == 6 && after.completed.front().object == object
         : after.completed.empty()), "only a matching menu retains the original research object after holder loss");
+    expect(after.tech_level == (alternate ? 1U : 0U), "WPR-87: tech falls with the card, not with a holder it can leave");
     const auto saved = checkpoint_bytes(session);
     auto resumed = take(checkpoint::load_tactical_checkpoint(saved, checkpoint::tactical_identities(input.setup.content_identity),
         factory(input.content), serial));
@@ -2772,6 +2801,153 @@ void land_console_contracts(EconomyCase input) {
     expect(refused.size() == 1 && !refused.front().accepted, "a missing account reports an execution refusal");
 }
 
+void land_reservation_contracts() {
+    const PlayerCommand refund{{0, 1, 0}, {}, CreditGrantPayload{whole(1)}, {}, CommandOrigin::engine};
+    const auto check = [&](TacticalSetup battle, const std::string& mode) {
+        // The script bridge tags the debit as engine input only under a controller policy.
+        const PlayerCommand debit{{0, 1, 0}, {}, AiReservationDebitPayload{whole(1)}, {},
+            battle.controllers ? CommandOrigin::engine : CommandOrigin::ordinary};
+        expect(validate_command_provenance(debit, battle).has_value(), (mode + " admits an AI reservation").c_str());
+        expect(validate_command_provenance(refund, battle).has_value(), (mode + " admits its refund").c_str());
+        for (const auto& order : {debit, refund}) {
+            const auto body = encode_command_body(order, battle);
+            expect(body && take(decode_command_body(body.value(), battle)) == order, (mode + " carries both through the command codec").c_str());
+        }
+        const auto refused = [&](PlayerCommand forged, const char* what) {
+            expect(!validate_command_provenance(forged, battle), (mode + " refuses " + what).c_str());
+        };
+        auto forged = refund;
+        forged.origin = CommandOrigin::ordinary;
+        refused(forged, "an ordinary grant");
+        forged = refund;
+        forged.issuing_seat = {1};
+        refused(forged, "an engine grant that names a seat");
+        forged.origin = CommandOrigin::seat;
+        refused(forged, "a seat's grant");
+        // Without the permission every debug grant fails; with it, only the console of a local standalone battle may grant.
+        forged = refund;
+        forged.debug = true;
+        refused(forged, "a debug grant without permission");
+        battle.debug_permitted = true;
+        refused(forged, "a debug grant with engine provenance");
+        forged.origin = CommandOrigin::ordinary;
+        expect(validate_command_provenance(forged, battle).has_value() == local_land_console_permitted(battle, 1),
+            (mode + " keeps the console rule for a debug grant").c_str());
+    };
+    auto battle = setup();
+    check(battle, "a standalone land skirmish");
+    battle.controllers.emplace();
+    check(battle, "a land battle under controller policy");
+    battle = setup();
+    battle.departure_policy.emplace();
+    check(battle, "a land battle under departure policy");
+    battle = setup();
+    battle.campaign.emplace();
+    check(battle, "a campaign land battle");
+    battle = setup();
+    battle.skirmish.emplace().campaign_origin = true;
+    check(battle, "a land battle of campaign origin");
+    battle = setup();
+    battle.story.emplace();
+    check(battle, "a story land battle");
+    battle = setup();
+    battle.native_scene.emplace();
+    check(battle, "a native land scene");
+    battle = setup();
+    battle.attract_pool.emplace();
+    check(battle, "an attract land battle");
+}
+
+// WAS-25/26: the AI engine reserves in the first service and gives the unused credits back in the second.
+struct ReservingEngine final : script::authoritative::ScriptEngine {
+    core::Result<script::authoritative::ServiceOptions> before_service(const TacticalSession&, const TacticalTick&,
+        script::authoritative::ScriptScheduler&) override {
+        return core::Result<script::authoritative::ServiceOptions>::success({});
+    }
+    core::Result<void> after_service(script::authoritative::ServiceReport& report) override {
+        if (service < 2) {
+            script::authoritative::ScriptCommand order;
+            order.verb = service == 0 ? "reserve" : "refund";
+            report.commands.push_back(std::move(order));
+        }
+        ++service;
+        return core::Result<void>::success();
+    }
+    int service{};
+};
+
+// #12340: a refund refused in one mode would cost the AI its reservation there. A land session cannot start with campaign rules
+// or, as that needs them, a controller policy; land_reservation_contracts covers those setups.
+void land_reservation_round_trip(EconomyCase input) {
+    namespace auth = script::authoritative;
+    input.content.economy.income.clear();
+    input.content.economy.players.front().ai = true;
+    auto online = input.setup;
+    online.departure_policy.emplace().humans = {2};
+    auto campaign = input.setup;
+    auto& entry = campaign.skirmish.emplace();
+    entry.campaign_origin = true;
+    entry.map = "data/art/maps/reservation_fixture.ted";
+    entry.map_sha256 = std::string(64, '0');
+    entry.victory_condition = 1;
+    entry.slots.resize(2);
+    entry.slots[0].player = 1;
+    entry.slots[1].player = 2;
+    entry.slots[1].human = true;
+    campaign.first_free_entity_id = 100;
+    const sim::InlineExecutor serial;
+    for (const auto& [mode, battle_setup] : {std::pair{std::string("departure policy"), online},
+            std::pair{std::string("campaign origin"), campaign}}) {
+        std::optional<Bytes> recorded;
+        std::vector<std::string> hashes;
+        for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+            test_support::ReverseOrderExecutor executor(workers);
+            auth::SessionConfig config;
+            config.seed = battle_setup.seed;
+            config.tick_duration = {tick_numerator, tick_denominator};
+            auto battle = take(auth::ScriptedTacticalSession::create(take(TacticalSession::create(battle_setup, input.content)),
+                take(auth::ScriptScheduler::create(config, auth::ModuleManifest{}))));
+            must(battle.register_verb("reserve", [](const auth::ScriptCommand&) {
+                return core::Result<auth::TacticalOrder>::success({1, {}, AiReservationDebitPayload{whole(40)}});
+            }));
+            must(battle.register_verb("refund", [](const auth::ScriptCommand&) {
+                return core::Result<auth::TacticalOrder>::success({1, {}, CreditGrantPayload{whole(40)}});
+            }));
+            must(battle.set_engine(std::make_shared<ReservingEngine>()));
+            std::vector<Fixed> credits;
+            std::vector<std::string> ticks;
+            for (int tick = 0; tick < 3; ++tick) {
+                const auto stepped = take(battle.step(executor));
+                expect(std::ranges::all_of(stepped.script_input, [](const auto& row) { return row.submitted; }),
+                    (mode + ": the bridge admits the AI's own orders").c_str());
+                credits.push_back(battle.world().ledgers()[0].credits);
+                ticks.push_back(stepped.state_sha256);
+            }
+            expect(credits == std::vector<Fixed>{whole(1000), whole(960), whole(1000)},
+                (mode + ": the reservation is paid and the refund gives it back").c_str());
+            const auto bytes = take(write_replay(battle.world().record()));
+            if (!recorded) { recorded = bytes; hashes = ticks; }
+            expect(*recorded == bytes && hashes == ticks, (mode + ": record and state agree on 1/2/4/8 workers").c_str());
+            const auto replay = take(parse_replay(bytes));
+            expect(replay.commands.size() == 2 && std::holds_alternative<AiReservationDebitPayload>(replay.commands[0].payload)
+                && std::holds_alternative<CreditGrantPayload>(replay.commands[1].payload), (mode + ": the record holds both orders").c_str());
+            auto playback = take(TacticalSession::from_replay(replay, input.content));
+            take(playback.step(executor));
+            take(playback.step(executor));
+            expect(playback.ledgers()[0].credits == whole(960) && playback.pending_commands().size() == 1,
+                (mode + ": the replay stands between the reservation and its refund").c_str());
+            auto loaded = take(checkpoint::load_tactical_checkpoint(checkpoint_bytes(playback),
+                checkpoint::tactical_identities(battle_setup.content_identity), factory(input.content), serial));
+            take(playback.step(executor));
+            take(loaded.session.step(executor));
+            expect(playback.ledgers()[0].credits == whole(1000) && loaded.session.ledgers()[0].credits == whole(1000)
+                && playback.canonical_state_bytes() == battle.world().canonical_state_bytes()
+                && loaded.session.canonical_state_bytes() == battle.world().canonical_state_bytes(),
+                (mode + ": the replay and the loaded checkpoint give the credits back as well").c_str());
+        }
+    }
+}
+
 void land_script_reward(EconomyCase input) {
     namespace auth = script::authoritative;
     input.content.economy.income.clear();
@@ -2887,13 +3063,13 @@ void land_script_reward(EconomyCase input) {
     expect(!encode_command_body(forged, restricted), "a debug wrapper cannot reuse engine provenance");
     restricted = input.setup;
     restricted.skirmish.emplace().campaign_origin = true;
-    expect(!encode_command_body(reward, restricted), "a campaign skirmish cannot issue a land reward");
+    expect(encode_command_body(reward, restricted).has_value(), "a campaign skirmish pays a land reward");
     restricted = input.setup;
     restricted.controllers.emplace();
-    expect(!encode_command_body(reward, restricted), "controller policy cannot authorize a land reward");
+    expect(encode_command_body(reward, restricted).has_value(), "a battle under controller policy pays a land reward");
     restricted = input.setup;
     restricted.departure_policy.emplace();
-    expect(!encode_command_body(reward, restricted), "a multiplayer policy excludes standalone rewards");
+    expect(encode_command_body(reward, restricted).has_value(), "a battle under departure policy pays a land reward");
     restricted = input.setup;
     restricted.domain = BattleDomain::space;
     expect(!encode_command_body(reward, restricted), "space grants still need controllers for engine provenance");
@@ -3273,6 +3449,7 @@ void economy_contracts() {
     for (const auto scenario : {HostSale::approaching, HostSale::inside, HostSale::locked, HostSale::mixed, HostSale::blocked})
         sold_garrison_contract(input, scenario);
     land_script_reward(input);
+    land_reservation_round_trip(input);
     land_console_contracts(input);
     land_console_tech(input);
     land_switch_orders(input);
@@ -3546,6 +3723,57 @@ SeenResult seen_enemy_members(const std::shared_ptr<const LandTerrain>& terrain,
     return result;
 }
 
+// Exercise the campaign's child step and its live event log with the synthetic land map below.
+void campaign_land_notices(TacticalSetup input, TacticalContent rules) {
+    using Live = platform::LiveGameSession;
+    const auto galaxy = sim::galactic::synthetic_galaxy({.human_sides = 1});
+    campaign::ConflictRecord entry;
+    entry.id = take(campaign::GameSession::create(galaxy)).galaxy().next_entity_id();
+    entry.layer = campaign::BattleLayer::land;
+    entry.planet = galaxy.planets.front().id;
+    entry.invader = 1; entry.defender = 2;
+    entry.seats.push_back({{1}, 1});
+    // The first squad takes the sole Domination objective. The enemy contests the other point.
+    input.units.resize(4);
+    input.units.back().type_id = 21;
+    input.units.back().owner = 1;
+    auto next = entry.id + 1;
+    for (auto& unit : input.units) unit.entity_id = next++;
+    input.first_free_entity_id = next;
+    entry.tactical = std::move(input);
+    const auto seconds = domination_marks.back();
+    rules.land.domination_services = seconds * logical_frames_per_second;
+
+    auto services = std::make_shared<platform::CampaignServiceConfiguration>();
+    services->configure = [](campaign::GameSession& game) {
+        campaign::GameSession::ConflictLayerServices land;
+        land.script_requirement = campaign::ScriptRequirement::none;
+        return game.install_conflict_layer(campaign::BattleLayer::land, std::move(land));
+    };
+    Live::Options options;
+    options.pacing = Live::Pacing::driven;
+    options.services = services;
+    options.entries.push_back({0, entry, rules, campaign::ScriptRequirement::none});
+    auto live = take(Live::start(galaxy, std::move(options)));
+    live->advance_to(1);
+    expect(live->wait_for(1, std::chrono::seconds(5)), "campaign stages the land child");
+    auto feed = live->battle_feed(entry.id, {1});
+    expect(bool(feed), "the owner receives a land battle feed");
+    if (!feed) return;
+    feed->set_paused(false);
+    live->battle_ready(entry.id);
+    live->advance_to(9);
+    expect(live->wait_for(9, std::chrono::seconds(5)), "campaign advances through two capture services");
+    const auto events = feed->events_after(0, feed->completed_tick());
+    std::vector<LandNotice> heard;
+    for (const auto& tick : events.ticks)
+        heard.insert(heard.end(), tick.land_notices.begin(), tick.land_notices.end());
+    expect(heard == std::vector<LandNotice>{{LandNotice::Kind::domination_mark, 1, {}, seconds},
+        {LandNotice::Kind::point_contested, 1, 21, 0}},
+        "campaign retains the owner's contested point and Domination mark once each in service order");
+    live->stop();
+}
+
 void domination_contracts() {
     auto field = make_field(std::vector<std::string>(48, std::string(48, '.')));
     auto initial = setup();
@@ -3571,6 +3799,7 @@ void domination_contracts() {
     initial.units.push_back(point);
     point.type_id = 21; point.entity_id = 7; point.owner = 4;
     initial.units.push_back(point); // Capturable, irrelevant.
+    campaign_land_notices(initial, rules);
     using session_detail::LandDominationHold;
     using session_detail::domination_control;
     using session_detail::domination_transfer;
@@ -3771,6 +4000,42 @@ void domination_contracts() {
     for (int i = 0; i < 120 && interrupted.unit_state(6)->owner == 3; ++i) take(interrupted.step(serial));
     expect(interrupted.unit_state(6)->owner == 4 && interrupted.outcome() == retained,
         "LC-71 losing the point after expiry cannot displace the registered result");
+
+    // BA-L-04: a 30 s hold is announced at the handoff (before its first service), at 15 s and at 5 s.
+    const auto notices = [&](TacticalSession& session, const std::uint64_t frames) {
+        std::vector<std::pair<std::uint64_t, LandNotice>> heard;
+        for (std::uint64_t i = 0; i < frames; ++i) {
+            const auto frame = session.completed_tick();
+            const auto step = take(session.step(serial));
+            for (const auto& notice : step.land_notices) heard.emplace_back(frame, notice);
+            if (step.land_notices.empty()) continue;
+            platform::LiveEventLog log({8, 1024 * 1024});
+            log.record(*step.snapshot, {}, {}, {}, step.land_notices);
+            const auto kept = log.after(0, step.completed_tick);
+            expect(kept.ticks.size() == 1 && kept.ticks.front().land_notices == step.land_notices,
+                "BA-L-04 the event log keeps a tick's notices");
+        }
+        return heard;
+    };
+    const auto mark = [](const std::uint32_t seconds) { return LandNotice{LandNotice::Kind::domination_mark, 3, {}, seconds}; };
+    using Heard = std::vector<std::pair<std::uint64_t, LandNotice>>;
+    delayed.land.domination_services = 30 * logical_frames_per_second;
+    auto spoken = take(TacticalSession::create(split, delayed));
+    expect(notices(spoken, 760) == Heard{{3, mark(30)}, {452, mark(15)}, {752, mark(5)}},
+        "BA-L-04 the hold is announced at 30, 15 and 5 seconds");
+
+    // The holder leaves. Its point starts to turn neutral once, long before the change completes.
+    delayed.land.domination_services = 60;
+    objective.transition_seconds = whole(1);
+    auto contested = take(TacticalSession::create(split, delayed));
+    for (int i = 0; i < 120 && contested.unit_state(6)->owner != 3; ++i)
+        expect(take(contested.step(serial)).land_notices.empty(), "BA-L-04 taking a neutral point contests nobody");
+    expect(contested.unit_state(6)->owner == 3, "BA-L-04 the point is taken");
+    move(contested, 1, 700);
+    const auto turning = notices(contested, 300);
+    expect(contested.unit_state(6)->owner == 4, "BA-L-04 the abandoned point turned neutral");
+    expect(turning.size() == 1 && turning.front().second == LandNotice{LandNotice::Kind::point_contested, 3, 21, 0},
+        "BA-L-04 an owned point is contested once per change");
 }
 
 void secondary_capture_contract() {
@@ -4009,7 +4274,8 @@ int main(int argc, char** argv) {
         width_repair_checkpoint();
         land_quit_contracts();
         end_battle_contracts();
+        land_reservation_contracts();
         domination_contracts();
-        contracts(); live_contracts(); rebuilt_motion_contracts(); fog_contracts(); reveal_switch_contract(); secondary_capture_contract(); corner_formation_contracts(); pad_occupancy_contracts(); pad_approach_contracts(); reorder_contracts(); maze_reorder_contracts(); victory_contracts(); economy_contracts(); stress(false); stress(); return checks.finish();
+        creation_ring_contract(); contracts(); live_contracts(); rebuilt_motion_contracts(); fog_contracts(); reveal_switch_contract(); secondary_capture_contract(); corner_formation_contracts(); pad_occupancy_contracts(); pad_approach_contracts(); reorder_contracts(); maze_reorder_contracts(); victory_contracts(); economy_contracts(); stress(false); stress(); return checks.finish();
     } catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
 }

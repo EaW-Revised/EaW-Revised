@@ -119,19 +119,19 @@ void WorldUiView::write_report(std::ostream& output) const {
                << static_cast<unsigned>(blob.colour[0]) << "," << static_cast<unsigned>(blob.colour[1]) << ","
                << static_cast<unsigned>(blob.colour[2]) << "," << static_cast<unsigned>(blob.colour[3]) << "]}";
     }
-    // #7191: the circles drawn draped on land ground, and the largest height difference across one.
+    // WU-02a: the circles lying on land ground, and the largest height difference under one.
     std::size_t draped = 0;
     float draped_span = 0.0F;
-    for (std::size_t index = 0; index < std::min(circles_drawn_, draped_circles_.size()); ++index) {
-        if (!draped_circles_[index].draped) continue;
+    for (std::size_t index = 0; index < std::min(circles_drawn_, ground_circles_.size()); ++index) {
+        if (!ground_circles_[index].on_instance) continue;
         ++draped;
-        draped_span = std::max(draped_span, draped_circles_[index].height_span);
+        draped_span = std::max(draped_span, ground_circles_[index].height_span);
     }
     output << "]" << ", \"land_ring_material\": "
-           << eawr::viewer::camera_input::json_string_literal(land_ring_material_.is_valid() ? land_ring_source_ : std::string{})
+           << eawr::viewer::camera_input::json_string_literal(land_ring_fallback_ ? std::string{} : land_ring_source_)
            << ", \"land_ring_texture\": "
-           << eawr::viewer::camera_input::json_string_literal(land_ring_material_.is_valid() ? land_ring_texture_ : std::string{})
-           << ", \"land_ring_uses_fallback\": " << (land_ring_material_.is_valid() ? "false" : "true")
+           << eawr::viewer::camera_input::json_string_literal(land_ring_fallback_ ? std::string{} : land_ring_texture_)
+           << ", \"land_ring_uses_fallback\": " << (land_ring_fallback_ ? "true" : "false")
            << ", \"circles\": " << circles_drawn_ << ", \"circles_draped\": " << draped
            << ", \"circle_height_span\": " << draped_span << ", \"max_circles\": " << max_circles_
            << ", \"health_bars\": " << health_bars_ << ", \"shield_bars\": " << shield_bars_
@@ -142,6 +142,8 @@ void WorldUiView::write_report(std::ostream& output) const {
            << ", \"area_preview_side\": ";
     if (area_preview_side_drawn_) output << *area_preview_side_drawn_;
     else output << "null";
+    output << ", \"area_preview_on_ground\": " << (area_preview_side_drawn_ && area_ground_.on_instance ? "true" : "false")
+           << ", \"area_preview_height_span\": " << (area_preview_side_drawn_ && area_ground_.on_instance ? area_ground_.height_span : 0.0F);
     // Current drawn hit rectangles only. Flash-only markers are not targets.
     output << ", \"reticle_hits\": [";
     for (std::size_t i = 0; i < reticle_rects_.size(); ++i) {

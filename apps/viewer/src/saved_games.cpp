@@ -461,14 +461,16 @@ ui::DeleteResult DirectorySavedGameStore::erase(const std::string_view name) {
 }
 
 ui::SavedGameListing checked_saved_game_listing(const DirectorySavedGameStore& source,
-    const std::function<std::string(std::span<const std::uint8_t>)>& admission,
-    const std::function<void(std::string_view, std::span<const std::uint8_t>)>& observe) {
+    const std::function<std::string(const checkpoint::Checkpoint&)>& admission,
+    const std::function<void(std::string_view, const checkpoint::Checkpoint&)>& observe) {
     auto listing = source.list();
     const auto directory = source.directory().generic_u8string();
     for (auto& row : listing.entries) if (row.playable) {
         auto bytes = platform::read_saved_game_bytes(std::string(directory.begin(), directory.end()), row.file_name);
-        if (bytes && observe) observe(row.file_name, bytes.value());
-        row.problem = bytes ? admission(bytes.value()) : bytes.error().message;
+        const auto saved = bytes ? checkpoint::parse_checkpoint(bytes.value())
+                                 : core::Result<checkpoint::Checkpoint>::failure(bytes.error());
+        if (saved && observe) observe(row.file_name, saved.value());
+        row.problem = saved ? admission(saved.value()) : saved.error().message;
         row.playable = row.problem.empty();
     }
     return listing;
@@ -476,8 +478,11 @@ ui::SavedGameListing checked_saved_game_listing(const DirectorySavedGameStore& s
 
 std::optional<mods::ModDescription> saved_game_mod_description(std::span<const std::uint8_t> bytes) {
     const auto saved = checkpoint::parse_checkpoint(bytes);
-    if (!saved) return {};
-    const auto* section = saved.value().find(checkpoint::SectionId::mod_list);
+    return saved ? saved_game_mod_description(saved.value()) : std::nullopt;
+}
+
+std::optional<mods::ModDescription> saved_game_mod_description(const checkpoint::Checkpoint& saved) {
+    const auto* section = saved.find(checkpoint::SectionId::mod_list);
     // Version 1 is the mod-description section this viewer understands.
     if (!section || section->version != 1) return {};
     return mods::decode_description(section->bytes);

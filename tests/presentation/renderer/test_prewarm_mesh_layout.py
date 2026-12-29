@@ -326,9 +326,9 @@ class PrewarmMeshLayoutContracts(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         source = SOURCE.read_text(encoding='utf-8')
-        method = source.split('GodotRenderer::prewarm_shader_material(', 1)[1]
-        production_temporary = 'struct Temporary final {' + method.split('struct Temporary final {', 1)[1].split(
-            '} temporary{', 1)[0] + '};'
+        method = source.split('GodotRenderer::begin_shader_prewarm(', 1)[1]
+        production_temporary = 'struct Temporary final {' + source.split('struct Temporary final {', 1)[1].split(
+            '\n};', 1)[0] + '\n};'
         if 'Array prewarm_mesh_arrays(' in source:
             builder_start = source.index('Array prewarm_mesh_arrays(')
             builder_end = source.index('core::Result<std::shared_ptr<const shader_activation::Artifact>>', builder_start)

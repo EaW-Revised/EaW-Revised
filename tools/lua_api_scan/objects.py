@@ -72,37 +72,3 @@ def xml_roots_of(layer_roots: dict[str, Path], layers: list[str]) -> list[Path]:
             direct = [p for p in root.glob("*") if p.is_dir() and p.name.lower() == "xml"]
             out.extend(direct)
     return out
-
-
-def _xml_files(xml_roots: list[Path]):
-    for root in xml_roots:
-        for directory, _subdirs, files in os.walk(root):
-            for name in files:
-                if name.lower().endswith(".xml"):
-                    yield Path(directory) / name
-
-
-def _read_text(path: Path) -> str:
-    try:
-        return path.read_text(encoding="utf-8-sig", errors="replace")
-    except OSError:
-        return ""
-
-
-_STORY_NAME = re.compile(r"<\s*([A-Za-z_]*Story_Name)\s*>\s*([^<\s][^<]*?)\s*</", re.I)
-
-
-def galactic_story_scripts(xml_roots: list[Path]) -> set[str]:
-    """Stems of the Lua_Script entries of the plot files that campaigns name (`*_Story_Name`): the galactic story scripts.
-
-    Plot files named only by a mission map are tactical and are not included."""
-    files = list(_xml_files(xml_roots))
-    plot_names: set[str] = set()
-    for path in files:
-        for match in _STORY_NAME.finditer(_read_text(path)):
-            plot_names.add(Path(match.group(2).replace("\\", "/")).name.lower())
-    stems: set[str] = set()
-    for path in files:
-        if path.name.lower() in plot_names:
-            stems.update(_stem(m.group(1)) for m in _LOOSE.finditer(_read_text(path)))
-    return stems

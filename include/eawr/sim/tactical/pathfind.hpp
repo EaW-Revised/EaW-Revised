@@ -10,6 +10,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 // FoC's space path finder and object tracking system (#71, docs/behaviour/space-movement.md
@@ -39,6 +40,7 @@ struct TrackedLeaf {
     math::Fixed y_extent{};
     math::Fixed reach{};
     std::uint8_t collision{};
+    math::Fixed parking_room{};
     friend constexpr bool operator==(const TrackedLeaf&, const TrackedLeaf&) noexcept = default;
 };
 
@@ -67,6 +69,8 @@ struct CollisionWorld {
     // MV-52: the map's move bounds that the path search (AV-22), the open position search (AV-23), the slot walk (FM-05)
     // and the approach slots (OR-28) test points against; none in a session built without a map.
     std::optional<MoveBounds> map_bounds{};
+    std::vector<EntityId> fleet{}; // ascending active members at the search snapshot
+    bool ignore_fleet_in_transit{};
 };
 
 // capital 0, frigate 1, corvette 2, super capital 3; nullopt for none and the static layer.
@@ -85,6 +89,7 @@ struct LinearQuery {
     math::Fixed y_extent{};
     EntityId ignore{invalid_entity_id};
     std::span<const EntityId> ignore_group{};
+    bool parking{};
 };
 
 // AV-03, AV-04: the collision bits of a query against one dynamic layer; the first window
@@ -127,7 +132,8 @@ struct Prediction {
 // move passes none. Fails only on arithmetic overflow.
 [[nodiscard]] core::Result<math::Vec2> nearest_open_position(const AvoidanceRules& rules, const Footprint& footprint,
     const CollisionWorld& world, EntityId entity, std::uint64_t tick, math::Vec2 position, math::Vec2 destination,
-    std::span<const EntityId> ignore_group = {}, std::uint8_t filter = collision_all);
+    std::span<const EntityId> ignore_group = {}, std::uint8_t filter = collision_all,
+    std::span<const std::pair<math::Vec3, math::Fixed>> placed = {});
 
 // What a PathSearchStats reports (PC-08): a whole search; a budgeted search that stopped at
 // its budget (plan_space_move_within), whose result is dropped; one slice of a sliced search;
@@ -198,7 +204,11 @@ enum class PathSearchMode : std::uint8_t { bounded, exact };
 // whichever thread its slices run. `table` must outlive it. Nothing runs until run().
 class SlicedPathSearch final {
 public:
-    // A derived search is rebuilt from its copied inputs and deterministic expansion cursor.
+    // PC-06: the layout of the bounded search's tries a checkpoint's cursor counts in. 2: FoC's
+    // first two tries as they are; 1 (child state 12 and older): the first try cut at 500 expansions.
+    static constexpr std::uint32_t search_layout = 2;
+    // A derived search is rebuilt from its copied inputs and deterministic expansion cursor; one
+    // of another layout is refused, since the same count names another try there.
     struct Checkpoint {
         MotionProfile limits;
         Footprint footprint;
@@ -214,8 +224,12 @@ public:
         std::optional<math::Vec3> filter_destination;
         std::uint64_t expansions{};
         bool started{}, ended{};
+        std::uint32_t layout{};
+        std::vector<EntityId> fleet{};
+        bool ignore_fleet_in_transit{};
     };
     [[nodiscard]] Checkpoint checkpoint() const;
+    [[nodiscard]] bool uses_fleet_rules() const noexcept;
     // `map_bounds` is the session's map content (MV-52), not checkpoint data.
     [[nodiscard]] static core::Result<SlicedPathSearch> from_checkpoint(const MotionTable& table, const Checkpoint& saved,
         const std::optional<MoveBounds>& map_bounds = std::nullopt);

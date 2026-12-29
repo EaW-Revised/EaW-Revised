@@ -321,7 +321,11 @@ void test_stun_rules() {
 // IS-08: a stun radius stuns every enemy within it of the contact point, not friends or the far enemy.
 void test_radial_stun() {
     const eawr::sim::InlineExecutor inline_executor;
-    const auto stun_frames = [&](const Fixed radius) {
+    struct Stuns {
+        std::map<eawr::sim::EntityId, std::uint32_t> longest;
+        std::map<eawr::sim::EntityId, std::uint64_t> first;
+    };
+    const auto stun_frames = [&](const Fixed radius, const std::optional<std::uint64_t> depart_at = std::nullopt) {
         tactical::TacticalSetup setup;
         setup.seed = 5610;
         setup.players = {{1, 1, 1, tactical::player_flag_commandable}, {2, 2, 2, tactical::player_flag_commandable}};
@@ -332,26 +336,41 @@ void test_radial_stun() {
             unit(5, frigate_type, 2, at(300, 2000), true)};
         auto created = tactical::TacticalSession::create(setup, sensors(), durability(), motion(), std::nullopt, combat(true, radius));
         expect(static_cast<bool>(created), "radial ion session is created");
-        std::map<eawr::sim::EntityId, std::uint32_t> longest;
-        if (!created) return longest;
+        Stuns stuns;
+        if (!created) return stuns;
         auto session = std::move(created).value();
+        // TL-22: enemy 3 starts a script departure in the tick before the hit that would stun it, so it is in its first
+        // flight frame, a step west and still inside the radius, when the hit lands.
+        if (depart_at)
+            expect(static_cast<bool>(session.submit({{*depart_at, 2, 0}, {3}, tactical::ScriptDespawnPayload{true, true}})),
+                "TL-22: the departure is accepted");
         for (int tick = 0; tick < 120; ++tick) {
             auto stepped = session.step(inline_executor);
             expect(static_cast<bool>(stepped), "radial ion step succeeds");
             if (!stepped) break;
-            for (const auto& instance : stepped.value().snapshot->instances())
-                longest[instance.entity_id] = std::max(longest[instance.entity_id], instance.ion_stun_frames);
+            for (const auto& instance : stepped.value().snapshot->instances()) {
+                stuns.longest[instance.entity_id] = std::max(stuns.longest[instance.entity_id], instance.ion_stun_frames);
+                if (instance.ion_stun_frames > 0) stuns.first.try_emplace(instance.entity_id, stepped.value().completed_tick);
+            }
         }
-        return longest;
+        return stuns;
     };
-    const auto plain = stun_frames(Fixed{});
+    const auto plain = stun_frames(Fixed{}).longest;
     expect(plain.contains(2) && plain.at(2) > 0 && (!plain.contains(3) || plain.at(3) == 0),
         "IS-01: without a radius only the unit hit is stunned");
-    const auto radial = stun_frames(units(600));
+    const auto radial_run = stun_frames(units(600));
+    const auto& radial = radial_run.longest;
     expect(radial.contains(2) && radial.at(2) > 0, "IS-08: the enemy hit is inside the radius and stunned");
     expect(radial.contains(3) && radial.at(3) > 0, "IS-08: another enemy inside the radius is stunned");
     expect(!radial.contains(4) || radial.at(4) == 0, "IS-08: the shooter's friend inside the radius is not stunned");
     expect(!radial.contains(5) || radial.at(5) == 0, "IS-08: an enemy outside the radius is not stunned");
+    // A step's completed tick is one past the tick it ran, so the hit that first stuns enemy 3 ran in tick first - 1.
+    const auto hit = radial_run.first.find(3);
+    expect(hit != radial_run.first.end() && hit->second >= 2, "IS-08: the radius stun reaches enemy 3 after the first tick");
+    if (hit == radial_run.first.end() || hit->second < 2) return;
+    const auto departing = stun_frames(units(600), hit->second - 2).longest;
+    expect(departing.contains(2) && departing.at(2) > 0 && (!departing.contains(3) || departing.at(3) == 0),
+        "TL-22: a departing enemy inside the radius is not stunned");
 }
 
 struct Run {

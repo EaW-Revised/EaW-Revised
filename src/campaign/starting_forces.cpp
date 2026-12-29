@@ -368,6 +368,19 @@ static core::Result<StartingForcePlacement> place_starting_force_checked(const S
     const StartingForceRequest&, sim::EntityId, const gc::GalacticSetup&, CampaignPlacementContext,
     const gc::NestedCreationSetup*, const std::function<core::Result<bool>(const gc::Fleet&)>&);
 
+// The running game takes the placement that the campaign start takes. What the chain cleared again (CGS-10) was decided there; here
+// its rows only leave the ones that enter the galaxy.
+static gc::GalacticSession::NativeForcePlacement native_placement(const StartingForcePlacement& row, const sim::EntityId primary) {
+    gc::GalacticSession::NativeForcePlacement out{row.next_id, row.fleets, row.contents, row.landed, row.structures, {},
+        row.starbase, row.ground_base, row.starbase_type, row.special_control, primary, row.clear_space_structures,
+        row.constructed, false, {}};
+    for (const auto& actor : row.originals) {
+        const auto& gone = row.cleared_structures;
+        (std::find(gone.begin(), gone.end(), actor.id) == gone.end() ? out.originals : out.cleared_structures).push_back(actor);
+    }
+    return out;
+}
+
 sim::galactic::GalacticSession::NativeForceBuilder stock_native_force_builder(
     std::shared_ptr<const StartingForceInputs> inputs, gc::GalacticSession::NativeProductionRequest request) {
     return [inputs = std::move(inputs), request](const gc::GalacticSnapshot& snapshot, sim::EntityId frontier) {
@@ -396,9 +409,7 @@ sim::galactic::GalacticSession::NativeForceBuilder stock_native_force_builder(
         if (!placed) return Result::failure(placed.error());
         const auto& row = placed.value();
         if (!row.detached_units.empty()) return refuse<gc::GalacticSession::NativeForcePlacement>("native detached placement requires its owning service");
-        return Result::success({row.next_id, row.fleets, row.contents, row.landed, row.structures, row.originals,
-            row.starbase, row.ground_base, row.starbase_type, row.special_control, row.primary, row.clear_space_structures,
-            row.constructed, false});
+        return Result::success(native_placement(row, row.primary));
     };
 }
 
@@ -433,9 +444,7 @@ static core::Result<gc::GalacticSession::NativeForcePlacement> stock_native_shad
     if (!placed) return Result::failure(placed.error());
     const auto& row = placed.value();
     if (!row.detached_units.empty()) return refuse<gc::GalacticSession::NativeForcePlacement>("native detached placement requires its owning service");
-    return Result::success({row.next_id, row.fleets, row.contents, row.landed, row.structures, row.originals,
-        row.starbase, row.ground_base, row.starbase_type, row.special_control, {}, row.clear_space_structures,
-        row.constructed, false});
+    return Result::success(native_placement(row, {}));
 }
 gc::GalacticSession::NativeShadowForceBuilder stock_native_force_shadow_builder(
     std::shared_ptr<const StartingForceInputs> inputs, gc::GalacticSession::NativeProductionRequest request) {
@@ -641,7 +650,12 @@ std::vector<gc::GalacticSession::StoryCreationNotice> starting_creation_notices(
         }
         return created;
     };
-    for (const auto& force : plan.forces()) place(force.planet, force.type, force.owner, 0); // every planet is still neutral (WGS-09)
+    // The object budget leaves out one whole record and all that follow, bases and heroes too: nothing of them was made.
+    auto cut = [record = std::uint64_t{}, first = world.setup().first_omitted_start_record]() mutable { return ++record == first; };
+    for (const auto& force : plan.forces()) {
+        if (cut()) return notices;
+        place(force.planet, force.type, force.owner, 0); // every planet is still neutral (WGS-09)
+    }
     // WGS-14: the heroes follow political control. CampaignRoot::create admits each at its own turn: the home has production, and
     // the player has no object of the type, down to what a container holds, and was not given that hero before.
     const auto actors = view->actor_records();
@@ -663,6 +677,7 @@ std::vector<gc::GalacticSession::StoryCreationNotice> starting_creation_notices(
     };
     std::set<std::pair<gc::PlayerId, gc::TypeId>> given;
     for (const auto& hero : plan.multiplayer_heroes()) {
+        if (cut()) return notices;
         const auto planets = view->planets();
         const auto home = std::find_if(planets.begin(), planets.end(), [&](const auto& row) { return row.id == hero.home; });
         const std::pair original{hero.player, hero.original_type_id};

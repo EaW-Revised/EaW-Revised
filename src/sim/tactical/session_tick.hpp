@@ -53,6 +53,11 @@ public:
     // LC-51: finalize the companies whose landing has run its course.
     core::Result<void> land_reinforcements(std::vector<LiveUnit>& live, std::vector<Event>& events,
         std::vector<core::Diagnostic>& diagnostics);
+    // WGT-104..107 (legacy #3231): the indigenous spawner visits; `place` is the reinforcement handler's company placement.
+    template <class Place> core::Result<void> indigenous_spawners(std::vector<LiveUnit>& live, const Place& place);
+    // WCC-54: the land step returns the deliveries its damage phases recorded.
+    [[nodiscard]] std::vector<DamageChange> take_damage_changes() noexcept { return std::move(damage_changes_); }
+    [[nodiscard]] std::vector<LandNotice> take_land_notices() noexcept { return std::move(land_notices_); }
 
 
 private:
@@ -71,6 +76,9 @@ private:
     // POF-03: a delivered hit ends the victim's opportunity-fire mark when it was aimed at the victim, and the shooter's.
     void end_opportunity_marks(LiveUnit& victim, bool aimed, EntityId shooter, UnitStage& staged);
     std::vector<DamageChange> damage_changes_; // ordered commits only, not partition jobs
+    std::vector<LandNotice> land_notices_;     // ordered commits only (BA-L-04)
+    // BA-L-04: called when a hold starts and after each of its services.
+    void note_domination_mark();
     // WIS-01..03: units whose event-styled income stream an event this tick may start, in event order; the flag
     // says the event carries a target object (a damage-source object), which the stream's handler refuses.
     struct IncomeTrigger {
@@ -202,6 +210,8 @@ private:
         const std::map<EntityId, math::Fixed>& craft_defense, const DamageRules* const& damage_rules,
         std::vector<Event>& events, std::vector<UnitState>& killed);
     core::Result<void> late_impacts();
+    // WSH-09, WLAB-73: the negative automatic Heal_Amount pass, shared by the space late impacts and land combat.
+    core::Result<void> passive_damage();
     core::Result<void> retaliation();
     void notify_retaliation(const LiveUnit& unit, EntityId attacker, math::Fixed amount);
     std::vector<std::pair<EntityId, EntityId>> retaliation_notifications_; // tick scratch, delivery order
@@ -213,6 +223,7 @@ private:
     struct CommandHandlers;
     struct PlanLanes;
     core::Result<void> land_object_commands(const std::vector<LandObjectCommand>& object_commands);
+    void land_converted_attrition();
     // WLEN-57: these grants live only until the reinforcement phase of this tick.
     struct LandReward {
         PlayerId owner;
@@ -294,6 +305,8 @@ private:
         std::vector<std::pair<std::size_t, PlayerId>>& final_killers,
         std::vector<std::uint8_t>& completed_bases, std::vector<LiveUnit>& survivors,
         std::vector<TacticalInstance>& instances, std::vector<Squadron>& squadrons);
+    // WNO-29: one projectile per death of a type that names some, for the dead body's owner.
+    core::Result<void> launch_death_projectiles(const std::vector<UnitState>& killed);
     core::Result<void> service_death_projectiles_and_spins(const std::vector<UnitState>& killed, const SquadronTable& squadron_table,
         const std::uint64_t& frame, detail::MapStage<CraftState>& crafts, std::vector<Event>& events);
     void prepare_squadron_outcomes_partition(const std::size_t& partition,
@@ -379,6 +392,8 @@ private:
     void note_pool_return(const UnitState& unit, bool garrison, bool team_member);
     void set_special_hardpoint_gate(PlayerId owner, bool enabled);
     void publish_special_hardpoints(const LiveUnit& unit);
+    // #13537: the console's `heal`. False for a unit that has no health to restore or is dead.
+    [[nodiscard]] bool heal_fully(LiveUnit& unit);
     // A decided battle takes no damage, and neither does one the console switched ObjectsDamaged off for.
     [[nodiscard]] bool damage_blocked() const { return pending_outcome_.has_value() || objects_off_; }
     [[nodiscard]] static Order order_for(const CommandPayload& payload, const std::uint64_t tick);
@@ -418,6 +433,9 @@ private:
     std::optional<BattleOutcome> pending_outcome_;
     bool objects_off_{}; // console ObjectsDamaged off (read off the executed debug commands at the tick's start)
     bool cease_fire_{};  // console CeaseFire on
+    // The players whose instant recharge / instant build switch was on at the tick's start (#13443, #13444), ascending.
+    std::vector<PlayerId> instant_recharge_;
+    std::vector<PlayerId> instant_build_;
     RetreatState pending_retreat_;
     std::optional<PlayerId> pending_midbattle_solve_;
     std::uint64_t pending_rng_{};

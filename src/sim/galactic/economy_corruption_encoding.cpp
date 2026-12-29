@@ -42,7 +42,11 @@ void encode_economy_corruption(std::vector<std::uint8_t>& bytes, const EconomyCo
     for (const auto& p : s.planets) {
         put_u64(bytes, p.planet); put_u8(bytes, static_cast<std::uint8_t>(p.corruption)); put_u8(bytes, p.influenced); put_u8(bytes, p.destroyed);
         put_i64(bytes, p.factor.raw()); put_i64(bytes, p.piracy.raw()); put_i64(bytes, p.market_modifier.raw());
-        put_u8(bytes, p.siphon.active); put_u32(bytes, p.siphon.recipient); put_i64(bytes, p.siphon.fraction.raw()); put_u64(bytes, p.siphon.end);
+        // The second bit says that the siphon's source types follow (WGCH-105), so a planet without them hashes as before.
+        const bool sourced = p.siphon.source_type || p.siphon.company_type;
+        put_u8(bytes, static_cast<std::uint8_t>((p.siphon.active ? 1U : 0U) | (sourced ? 2U : 0U)));
+        put_u32(bytes, p.siphon.recipient); put_i64(bytes, p.siphon.fraction.raw()); put_u64(bytes, p.siphon.end);
+        if (sourced) { put_u64(bytes, p.siphon.source_type); put_u64(bytes, p.siphon.company_type); }
     }
     put_u32(bytes, static_cast<std::uint32_t>(s.items.size()));
     for (const auto& item : s.items) {
@@ -98,10 +102,13 @@ std::optional<EconomyCorruptionState> decode_economy_corruption(std::span<const 
     }
     if (!count(in, n, 56)) return std::nullopt;
     for (std::uint32_t i = 0; i < n; ++i) {
-        CorruptionEconomyPlanet p; std::uint8_t type{};
+        CorruptionEconomyPlanet p; std::uint8_t type{}, siphon{};
         if (!in.read_u64(p.planet) || !in.read_u8(type) || type > 8 || !flag(in, p.influenced) || !flag(in, p.destroyed)
-            || !fixed(in, p.factor) || !fixed(in, p.piracy) || !fixed(in, p.market_modifier) || !flag(in, p.siphon.active)
+            || !fixed(in, p.factor) || !fixed(in, p.piracy) || !fixed(in, p.market_modifier) || !in.read_u8(siphon) || siphon > 3
             || !in.read_u32(p.siphon.recipient) || !fixed(in, p.siphon.fraction) || !in.read_u64(p.siphon.end)) return std::nullopt;
+        p.siphon.active = (siphon & 1U) != 0;
+        if ((siphon & 2U) != 0 && (!in.read_u64(p.siphon.source_type) || !in.read_u64(p.siphon.company_type)
+            || (!p.siphon.source_type && !p.siphon.company_type))) return std::nullopt;
         p.corruption = static_cast<corruption_fixture::Type>(type); s.planets.push_back(p);
     }
     if (!count(in, n, 48)) return std::nullopt;

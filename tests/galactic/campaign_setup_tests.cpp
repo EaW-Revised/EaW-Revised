@@ -1441,6 +1441,36 @@ void story_tech_limit() {
         expect(account.current_tech == 2 && account.maximum_tech == 5, "both rewards are declined and change nothing");
     }
 }
+// #13477: whether a script's technology call has a journal entry is the answer of the check that its live write makes: none for a type that
+// the provider or the production registry does not know, a faction without an active player or an account, and a level past the supported ones.
+void script_technology_without_an_entry() {
+    using Call = gc::GalacticSession::ScriptTechnologyCall;
+    auto config = story_reward_config();
+    config.production->technology_types = {{7, 0, false, false, {1}}}; // the plan's Ship; its Base is not in the registry
+    auto created = cp::GameSession::create(config);
+    expect(bool(created), "the campaign of the technology calls is created"); if (!created) return;
+    auto game = std::move(created).value();
+    auto chosen = options(); chosen.players[2].active = chosen.seats[2].active = false; // the Underworld has no active player
+    const auto setup = cp::plan_campaign_setup(data(), types(), "Ordinary", chosen);
+    expect(bool(setup), "a plan with an inactive player is made"); if (!setup) return;
+    expect(bool(cp::bind_story_rewards(game, setup.value(), data())), "the stock reward provider binds");
+    gc::GalacticSession* world{};
+    expect(bool(game.configure_native_replay_owners([&](auto& owner) { world = &owner; return Result<void>::success(); })) && world, "the galaxy is reached");
+    if (!world) return;
+    expect(bool(world->script_technology_rule()), "the provider binds the rule of a script's technology calls"); if (!world->script_technology_rule()) return;
+    struct Row { Call call; std::optional<gc::PlayerId> writes; const char* what; };
+    for (const auto& row : {
+             Row{{"SET_TECH_LEVEL", 1, "Rebel", "3"}, 1, "a supported level"}, Row{{"SET_TECH_LEVEL", 1, "Rebel", "6"}, {}, "a level past the supported ones"},
+             Row{{"SET_TECH_LEVEL", 2, "Empire", "3"}, 2, "another player's level"}, Row{{"SET_TECH_LEVEL", 3, "Underworld", "3"}, {}, "an inactive player"},
+             Row{{"SET_TECH_LEVEL", 4, "Neutral", "3"}, {}, "a player without an account"}, Row{{"SET_TECH_LEVEL", 1, "Absent", "3"}, {}, "an unknown faction"},
+             Row{{"LOCK_TECH", 1, "Ship", ""}, 1, "a registered type"}, Row{{"UNLOCK_TECH", 2, "Ship", ""}, 2, "a registered type, unlocked"},
+             Row{{"LOCK_TECH", 1, "Base", ""}, {}, "a type outside the production registry"}, Row{{"UNLOCK_TECH", 1, "Base", ""}, {}, "one outside it, unlocked"},
+             Row{{"LOCK_TECH", 1, "Nowhere", ""}, {}, "a type that the provider does not know"}, Row{{"LOCK_TECH", 4, "Ship", ""}, {}, "a type lock of a player without an account"}}) {
+        const auto before = world->canonical_state_bytes();
+        expect(world->script_technology_rule()(*world, row.call) == row.writes, std::string("#13477: who is written by ") + row.what);
+        expect(world->canonical_state_bytes() == before && world->native_effects().empty(), std::string("#13477: asking writes nothing: ") + row.what);
+    }
+}
 // WST-20/41 (#12408): the original gives a reward inside its event. The level a story sets therefore reaches the events that are
 // alive then, and what they trigger runs at once; an event that the reward's own event wakes, or that event armed again, waits
 // for the next change. A replay repeats a step's world effects before the story runs and still tells them at the same moments.
@@ -1660,7 +1690,7 @@ void story_reward_numbers() {
 }
 } // namespace
 int case_galactic_campaign_setup_tests(int argc, const char* const[]) try {
-    if (argc > 1) installed(); else { load_resource_guards(); numeric_campaign_load(); long_lists_load_whole(); credit_cap_message(); unoffered_types_name_their_layer(); signed_loader_campaign(); full_initial_control(); victory_authoring_contracts(); victory_parameter_tags(); victory_ai_control_follows_campaign_assignment(); campaign_rules_flavour(); planning(); pause_policy_defaults(); order_and_parity(); observer_start(); layout_observer(); provider_refusals(); retained_parent(); story_tech_limit(); story_tech_reaches_only_live_events(); story_credits_replay(); story_reward_numbers(); }
+    if (argc > 1) installed(); else { load_resource_guards(); numeric_campaign_load(); long_lists_load_whole(); credit_cap_message(); unoffered_types_name_their_layer(); signed_loader_campaign(); full_initial_control(); victory_authoring_contracts(); victory_parameter_tags(); victory_ai_control_follows_campaign_assignment(); campaign_rules_flavour(); planning(); pause_policy_defaults(); order_and_parity(); observer_start(); layout_observer(); provider_refusals(); retained_parent(); story_tech_limit(); script_technology_without_an_entry(); story_tech_reaches_only_live_events(); story_credits_replay(); story_reward_numbers(); }
     return galactic_test::failures == 0 ? 0 : 1;
 } catch (const std::exception& error) {
     std::cerr << "FAIL: uncaught: " << error.what() << '\n';

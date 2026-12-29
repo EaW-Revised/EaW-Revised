@@ -42,6 +42,19 @@ namespace {
 namespace tactical = sim::tactical;
 using Clock = std::chrono::steady_clock;
 
+// The tick profiler subtracts child scopes and worker barriers from their parents. Count the
+// canonical barrier once alongside the exclusive serial phases, excluding hashing and publication.
+double encoding_ms(const core::tick_profile::Recording& serial, std::span<const LivePhaseCost> workers) {
+    double ms = 0.0;
+    for (const auto& cost : workers)
+        if (cost.name == "worker.canonical-records") ms += cost.ms;
+    for (const auto& cost : serial.costs)
+        if (cost.name == "serial.tactical.finish.records" || cost.name == "serial.tactical.finish.encoding"
+            || cost.name.starts_with("serial.tactical.finish.section.") || cost.name == "land-canonical-state")
+            ms += cost.ms;
+    return ms;
+}
+
 // Scratch the measured executor reuses from tick to tick, so the feed path allocates nothing after warm-up (names are
 // copied into the feed once, at their first barrier; the vectors keep their capacity).
 struct MeasureScratch final {
@@ -261,15 +274,21 @@ std::size_t LiveEventLog::record_bytes(const LiveTickEvents& record) noexcept {
         + record.base_attacks.size() * sizeof(LiveBaseAttack)
         + record.hardpoint_losses.size() * sizeof(LiveHardpointLoss)
         + record.damage_changes.size() * sizeof(tactical::DamageChange)
-        + record.unit_losses.size() * sizeof(tactical::BattleLoss);
+        + record.unit_losses.size() * sizeof(tactical::BattleLoss)
+        + record.land_notices.size() * sizeof(tactical::LandNotice)
+        + record.duel_wins.size() * sizeof(tactical::LandDuelWin);
     for (const auto& loss : record.hardpoint_losses) bytes += loss.standing.size() * sizeof(std::uint32_t);
     return bytes;
 }
 
 void LiveEventLog::record(const tactical::TacticalSnapshot& snapshot, const std::span<const tactical::AsteroidImpact> asteroid_impacts,
-    const std::span<const tactical::TypeId> base_types, const std::span<const tactical::DamageChange> damage_changes) {
+    const std::span<const tactical::TypeId> base_types, const std::span<const tactical::DamageChange> damage_changes,
+    const std::span<const tactical::LandNotice> land_notices,
+    const std::span<const tactical::LandDuelWin> duel_wins) {
     LiveTickEvents kept{snapshot.completed_tick(), {}, {}, {asteroid_impacts.begin(), asteroid_impacts.end()}, {}, {}};
     kept.damage_changes.assign(damage_changes.begin(), damage_changes.end());
+    kept.land_notices.assign(land_notices.begin(), land_notices.end());
+    kept.duel_wins.assign(duel_wins.begin(), duel_wins.end());
     // BA-65 / WBF-45: the append-only loss ledger is ordered by delivery tick.
     // Copy only the new suffix (logarithmic lookup, no live-world or lifetime scan).
     if (snapshot.completed_tick() > 0) {
@@ -348,7 +367,9 @@ void LiveEventLog::record(const tactical::TacticalSnapshot& snapshot, const std:
     ability_due_ticks_.erase(ability_due_ticks_.begin(), ability_due_ticks_.upper_bound(tick));
     // WHE-63: accepted instant commands likewise need their frame retained, without
     // adding an authoritative event or scanning every unit for presentation state.
-    if (ability_input || ability_due || !kept.events.empty() || !kept.combat_events.empty() || !kept.asteroid_impacts.empty() || !kept.base_attacks.empty() || !kept.damage_changes.empty() || !kept.unit_losses.empty()) {
+    if (ability_input || ability_due || !kept.events.empty() || !kept.combat_events.empty() || !kept.asteroid_impacts.empty() || !kept.base_attacks.empty() || !kept.damage_changes.empty() || !kept.unit_losses.empty()
+        || !kept.land_notices.empty()
+        || !kept.duel_wins.empty()) {
         if (record_bytes(kept) > bounds_.bytes) {
             // Larger than the whole bound: dropped at once, the older ticks kept.
             if (!dropped_from_) dropped_from_ = kept.tick;
@@ -624,6 +645,8 @@ public:
         }
         const auto snapshot = world().snapshot();
         const auto instances = snapshot->instances();
+        for (const auto& row : snapshot->land_beams())
+            if (row.finish && (result.casts.empty() || result.casts.back().caster != row.caster)) result.casts.push_back(row);
         const auto deployable = [&](const tactical::LandMovingMember& member, const tactical::LandMovingSquad& squad,
                                     const tactical::TacticalInstance& body) {
             if (body.owner != options_.local_land_player || squad.has_formation || squad.generic_team) return false;
@@ -705,7 +728,8 @@ public:
                 team_speed, has_squad, has_squad ? movement->squads()[member.squad].object : sim::EntityId{},
                 static_cast<std::uint64_t>(member.deployment_frame.raw() / sim::math::Fixed::scale),
                 variant, member.walker.cursor, stop_step, pivot.clip, held ? pivot.elapsed - 1U : pivot.elapsed,
-                world().land_duel_pose(member.object), input.recovering, input.recovery_started});
+                world().land_duel_pose(member.object), input.recovering, input.recovery_started, member.deployment_frame,
+                input.flight_path_started});
         }
         return result;
     }
@@ -1070,6 +1094,7 @@ private:
         for (;;) {
             bool held = false;
             bool paused_now = false;
+            std::uint64_t target = 0;
             SaveSink requested;
             {
                 std::unique_lock lock(mutex_);
@@ -1109,6 +1134,8 @@ private:
                 interval = interval_;
                 held = holding();
                 paused_now = paused_;
+                // Read with the inbox: a target set after this point may follow orders this pass has not taken (#13014).
+                target = target_;
                 requested = std::exchange(save_request_, {});
             }
             // Derived markers (write-only): pause, resume and speed changes seen between two ticks.
@@ -1137,8 +1164,7 @@ private:
 
             bool step_now = false;
             if (options_.pacing == Pacing::driven) {
-                const std::lock_guard lock(mutex_);
-                step_now = target_ > world().completed_tick();
+                step_now = target > world().completed_tick();
             } else {
                 const auto now = Clock::now();
                 const auto elapsed = now - clock_start;
@@ -1416,11 +1442,7 @@ private:
                         }
                         return core::sha256_hex({reinterpret_cast<const std::uint8_t*>(hash.data()), hash.size()});
                     },
-                    [&] {
-                        // #7556: the desync check reads the encoding the completed tick's hash came from.
-                        return driver_tick && driver_tick->state_bytes ? *driver_tick->state_bytes
-                            : world().canonical_state_bytes(executor);
-                    },
+                    {},
                     [&](std::span<const tactical::PlayerCommand> commands) -> core::Result<void> {
                         for (const auto& command : commands) {
                             if (scripted_) input_.push_back(command);
@@ -1444,6 +1466,21 @@ private:
                         if (replay.commands.empty() && replay.object_turns.empty()) return core::Result<std::vector<std::uint8_t>>::success({});
                         return tactical::write_replay(replay);
                     }, [this](std::uint32_t rate) { set_target_rate(rate); }};
+                // #7556: keep the trace inputs on the stack while the driver reads the completed tick's bytes.
+                const auto tick_bytes = [&]() -> const std::vector<std::uint8_t>* {
+                    if (!driver_tick || !driver_tick->state_bytes) return nullptr;
+                    const auto& bytes = *driver_tick->state_bytes;
+                    if (legacy && !context.check_encoding)
+                        context.check_encoding = LiveStepContext::EncodingCost{bytes.size(), encoding_ms(serial, measured.phases)};
+                    return &bytes;
+                };
+                const auto canonical_state = [this, &executor, &tick_bytes] {
+                    if (const auto* bytes = tick_bytes()) return *bytes;
+                    return world().canonical_state_bytes(executor);
+                };
+                // MSVC's std::function has room for six capture pointers inline after its own overhead.
+                static_assert(sizeof(canonical_state) <= 6 * sizeof(void*));
+                context.canonical_state = canonical_state;
                 // Same value state_hash() starts from; the scripts are only hashed for exchanged rows.
                 context.rebase_pacing = [this] { const std::lock_guard lock(mutex_); rebase_ = true; };
                 context.debug_uses = [&](const std::uint64_t from) { return world().debug_use_records(from); };
@@ -1518,7 +1555,9 @@ private:
                     fog_history_.push_front(std::move(fog));
                     if (fog_history_.size() > options_.history) fog_history_.pop_back();
                 }
-                event_log_.record(*tick.value().snapshot, tick.value().asteroid_impacts, options_.base_attack_types, tick.value().damage_changes);
+                event_log_.record(*tick.value().snapshot, tick.value().asteroid_impacts, options_.base_attack_types, tick.value().damage_changes,
+                    tick.value().land_notices,
+                    tick.value().duel_wins);
                 // #558: presentation-only wall-clock cost, never read by the simulation.
                 // #957: a scripted tick's AI step and Lua service are their own phases; "step" is the rest.
                 // Detailed callback rows are large; bound diagnostic retention independently of sim history.

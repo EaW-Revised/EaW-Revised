@@ -963,6 +963,11 @@ AbilitySwitch expire_abilities(const UnitAbilityProfile& profile, AbilityState& 
     return result;
 }
 
+void end_recharges(AbilityState& state, const std::uint64_t tick) noexcept {
+    for (auto& slot : state.slots)
+        if (slot.ready_tick > tick) slot.ready_tick = tick + 1;
+}
+
 bool counts_for_mode(const UnitAbilityProfile& profile, const std::size_t index) noexcept {
     if (index >= profile.abilities.size()) return false;
     const auto entry = profile.abilities[index].list_entry;

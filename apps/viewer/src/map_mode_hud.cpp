@@ -19,6 +19,7 @@
 #include "frame_timer.hpp"
 #include "bink_load_notes.hpp"
 #include "bink_child.hpp"
+#include "helper_program.hpp"
 #include "movie_library.hpp"
 #include "land_battle_camera.hpp"
 #include "map_mode_internal.hpp"
@@ -123,10 +124,10 @@ namespace {
 BinkSourceFactory hud_bink_factory(const std::filesystem::path& game_root) {
     BinkSourceFactory child;
 #ifdef _WIN32
-    const auto helper = ViewerPath{utf8(ProjectSettings::get_singleton()->globalize_path("res://common/eawr_bink_helper.exe"))}.native();
-    if (std::error_code missing; std::filesystem::is_regular_file(helper, missing))
+    const auto helper = helper_program("res://common/eawr_bink_helper.exe");
+    if (std::error_code missing; std::filesystem::is_regular_file(helper.path, missing))
         child = [helper, game_root](std::vector<std::byte> source, std::shared_ptr<std::atomic_bool> cancelled) {
-            return open_bink_child(helper, game_root, std::move(source), std::move(cancelled));
+            return open_bink_child(helper.path, helper.role_build, game_root, std::move(source), std::move(cancelled));
         };
 #else
     (void)game_root;
@@ -851,7 +852,6 @@ void MapMode::State::sync_command_cards() {
             && hud->unit_cards() && live_session->tables()) {
             fill_type_names();
             const auto& roots = live_session->squadron_of();
-            const auto* durability = live_session->world_durability();
             const auto here = [&](const sim::tactical::LandPassengerView& passenger) {
                 const auto root = roots.find(passenger.host);
                 return passenger.host == selected.front().id || (root != roots.end() && root->second == selected.front().id);
@@ -881,9 +881,8 @@ void MapMode::State::sync_command_cards() {
                 double total = 0.0;
                 std::size_t count = 0;
                 for (const auto& body : passenger.bodies) {
-                    const auto* profile = durability ? durability->find(body.type) : nullptr;
-                    if (!profile || profile->max_hull.raw() <= 0) continue;
-                    total += to_double(body.hull) / to_double(profile->max_hull);
+                    if (body.max_hull.raw() <= 0) continue;
+                    total += std::clamp(to_double(body.hull) / to_double(body.max_hull), 0.0, 1.0);
                     ++count;
                 }
                 if (count) card.health = total / static_cast<double>(count);
@@ -2336,8 +2335,8 @@ void MapMode::State::sync_battle_hud() {
     const bool shared_speed = agreed_pace || live_session->multiplayer();
     hud->set_time_view({!live_session->view_only() && time.paused() && (!options.shared_pause_notice || !child_pause_notice.empty()) && (!live_session->multiplayer() || lan_gameplay_enabled(live_session->lan_view())),
                         shared_speed ? live_session->shared_fast_forward_pressed() : time.state() == presentation::ui::TimeState::fast_forward,
-                        running && time.pause_enabled(),
-                        running && (agreed_pace ? !agreed_pace->paused
+                        running && time.pause_enabled() && !live_session->tutorial_player(),
+                        running && !live_session->tutorial_player() && (agreed_pace ? !agreed_pace->paused
                             : live_session->multiplayer() ? lan_gameplay_enabled(lan) && !lan.clock_paused
                             : !options.shared_pause_notice && time.fast_forward_enabled()),
                         live_session->multiplayer(), time.speed_step()});
@@ -2452,9 +2451,10 @@ void MapMode::State::sync_battle_hud() {
     if (results_shown && !live_session->view_only()) {
         auto results = live_session->results();
         results.status_message = live_session->multiplayer() ? lan_message(lan) : std::string{};
-        // DC-4 #8372: a battle that used debug commands says so on its results screen.
-        if (results.cheats_used) {
-            const auto line = hud->localized_text("TEXT_EAWR_CHEATS_RESULTS", "Cheats were used in this battle.");
+        // DC-4 #8372: a battle that used debug commands says so on its results screen; DC-7 #8374: so does one whose host allowed them.
+        const auto notice = results.cheats_used ? ui::CheatNotice::used : live_session->cheat_notice();
+        if (const auto text = ui::cheat_battle_result(notice); !text.key.empty()) {
+            const auto line = hud->localized_text(text.key, text.fallback);
             results.status_message = results.status_message.empty() ? line : results.status_message + "\n" + line;
         }
         hud->set_results(results);
@@ -2470,8 +2470,8 @@ void MapMode::State::update_cheats_marker() {
     if (!live_session || !perf_host || !hud || !hud->hud()) return;
     // DC-7 #8374: the same label first reads "Cheats allowed" (a multiplayer battle whose lobby host switched cheats on) and turns
     // to "CHEATS" once one was used.
-    const bool used = live_session->cheats_used();
-    if (!used && !live_session->cheats_allowed_line()) return;
+    const auto text = ui::cheat_label(live_session->cheat_notice());
+    if (text.key.empty()) return;
     if (!cheats_marker) {
         auto* layer = memnew(CanvasLayer); layer->set_layer(41); perf_host->add_child(layer);
         auto* label = memnew(EawrUiLabel); label->set_name("CheatsMarker"); label->set_role("L_Text");
@@ -2482,25 +2482,22 @@ void MapMode::State::update_cheats_marker() {
         cheats_marker = label;
     }
     if (auto* label = static_cast<EawrUiLabel*>(cheats_marker)) {
-        const String shown = String::utf8(used ? hud->localized_text("TEXT_EAWR_CHEATS_MARKER", "CHEATS").c_str()
-                                               : hud->localized_text("TEXT_EAWR_CHEATS_ALLOWED", "Cheats allowed").c_str());
+        const String shown = String::utf8(hud->localized_text(text.key, text.fallback).c_str());
         if (label->get_text() != shown) label->set_text(shown);
     }
 }
 
 // #10014: see the declaration. The hovered unit comes from the battle input's observer-filtered pick list (the one the
 // encyclopedia uses), so a unit the local player cannot see names nothing. The gate is DebugIdContext: `debug_ids on` typed in
-// the console (#10137), the developer console on, the agreed setup permitting debug commands, a live battle that takes orders.
+// the console (#10137), the agreed setup permitting debug commands, a live battle that takes orders.
 void MapMode::State::update_debug_id_label() {
     // A chord pressed over nothing (or while the viewer cannot show) is dropped here, never kept for a later hover.
     const bool copy_requested = std::exchange(debug_id_copy_requested, false);
     if (!live_session || !perf_host || !battle) return;
-    const auto* settings = ActiveSettings::get();
     const bool live_permitted = live_session->debug_ids_live(); // a live battle that takes orders AND the agreed debug permission
-    presentation::console::DebugIdContext context{debug_ids_on, !settings || settings->gameplay.developer_console,
-        live_permitted, live_permitted, false};
+    presentation::console::DebugIdContext context{debug_ids_on, live_permitted, live_permitted, false};
     std::string text, clipboard;
-    if (context.toggled && context.console_enabled && live_permitted && hud && hud->shell_shown()) {
+    if (context.toggled && live_permitted && hud && hud->shell_shown()) {
         if (const auto hovered = battle->encyclopedia_unit()) {
             context.visible = true;
             if (const auto subject = live_session->debug_id_subject(hovered->entity)) {
@@ -3185,18 +3182,14 @@ void MapMode::State::end_cinematic_by_script() {
 bool MapMode::State::apply_story_pose() {
     auto& cinematic = story_cinematic.camera;
     if (!cinematic.active() || !space || !live_session) return false;
-    // An attached object is read from where the last frame posed it, seen by the local player or not (fog, a script hide); its
-    // yaw gives the turn about the vertical and its type's Scale_Factor the size of the drawn transform. One the frame did not
-    // pose leaves the last matrix it had (TSC-06).
+    // TSC-06: an attached object is read from where the last frame posed it, seen by the local player or not (fog, a script
+    // hide), with its whole drawn transform. One the frame did not pose leaves the last matrix it had.
     const auto read_unit = [this](const std::uint64_t id) -> std::optional<presentation::camera::StoryAttachment> {
         const auto unit = live_session->unit_pose(id);
         if (!unit) return std::nullopt;
         presentation::camera::StoryAttachment attached;
         attached.position = unit->position;
-        // TSC-06: the drawn model transform carries the model's fixed quarter turn (R-ROT-01: Rz(+90) under the unit's yaw).
-        const double yaw = (unit->yaw + 90.0) * 3.14159265358979323846 / 180.0;
-        const double c = std::cos(yaw) * unit->scale, s = std::sin(yaw) * unit->scale, k = unit->scale;
-        attached.transform = std::array<std::array<double, 3>, 3>{{{c, -s, 0.0}, {s, c, 0.0}, {0.0, 0.0, k}}};
+        attached.transform = unit->transform;
         attached.z_adjust = unit->z_adjust;
         return attached;
     };
