@@ -17,6 +17,23 @@ Input: the tactical snapshot the live session publishes (instance transforms, th
 the clip position on the presentation clock. Nothing is written back to the simulation, so the
 headless replay hashes do not change.
 
+## Upload checks for hidden geometry
+
+GM-03 uploads each model surface once. The viewer also checks whether its
+triangles can collapse under a hidden skin palette (UA-C6). During play, for a resident
+single surface with 128 KiB to 8 MiB of vertex and index data and at most
+4,096 bones, the existing identity worker can do that check and calculate
+the mesh ledger key. The rendering thread uses a finished result or runs
+the same checks locally at submission. Battle loading, dormant surfaces
+and whole-model uploads keep the local path. The worker has no access to
+rendering resources.
+
+This scheduling choice comes from local frame traces showing repeated
+geometry walks during a large group of uploads. A loading trial reduced
+time in the mesh step but showed no overall startup benefit. The renderer resource
+contracts hold a worker back, release it and compare the result against
+an independent ledger calculation, including the billboard exception.
+
 ## Rules
 
 - **UA-01 Clip names.** FoC names a model's clips by rule, not in XML. When it loads a model it

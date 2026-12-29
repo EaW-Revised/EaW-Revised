@@ -44,6 +44,7 @@ std::vector<std::byte> byte_vector(const std::initializer_list<unsigned> values)
 void particle_texture_contracts();
 void upload_identity_contracts();
 void upload_identity_streaming_contracts();
+void mesh_upload_checks_contracts();
 void upload_identity_job_failure_contracts();
 void lighting_propagation_contracts();
 void instance_resource_contracts();

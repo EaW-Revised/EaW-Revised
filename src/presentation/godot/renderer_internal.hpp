@@ -84,6 +84,8 @@ using namespace godot;
 // Private declarations shared by the Godot renderer implementation files.
 namespace eawr::presentation::godot_backend {
 
+namespace detail { class MeshUploadChecks; }
+
 [[nodiscard]] std::string utf8(const String& value);
 [[nodiscard]] Transform3D transform_from(const std::array<float, 16>& matrix);
 [[nodiscard]] Projection godot_matrix(const SphChannelMatrix& matrix);
@@ -951,7 +953,7 @@ private:
     [[nodiscard]] bool upload_mesh(RenderingServer& rendering, const ModelView& source, Resource& target,
         bool authored_binormals = false, bool resident = true,
         legacy::AuthoredNormal authored_normal = legacy::AuthoredNormal::unread, bool clump_centres = false,
-        StreamPlaces::Shape* places = nullptr);
+        StreamPlaces::Shape* places = nullptr, const detail::MeshUploadChecks* checks = nullptr);
     // Tells our own grass shader where the mesh of its cards lies in the model, unless the land map already did (G-03).
     static void bind_clump_frame(RenderingServer& rendering, Resource& resource);
     [[nodiscard]] bool admit_resource(RenderingServer& rendering, sim::AssetId asset, Resource& resource);

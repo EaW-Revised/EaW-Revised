@@ -11,6 +11,7 @@
 #include "eawr/presentation/lighting/clump_turn.hpp"
 #include "eawr/presentation/render_sync.hpp"
 #include "renderer_upload_internal.hpp"
+#include "mesh_upload_checks.hpp"
 #include "texture_budget.hpp"
 #include "block_layers.hpp"
 #include "texture_mip_tail.hpp"
@@ -510,7 +511,7 @@ bool GodotRenderer::Impl::apply_texture_drop(RenderingServer& rendering, const s
 [[nodiscard]] bool GodotRenderer::Impl::upload_mesh(
     RenderingServer& rendering, const ModelView& source, Resource& target, const bool authored_binormals,
     const bool resident, const legacy::AuthoredNormal authored_normal_use, const bool clump_centres,
-    StreamPlaces::Shape* const places) {
+    StreamPlaces::Shape* const places, const detail::MeshUploadChecks* const checks) {
     core::load_profile::Scope scope(core::load_profile::Phase::mesh_upload);
     const render_sync::Scope sync_scope(render_sync::Site::upload_mesh);
     target.category_triangles = 0;
@@ -532,7 +533,7 @@ bool GodotRenderer::Impl::apply_texture_drop(RenderingServer& rendering, const s
     target.census_rigid_surfaces = target.census_palette_surfaces = target.census_plain_surfaces = target.census_rigid_bones = 0;
     target.rigid_bone = -1;
     std::vector<std::uint8_t> census_rigid_bone_seen(source.bones.size(), 0);
-    target.hidden_geometry_collapses = detail::hidden_skin_geometry_collapses(source);
+    if (!checks) target.hidden_geometry_collapses = detail::hidden_skin_geometry_collapses(source);
     target.billboard_modes.clear();
     target.bone_parents.clear();
     target.bind_models.clear();
@@ -769,9 +770,17 @@ bool GodotRenderer::Impl::apply_texture_drop(RenderingServer& rendering, const s
                 rendering.mesh_surface_set_material(target.mesh, target.surface_count, target.material);
                 ++target.surface_count;
             }
-            mesh_digest.scalar(mesh.bone);
-            mesh_digest.bytes(submesh.vertices.data(), submesh.vertices.size() * sizeof(assets::Vertex));
-            mesh_digest.bytes(submesh.indices.data(), submesh.indices.size() * sizeof(std::uint16_t));
+            // Only single-surface resident uploads can have a worker result.
+            // Never wait for the identity queue on the frame thread.
+            if (const auto result = checks ? checks->poll() : std::nullopt) {
+                target.hidden_geometry_collapses = result->hidden;
+                mesh_digest = result->digest;
+            } else {
+                if (checks) target.hidden_geometry_collapses = detail::hidden_skin_geometry_collapses(source);
+                mesh_digest.scalar(mesh.bone);
+                mesh_digest.bytes(submesh.vertices.data(), submesh.vertices.size() * sizeof(assets::Vertex));
+                mesh_digest.bytes(submesh.indices.data(), submesh.indices.size() * sizeof(std::uint16_t));
+            }
             mesh_bytes += detail::surface_gpu_bytes(submesh.vertices.size(), submesh.indices.size(),
                 palette_skinned || rigid_skinned, custom0, clump_centres);
         }

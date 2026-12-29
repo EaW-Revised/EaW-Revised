@@ -4,6 +4,7 @@
 #include "eawr/presentation/godot/missing_texture.hpp"
 #include "eawr/diagnostics/owner_census.hpp"
 #include "renderer_upload_internal.hpp"
+#include "mesh_upload_checks.hpp"
 #include "legacy/battle_filters.hpp"
 #include "shader_parameter_list.hpp"
 #include "vram_probe.hpp"
@@ -378,6 +379,7 @@ std::function<assets::RetainedPayload()> GodotRenderer::recipe_memory_probe() co
     const bool streamed = images.stream(stream_uploads_ && streamable && !detail::turns_with_camera(model), resident, texture_stream_enabled(), detail::texture_sharing());
     const bool textures_now = resident && !streamed;
     static_cast<void>(identity_pool());
+    std::shared_ptr<detail::MeshUploadChecks> checks;
     // `model` is the view of the very snapshot the recipe keeps (the ModelUpload overload); any other view (a derived copy)
     // keeps the serialised path below.
     if (authoritative && &model.original == resource.recipe->model.snapshot().get()) {
@@ -407,7 +409,15 @@ std::function<assets::RetainedPayload()> GodotRenderer::recipe_memory_probe() co
             inputs = std::move(built);
         }
         core::load_profile::DetailScope submit(core::load_profile::Phase::upload_identity_submit);
-        resource.identity = upload_identity_pool_->submit(std::move(inputs), !play_uploads_);
+        // Only overlap checks in play. During loading extra worker time
+        // can delay the next composition step through admission pressure.
+        if (detail::MeshUploadChecks::eligible(*inputs, resident, play_uploads_)) {
+            checks = std::make_shared<detail::MeshUploadChecks>(legacy::authored_binormals(description),
+                static_cast<std::uint8_t>(legacy::authored_normal(description)), legacy::clump_centres(description));
+            resource.identity = detail::MeshUploadChecks::submit(*upload_identity_pool_, std::move(inputs), checks);
+        } else {
+            resource.identity = upload_identity_pool_->submit(std::move(inputs), !play_uploads_);
+        }
     } else {
         std::vector<std::uint8_t> identity_bytes;
         {
@@ -443,7 +453,7 @@ std::function<assets::RetainedPayload()> GodotRenderer::recipe_memory_probe() co
     if (texture_uploaded && material_uploaded == MaterialUpload::success) {
         core::load_profile::DetailScope mesh_scope(core::load_profile::Phase::upload_mesh);
         mesh_uploaded = upload_mesh(*rendering, model, resource, legacy::authored_binormals(description), resident,
-            legacy::authored_normal(description), legacy::clump_centres(description), streamed ? &places : nullptr);
+            legacy::authored_normal(description), legacy::clump_centres(description), streamed ? &places : nullptr, checks.get());
     }
     if (!texture_uploaded || material_uploaded != MaterialUpload::success || !mesh_uploaded) {
         free_resource(*rendering, resource);
