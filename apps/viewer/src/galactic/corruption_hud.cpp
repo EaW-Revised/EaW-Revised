@@ -1,4 +1,5 @@
 #include "galactic_mode_internal.hpp"
+#include "corruption_hover.hpp"
 #include "planet_thumbnails.hpp"
 #include "ui/tactical_hud_internal.hpp"
 #include "eawr/presentation/ui/layout.hpp"
@@ -8,6 +9,7 @@
 #include <pugixml.hpp>
 #include <algorithm>
 #include <functional>
+#include <map>
 #include <set>
 #include <sstream>
 #include <ostream>
@@ -108,6 +110,22 @@ bool GalacticMode::State::build_corruption_hud() {
     corruption_menu.picture->set_expand_mode(TextureRect::EXPAND_IGNORE_SIZE);
     corruption_menu.picture->set_stretch_mode(TextureRect::STRETCH_KEEP_ASPECT_CENTERED);
     corruption_menu.picture->hide();
+    // Choices can share an overlay. Keep only the cut texture, scoped to this
+    // dialog so a lower page never populates the ordinary command cache.
+    std::map<std::string, Ref<Texture2D>> hovers;
+    const auto choice_hover = [&](const std::string& name) {
+        auto [it, inserted] = hovers.try_emplace(name);
+        if (!inserted) return it->second;
+        if (command_atlas && command_textures && command_textures->page_failure().empty()) {
+            if (auto lower = galactic_view::corruption_hover_fallback(*filesystem, &command_atlas->directory, name)) {
+                const auto slot = presentation::ui::resolve_ui_texture(name, &lower->directory, {});
+                UiTextures textures(*lower, *filesystem);
+                it->second = textures.texture(slot, 1.0, 1.0);
+            }
+        }
+        if (it->second.is_null()) it->second = command_texture(name);
+        return it->second;
+    };
     for (const auto& anchor : corruption_menu.anchors.anchors()) {
         const auto* component = command_catalog.find(anchor.name);
         if (!component || !anchor.alt.shown_for(presentation::ui::alt_variant(command_faction))) continue;
@@ -121,7 +139,7 @@ bool GalacticMode::State::build_corruption_hud() {
             if (!close) { button->set_order_icon({},false); button->set_icon_fit(presentation::ui::IconFitMode::contain); }
             button->set_texture_normal(command_texture(first(*component,data::ui::Field::icon_texture_name)));
             // WGCH-218: a choice's mouse-over art is added over its icon (the art has no alpha), lightening it.
-            if (choice) button->set_special_overlays(command_texture(first(*component,data::ui::Field::mouse_over_texture_name)),
+            if (choice) button->set_special_overlays(choice_hover(first(*component,data::ui::Field::mouse_over_texture_name)),
                 {}, {}, false, true);
             else button->set_texture_hover(command_texture(first(*component,data::ui::Field::mouse_over_texture_name)));
             button->set_texture_pressed(command_texture(first(*component,data::ui::Field::selected_texture_name)));
