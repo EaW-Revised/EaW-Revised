@@ -1,6 +1,7 @@
 #pragma once
 
 #include "eawr/sim/tactical/instance.hpp"
+#include "eawr/sim/tactical/motion.hpp"
 #include "eawr/sim/math/geometry.hpp"
 #include "eawr/sim/tactical/abilities.hpp"
 #include "eawr/sim/tactical/combat.hpp"
@@ -116,12 +117,52 @@ struct GarrisonTimerView {
     bool operator==(const GarrisonTimerView&) const = default;
 };
 
-// WLAB-55: one row per victim of a running drain, in activation order. Presentation only, excluded from canonical bytes.
+// WLAB-42, WLAB-55, WLAB-67, WLAB-68: one row per victim of a running drain, Force lightning, hack or repair, in activation order.
+// The first row of a caster names its first victim. Presentation only, excluded from canonical bytes.
 struct LandBeamView {
     EntityId caster{}, victim{};
-    std::uint64_t started{}; // the cast's first service
-    bool directed{};         // the attack form; false: the form of a command button
+    std::uint64_t started{}; // the bolts start in this service: the first of a drain, a hack or a repair, a later one of Force lightning
+    bool directed{};         // the attack form of a drain; false: the form of a command button
+    AbilityKind kind{AbilityKind::drain_life};
+    TypeId holder{};         // the type that authors the handler: the caster's own, or its team's for a hack and a repair
+    std::uint64_t cast{}, finish{}; // the casting clip's first and end service; no finish: a drain, which plays no clip
     bool operator==(const LandBeamView&) const = default;
+};
+
+// WLAB-85: one moment of a land ability that starts a sound. Presentation only: excluded from canonical bytes, saves and replays.
+struct LandAbilityCue {
+    enum class Moment : std::uint8_t {
+        activated,    // the handler starts on `object`, its caster: SFXEvent_Activate there, SFXEvent_Target_Affected on `target`
+        succeeded,    // the bribe is paid
+        refused,      // the bribe is not: too few credits, or no price
+        contaminated, // the contamination appears at `position`. It is no session object, so `object` is empty
+        summoned,     // the creature `object` appears
+        lifted,       // the hold on the target `object` begins
+        damaged,      // one damage step of that hold
+        released,     // the hold ends and `object` lives. It lands one authored transition time later, unless it is lifted again
+    };
+    std::uint64_t tick{}; // the service; the first snapshot with the cue has completed tick + 1
+    Moment moment{};
+    AbilityKind kind{};   // none: the heroes' attack on a structure (WLAB-47)
+    TypeId holder{};      // the type that authors the handler
+    EntityId caster{}, object{}, target{};
+    TypeId type{};        // of what sounds, and its owner
+    PlayerId owner{};
+    math::Vec3 position{}; // at the service: what sounds can be gone from the snapshot
+    std::uint64_t visible_to{};
+    friend bool operator==(const LandAbilityCue&, const LandAbilityCue&) = default;
+};
+// A snapshot lists the cues of this many services, oldest first, so a stalled frame misses none and the list stays short.
+// A reader takes the cues whose tick is not below the completed tick it read last. A loaded battle starts with an empty list.
+inline constexpr std::uint64_t land_cue_services = 5 * logical_frames_per_second;
+
+// WLAB-85: a timed land ability whose loop plays on its caster. Derived from saved state, so it survives a load. Presentation only.
+struct LandAbilityRun {
+    EntityId caster{};
+    AbilityKind kind{};      // force_sight: while the map is shown; radioactive_contaminate: while the contamination lasts
+    TypeId holder{};         // the type that authors the ability
+    std::uint64_t started{}; // for the spray, which ends its authored time later and before the contamination
+    friend bool operator==(const LandAbilityRun&, const LandAbilityRun&) = default;
 };
 
 // Presentation only, excluded from canonical bytes. One row per committed squad.
@@ -129,7 +170,8 @@ struct LandPassengerView {
     EntityId host{}, entrant{};
     TypeId type{};
     std::uint32_t slots{};
-    struct Body { TypeId type{}; math::Fixed hull{}; };
+    // max_hull: the body's own maximum, its owner's difficulty and its bonuses included.
+    struct Body { TypeId type{}; math::Fixed hull{}; math::Fixed max_hull{}; };
     std::vector<Body> bodies;
     PlayerId owner{};
 };
@@ -164,10 +206,19 @@ public:
         std::vector<SnapshotPredictedPath> predicted_paths = {},
         DebugUse debug_use = {},
         std::vector<LandPassengerView> passengers = {},
-        std::vector<LandBeamView> land_beams = {});
+        std::vector<LandBeamView> land_beams = {},
+        std::shared_ptr<const std::vector<LandAbilityCue>> land_cues = {},
+        std::vector<LandAbilityRun> land_runs = {},
+        SpaceMovementRules initial_movement = {}, SpaceMovementRules movement = {});
+    [[nodiscard]] const SpaceMovementRules& initial_space_movement_rules() const noexcept { return initial_movement_; }
+    [[nodiscard]] const SpaceMovementRules& space_movement_rules() const noexcept { return movement_; }
 
     [[nodiscard]] std::span<const LandPassengerView> land_passengers() const noexcept { return passengers_; }
     [[nodiscard]] std::span<const LandBeamView> land_beams() const noexcept { return land_beams_; }
+    [[nodiscard]] std::span<const LandAbilityCue> land_cues() const noexcept {
+        return land_cues_ ? std::span<const LandAbilityCue>(*land_cues_) : std::span<const LandAbilityCue>{};
+    }
+    [[nodiscard]] std::span<const LandAbilityRun> land_runs() const noexcept { return land_runs_; }
 
     // DC-4 #8372: what the battle's debug commands amount to so far (count 0: a clean battle). Presentation only: not part
     // of canonical_bytes(), so it moves no snapshot hash.
@@ -216,6 +267,7 @@ public:
     [[nodiscard]] std::string sha256() const;
 
 private:
+    SpaceMovementRules initial_movement_, movement_;
     DebugUse debug_use_;
     std::vector<SnapshotPredictedPath> predicted_paths_;
     std::vector<RetreatView> retreat_views_;
@@ -232,6 +284,8 @@ private:
     std::vector<GarrisonTimerView> garrison_timers_;
     std::vector<LandPassengerView> passengers_;
     std::vector<LandBeamView> land_beams_;
+    std::shared_ptr<const std::vector<LandAbilityCue>> land_cues_;
+    std::vector<LandAbilityRun> land_runs_;
     std::optional<BattleOutcome> outcome_;
     std::vector<SpinningCraft> spinning_;
     std::vector<SquadronTarget> squadron_targets_;

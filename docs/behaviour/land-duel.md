@@ -12,8 +12,10 @@ authored spacing away. Existing targets of a different type exclude a candidate.
 Ordinary targeting excludes both participants, while targeted abilities
 require the same duel when their target is engaged. Existing incoming damage
 can still reach the pair. One move issued during the clash did not resume
-after release in the LR7-35 trial. Production and console table merges
-preserve paired clips when both hero types enter the session.
+after release in the LR7-35 trial. Each load reads the clips of the heroes
+it holds, one side at a time. The table merges join the two sides in database
+order, so a pair registers when one hero is in the starting force and the
+other only in a production menu or the console.
 
 ## LDU-02 Exchange
 
@@ -54,6 +56,19 @@ offset is inferred from the observed hit and the mounted clip. The model
 uses the 100-frame end of the observed recurrence range. The kill frame
 removes both locks before publication.
 
+## LDU-04 Winner speech
+
+When one participant dies, the other wins, whatever dealt the last blow
+(LR7-18). The clash record's `First_Hero_Win_Speech` or
+`Second_Hero_Win_Speech` is then queued as a speech line. The original makes
+no test of owner, side or visibility, so every player hears it. The land step
+returns the winner as tick output. It is not part of the state, the hash, a
+save or the content identity. A pair released without a death has no winner.
+
+Project choice: two deaths in one tick give no winner. The original handles
+deaths one at a time and names the hero that dies second. This was read in the
+debug build, not heard in a capture.
+
 ## Remaining fidelity questions
 
 U-R7-02 remains open. Frame zero is provisionally eligible and the prefix
@@ -63,7 +78,7 @@ one frame have no capture yet. U-R7-03 remains open for failed paths.
 The occasional extra frame between hits, intermediate paths and timing
 of blocked approaches remain unverified.
 
-Action-driven groups, conversations, winner speech and cinematics are
+Action-driven groups, conversations and cinematics are
 outside this melee service (U-R7-06). The melee record uses the explicit
 first and second types. The broader involved-types list is unused. A
 missing paired clip or incompatible clock prevents admission. A single

@@ -1951,7 +1951,9 @@ void test_base_power_forgets_order() {
             const auto held = std::pair{value.combat_state(1)->attack_target, value.combat_state(1)->direct};
             const std::pair<eawr::sim::EntityId, bool> none{eawr::sim::invalid_entity_id, false}, ordered{2, true};
             const auto where = ", case " + std::to_string(static_cast<int>(kind)) + " tick " + std::to_string(tick);
-            if (tick < off || tick > again) {
+            if (tick == 0 && kind == Case::mobile) {
+                expect(!held.second, "A-01: a ship locks its attack order's target only at its next targeting turn" + where);
+            } else if (tick < off || tick > again) {
                 expect(held == ordered, "BP-01: with power an attack order holds its target" + where);
             } else if (tick > off && tick < on) {
                 expect(held == none, "BP-01: without power the ordered target is dropped" + where);
@@ -2104,6 +2106,7 @@ int main(int argc, char** argv) {
     test_hardpoint_min_range();
     test_launcher_cone();
     test_object_turret();
+    test_object_turret_power_up();
     test_object_turret_squadron_reach();
     test_hardpoint_turret();
     test_fire_bone_pole();
@@ -2113,6 +2116,7 @@ int main(int argc, char** argv) {
     test_unit_weapon_targeting_and_muzzles();
     test_immobile_kept_hardpoint();
     test_ship_formation_hardpoint();
+    test_ordered_hardpoint_split();
     test_deploy_pose_weapon_bones();
     test_deploy_pose_checkpoint();
     test_rocket_launch_axis();
@@ -2134,6 +2138,8 @@ int main(int argc, char** argv) {
     test_orders_regained_target();
     test_hardpoint_orders();
     test_ship_hardpoint_handoff();
+    test_ship_attack_order_handoff();
+    test_handed_target_owner_change();
     test_hardpoint_orders_replay();
     test_battle(argv[1], update);
     if (failures != 0) {

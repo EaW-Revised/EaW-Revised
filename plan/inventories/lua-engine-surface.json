@@ -1,6 +1,6 @@
 {
  "schema_version": 1,
- "note": "Names the debug build registers on its Lua states that no script of the scanned stack calls (stock plus the nine mod profiles of tools/lua_api_scan/scan_config.json, static scan, 2026-11-23 run; the Halo hr profile added 2026-11-26 now calls GUI_Component_Flash and the members Get and Set, so they are not listed). A member name counts as called when any receiver's script call uses that name, so the member list is a lower bound. bound_in lists our script hosts that bind the name now; empty means no host does. Names only: a registration says a name exists, not what it does (docs/behaviour/lua-api-declarations.md D-04).",
+ "note": "Names the debug build registers on its Lua states that no script of the scanned stack calls (stock plus the nine mod profiles of tools/lua_api_scan/scan_config.json, static scan, 2026-11-23 run; the Halo hr profile added 2026-11-26 now calls GUI_Component_Flash and the members Get and Set, so they are not listed). Members the scan's baseline lists as called since it reads calls on local variables are not listed either; the rest of the member list still predates that. A member name counts as called when any receiver's script call uses that name, so the member list is a lower bound. bound_in lists our script hosts that bind the name now; empty means no host does. Names only: a registration says a name exists, not what it does (docs/behaviour/lua-api-declarations.md D-04).",
  "never_called_globals": [
   {
    "name": "Activate_Retry_Dialog",
@@ -36,7 +36,9 @@
   },
   {
    "name": "GUI_Component_Stop_Flash",
-   "bound_in": []
+   "bound_in": [
+    "galactic_story"
+   ]
   },
   {
    "name": "GUI_Text_Color",
@@ -148,20 +150,6 @@
    ]
   },
   {
-   "name": "Is_Build_Locked",
-   "receiver": "GameObjectTypeWrapper",
-   "bound_in": [
-    "galactic_story"
-   ]
-  },
-  {
-   "name": "Is_Obsolete",
-   "receiver": "GameObjectTypeWrapper",
-   "bound_in": [
-    "galactic_story"
-   ]
-  },
-  {
    "name": "Is_Valid",
    "receiver": "GameObjectTypeWrapper",
    "bound_in": [
@@ -184,33 +172,6 @@
    ]
   },
   {
-   "name": "Contains_Hero",
-   "receiver": "GameObjectWrapper",
-   "bound_in": []
-  },
-  {
-   "name": "Contains_Object_Type",
-   "receiver": "GameObjectWrapper",
-   "bound_in": []
-  },
-  {
-   "name": "Destroy_Contained_Objects",
-   "receiver": "GameObjectWrapper",
-   "bound_in": []
-  },
-  {
-   "name": "Divert",
-   "receiver": "GameObjectWrapper",
-   "bound_in": [
-    "galactic_ai",
-    "galactic_evaluators",
-    "tactical_evaluators",
-    "tactical_object",
-    "tactical_plan_space",
-    "tactical_story"
-   ]
-  },
-  {
    "name": "Eject_Garrison",
    "receiver": "GameObjectWrapper",
    "bound_in": [
@@ -221,11 +182,6 @@
     "tactical_plan_space",
     "tactical_story"
    ]
-  },
-  {
-   "name": "Enable_Dynamic_LOD",
-   "receiver": "GameObjectWrapper",
-   "bound_in": []
   },
   {
    "name": "Get_AI_Power_Vs_Unit",
@@ -255,13 +211,6 @@
    "bound_in": []
   },
   {
-   "name": "Get_Final_Blow_Player",
-   "receiver": "GameObjectWrapper",
-   "bound_in": [
-    "galactic_story"
-   ]
-  },
-  {
    "name": "Get_Game_Scoring_Type",
    "receiver": "GameObjectWrapper",
    "bound_in": [
@@ -287,18 +236,6 @@
   },
   {
    "name": "Get_Time_Till_Dead",
-   "receiver": "GameObjectWrapper",
-   "bound_in": [
-    "galactic_ai",
-    "galactic_evaluators",
-    "tactical_evaluators",
-    "tactical_object",
-    "tactical_plan_space",
-    "tactical_story"
-   ]
-  },
-  {
-   "name": "Is_On_Diversion",
    "receiver": "GameObjectWrapper",
    "bound_in": [
     "galactic_ai",
@@ -339,11 +276,6 @@
    ]
   },
   {
-   "name": "Lock_Build_Pad_Contents",
-   "receiver": "GameObjectWrapper",
-   "bound_in": []
-  },
-  {
    "name": "Release",
    "receiver": "GameObjectWrapper",
    "bound_in": []
@@ -366,18 +298,6 @@
    "bound_in": []
   },
   {
-   "name": "Should_Switch_Weapons",
-   "receiver": "GameObjectWrapper",
-   "bound_in": [
-    "galactic_ai",
-    "galactic_evaluators",
-    "tactical_evaluators",
-    "tactical_object",
-    "tactical_plan_space",
-    "tactical_story"
-   ]
-  },
-  {
    "name": "Show_Emitter",
    "receiver": "GameObjectWrapper",
    "bound_in": []
@@ -390,11 +310,6 @@
   {
    "name": "Params",
    "receiver": "GetEvent",
-   "bound_in": []
-  },
-  {
-   "name": "Get_Clan_ID",
-   "receiver": "PlayerWrapper",
    "bound_in": []
   },
   {
@@ -438,19 +353,6 @@
     "galactic_object",
     "galactic_story",
     "scoring",
-    "tactical_evaluators",
-    "tactical_object",
-    "tactical_plan_space",
-    "tactical_story"
-   ]
-  },
-  {
-   "name": "Result",
-   "receiver": "blocking_status",
-   "bound_in": [
-    "galactic_ai",
-    "galactic_evaluators",
-    "galactic_story",
     "tactical_evaluators",
     "tactical_object",
     "tactical_plan_space",
@@ -801,11 +703,6 @@
   {
    "name": "Set_Targeting_Stickiness_Time_Threshold",
    "receiver": "taskforce",
-   "bound_in": []
-  },
-  {
-   "name": "Is_Pool_Safe",
-   "receiver": "user_value",
    "bound_in": []
   },
   {

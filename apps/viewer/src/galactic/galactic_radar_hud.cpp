@@ -680,11 +680,13 @@ void GalacticMode::State::update_advanced_map_pads(const presentation::ui::Shell
                 [&](const auto& row) { return row.id == entry.object; });
             return structure != roster->second.structures.end() && structure->owner != galaxy->local.player;
         });
-        detail_defaults_sent = true;
-        if (!entries.empty()) {
+        detail_defaults_sent = entries.empty();
+        if (!detail_defaults_sent) {
+            OrderDispatch result{};
             submit_order(platform::LiveGameOrder{sim::SeatId{galaxy->local.seat},
-                sim::galactic::SetGroundLayout{selected_planet, std::move(entries)}, {}});
-            ++submitted_orders;
+                sim::galactic::SetGroundLayout{selected_planet, std::move(entries)}, {}}, &result);
+            detail_defaults_sent = result != OrderDispatch::held;
+            if (result == OrderDispatch::sent) ++submitted_orders;
         }
     }
     const auto ticks = std::chrono::duration_cast<std::chrono::milliseconds>(

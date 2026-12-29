@@ -81,6 +81,7 @@ struct Production final {
     bool upgrade_object{};
     bool level_up{};
     bool increments_tech{};
+    bool loss_lowers_tech{}; // WPR-87: Tactical_Destruction_Decrements_Tech_Level
     std::string removes_previous;
     std::string next_upgrade; // WPR-63: menu metadata, outside content identity
     std::vector<CombatBonus> combat_bonuses;

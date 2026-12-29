@@ -1453,7 +1453,7 @@ void LiveSessionView::want_textures(const tactical::PlayerId owner, const std::s
                     return std::tolower(static_cast<unsigned char>(a)) == std::tolower(static_cast<unsigned char>(b));
                 })) entries.push_back(value.value.raw_text);
         }
-        if (const auto clone = animation::death_clone_type(entries)) texture_wanted_.insert(*clone);
+        for (auto& clone : animation::death_clone_types(entries)) texture_wanted_.insert(std::move(clone));
     }
 }
 

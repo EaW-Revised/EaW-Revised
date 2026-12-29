@@ -362,6 +362,17 @@ gc::GalacticSetup computer_hacker(const std::int64_t money) {
     return config;
 }
 void ai_route(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
+    for (const bool human : {true, false}) {
+        auto config = human ? hack_setup() : computer_hacker(0);
+        config.ability_host->activated_hack_abilities = {"OTHER"};
+        auto game = take(eawr::campaign::GameSession::create(config));
+        const auto target = config.planets[0].id;
+        if (human) order(game, 1, gc::PrepareGalacticAbility{actor(config), target, gc::AbilityKind::superweapon_hack});
+        else order(game, 1, gc::DeployGroundAbility{actor(config), target});
+        hashes.push_back(take(game.step(pool)).state_hash.get());
+        if (human) expect(game.galaxy().ability_state()->preparations.empty(), "an unlisted hack opens no player menu");
+        else expect(locked(game.galaxy(), 1, weapon_type), "a computer player hacks on landing even when the name is unlisted");
+    }
     // WGCH-110: the hacker acts in the step it lands, with no menu; the price is neither checked nor paid.
     for (const std::int64_t money : {1000, 0}) {
         auto config = computer_hacker(money);

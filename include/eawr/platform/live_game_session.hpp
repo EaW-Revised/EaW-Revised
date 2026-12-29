@@ -128,8 +128,11 @@ struct LiveSaveSlot {
     bool child{};
     std::optional<LiveSaveCampaign> campaign; // absent: the save cannot start its own campaign
     bool skirmish{}; // #3989: a skirmish battle save (one battle and its script host, no galaxy)
-    bool cheated{}; // DC-4 #8372 / DC-3 #8377: the save carries the battle-debug or the GC debug-console section
+    // DC-4 #8372 / DC-3 #8377: the save carries the battle-debug or the GC debug-console section; DC-7 #8374: or it is a
+    // multiplayer game whose host allowed cheats, used or not.
+    bool cheated{};
     std::optional<core::Diagnostic> diagnostic;
+    bool space_fleet_grouping{};
     std::uint64_t seed{}; // #10153: the header's setup seed; a load from the menu prepares the campaign with it
 };
 // Session-free: one slot's repository facts and campaign identity, without a restore.
@@ -336,6 +339,21 @@ struct LiveBattleStorySpeech {
     friend bool operator==(const LiveBattleStorySpeech&, const LiveBattleStorySpeech&) = default;
 };
 
+// How many levels of the galaxy's pause counter a story took with PAUSE_GALACTIC (WST-49). The counter does not say who took a
+// level, so this follows it step by step from what each step already publishes. A level that goes away was the player's or a
+// menu's while there is one, and a story's only after that; a battle's own level is neither. A story's press of the pause
+// control counts as the player's pause. It is a local presentation fact, never saved, hashed or read by the simulation; a new or
+// loaded game starts at none, so a pause it cannot place counts as the player's.
+class LiveStoryPause final {
+public:
+    // After one step: the counter, whether a battle, its prompt or its summary holds a level, and the step's story rewards in order.
+    void step(std::uint32_t depth, bool battle_hold, std::span<const sim::galactic::story::Triggered> rewards);
+    [[nodiscard]] std::uint32_t levels() const noexcept { return static_cast<std::uint32_t>(levels_); }
+
+private:
+    std::int64_t levels_{};
+};
+
 struct LiveGameFrame {
     std::shared_ptr<const sim::galactic::GalacticSnapshot> previous;
     std::shared_ptr<const sim::galactic::GalacticSnapshot> latest;
@@ -367,8 +385,9 @@ struct LiveGameFrame {
     // LOAD_CAMPAIGN (WST-95): the switch a plot asked for, as authored, from the tick that recorded it until the host settles
     // it. The host resolves it and starts the named campaign, or refuses it and calls settle_campaign_switch().
     std::shared_ptr<const campaign::CampaignSwitchRequest> campaign_switch{};
-    // Last member: some publication sites build a frame by position. The open join choice of `conflict` (D11).
+    // Last members: some publication sites build a frame by position. The open join choice of `conflict` (D11).
     std::shared_ptr<const LiveBattleJoin> battle_join{};
+    std::uint32_t story_pause_levels{}; // of `latest`'s pause counter (LiveStoryPause)
 };
 [[nodiscard]] std::optional<CampaignTacticalView> campaign_tactical_view_for_observer(
     const LiveGameFrame&, sim::galactic::SeatId);
@@ -440,6 +459,7 @@ struct LiveGalacticEvent {
     // `event` is unused; the recipient is retained independently of snapshots.
     std::optional<sim::galactic::PlayerId> construction_options_player{};
     std::optional<sim::galactic::GalacticFeedbackNotice> feedback{};
+    std::optional<sim::galactic::PlayerId> land_invader{}; // WGP-206: on the planet_combat_begin of a land invasion
 };
 struct LiveGalacticEvents {
     std::uint64_t through{};
@@ -658,6 +678,9 @@ public:
     [[nodiscard]] LiveGalacticEvents galactic_events_after(std::uint64_t cursor, sim::galactic::SeatId) const;
     // WST-58: the seat's holocron goal requests after `cursor` (0 for all retained).
     [[nodiscard]] LiveStoryPresentations story_presentation_after(std::uint64_t cursor, sim::galactic::SeatId) const;
+    // The same for a display that shows the story's screen text (LiveStoryFeed::read).
+    [[nodiscard]] LiveStoryPresentations read_story_presentation(const std::shared_ptr<LiveStoryTextWatch>& watch,
+        const std::vector<std::uint64_t>& shown, std::uint64_t cursor, sim::galactic::SeatId);
     // WST-73, with Options::story_movies: the full-screen movie the host has to play now, until story_movie_finished() is
     // called with its cursor because it ended, was skipped or cannot be played. The next one follows in the story's order.
     [[nodiscard]] std::optional<LiveStoryMovie> story_movie() const;

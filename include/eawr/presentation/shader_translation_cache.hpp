@@ -2,6 +2,7 @@
 
 #include "eawr/assets/effect.hpp"
 
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -83,6 +84,12 @@ public:
     [[nodiscard]] Status store(const Key& key, bool translation_allowed,
         std::span<const std::uint8_t> payload, const Validate& validate) const;
     [[nodiscard]] Status invalidate(const Key& key, bool translation_allowed) const;
+    // STC-09: takes every entry out of the directory; no other file, and nothing through a link. `invalidated`, `miss` for a
+    // directory that is not there, `busy` beside a writer.
+    [[nodiscard]] Status clear() const;
+    // STC-10: takes over the entries of a directory an older version used and removes that directory when nothing else is in it.
+    // Returns how many were moved. Stops after `patience`; the next call goes on. Nothing happens beside a writer in either one.
+    std::size_t adopt(const std::filesystem::path& old_directory, std::chrono::milliseconds patience) const;
 private:
     std::filesystem::path directory_;
     Limits limits_;

@@ -6,6 +6,7 @@ set(EAWR_UNITS_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/galactic_types.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/land_companies.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/land_surface.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/revised_fixes.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/script_type_names.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/simulation_model.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/unit_abilities.cpp"

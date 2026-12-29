@@ -231,6 +231,7 @@ private:
 
 inline particles::CameraFrame test_camera() { return particles::camera_frame_from_render({0, 20, 60}, {0, 0, 0}, {0, 1, 0}); }
 
+void test_registry_ground();
 void test_authored_effect_admission();
 // L1.3 particle lane (render_lane_tests.cpp, built with the viewer's particle_workers.cpp / particle_lane.cpp).
 void test_particle_lane_contracts();
@@ -323,6 +324,7 @@ void test_particle_detail_gates();
 void test_legacy_sort_triangles_and_atlas();
 void test_cpu_steady_state_allocates_nothing();
 void test_particle_detail_batch();
+void test_scene_wind_disturbances();
 void test_release_and_replacement_lifecycle();
 void test_effect_brightness();
 void test_corruption_registry_settings();

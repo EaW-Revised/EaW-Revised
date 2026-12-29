@@ -61,13 +61,14 @@ headless replay hashes do not change.
   `BARRAGE` is no exception. Measured on a standing stock AT-ST, 480 frames, seven volleys: a shot every second frame
   starts the clip over each time, so the guns show 3 and 6 by turns, and only the last shot of a volley runs on through
   9, 12, 15 and 18.
-  A version 2 clip marks, per bone, whether the bone rests in its base pose for the whole clip (the lowest bit of the
-  optional track field 10). The layer leaves a marked bone to the clip below and gives every other bone its own local
-  transform, so a moved parent still carries it. Bones of a version 1 clip carry no mark and are all replaced. A bone whose
-  visibility in the layer differs from the model's own takes the layer's. The procedural turret turn (UA-05) comes after
-  the layer. (debug build)
-  On the stock AT-ST only the two gun bones and two effect bones are unmarked: the guns recoil while the legs walk on.
-  The effect bones carry the muzzle flash, which the clip shows for a moment on every shot.
+  The layer leaves a marked bone to the clip below and gives each unmarked bone its own local transform,
+  so a moved parent still carries it. A bone whose visibility in the layer differs from the model's own takes
+  the layer's. The procedural turret turn (UA-05) comes after the layer. (debug build)
+  Reading the stock firing clips shows the same rest mark in both formats, the low bit of optional track
+  field 10. The AT-AT's version 1 clip marks 74 of its 81 tracks, including the body and legs. The two barrels
+  and five effect tracks are unmarked. The AT-ST's version 2 clip leaves only two gun bones and two effect
+  bones unmarked. The guns recoil while the legs walk on. The AT-AA has no firing clip.
+  The reader treats a missing field as unmarked.
   The view derives the layer from the tick of the member's latest shot, so nothing is saved. Whether
   `AnimationSFXMaps.txt` rows of a layered clip play is not read; the view plays none, and no stock type has any.
 - **UA-16 The firing clip.** Every shot draws its `ATTACK` index anew from the synchronized generator, each clip with the
@@ -87,9 +88,11 @@ headless replay hashes do not change.
   Imperial tower agreed at every sample. Destroying the generator on frame 5 lowered the muzzle
   from 89.7 to 76.8 by frame 45. It stayed there until the replacement on frame 120 and reached
   89.7 again on frame 160. The turret pivot stayed at 88.3 throughout. These world heights are
-  rounded to one decimal place. The start at frame 0 when power returns during `POWERDOWN`, no
-  blend, and `POWERDOWN` for a tower that never had power or was just loaded from a save are project
-  choices without retail evidence.
+  rounded to one decimal place. Each request starts its clip at frame 0 without a blend, also when
+  the power changes while the other clip runs, and a tower that never had power gets `POWERDOWN` on
+  its first service (debug build). The original draws one of several variants of a clip; ours plays
+  the first, and stock has one of each. `POWERDOWN` after loading a save is a project choice without
+  retail evidence.
   Ordinary space objects declaring `TURRET` reject desired angles outside the authored yaw/pitch
   extents, take one shortest wrapped yaw step and one pitch step by `Turret_Rotate_Speed` per
   pointing call, and report ready only when both angles have arrived. Yaw rotates the turret;
@@ -138,7 +141,11 @@ headless replay hashes do not change.
   clip does not bind, the unit keeps its idle.
 - **UA-07 Death clone.** A destroyed unit whose type lists a `Death_Clone` is replaced by an
   object of the clone type. Retail picks the clone by the killing blow's damage type, then the
-  `Damage_Misc` entry, then the unit's own type. The clone appears at the unit's position and
+  `Damage_Misc` entry, then the unit's own type. Several entries of one damage type are
+  alternatives: every death draws one of them anew, each with the same chance (debug build,
+  2026-12-28). The stock AT-AT and AT-ST list three `Damage_Normal` clones, the Rancor two. Each
+  clone names its own `DIE` clip, so the draw also decides when the fall and the ground slam are
+  heard. The clone appears at the unit's position and
   facing, owned by the neutral player and coloured like the unit. Its velocity is recorded from
   the dying unit's translation over the two previous logical frames, converted to distance per
   second. That velocity is used only if the clone's `Spin_Away_On_Death` activates; it does not
@@ -184,6 +191,19 @@ headless replay hashes do not change.
   value. The existing presentation reader applies this rule to resolved death-clone types;
   this coverage does not establish creation or deployment of another object. Debug build,
   clone creation and death lifetime consumer.
+  The game constant applies to a dying unit whose `CategoryMask` names `Infantry`, not to every unit that moves as
+  infantry: a Dark Trooper's body goes by its own type's tag. (debug build)
+- **UA-17 End of a wreck.** When the persistence has passed, a type that lists `Death_Explosions_End` is removed at
+  once, without the fade. Any removal of the object, the immediate one of `Remove_Upon_Death` included, plays one entry
+  of `Death_Explosions_End` and `Death_SFXEvent_End_Die`. The explosion stands one hard extent (`Custom_Hard_XExtent`
+  times `Scale_Factor`) ahead of the wreck, one (`Custom_Hard_YExtent`) to its left, and `Ranged_Target_Z_Adjust` above
+  it, along the wreck's heading. The sound plays at the wreck itself. The explosion at the start (`Death_Explosions`)
+  also belongs to the wreck's type, at the wreck plus `Ranged_Target_Z_Adjust`. (debug build)
+  Stock times after the clip ends: AT-AT 15 s, AT-ST 30 s, AT-AA, pod walker and Gargantuan 20 s, SPMA-T and MPTL 10 s.
+- **UA-18 Damage look of a wreck.** The wreck takes over the unit's health, which is none. A type with
+  `Land_Damage_Alternates` therefore changes to the look of its lowest threshold as it appears, with that look's meshes
+  and its `_ALT<n>` effects. That look's `Land_Damage_SFX` entry is not heard: the start of the death effects drops every
+  sound attached to the wreck in the same step. (debug build)
 - **UA-11 Bone visibility.** Every frame a model draws each mesh only while the bone it hangs on
   (a skin's visibility bone) is visible in the pose; a clip's visibility keys hide pieces, and a
   held last frame keeps them hidden. A death clip that ends with every piece hidden leaves the
@@ -217,6 +237,11 @@ headless replay hashes do not change.
 
 ### Project policy
 
+- **UA-P7** UA-17 and UA-18 are applied to land battles. Space battles still start the unit's own `Death_Explosions`
+  and play no end effects; no stock space wreck lists any. A space wreck keeps its fade. The end explosion
+  needs authored hard extents: without them it stands at the wreck. The first entry of an explosion list is shown. The end
+  explosion and its sound are left out where fog covers the wreck (project rule, not compared with the original).
+
 - **UA-P1** A destruction event carries the killing blow's internal damage kind (DG-05) where a rule names
   one: fire (LR11-25, LR11-38/39, WLEN-46), infection ticks (LR11-26), force lightning (WLAB-42, WLAB-55), force whirlwind (WLAB-45),
   eat (WLAB-49), crushing (`Squash_Damage_Type`, LC-25) and the authored `Damage_Type` of a creature melee attack (LR11-23, WLAB-48). The view then follows UA-07 with
@@ -233,6 +258,9 @@ headless replay hashes do not change.
   held its prone pose and faded. The capture did not distinguish its two authored DIE variants.
   With no ordinary clone entry, the viewer uses the infantry's own type (UA-07), plays its
   authored clip and reads the infantry persistence override from GameConstants (UA-08).
+  The `Death_Clone` alternatives of UA-07 are drawn from the battle seed, the death's tick and
+  the unit, so every view and replay of a battle leaves the same wreck. The start explosion and the end effects
+  of UA-17 use the same draw, so they are those of the wreck shown.
 - **UA-P3** The clone shows at the unit's last drawn pose, from the first frame the unit is gone,
   and only when the local player saw the unit on that frame. Its clip clock counts whole ticks of
   the presentation clock (30 Hz) from the unit's last tick.
@@ -240,7 +268,7 @@ headless replay hashes do not change.
   member pose, including any interrupted movement or firing blend. It checks the slot
   occupant and skeleton before copying the pose. Without a compatible sample it uses
   the death clip directly. The death clip controls bone visibility throughout.
-  A clone chosen for the blow's kind (UA-P1) starts from the same member pose when its
+  A clone chosen for the blow's kind (UA-P1) or drawn among alternatives (UA-07) starts from the same member pose when its
   skeleton fits. It is composed at the first death that needs it and reused or copied later.
   A clone type without a model (an explosion object) leaves nothing drawn.
   A live land member awaiting its first motion sample or missing the requested clip

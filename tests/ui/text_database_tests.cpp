@@ -7,6 +7,7 @@
 
 #include "../support/process_cpu.hpp"
 #include "ui_test_support.hpp"
+#include "../../apps/mods_loadcheck/report.cpp" // the load check's report; it belongs to no library
 
 #include <algorithm>
 #include <array>
@@ -618,6 +619,40 @@ void text_list_contracts() {
     expect(remounted("TEXT_A") == u"weak" && remounted("TEXT_NEW") == u"(none)", "a list that is gone loads anew");
 }
 
+// #12477: replaced texts are allowed, so the load check shows them as information beside the one skipped line.
+void text_list_report_contracts() {
+    eawr::test::ui::TempTree tree("text-list-report");
+    const auto write = [&](const std::string& layer, const std::string_view content) {
+        const auto* data = reinterpret_cast<const std::byte*>(content.data());
+        eawr::test::ui::write_bytes(tree.root / layer / "EAWR" / "Text" / "English.txt", std::vector<std::byte>(data, data + content.size()));
+    };
+    write("strong", "TEXT_NEW = 1\nbroken line\n");
+    write("middle", "TEXT_A = 2\nTEXT_B = 2\nTEXT_C = 2\nTEXT_D = 2\n");
+    write("weak", "TEXT_A = 1\nTEXT_B = 1\nTEXT_C = 1\nTEXT_D = 1\n");
+    eawr::test::ui::write_bytes(tree.root / "mod" / "Text" / "MasterTextFile_English.dat", encode(sorted({{"TEXT_A", u"mod"}})));
+    std::vector<eawr::vfs::MountSpec> mounts;
+    for (const char* layer : {"strong", "middle", "weak", "mod"}) mounts.push_back({layer, tree.root / layer, "data", {}});
+    const auto files = eawr::vfs::Vfs::mount(mounts);
+    expect(static_cast<bool>(files), "the text list report fixture mounts");
+    if (!files) return;
+    const auto texts = ui::load_language_text_database(files.value(), "english");
+    expect(static_cast<bool>(texts), "the text list report fixture loads");
+    if (!texts) return;
+    using eawr::core::Severity;
+    eawr::loadcheck::Groups groups;
+    eawr::loadcheck::add_text_lists(groups, texts.value().diagnostics);
+    expect(eawr::loadcheck::count(groups, Severity::warning) == 1U, "one skipped line is one warning");
+    expect(eawr::loadcheck::count(groups, Severity::info) == 4U, "every replaced text is information");
+    std::size_t line = 0U, replaced = 0U;
+    for (const auto& [code, group] : groups) for (const auto& example : group.examples) {
+        line += group.severity == Severity::warning && example == "data/eawr/text/english.txt: line 2 is skipped: it has no '='" ? 1U : 0U;
+        replaced += group.severity == Severity::info
+            && example.ends_with("': the text of middle replaces the one of weak") ? 1U : 0U;
+    }
+    expect(line == 1U, "the warning's example names the skipped line");
+    expect(replaced == 3U, "the information shows replaced texts");
+}
+
 // Read-only FoC corpus check (#168 acceptance).
 void corpus_contracts() {
     using namespace eawr::data::ui;
@@ -673,5 +708,6 @@ void text_database_contracts() {
     path_contracts();
     shared_contracts();
     text_list_contracts();
+    text_list_report_contracts();
     corpus_contracts();
 }

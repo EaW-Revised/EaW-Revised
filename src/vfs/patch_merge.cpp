@@ -819,7 +819,8 @@ std::string replace_elements(const std::string& text, const Change& change, Cont
 
 // ---- text
 
-// Every place where the words of `wanted` stand in this order with any white space between them.
+// Where the words of `wanted` stand in this order with any white space between them. A place starts after the end of the one
+// before, so that all of them can be replaced.
 std::vector<std::pair<std::size_t, std::size_t>> occurrences(const std::string_view text, const std::string_view wanted) {
     const auto parts = words(wanted);
     std::vector<std::pair<std::size_t, std::size_t>> out;
@@ -842,6 +843,46 @@ std::vector<std::pair<std::size_t, std::size_t>> occurrences(const std::string_v
         begin = text.find(parts.front(), match ? at : begin + 1);
     }
     return out;
+}
+
+// The ends of the places of `wanted`, also of those that overlap, but not more than `most`. Reads the text once, however often
+// `wanted` repeats itself: after a character that does not fit it goes on with the longest start that still does.
+std::vector<std::size_t> overlapping_ends(const std::string_view text, const std::string_view wanted, const std::size_t most = none) {
+    const auto pattern = plain(wanted);
+    std::vector<std::size_t> out;
+    if (pattern.empty()) return out;
+    std::vector<std::size_t> shorter(pattern.size()); // the longest other start of the pattern that also ends at this character
+    const auto longer = [&](std::size_t fits, const char next) {
+        while (fits > 0 && (fits == pattern.size() || pattern[fits] != next)) fits = shorter[fits - 1];
+        return pattern[fits] == next ? fits + 1 : fits;
+    };
+    for (std::size_t at = 1; at < pattern.size(); ++at) shorter[at] = longer(shorter[at - 1], pattern[at]);
+    const auto first = std::string_view(pattern).substr(0, pattern.find(' '));
+    for (std::size_t at = 0, fits = 0; at < text.size() && out.size() < most;) {
+        if (fits == 0 && (at = text.find(first, at)) == std::string_view::npos) break;
+        const bool blank = space(text[at]);
+        fits = longer(fits, blank ? ' ' : text[at]);
+        ++at;
+        while (blank && at < text.size() && space(text[at])) ++at;
+        if (fits == pattern.size()) {
+            one_more(out.size(), "matches");
+            out.push_back(at);
+        }
+    }
+    return out;
+}
+
+// The place of `wanted` when it stands exactly once.
+std::optional<std::pair<std::size_t, std::size_t>> only_place(const std::string_view text, const std::string_view wanted) {
+    const auto ends = overlapping_ends(text, wanted, 2);
+    if (ends.size() != 1) return std::nullopt;
+    const auto pattern = plain(wanted);
+    auto begin = ends.front();
+    for (auto left = pattern.size(); left-- > 0;) {
+        --begin;
+        if (pattern[left] == ' ') while (space(text[begin - 1])) --begin;
+    }
+    return std::pair{begin, ends.front()};
 }
 
 // Words, and every other sign by itself.
@@ -948,6 +989,13 @@ std::string edit_text(const std::string& text, const Change& change, Context& co
     change.count(found.size(), "the text '" + shortened(*wanted) + "'");
     // An insertion names its neighbour again, so <find> still matches where the wanted text already stands: done there.
     const auto done = replacement.empty() ? decltype(found){} : occurrences(text, replacement);
+    if (found.size() == 1 && key(change.get("matches").value_or("1")) != "all") {
+        // One is wanted, so a place that overlaps the first counts too, unless the wanted text already stands around all of them.
+        const auto begin = found.front().first;
+        const auto ends = overlapping_ends(std::string_view(text).substr(begin), *wanted);
+        if (ends.size() > 1 && std::none_of(done.begin(), done.end(), [&](const auto& place) { return place.first <= begin && place.second >= begin + ends.back(); }))
+            change.count(ends.size(), "the text '" + shortened(*wanted) + "'");
+    }
     const auto fresh = with_newlines(replacement, newline_of(text));
     const auto parts = pieces(fresh);
     Splices splices;
@@ -1568,9 +1616,10 @@ std::vector<std::string> text_changes(const std::string& path, const std::string
         }
         // Grows until the text to find stands once.
         std::string find;
+        std::optional<std::pair<std::size_t, std::size_t>> place;
         for (bool up = true;; up = !up) {
             find = part(base, now, hunk.now_begin, hunk.now_end);
-            if (!find.empty() && occurrences(text, find).size() == 1) break;
+            if ((place = only_place(text, find))) break;
             const auto floor = applied.empty() ? 0 : applied.back().hunk.now_end;
             const bool can_up = hunk.now_begin > floor, can_down = hunk.now_end < now.size();
             if (!can_up && !can_down) {
@@ -1595,7 +1644,7 @@ std::vector<std::string> text_changes(const std::string& path, const std::string
         }
         const auto put = part(edited, wanted, hunk.wanted_begin, hunk.wanted_end);
         out.push_back("<edit>\n      <find>" + literal(find) + "</find>\n      <put>" + literal(put) + "</put>\n    </edit>");
-        const auto [begin, end] = occurrences(text, find).front();
+        const auto [begin, end] = *place;
         applied.push_back({hunk, begin, put.size(), text.substr(begin, end - begin)});
         text.replace(begin, end - begin, put);
     }

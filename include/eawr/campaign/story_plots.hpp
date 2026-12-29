@@ -41,11 +41,15 @@ core::Result<void> load_story_plot(const vfs::Vfs&, sim::galactic::story::Player
 
 // WST-44: the story missions the plots link to (LINK_TACTICAL parameter 7, a plot file) and the other mission plots named in
 // `files` (the corruption missions' tactical plots), each loaded as a plot of its own (its sub-plots, owner left at zero for
-// the mission to set), by upper-cased file name. A file that loads no sub-plot is noted.
+// the mission to set), by upper-cased file name. A file that loads no sub-plot is noted. The battle objectives plot
+// (sandbox_plot_file) is loaded too.
 struct StoryMissions {
     std::map<std::string, std::vector<sim::galactic::story::SubPlotDef>> plots;
     std::vector<std::string> notes;
 };
+// WGT-31: the battle objectives plot an ordinary battle loads; load_story_missions also loads it, as a plot of its own
+// sub-plot under its upper-cased name.
+inline constexpr std::string_view sandbox_plot_file = "sandbox_standard.xml";
 [[nodiscard]] StoryMissions load_story_missions(const vfs::Vfs&, std::span<const sim::galactic::story::SubPlotDef> subplots,
     std::span<const std::string> files = {});
 

@@ -4,6 +4,12 @@
 namespace eawr::net {
 using namespace lockstep_detail;
 
+namespace {
+std::uint64_t activation_tick(std::uint64_t policy_tick, std::uint64_t current, std::uint64_t proposed) {
+    return policy_tick + 2 * sealed_input_horizon(std::max(current, proposed)) + 1;
+}
+} // namespace
+
 std::uint64_t adaptive_input_delay(std::uint64_t worst_rtt_ms, bool broadband) noexcept {
     // MP-05 at the fixed logical 30 Hz rate. Beyond this bound the lead is capped;
     // bounding before multiplication also handles arbitrary transport counters.
@@ -81,8 +87,11 @@ core::Result<void> LockstepSession::restore_future_timing(std::span<const std::u
 
 core::Result<void> LockstepSession::broadcast_timing(const Bytes& frame) {
     for (PeerIndex peer = 0; peer < seats_.size(); ++peer) {
-        if (peer == self_ || !timing_voter(peer)) continue;
-        if (auto sent = send_mesh_control(peer, frame); !sent) return sent;
+        if (peer == self_ || !timing_voter(peer) || (agreement_ && agreement_->target == peer)) continue;
+        // A final vote and sealed quit can still be in the receive queue. Leave
+        // the voter set intact, but only the mesh can replay a closed send.
+        if (encode_departure_ && stream_closed(peer) && !(mesh_ && mesh_->owns_closed_link(peer))) continue;
+        if (auto sent = send_mesh_control(peer, frame); !sent && !(encode_departure_ && send_lost(peer))) return sent;
     }
     return core::Result<void>::success();
 }
@@ -106,7 +115,12 @@ core::Result<void> LockstepSession::receive_timing(const Received& received) {
         // An ordered departure ack can immediately precede the host proposal.
         // Settle completed votes now; a different stream may still hold one ack.
         if (auto advanced = advance_departure(); !advanced) return advanced;
-        if (agreement_ && !agreement_->acknowledgements[received.from])
+        // A local closure can overtake a proposal on the host's ordered
+        // stream. It must be possible at this policy window and precede the
+        // host's departure vote. Other survivors can answer it mid-vote.
+        if (agreement_ && !agreement_->acknowledgements[received.from]
+            && (event.tick < activation_tick(next_policy_tick_, options_.input_delay, event.delay)
+                || (received.from == options_.adaptive_timing->host && agreement_->frontiers[received.from])))
             return reject_frame(received.from, timing_errors::agreement, "timing control precedes sender departure acknowledgement");
     }
     if (!timing_) {
@@ -126,7 +140,10 @@ core::Result<void> LockstepSession::receive_timing(const Received& received) {
 }
 
 core::Result<void> LockstepSession::acknowledge_timing() {
-    if (!timing_ || agreement_ || !timing_->proposed || timing_->ready[self_]) return core::Result<void>::success();
+    if (!timing_ || !timing_->proposed || timing_->ready[self_]) return core::Result<void>::success();
+    // A proposal following the host's departure ack waits for local settlement.
+    // An earlier one needs our READY before the host can join the departure.
+    if (agreement_ && agreement_->acknowledgements[options_.adaptive_timing->host]) return core::Result<void>::success();
     timing_->ready[self_] = true;
     Bytes ready{timing_ready_kind};
     append(ready, timing_->event.tick, 8); append(ready, timing_->event.delay, 8);
@@ -258,7 +275,7 @@ core::Result<void> LockstepSession::advance_timing() {
         if (++lower_delay_samples_ < 4) return notify_timing();
         lower_delay_samples_ = 0;
     }
-    const auto effective = tick + 2 * sealed_input_horizon(std::max(delay, options_.input_delay)) + 1;
+    const auto effective = activation_tick(tick, options_.input_delay, delay);
     if (effective >= options_.final_tick_count) return notify_timing();
     timing_ = TimingAgreement{{effective, delay}, std::vector<bool>(seats_.size()), true, last_now_.value_or(0)};
     timing_->ready[self_] = true;

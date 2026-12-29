@@ -1,5 +1,6 @@
 #include "../../support/check.hpp"
 
+#include "eawr/presentation/space/space.hpp"
 #include "eawr/presentation/animation/animation.hpp"
 #include "eawr/presentation/particles/attachment_lifecycle.hpp"
 #include "eawr/presentation/particles/map_attachment_owner.hpp"
@@ -718,8 +719,10 @@ void test_tick_sampling_contract() {
 }
 
 void test_clock() {
-    expect(particles::map_owner_delta(0) == 0.0F && particles::map_owner_delta(1) == 1.0F / 30.0F
-           && particles::map_owner_delta(59) == 1.0F / 30.0F, "the clock's first advance is zero-delta");
+    expect(particles::map_owner_delta(0) == 0.0F && particles::map_owner_delta(1) == 0.03F
+           && particles::map_owner_delta(59) == 0.03F, "particles step by the scene clock, and its first advance is zero-delta");
+    expect(particles::step_clock::seconds_per_frame == static_cast<float>(eawr::presentation::space::effect_clock_seconds_per_tick),
+           "it is the clock of the waves and the clouds");
     expect(particles::map_owner_sample_time(42) == 42.0F * (1.0F / 30.0F), "sample time is n steps of 1/30 s");
     // A capture's tick is its frame count: one sample per frame, sample 0 on frame 0.
     expect(particles::map_owner_samples_due(0, 0) == 1 && particles::map_owner_samples_due(1, 1) == 1

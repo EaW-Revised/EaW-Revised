@@ -114,6 +114,10 @@ const LandMovingMember* find_member(const LandSession& land, const EntityId obje
 
 bool host_stationary(const LandSession& land, const LandGarrisonEntry& entry, const Pose& pose) {
     const auto stationary = [&](const LandMovingMember& member) {
+        // LR13-26: nobody gets out while the host rises or comes down. One that was sent on and stopped again stays up, and
+        // its waiting occupants leave from there.
+        const auto index = static_cast<std::size_t>(&member - land.movement.members().data());
+        if (member.hover > Fixed{} && index < land.hover_holds.size() && land.hover_holds[index]) return false;
         // LC-41: the movement body is stopped at the landing spot throughout flight and descent.
         const auto motion = land.ability_motion.find(member.object);
         if (motion != land.ability_motion.end() && motion->second.jump_phase >= 2) return false;
@@ -186,8 +190,10 @@ void stop_squad(LandSession& land, std::vector<LiveUnit>& live, const EntityId s
         if (member.squad == index) order_live(live, member.object, OrderKind::stop, tick);
 }
 
-// G-04: a transport host stops moving before anything enters or leaves it.
-void stop_host(LandSession& land, std::vector<LiveUnit>& live, const EntityId host, const std::uint64_t tick) {
+// G-04: a transport host stops moving before anything enters or leaves it. LR13-26: a hovering one also comes down. Both
+// happen once, when the order is accepted: a later move raises it again, also while a squad is still on its way.
+void stop_host(LandSession& land, std::vector<LiveUnit>& live, const EntityId host, const TypeId type, const std::uint64_t tick) {
+    if (const auto* data = land_garrison_data(land, type); data && data->hovering) land.movement.lower_hover(host);
     const auto* member = find_member(land, host);
     if (!member) {
         if (!land.static_roots.contains(host)) stop_squad(land, live, host, tick);
@@ -308,7 +314,11 @@ const units::LandGarrisonData* boarding_candidate(const LandSession& land, const
     const EntityId host, const units::LandGarrisonData& host_data, const LandMovingMember* host_member,
     const Pose& pose, const bool check_jump) {
     const auto* data = land_garrison_data(land, type);
-    if (!data || !data->entrant || id == host || land.garrison_entries.contains(id)
+    // LC-38: a walk or fade toward a host does not bar a new garrison order; the order replaces it.
+    const auto entry = land.garrison_entries.find(id);
+    if (!data || !data->entrant || id == host
+        || (entry != land.garrison_entries.end() && entry->second.phase != LandGarrisonPhase::moving
+            && entry->second.phase != LandGarrisonPhase::fading)
         || !units::land_garrison_compatible(host_data, *data)) return nullptr;
     const auto squads = land.movement.squads();
     const auto squad = std::find_if(squads.begin(), squads.end(),
@@ -319,11 +329,11 @@ const units::LandGarrisonData* boarding_candidate(const LandSession& land, const
     if ((host_member && host_member->squad == index) || (check_jump && land_squad_jumping(land, index))) return nullptr;
     const auto request = land.requests.find(id);
     if (request == land.requests.end()) return nullptr;
-    // G-02: a hovering host must stand on ground its entrants can leave onto.
+    // G-02, LC-97: a hovering host must stand on open ground: the cell under it, for its own movement class.
     if (host_data.hovering) {
         LandPlacementQuery query;
-        query.mask = request->second.mask; query.from = pose.position; query.desired = pose.position;
-        query.radius = request->second.radius;
+        query.mask = host_member ? host_member->mask : request->second.mask;
+        query.from = pose.position; query.desired = pose.position;
         if (land_find_open_position(land.occupancy, query).status != LandPlacementStatus::exact) return nullptr;
     }
     return data;
@@ -377,8 +387,7 @@ std::vector<EntityId> admit_land_garrison(LandSession& land, std::vector<LiveUni
     for (const auto id : command.units) {
         const auto* unit = land_live_unit(live, id);
         if (!unit || unit->state.owner != issuer) continue;
-        // The hidden-occupant checkpoint omits script references. Keep console creations
-        // on the map and leave their current orders alone, even in a mixed selection.
+        // Keep console creations on the map and leave their current orders alone, even in a mixed selection.
         if (unit->script_view && is_land_console_spawn(unit->script_view->identity)) {
             refused_spawn = true;
             continue;
@@ -395,10 +404,11 @@ std::vector<EntityId> admit_land_garrison(LandSession& land, std::vector<LiveUni
         entry.bone = nearest_entrance(*host_data, *host_pose, squad->position, payload.bone);
         entry.value = data->value; entry.destroy_with_host = host_data->hovering;
         entry.host_position = host_pose->position; entry.host_facing = host_pose->turns;
+        land.cancel_boarding(id);
         land.garrison_entries.emplace(id, std::move(entry));
         accepted.push_back(id);
     }
-    if (!accepted.empty()) stop_host(land, live, payload.host, tick);
+    if (!accepted.empty()) stop_host(land, live, payload.host, host_type, tick);
     return accepted;
 }
 
@@ -416,6 +426,7 @@ std::size_t admit_land_unload(LandSession& land, std::vector<LiveUnit>& live, co
     // LR8-18: on an ally's host a player releases only their own occupants.
     if (host == nullptr || !players_allied(players, issuer, host->state.owner)) return 0;
     const bool owns_host = host->state.owner == issuer;
+    const auto host_type = host->state.type_id;
     std::size_t accepted = 0;
     for (auto& pair : land.garrison_entries) {
         auto& entry = pair.second;
@@ -425,7 +436,7 @@ std::size_t admit_land_unload(LandSession& land, std::vector<LiveUnit>& live, co
         entry.phase = LandGarrisonPhase::waiting_exit;
         ++accepted;
     }
-    if (accepted != 0) stop_host(land, live, host_id, tick);
+    if (accepted != 0) stop_host(land, live, host_id, host_type, tick);
     return accepted;
 }
 
@@ -436,6 +447,12 @@ struct Decision {
     enum class Kind : std::uint8_t { keep, cancel, fade, leave } kind{Kind::keep};
     Vec2 destination{};
 };
+
+// The hard radius an occupant looks for its place outside with (WLPA-25).
+math::Fixed exit_radius(const LandGarrisonEntry& entry) {
+    const auto hard = entry.detached ? LandMovement::hard_radius(*entry.detached) : std::nullopt;
+    return hard.value_or(entry.request.radius);
+}
 
 // Worker half: pure reads of the retained session, the live roster and the combat table.
 Decision evaluate_entry(const CombatTable& table, const LandSession& land, const std::vector<LiveUnit>& live,
@@ -454,7 +471,7 @@ Decision evaluate_entry(const CombatTable& table, const LandSession& land, const
         // LG-EXITSPOT: the exit spot is legal when the land placement query accepts it as it stands.
         LandPlacementQuery query;
         query.mask = entry.request.mask; query.from = plan->start; query.desired = plan->destination;
-        query.radius = entry.request.radius;
+        query.occupation_width = entry.request.occupation_width; query.footprint = entry.request.radius;
         if (land_find_open_position(land.occupancy, query).status == LandPlacementStatus::exact) {
             decision.kind = Decision::Kind::leave;
             decision.destination = plan->destination;
@@ -642,7 +659,10 @@ std::vector<LandPassengerView> TacticalSession::Impl::land_passenger_views() con
             if (unit.state.entity_id == id) {
                 row.type = unit.state.type_id;
                 row.owner = unit.state.owner;
-            } else if (unit.durability) row.bodies.push_back({unit.state.type_id, unit.durability->hull});
+            } else if (unit.durability) {
+                const auto* profile = health_profile(unit);
+                row.bodies.push_back({unit.state.type_id, unit.durability->hull, profile ? profile->max_hull : math::Fixed{}});
+            }
         }
     }
     // LC-98: per host, the squad that boarded last comes first (observed card order). The host's riders are kept in
@@ -824,7 +844,8 @@ core::Result<void> TacticalSession::Impl::land_garrison_service(std::vector<Live
                     taken.radius = entry.request.radius;
                     LandPlacementQuery query;
                     query.mask = entry.request.mask; query.from = spot; query.desired = spot;
-                    query.radius = entry.request.radius; query.filter = &taken;
+                    query.radius = exit_radius(entry); query.occupation_width = entry.request.occupation_width;
+                    query.footprint = entry.request.radius; query.filter = &taken;
                     const auto placement = land_find_open_position(state.occupancy, query);
                     if (placement.status == LandPlacementStatus::none) continue;
                     spot = placement.position;
@@ -932,7 +953,8 @@ core::Result<void> session_detail::Tick::land_garrison_deaths(std::vector<LiveUn
             if (plan) {
                 LandPlacementQuery query;
                 query.mask = entry.request.mask; query.from = plan->start; query.desired = plan->destination;
-                query.radius = entry.request.radius; query.filter = &taken;
+                query.radius = exit_radius(entry); query.occupation_width = entry.request.occupation_width;
+                query.footprint = entry.request.radius; query.filter = &taken;
                 taken.radius = entry.request.radius;
                 const auto placement = land_find_open_position(state.occupancy, query);
                 if (placement.status != LandPlacementStatus::none && leave_host(state, live, entry, placement.position)) {

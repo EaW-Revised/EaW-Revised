@@ -157,7 +157,6 @@ void synthetic_contracts() {
            "a skinned shadow mesh counts, also under the compiled name a mod uses");
     expect(model_casts_shadow(model({{"MeshGloss.fx", "meshshadowvolume.fx"}})), "a shadow submesh of a drawn mesh counts");
     expect(!model_casts_shadow(model({{"MeshShadowVolume.fx"}}, false)), "a shadow mesh the file hides casts none");
-
     expect(eawr::scene::to_string(SpaceRole::not_drawable) == "not_drawable", "role names are stable");
 }
 

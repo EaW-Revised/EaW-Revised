@@ -28,6 +28,19 @@ class LandTextureChainStructure(unittest.TestCase):
         self.assertEqual(text.count("load_placement_texture(*filesystem"), 2)
         self.assertEqual(text.count("ComposeTextureCache::key("), 2)
 
+    def test_translated_materials_name_the_missing_levels_of_their_textures(self):
+        # A translated material reads its textures itself. Without this a mod's grass on a land map had one level and hard edges.
+        # They are named for a worker: the thread that loads the map or draws the battle makes none of them.
+        owner = (ROOT / "apps/viewer/src/shader_activation_owner.cpp").read_text(encoding="utf-8")
+        resolver = owner[owner.index("resolve_shader_texture("):]
+        resolver = resolver[:resolver.index("\n}\n")]
+        self.assertIn("if (!environment_texture) name_missing_levels(*texture);", resolver)
+        self.assertNotIn("extend_mip_chain", resolver)
+        # Read again after it left the card, such a texture names them again. The unit preview keeps its textures and reads none again.
+        ready = (ROOT / "apps/viewer/src/map_mode_ready.cpp").read_text(encoding="utf-8")
+        loader = ready[ready.index("set_texture_loader("):]
+        self.assertIn("reload_land_texture(", loader[:loader.index("});")])
+
 
 if __name__ == "__main__":
     unittest.main()

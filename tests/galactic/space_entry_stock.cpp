@@ -2353,6 +2353,123 @@ void installed(bool garrison_only, bool population_only, bool commander_only, bo
     campaign::BattleResult repeated_return; check(provider->decorate_result(repeated_entry.conflict, repeated_battle, repeated_return));
     expect(repeated_return.upgrades == all_return.upgrades && origin_counts(repeated_entry) == expected_origins,
         "resolve/return/reentry/return never grows the planet list or duplicates origin objects");
+    // WGT-84 (#12262): satellites built in one battle at the planet stand on the same pads in the next one.
+    {
+        const auto pad_type = skirmish::type_id("Defense_Satellite_Laser_Pad");
+        const auto pads_of = [&](const tt::TacticalSetup& scene) {
+            std::vector<tt::UnitState> pads;
+            for (const auto& unit : scene.units) if (unit.type_id == pad_type) pads.push_back(unit);
+            return pads;
+        };
+        auto built_in = take(provider->resolve(record, *galaxy.snapshot(), 901));
+        const auto pads = pads_of(built_in.conflict.tactical);
+        expect(pads.size() >= 3, "the stock planet map has at least three satellite pads");
+        if (pads.size() < 3) return;
+        const auto neutral = [](const auto& pad) { return pad.owner != 1 && pad.owner != 2; };
+        expect(std::all_of(pads.begin(), pads.end(), neutral), "the stock planet map gives its satellite pads to neither side");
+        // The third pad for the Rebels, and the fourth for the Empire when the map has one; the first two stay empty.
+        struct Built { std::size_t pad; std::uint32_t owner; tt::BuildOption option; };
+        std::vector<Built> sites;
+        for (const auto& [at, owner, faction] : {std::tuple<std::size_t, std::uint32_t, const char*>{2, 1, "Rebel"}, {3, 2, "Empire"}}) {
+            if (at >= pads.size()) continue;
+            const auto* menu = built_in.content.economy.menu(pad_type, skirmish::faction_id(faction));
+            if (!menu || menu->options.empty()) throw std::runtime_error("the stock pad has no campaign menu");
+            sites.push_back({at, owner, menu->options.front()});
+            for (auto& unit : built_in.conflict.tactical.units) // each side holds its pad: capture has its own tests
+                if (unit.entity_id == pads[at].entity_id) unit.owner = owner;
+        }
+        const platform::ThreadWorkerAdapter four(4);
+        auto building = take(tt::TacticalSession::create(built_in.conflict.tactical, built_in.content));
+        for (const auto& site : sites) check(building.submit({{0, site.owner, 1}, {pads[site.pad].entity_id}, tt::PadBuildPayload{site.option.type}}));
+        const auto done = [&] { return std::all_of(sites.begin(), sites.end(), [&](const auto& site) { return building.pads().at(pads[site.pad].entity_id).constructed != 0; }); };
+        // The provider reads every step, as the campaign does.
+        const auto step = [&](const campaign::ConflictRecord& conflict, tt::TacticalSession& fight, const sim::PartitionExecutor& executor,
+            campaign::TacticalBuiltChanges& changes) {
+            const auto before = fight.pad_children();
+            const auto ticked = take(fight.step(executor));
+            const auto now = take(provider->built_changes(conflict, fight, before, ticked.deaths));
+            changes.removed.insert(changes.removed.end(), now.removed.begin(), now.removed.end());
+            changes.built.insert(changes.built.end(), now.built.begin(), now.built.end());
+            return ticked.state_hash.get();
+        };
+        campaign::TacticalBuiltChanges built;
+        for (int tick = 0; tick < 3000 && !done(); ++tick) (void)step(built_in.conflict, building, four, built);
+        expect(done(), "the stock satellites are finished");
+        expect(built.removed.empty() && built.built.size() == sites.size(), "the stock battle records each side's satellite");
+        campaign::BattleResult built_return; check(provider->decorate_result(built_in.conflict, building, built_return));
+        const auto finished = [&](const Built& site) { return built_in.content.economy.pads.child(site.option.type)->constructed; };
+        expect(std::none_of(built_return.upgrades.begin(), built_return.upgrades.end(), [&](const auto& row) {
+            return std::any_of(sites.begin(), sites.end(), [&](const auto& site) { return row.type == finished(site); });
+        }), "a satellite is no purchased upgrade");
+        // The same galaxy with the planet's records.
+        auto kept_setup = setup;
+        kept_setup.control.emplace(); auto& control = *kept_setup.control;
+        control.change_seconds = whole(7); control.max_ground_forces = 10;
+        for (const auto& player : kept_setup.players) {
+            control.players.push_back({player.player_id, player.player_id != 1 && player.player_id != 2, player.player_id == 1 || player.player_id == 2, player.faction_id});
+            for (const auto& other : kept_setup.players)
+                control.relations.push_back({player.player_id, other.player_id, player.player_id == other.player_id});
+        }
+        for (const auto& row : kept_setup.movement->types) control.types.push_back({row.type, 1, false, false});
+        for (const auto& planet : kept_setup.planets) {
+            gc::ControlPlanet row; row.planet = planet.id; row.type = planet.id + 100; row.special_control = {whole(1)};
+            if (planet.id == record.planet) row.built_structures = built.built;
+            control.planets.push_back(std::move(row));
+        }
+        const auto kept_galaxy = take(gc::GalacticSession::create(kept_setup));
+        const auto next_entry = take(provider->resolve(record, *kept_galaxy.snapshot(), 901));
+        const auto stood = pads_of(next_entry.conflict.tactical);
+        expect(stood.size() == pads.size() && std::all_of(stood.begin(), stood.end(), neutral), "every stock pad stays neutral in the next battle");
+        std::string satellites_hash;
+        for (const unsigned workers : {1U, 2U, 4U, 8U}) {
+            // The provider's own content for the record is what a loaded campaign binds.
+            const auto content = take(provider->content(next_entry.conflict));
+            auto next_battle = take(tt::TacticalSession::create(next_entry.conflict.tactical, content));
+            const auto units = next_battle.units();
+            for (std::size_t at = 0; at < stood.size(); ++at) {
+                const auto id = next_battle.pads().at(stood[at].entity_id).constructed;
+                const auto site = std::find_if(sites.begin(), sites.end(), [&](const auto& row) { return row.pad == at; });
+                if (site == sites.end()) { expect(id == 0, "a stock pad nobody built on stays empty"); continue; }
+                const auto child = std::find_if(units.begin(), units.end(), [&](const auto& unit) { return unit.entity_id == id; });
+                expect(child != units.end() && child->owner == site->owner && child->type_id == finished(*site)
+                    && child->position == take(tt::pad_attachment_position(*content.economy.pads.point(pad_type), stood[at].position, stood[at].rotation)),
+                    "a stock satellite stands on its own pad for its owner in the next battle");
+            }
+            const platform::ThreadWorkerAdapter executor(workers);
+            std::string hash;
+            campaign::TacticalBuiltChanges unchanged;
+            for (int tick = 0; tick < 30; ++tick) hash = step(next_entry.conflict, next_battle, executor, unchanged);
+            if (satellites_hash.empty()) satellites_hash = hash;
+            else expect(satellites_hash == hash, "kept stock satellites are deterministic on 1/2/4/8 workers");
+            expect(unchanged.removed.empty() && unchanged.built.empty(), "untouched stock satellites change no record");
+        }
+        const auto next_view = take(provider->presentation(next_entry.conflict, next_entry.content));
+        expect(next_view->start && next_view->start->units.size() == next_entry.conflict.tactical.units.size(), "the viewer gets the kept satellites");
+        // The last pad of a battle and its restored satellite are both killed, so no pad is left to read: the record goes all the same.
+        auto last = next_entry.conflict;
+        const auto kept_pad = stood[2].entity_id;
+        {
+            const auto whole_battle = take(tt::TacticalSession::create(last.tactical, next_entry.content));
+            std::vector<sim::EntityId> dropped;
+            for (const auto& pad : stood) if (pad.entity_id != kept_pad) dropped.push_back(pad.entity_id);
+            for (const auto& row : whole_battle.pad_children()) if (row.pad != kept_pad) dropped.push_back(row.child.entity_id);
+            for (const auto& [pad, state] : whole_battle.pads()) if (pad != kept_pad && std::find(dropped.begin(), dropped.end(), pad) == dropped.end()) dropped.push_back(pad);
+            std::erase_if(last.tactical.units, [&](const auto& unit) { return std::find(dropped.begin(), dropped.end(), unit.entity_id) != dropped.end(); });
+        }
+        for (const bool pad_only : {false, true}) for (const unsigned workers : {1U, 2U, 4U, 8U}) {
+            const platform::ThreadWorkerAdapter executor(workers);
+            auto fight = take(tt::TacticalSession::create(last.tactical, next_entry.content));
+            const auto children = fight.pad_children();
+            expect(fight.pads().size() == 1 && children.size() == 1, "one stock pad is left, with its restored satellite");
+            if (children.size() != 1) return;
+            check(fight.submit({{0, 2, 1}, {kept_pad}, tt::DamagePayload{whole(1000000)}}));
+            if (!pad_only) check(fight.submit({{0, 2, 2}, {children.front().child.entity_id}, tt::DamagePayload{whole(1000000)}}));
+            campaign::TacticalBuiltChanges lost;
+            for (int tick = 0; tick < 3; ++tick) (void)step(last, fight, executor, lost);
+            expect(fight.pads().empty() && lost.built.empty() && lost.removed.size() == 1 && lost.removed.front().type == children.front().child.type_id,
+                "a stock satellite that dies with the last pad loses its record");
+        }
+    }
     gateway_route(files, catalog.catalog, authored, types);
     for (const bool forced : {false, true}) absent_planet_map_route(files, catalog.catalog, authored, types, forced);
 }

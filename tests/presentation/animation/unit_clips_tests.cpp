@@ -115,6 +115,24 @@ void test_death_clone_type() {
         && clips::death_clone_type(trooper) == "Fallen", "the killing blow's own entry wins");
     expect(!clips::death_clone_type(trooper, "Damage_Force_Lightning"), "no entry for the kind and no Damage_Misc");
     expect(clips::death_clone_type(several, "Damage_Crush") == "B", "Damage_Misc stands in for a kind without an entry");
+
+    // UA-07: entries of one damage type are alternatives; the draw picks among them and never leaves the group.
+    const std::vector<std::string> walker{"Damage_Normal, Fall_0", "Damage_Misc, Other", "Damage_Normal, Fall_1",
+        "damage_normal , Fall_2"};
+    expect(clips::death_clone_types(walker) == std::vector<std::string>{"Fall_0", "Fall_1", "Fall_2"},
+           "all Damage_Normal entries are alternatives");
+    expect(clips::death_clone_type(walker, {}, 0) == "Fall_0" && clips::death_clone_type(walker, {}, 1) == "Fall_1"
+        && clips::death_clone_type(walker, {}, 2) == "Fall_2" && clips::death_clone_type(walker, {}, 5) == "Fall_2",
+        "the draw reaches every alternative");
+    expect(clips::death_clone_type(walker, "Damage_Fire", 7) == "Other", "a single fallback entry needs no draw");
+    expect(clips::death_leftover_type(walker, "Walker", false, true, true, false, {}, 1) == "Fall_1",
+           "the drawn alternative is what the unit leaves");
+    expect(clips::death_clone_types(none).empty(), "no usable entry, no alternative");
+    // The walkers list three falls for one kind: the draw picks among those alone.
+    const std::vector<std::string> falls{"Damage_Cable_Attack, Tripped", "Damage_Normal, A", "Damage_Normal, B", "Damage_Normal, C"};
+    expect(clips::death_clone_type(falls) == "A" && clips::death_clone_type(falls, {}, 1) == "B"
+        && clips::death_clone_type(falls, {}, 5) == "C" && clips::death_clone_type(falls, {}, 6) == "A", "the draw picks a fall");
+    expect(clips::death_clone_type(falls, "Damage_Cable_Attack", 5) == "Tripped", "one entry leaves nothing to draw");
 }
 
 // UA-13: a destroyed unit with no usable entry leaves its own type behind.
@@ -161,6 +179,14 @@ void test_death_frame() {
     const auto shown = clips::death_frame(station, 90, 30, 90 + 34 * 30 + 7, 30);
     const auto gone = clips::death_frame(station, 90, 30, 90 + 34 * 30 + 8, 30);
     expect(shown && shown->shown && gone && !gone->shown, "the clone is gone once its fade has run out");
+    expect(clips::death_end_tick(station, 90, 30, 30) == 90U + 34U * 30U + 8U && !clips::death_end_tick(held, 90, 30, 30),
+           "the tick it is gone from, and none for a clone that stays");
+    // UA-17: the AT-AT's first fall (280 playable frames) with 15 s and no fade.
+    const clips::DeathPlayback walker{.blend_ticks = 15, .persistence_ticks = 450U, .fade_ticks = 0};
+    const auto lying = clips::death_frame(walker, 280, 30, 729, 30);
+    const auto blown = clips::death_frame(walker, 280, 30, 730, 30);
+    expect(lying && lying->shown && blown && !blown->shown && clips::death_end_tick(walker, 280, 30, 30) == 730U,
+           "a wreck with an end explosion leaves without a fade");
     expect(!clips::death_frame(held, 90, 0, 0, 30) && !clips::death_frame(held, 90, 30, 0, 0), "zero rates");
     const clips::DeathPlayback huge{.blend_ticks = 0, .persistence_ticks = ~std::uint64_t{0}, .fade_ticks = 1};
     expect(!clips::death_frame(huge, 90, 30, 0, 30), "a persistence past 64 bits");

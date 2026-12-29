@@ -80,7 +80,7 @@ GalacticSession::Impl::CorruptionDisplayRequirements GalacticSession::Impl::corr
     }
     return result;
 }
-bool GalacticSession::corruption_dialog_admitted(const PlayerId player, const PlanetId planet) const {
+bool GalacticSession::corruption_dialog_prepared(const PlayerId player, const PlanetId planet) const {
     if (!player || !planet || !impl_->ability_host) return false;
     for (const auto& preparation : impl_->ability_host->preparations) {
         if (!preparation.open || preparation.kind != AbilityKind::corruption || preparation.planet != planet) continue;
@@ -88,6 +88,11 @@ bool GalacticSession::corruption_dialog_admitted(const PlayerId player, const Pl
         if (actor != impl_->actor_records.end() && actor->second.owner == player
             && !actor->second.dead && !actor->second.delete_pending) return true;
     }
+    return false;
+}
+bool GalacticSession::corruption_dialog_admitted(const PlayerId player, const PlanetId planet) const {
+    if (!player || !planet || !impl_->ability_host) return false;
+    if (corruption_dialog_prepared(player, planet)) return true;
     if (!impl_->observer || !impl_->setup.ability_host || !impl_->economy_corruption) return false;
     const auto* beneficiary = find(impl_->economy_corruption->players, player, [](const auto& row) { return row.player; });
     const auto* discovered = find(impl_->observer->records, std::pair{player, planet},
@@ -204,7 +209,7 @@ bool GalacticSession::Impl::corruption_mission_route(const CorruptionChoice& cho
     }
     return corruption_mission_probe(choice, owner, defender, request);
 }
-core::Result<bool> GalacticSession::Impl::begin_corruption(PlanetId planet, CorruptionType type, Fixed seconds) {
+core::Result<bool> GalacticSession::Impl::begin_corruption(PlanetId planet, CorruptionType type, Fixed seconds, const bool story) {
     using R = core::Result<bool>;
     auto* row = ability_host ? find(ability_host->transitions, planet, [](const auto& r) { return r.planet; }) : nullptr;
     const auto* economic = economy_corruption ? find(economy_corruption->planets, planet, [](const auto& r) { return r.planet; }) : nullptr;
@@ -214,6 +219,12 @@ core::Result<bool> GalacticSession::Impl::begin_corruption(PlanetId planet, Corr
     auto started = corruption_fixture::begin(changed, type, seconds, galactic_frames_per_second, clock.galactic_frame);
     if (!started || !started.value()) return started;
     row->transition = changed; corruption_due[changed.end].push_back(planet); touch_abilities();
+    // WST-141: told where the transition starts, so a resimulated game tells its story at the same point.
+    if (story && ability_story_handler) {
+        const AbilityStoryNotice begun{type == CorruptionType::none ? AbilityStoryNotice::Kind::corruption_removal_begun
+            : AbilityStoryNotice::Kind::corruption_begun, 0, planet, static_cast<std::uint64_t>(type), {}};
+        if (auto told = ability_story_handler(begun); !told) return R::failure(told.error());
+    }
     return R::success(true);
 }
 // WGCH-18/19/189: admission and transition precede payment; consumption is success-only.
@@ -249,25 +260,25 @@ void GalacticSession::Impl::execute_removal(const GameCommand& command, const Ce
         defeat->takes_emptied_transport = true; // #12279
     }
     auto started = begin_corruption(target, CorruptionType::none, ability.seconds);
-    if (!started) { failed = true; return; }
+    if (!started) return stop(started.error());
     if (!started.value()) return reject();
     if (price > Fixed{}) {
         if (credit_notification_handler) {
             const auto notice = credit_notification_handler({CreditNotification::Kind::windfall,
                 actor.owner, balance.value(), delta.value(), {}});
-            if (!notice) { failed = true; return; }
+            if (!notice) return stop(notice.error());
         }
         account->credits = balance.value(); dirty[static_cast<std::size_t>(StateSection::players)] = true;
     }
     if (ground_ability_story_handler) {
         const auto told = ground_ability_story_handler(actor.owner, target, ability.text_identity);
-        if (!told) { failed = true; return; }
+        if (!told) return stop(told.error());
     }
     events.push_back({tick, GalacticEventKind::corruption_removal_started, command.key.seat,
         target, command.key.sequence, actor.current_type});
     // WGUI-187-S8 (legacy #9823): the begun removal names the planet, in the planet owner's colour, to the acting owner.
     advise_planet_action(GalacticFeedbackNotice::Advisor::removal_begin, AbilityKind::remove_corruption, actor.owner, target, events.size());
-    if (defeat && !ability_consumption_handler(*defeat)) { failed = true; return; }
+    if (defeat) if (auto lost = ability_consumption_handler(*defeat); !lost) return stop(lost.error());
     AbilityResult result{ability_host->next_request++, 0, actor.id, target, actor.owner, 0, AbilityOutcome::purchased};
     result.kind = AbilityKind::remove_corruption;
     put(ability_host->results, std::move(result), [](const auto& row) { return row.actor; });
@@ -297,7 +308,7 @@ core::Result<void> GalacticSession::Impl::capture_corruption(PlanetId planet, Pl
         abort(); request = economic->corruption != CorruptionType::none;
     }
     if (!request) return core::Result<void>::success();
-    auto begun = begin_corruption(planet, target, Fixed::from_integer(10).value()); // WGCH-168/WGM-195 code duration
+    auto begun = begin_corruption(planet, target, Fixed::from_integer(10).value(), false); // WGCH-168/WGM-195 code duration
     return begun ? core::Result<void>::success() : core::Result<void>::failure(begun.error());
 }
 core::Result<void> GalacticSession::Impl::finish_corruption_mission(std::uint64_t request, CorruptionMissionState state) {
@@ -713,24 +724,24 @@ void GalacticSession::Impl::prepare_corruption(const GameCommand& command, const
             if (weight <= Fixed{}) continue;
             options.emplace_back(i, weight);
             auto sum = math::add(total, weight);
-            if (!sum) { failed = true; return; }
+            if (!sum) return stop(sum.error());
             total = sum.value();
         }
         if (options.empty()) return reject();
         auto draw = economy_draw(*economy_corruption, setup.seed);
-        if (!draw) { failed = true; return; }
+        if (!draw) return stop(draw.error());
         dirty[static_cast<std::size_t>(StateSection::economy_corruption)] = true;
         auto threshold = math::multiply(total, draw.value());
-        if (!threshold) { failed = true; return; }
+        if (!threshold) return stop(threshold.error());
         const auto limit = std::min(threshold.value(), Fixed::from_raw(total.raw() - 1));
         Fixed cumulative;
         for (const auto& [index, weight] : options) {
             auto sum = math::add(cumulative, weight);
-            if (!sum) { failed = true; return; }
+            if (!sum) return stop(sum.error());
             cumulative = sum.value();
             if (limit < cumulative) { selected = index; break; }
         }
-        if (!selected) { failed = true; return; }
+        if (!selected) return stop("no corruption choice was drawn");
     }
     prepared.id = ability_host->next_request++;
     const auto choice = selected ? std::optional{prepared_ability(prepared, *selected)} : std::nullopt;
@@ -764,10 +775,10 @@ void GalacticSession::Impl::execute_corruption(const GameCommand& command, const
     // WGCH-05/72: charge before the stale unit recheck, with no refund on later refusal.
     if (prepared.price > Fixed{}) {
         auto balance = math::subtract(account->credits, prepared.price), delta = math::negate(prepared.price);
-        if (!balance || !delta) { failed = true; return; }
+        if (!balance || !delta) return stop(balance ? delta.error() : balance.error());
         if (credit_notification_handler) {
             auto notice = credit_notification_handler({CreditNotification::Kind::windfall, actor.owner, balance.value(), delta.value(), {}});
-            if (!notice) { failed = true; return; }
+            if (!notice) return stop(notice.error());
         }
         account->credits = balance.value(); dirty[static_cast<std::size_t>(StateSection::players)] = true;
     }
@@ -803,7 +814,7 @@ void GalacticSession::Impl::execute_corruption(const GameCommand& command, const
         // WGCH-212: a 15-bit draw (the weight is four times it over 32767); equal weights consume the larger identity first.
         for (auto& candidate : candidates) {
             auto draw = economy_draw(*economy_corruption, setup.seed);
-            if (!draw) { failed = true; return; }
+            if (!draw) return stop(draw.error());
             candidate.weight = static_cast<std::uint32_t>(draw.value().raw() * 32768 / Fixed::scale);
         }
         dirty[static_cast<std::size_t>(StateSection::economy_corruption)] = true;
@@ -820,20 +831,20 @@ void GalacticSession::Impl::execute_corruption(const GameCommand& command, const
             // Named prerequisites remove only that instance, never siblings; a transport it empties goes with it (#12279).
             prerequisite->companions.clear(); prerequisite->removed_objects.clear(); prerequisite->parent = HeroParent::none;
             prerequisite->takes_emptied_transport = true;
-            if (auto consumed = ability_consumption_handler(*prerequisite); !consumed) { failed = true; return; }
+            if (auto consumed = ability_consumption_handler(*prerequisite); !consumed) return stop(consumed.error());
         } else {
             HeroDefeat consumed; consumed.id = candidate.removal; consumed.type = consumed.respawn_type = candidate.actor.original_type; consumed.owner = candidate.actor.owner;
             std::vector<EntityId> nested{candidate.removal}; std::set<EntityId> visited;
             while (!nested.empty()) {
                 const auto id = nested.back(); nested.pop_back();
                 if (!visited.insert(id).second) continue;
-                if (visited.size() > galactic_max_objects) { failed = true; return; }
+                if (visited.size() > galactic_max_objects) return stop("a container holds too many nested objects");
                 consumed.removed_objects.push_back(id);
                 const auto* contents = movement_inputs ? find(movement_inputs->contents, id, [](const auto& r) { return r.container; }) : nullptr;
                 if (contents) for (const auto& child : contents->children) nested.push_back(child.id);
             }
             auto lost = ability_consumption_handler(consumed);
-            if (!lost) { failed = true; return; }
+            if (!lost) return stop(lost.error());
         }
     }
     const auto request = ability_host->next_request++;
@@ -842,7 +853,7 @@ void GalacticSession::Impl::execute_corruption(const GameCommand& command, const
         // order. The handler and the table room were checked before the debit by corruption_mission_route (#7466).
         LiveCorruptionMission mission{request, actor.id, prepared.planet, actor.owner, prepared.corruption, CorruptionMissionState::queued};
         auto queued = corruption_mission_handler(mission, choice);
-        if (!queued) { failed = true; return; }
+        if (!queued) return stop(queued.error());
         if (!queued.value()) { touch_abilities(); return reject(); }
         ability_host->missions.push_back(mission);
         // An accepted mission begins: the chosen slot's authored commencing speech reaches the local acting owner.
@@ -855,26 +866,31 @@ void GalacticSession::Impl::execute_corruption(const GameCommand& command, const
     } else {
         if (usage->uses[static_cast<std::size_t>(choice.type)] == std::numeric_limits<std::uint32_t>::max()) { touch_abilities(); return reject(); }
         auto started = begin_corruption(prepared.planet, choice.type, Fixed::from_integer(5).value());
-        if (!started) { failed = true; return; }
+        if (!started) return stop(started.error());
         if (!started.value()) { touch_abilities(); return reject(); }
         ++usage->uses[static_cast<std::size_t>(choice.type)];
         // WGCH-128: the direct route reports the landing whoever plants. A choice the original plays as a mission reports none,
         // so neither does its timed stand-in here (WGCH-198/199).
         if (ability_story_handler && !corruption_choice_tactical(choice, actor.owner))
-            if (auto told = ability_story_handler({AbilityStoryNotice::Kind::hero_landed, actor.owner, prepared.planet, actor.current_type, {}}); !told) { failed = true; return; }
+            if (auto told = ability_story_handler({AbilityStoryNotice::Kind::hero_landed, actor.owner, prepared.planet, actor.current_type, {}}); !told) return stop(told.error());
         // WST-116: a human's land mission on the timed route (WGCH-198) is played as won for its story.
         const auto* buyer = economy_corruption ? find(economy_corruption->players, actor.owner, [](const auto& r) { return r.player; }) : nullptr;
         if (ability_story_handler && choice.mode == 1 && !choice.map.empty() && !choice.script.empty() && buyer && buyer->human
             && !setup.ability_host->multiplayer && !setup.ability_host->fast_corruption) {
             AbilityStoryNotice skipped{AbilityStoryNotice::Kind::land_mission_skipped, actor.owner, prepared.planet, 0, choice.script};
-            if (auto told = ability_story_handler(skipped); !told) { failed = true; return; }
+            if (auto told = ability_story_handler(skipped); !told) return stop(told.error());
         }
     }
-    if (auto consumed = ability_consumption_handler(*defeat); !consumed) { failed = true; return; }
+    if (auto consumed = ability_consumption_handler(*defeat); !consumed) return stop(consumed.error());
     auto* retained = find(ability_host->preparations, actor.id, [](const auto& r) { return r.actor; }); retained->open = false;
     AbilityResult receipt{request, prepared.preparation, actor.id, prepared.planet, actor.owner, 0, AbilityOutcome::purchased};
     receipt.kind = AbilityKind::corruption;
     put(ability_host->results, std::move(receipt), [](const auto& r) { return r.actor; }); touch_abilities();
+    // WGCH-128: a direct start asks every human player for the bearer's activation, as a siphon does (WGCH-207). A choice the
+    // original plays as a mission asks for none, so neither does its timed stand-in here (WGCH-198/199). Which ability block the
+    // type used, and so whether there is a sound, is the presentation's to read from the data.
+    if (!tactical && !corruption_choice_tactical(choice, actor.owner))
+        show_ability_effect(AbilityKind::corruption, prepared.planet, events.size(), false, &actor);
     // WGCH-09/128: a direct (non-mission) corruption that began voices the chosen slot's authored success
     // speech/hologram to the local acting owner. Mission successes are voiced from their result, not here.
     // "When permitted" is unverified beyond the local-owner filter; the least visible reading is kept.

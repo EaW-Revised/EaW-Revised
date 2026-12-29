@@ -1,10 +1,12 @@
 #include "particle_merge.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <span>
 #include <vector>
 
 namespace {
@@ -101,6 +103,61 @@ void merged_planes_compare_against_the_last_commit() {
     check(bytes.unchanged(), "a smaller stable stream ignores any retained capacity");
 }
 
+// #8484: when a merged emitter's pack and commit make its group upload again. The model packs `value` in every byte.
+void a_group_is_dirty_only_when_what_it_draws_changed() {
+    const std::array<std::uint32_t, 6> quad{0, 1, 2, 2, 1, 3}, flipped{0, 2, 1, 1, 2, 3};
+    const std::array<std::uint32_t, 3> triangle{0, 1, 2};
+    MergedEmitterStream stream;
+    const auto pack = [&](const std::uint8_t value, const std::size_t vertices, const std::span<const std::uint32_t> indices) {
+        stream.begin_pack(vertices, 4, 2);
+        std::memset(stream.vertices(), value, vertices * 4);
+        std::memset(stream.attributes(), value, vertices * 2);
+        stream.end_pack(indices);
+    };
+    const auto draws = [&](const std::uint8_t value, const std::size_t vertices, const std::span<const std::uint32_t> indices) {
+        if (stream.live_vertices() != vertices || !std::equal(stream.indices().begin(), stream.indices().end(), indices.begin(), indices.end()))
+            return false;
+        for (std::size_t byte = 0; byte < vertices * 4; ++byte) if (stream.vertices()[byte] != value) return false;
+        for (std::size_t byte = 0; byte < vertices * 2; ++byte) if (stream.attributes()[byte] != value) return false;
+        return true;
+    };
+    check(!stream.leave() && !stream.can_rejoin(), "an emitter that never packed is in no group and cannot rejoin");
+    pack(1, 4, quad);
+    check(!stream.in_group() && stream.commit() && stream.in_group(), "the first commit joins and dirties the group");
+    pack(1, 4, quad);
+    check(!stream.commit() && draws(1, 4, quad), "the same stream again leaves the group clean");
+    pack(2, 4, quad);
+    check(stream.commit() && draws(2, 4, quad), "other bytes dirty the group");
+    pack(2, 4, flipped);
+    check(stream.commit() && draws(2, 4, flipped), "other indices over the same bytes dirty the group");
+    pack(2, 4, flipped);
+    check(!stream.commit(), "and are the new baseline");
+    pack(2, 3, triangle);
+    check(stream.commit() && draws(2, 3, triangle), "a shorter stream dirties the group");
+
+    // A pack that no commit followed (its frame was abandoned) is not what the group holds.
+    pack(3, 3, triangle);
+    pack(3, 3, triangle);
+    check(stream.commit(), "packing twice before a commit dirties the group although the two packs agree");
+    pack(4, 4, quad);
+    pack(3, 3, triangle);
+    check(stream.commit() && draws(3, 3, triangle), "so does an abandoned pack of another shape");
+    pack(3, 3, triangle);
+    check(!stream.commit(), "the frame after is clean again");
+
+    check(stream.leave() && !stream.in_group() && !stream.leave(), "leaving dirties the group once");
+    check(stream.can_rejoin() && stream.rejoin() && !stream.rejoin() && draws(3, 3, triangle), "a rejoin draws the kept stream and dirties the group once");
+    check(stream.leave(), "hidden again");
+    pack(3, 3, triangle);
+    check(stream.commit() && stream.in_group(), "a commit while hidden joins and dirties the group with an unchanged stream");
+
+    stream.pack_empty();
+    stream.commit_empty();
+    check(stream.leave() && !stream.can_rejoin() && !stream.rejoin(), "an empty stream leaves and has nothing to rejoin with");
+    pack(3, 3, triangle);
+    check(stream.commit() && draws(3, 3, triangle), "the old stream after an empty one dirties the group");
+}
+
 void the_flag_turns_the_merge_off_only_with_off() {
     check(!merge_additive_from_argument("off"), "off turns the merge off");
     check(merge_additive_from_argument("on"), "on keeps the merge on");
@@ -115,6 +172,7 @@ int main() {
     index_bytes_pad_with_degenerate_slots();
     packed_bytes_compare_exactly();
     merged_planes_compare_against_the_last_commit();
+    a_group_is_dirty_only_when_what_it_draws_changed();
     the_flag_turns_the_merge_off_only_with_off();
     return EXIT_SUCCESS;
 }

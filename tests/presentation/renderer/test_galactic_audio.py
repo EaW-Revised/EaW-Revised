@@ -321,7 +321,7 @@ func _process(delta):
         audio = data["galactic_audio"]
         cues = audio["faction_cues"]
         for tag in ("SFXEvent_Slice_Success", "SFXEvent_Slice_Failure", "SFXEvent_Hack_Success", "SFXEvent_Sabotage_Success",
-                    "SFXEvent_Tactical_Corruption_Mission_Commencing"):
+                    "SFXEvent_Land_Invasion_Commencing", "SFXEvent_Tactical_Corruption_Mission_Commencing"):
             self.assertIn(tag, cues, audio)
         authored = {tag: event for tag, event in cues.items() if event}
         played = {tag: event for tag, event in authored.items()

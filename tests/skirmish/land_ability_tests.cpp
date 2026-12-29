@@ -5,6 +5,7 @@
 #include "eawr/checkpoint/tactical.hpp"
 #include "eawr/platform/live_session.hpp"
 #include "eawr/platform/sim_workers.hpp"
+#include "eawr/presentation/live/ability_blasts.hpp"
 #include "eawr/presentation/live/land_deployment.hpp"
 #include "eawr/presentation/ui/land_spread.hpp"
 #include "eawr/sim/tactical/combat.hpp"
@@ -19,6 +20,7 @@
 #include "../../src/sim/tactical/land_charge_internal.hpp"
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
@@ -26,6 +28,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <tuple>
 
 namespace {
 using namespace eawr;
@@ -452,6 +455,11 @@ AbilitySlot slot_of(const TacticalSession& session, const EntityId unit, const A
     return state->slots[*index];
 }
 
+const TacticalInstance& instance_of(const TacticalSession& session, const EntityId id) {
+    for (const auto& instance : session.snapshot()->instances()) if (instance.entity_id == id) return instance;
+    throw std::runtime_error("missing instance");
+}
+
 struct Driver {
     Scene scene;
     TacticalSession session;
@@ -476,6 +484,14 @@ struct Driver {
         must(session.submit({{session.completed_tick(), 1, sequence++}, units, payload}));
     }
 };
+
+// WLAB-85: the recent cues of one moment, oldest first.
+std::vector<LandAbilityCue> cues_of(const TacticalSession& session, const LandAbilityCue::Moment moment) {
+    std::vector<LandAbilityCue> result;
+    for (const auto& cue : session.snapshot()->land_cues()) if (cue.moment == moment) result.push_back(cue);
+    return result;
+}
+using Moment = LandAbilityCue::Moment;
 
 bool last_mentions(const Driver& driver, const std::string_view text) {
     return !driver.messages.empty() && driver.messages.back().find(text) != std::string::npos;
@@ -768,6 +784,225 @@ void session_contracts(const std::shared_ptr<const LandTerrain>& terrain) {
     expect(last_mentions(driver, "autofire"), "an ability without Supports_Autofire refuses autofire");
 }
 
+// LBS-01..06: land base shields. Player 1's generator (3) and the neutral player's generator (4) are seen on tick 0, so their
+// rechecks fall on ticks 15, 30, ...; tick t runs during step t + 1.
+constexpr TypeId shield_type = 51, shield_card = 61;
+Scene shield_scene(const std::shared_ptr<const LandTerrain>& terrain) {
+    auto scene = make_scene(terrain);
+    scene.setup.players.push_back({3, 3, 9, player_flag_commandable});
+    scene.content.combat.pad_neutral_factions = {9};
+    scene.content.economy.players.push_back({3, whole(1000), 0});
+    scene.content.land.base_shields = {{shield_type, whole(100), true}};
+    scene.content.land.base_shield_delay_frames = whole(20);
+    scene.content.land.point_objects = {shield_type}; // a static root without an instance occupation
+    DurabilityProfile health;
+    health.type_id = shield_type; health.max_hull = whole(500); health.allow_diminishing_firepower = false;
+    scene.content.durability.profiles.push_back(health);
+    std::sort(scene.content.durability.profiles.begin(), scene.content.durability.profiles.end(),
+        [](const auto& a, const auto& b) { return a.type_id < b.type_id; });
+    for (const auto& [id, owner, x] : std::array{std::tuple{EntityId{3}, PlayerId{1}, 400}, std::tuple{EntityId{4}, PlayerId{3}, 1200}}) {
+        UnitState unit; unit.entity_id = id; unit.type_id = shield_type; unit.owner = owner;
+        unit.position = {whole(x), whole(400), {}};
+        scene.setup.units.push_back(unit);
+    }
+    CommandBonusProfile card;
+    card.type = shield_card; card.battlefield = true; card.all_allies = true; card.base_shield_upgrade = true;
+    scene.content.economy.command_bonuses = {card};
+    UpgradeProfile upgrade; upgrade.type = shield_card;
+    scene.content.economy.upgrades = {upgrade};
+    return scene;
+}
+
+std::optional<TacticalSession::LandBaseShieldView> shield_of(const TacticalSession& session, const EntityId id) {
+    for (const auto& row : session.land_base_shields()) if (row.object == id) return row;
+    return std::nullopt;
+}
+
+void base_shields(const std::shared_ptr<const LandTerrain>& terrain) {
+    const sim::InlineExecutor serial;
+    const auto scene = shield_scene(terrain);
+    expect(scene.content.economy.base_shield_upgrade(shield_card) && !scene.content.economy.capture_upgrade(shield_card)
+            && !scene.content.economy.deploy_upgrade(shield_card),
+        "LBS-04: the held shield card is neither a capture nor a deployment card");
+    Driver driver(scene);
+    expect(driver.session.land_base_shields().empty(), "LBS-02: no shield has a state before the first service");
+    driver.step(serial);
+    const auto own = shield_of(driver.session, 3);
+    const auto neutral = shield_of(driver.session, 4);
+    expect(own && own->up && !own->upgraded && own->owner == 1 && own->radius == whole(100)
+            && own->position.x == whole(400) && own->position.y == whole(400),
+        "LBS-02/03: a player's live generator rises on the tick it is first seen");
+    expect(neutral && !neutral->up, "LBS-03: a neutral owner's shield never rises");
+    if (!own || !neutral) return;
+    const auto ground = own->position.z;
+    const auto at = [&](std::int64_t x, std::int64_t y, std::int64_t z) {
+        return sim::math::Vec3{whole(x), whole(y), Fixed::from_raw(ground.raw() + whole(z).raw())};
+    };
+    expect(driver.session.land_base_shield_covers(at(450, 400, 0)) && driver.session.land_base_shield_covers(at(400, 400, 99))
+            && !driver.session.land_base_shield_covers(at(500, 400, 0)) && !driver.session.land_base_shield_covers(at(400, 400, 100))
+            && !driver.session.land_base_shield_covers(at(1200, 400, 0)),
+        "LBS-06: a raised shield covers a point at 3D distance strictly below its radius; a lowered one covers nothing");
+
+    // LBS-04: the card held by player 1 at the generator reaches its shield at the next recheck (tick 15), not before.
+    auto& state = checkpoint_detail::Access::state_for_testing(driver.session);
+    CompletedBuild held; held.type = shield_card; held.station = 3; held.object = state.next_id++;
+    state.ledgers.front().completed.push_back(held);
+    driver.step(serial, 14);
+    expect(!shield_of(driver.session, 3)->upgraded, "LBS-02/04: the flag waits for the half-second recheck");
+    driver.step(serial);
+    expect(shield_of(driver.session, 3)->upgraded && driver.session.land_base_shield_covers(at(450, 400, 0)),
+        "LBS-04: the recheck on tick 15 takes the held card; the covered area is unchanged");
+    {
+        const auto saved = checkpoint_bytes(driver.session);
+        auto resumed = take(checkpoint::load_tactical_checkpoint(saved,
+            checkpoint::tactical_identities(scene.setup.content_identity), factory(scene.content), serial));
+        expect(checkpoint_bytes(resumed.session) == saved && resumed.session.land_base_shields() == driver.session.land_base_shields(),
+            "LBS-02: shield states restore byte for byte");
+    }
+
+    // LBS-03/04: a lowered shield that may rise again waits Base_Shield_Delay_Time (20 frames here) from its last failed
+    // recheck. A row lowered at tick 30 that is able to stand rises at tick 60, the first recheck at least 20 frames on.
+    driver.step(serial, 15); // tick 30 has run
+    auto& row = state.land->base_shields.front();
+    expect(row.object == 3 && row.first_tick == 0, "the generator's row is first");
+    row.state = 2; row.down_tick = 30;
+    driver.step(serial, 15); // tick 45: 15 frames on, refused
+    expect(!shield_of(driver.session, 3)->up && state.land->base_shields.front().down_tick == 30,
+        "LBS-03: a recheck inside the wait leaves the shield down and does not restart the wait");
+    driver.step(serial, 15); // tick 60
+    expect(shield_of(driver.session, 3)->up, "LBS-03: the first recheck past the wait raises the shield");
+    {
+        const auto saved = checkpoint_bytes(driver.session);
+        auto resumed = take(checkpoint::load_tactical_checkpoint(saved,
+            checkpoint::tactical_identities(scene.setup.content_identity), factory(scene.content), serial));
+        driver.step(serial, 20);
+        for (int index = 0; index < 20; ++index) take(resumed.session.step(serial));
+        expect(resumed.session.canonical_state_bytes() == driver.session.canonical_state_bytes(),
+            "LBS-02: a restored session with shields ends in the state of the straight run");
+    }
+
+    // LBS-03: a dead generator leaves the list at once; the area it covered is open.
+    state.registry.get<session_detail::Health>(state.handles.at(3)).value.hull = {};
+    driver.step(serial);
+    expect(!shield_of(driver.session, 3) && !driver.session.land_base_shield_covers(at(450, 400, 0)),
+        "LBS-03: a dying shield is lowered at once");
+
+    // A content without shields keeps no state.
+    auto plain = scene;
+    plain.content.land.base_shields.clear();
+    Driver bare(plain);
+    bare.step(serial, 2);
+    expect(bare.session.land_base_shields().empty() && !bare.session.land_base_shield_covers(at(400, 400, 0)),
+        "LBS-01: a battle without shield types has no shields");
+}
+
+// LBS-07..09: an enemy unit on the edge of a raised dome. Player 2's company (one member) stands left of player 1's generator
+// (3). A dry run without the shield effects finds where the member stands after tick 0; the generator's radius is then set
+// to its distance, and the dome is a wall through that point, so the member touches the dome from tick 0. Nobody is armed.
+Scene crossing_scene(const std::shared_ptr<const LandTerrain>& terrain) {
+    auto scene = shield_scene(terrain);
+    for (auto& unit : scene.setup.units) {
+        if (unit.entity_id == 2) unit.position = {whole(300), whole(400), {}};
+    }
+    for (auto& profile : scene.content.combat.profiles) profile.weapons.clear();
+    return scene;
+}
+
+sim::math::Vec3 point_minus(const sim::math::Vec3& a, const sim::math::Vec3& b) {
+    return {Fixed::from_raw(a.x.raw() - b.x.raw()), Fixed::from_raw(a.y.raw() - b.y.raw()), Fixed::from_raw(a.z.raw() - b.z.raw())};
+}
+
+void shield_crossings(const std::shared_ptr<const LandTerrain>& terrain) {
+    const sim::InlineExecutor serial;
+    auto scene = crossing_scene(terrain);
+    EntityId member{};
+    sim::math::Vec3 stand{}, generator{};
+    {
+        Driver dry(scene);
+        dry.step(serial);
+        for (const auto& instance : dry.session.snapshot()->instances()) if (instance.type_id == enemy_member) member = instance.entity_id;
+        expect(member != 0 && dry.session.land_shield_crossings().empty(), "LBS-07: without AFFECTED_BY_SHIELD types nobody crosses");
+        if (member == 0) return;
+        stand = dry.session.unit_state(member)->position;
+        generator = dry.session.unit_state(3)->position;
+    }
+    const auto offset = point_minus(stand, generator);
+    const auto radius = take(sim::math::length(offset));
+    const auto x = offset.x;
+    CombatProfile wall;
+    wall.type_id = shield_type;
+    wall.dome = collision_mesh({{{x, whole(-200), whole(-200)}, {x, whole(200), whole(-200)}, {x, whole(200), whole(200)}},
+        {{x, whole(-200), whole(-200)}, {x, whole(200), whole(200)}, {x, whole(-200), whole(200)}}}, no_hardpoint, no_hardpoint, true);
+    wall.dome_bounds = CollisionBox{{x, whole(-200), whole(-200)}, {x, whole(200), whole(200)}};
+    scene.content.combat.profiles.push_back(wall);
+    std::sort(scene.content.combat.profiles.begin(), scene.content.combat.profiles.end(),
+        [](const auto& a, const auto& b) { return a.type_id < b.type_id; });
+    scene.content.land.base_shields = {{shield_type, radius, true}};
+    scene.content.land.shield_affected = {enemy_member};
+    scene.content.land.base_shield_speed = Fixed::from_ratio(1, 2).value();
+    scene.content.land.base_shield_vulnerability = whole(2);
+
+    Driver driver(scene);
+    auto& state = checkpoint_detail::Access::state_for_testing(driver.session);
+    const auto limit = [&]() -> std::optional<Fixed> {
+        for (const auto& row : state.land->movement.members()) if (row.object == member) return row.speed_limit();
+        return std::nullopt;
+    };
+    expect(limit() == whole(80), "the member's own top speed is 80");
+    driver.step(serial);
+    const auto crossings = driver.session.land_shield_crossings();
+    expect(crossings.size() == 1 && crossings.front().unit == member && crossings.front().shield == 3
+            && std::llabs(crossings.front().contact.x.raw() - stand.x.raw()) <= Fixed::scale,
+        "LBS-07/09: the member touching the raised enemy dome crosses it, met where its segment meets the dome");
+    expect(limit() == whole(40), "LBS-08: a crossing unit moves at Base_Shield_Speed_Modifier times its top speed");
+    const auto root = driver.session.unit_state(2);
+    const auto pushed = root ? take(sim::math::length(sim::math::Vec2{Fixed::from_raw(root->order.destination.x.raw() - stand.x.raw()),
+        Fixed::from_raw(root->order.destination.y.raw() - stand.y.raw())})) : Fixed{};
+    expect(root && root->order.kind == OrderKind::move && pushed > whole(1) && pushed < whole(10),
+        "LBS-08: a crossing unit that stands still is ordered on along its facing, 1.25 times its squad's half diagonal");
+
+    const auto hull = driver.session.durability_state(member)->hull;
+    must(driver.session.submit({{driver.session.completed_tick(), 2, driver.sequence++}, {member}, DamagePayload{whole(10)}}));
+    driver.step(serial);
+    expect(driver.session.land_shield_crossings().size() == 1
+            && driver.session.durability_state(member)->hull == Fixed::from_raw(hull.raw() - whole(20).raw()),
+        "LBS-08: a crossing unit takes Base_Shield_Vulnerability_Modifier times the damage");
+    {
+        const auto saved = checkpoint_bytes(driver.session);
+        auto resumed = take(checkpoint::load_tactical_checkpoint(saved,
+            checkpoint::tactical_identities(scene.setup.content_identity), factory(scene.content), serial));
+        expect(checkpoint_bytes(resumed.session) == saved
+                && resumed.session.land_shield_crossings() == driver.session.land_shield_crossings(),
+            "LBS-07: the crossings restore byte for byte");
+        for (int index = 0; index < 10; ++index) take(resumed.session.step(serial));
+        driver.step(serial, 10);
+        expect(resumed.session.canonical_state_bytes() == driver.session.canonical_state_bytes(),
+            "LBS-07/08: a restored session with a crossing unit ends in the state of the straight run");
+    }
+
+    // LBS-07: a lowered enemy shield lets the unit go; its speed and damage factors are 1 again.
+    Driver lowered(scene);
+    lowered.step(serial);
+    auto& held = checkpoint_detail::Access::state_for_testing(lowered.session);
+    held.land->base_shields.front().state = session_detail::land_shield_down;
+    held.land->base_shields.front().down_tick = lowered.session.completed_tick();
+    const auto before = lowered.session.durability_state(member)->hull;
+    must(lowered.session.submit({{lowered.session.completed_tick(), 2, lowered.sequence++}, {member}, DamagePayload{whole(10)}}));
+    lowered.step(serial);
+    std::optional<Fixed> after_limit;
+    for (const auto& row : held.land->movement.members()) if (row.object == member) after_limit = row.speed_limit();
+    expect(lowered.session.land_shield_crossings().empty() && after_limit == whole(80)
+            && lowered.session.durability_state(member)->hull == Fixed::from_raw(before.raw() - whole(10).raw()),
+        "LBS-07/08: a lowered shield lets its crossing unit go at the next service");
+
+    // LBS-07: the shield's own side is not affected.
+    auto own = scene;
+    for (auto& unit : own.setup.units) if (unit.entity_id == 3) unit.owner = 2;
+    Driver friendly(own);
+    friendly.step(serial, 2);
+    expect(friendly.session.land_shield_crossings().empty(), "LBS-07: a unit crosses only the domes of its enemies");
+}
+
 // WLAB-08 (#3238): Force disabling. The carrier is the enemy company's member (player 2), the units it reaches are player 1's,
 // so the scan crosses owners. The distance from the squad (150, 150) to the carrier (800, 700) is about 851.
 Scene force_scene(const std::shared_ptr<const LandTerrain>& terrain, const std::int64_t radius, const std::uint32_t frames = 3) {
@@ -883,19 +1118,27 @@ void force_disabling(const std::shared_ptr<const LandTerrain>& terrain) {
         const auto saved = take(source.session.save_land_checkpoint_state());
         const std::map<EntityId, std::uint64_t> original{{ids.a, *stamp}};
         const auto encode = [](const auto& value) { sim::tactical::checkpoint_detail::Writer out; out(value); return std::move(out.bytes); };
-        // The section ends with the stamps map, the ability motion map (none used here: empty), then the search count (no unit
-        // walks, so none).
+        // The section ends with the stamps map, the ability motion map (none used here: empty), the records below, then the
+        // search count (no unit walks, so none).
         const auto stamps_bytes = encode(original);
         const auto motion_bytes = encode(std::map<EntityId, session_detail::LandAbilityMotion>{});
         const std::uint64_t no_searches = 0;
-        const auto searches_bytes = encode(no_searches);
+        // LBS-02/07, LC-66: the base shield states, the shield crossings and the bombardment records (none here) follow the
+        // motion map, before the search count.
+        auto searches_bytes = encode(std::vector<session_detail::LandBaseShield>{});
+        const auto crossing_bytes = encode(std::vector<session_detail::LandShieldCrossing>{});
+        searches_bytes.insert(searches_bytes.end(), crossing_bytes.begin(), crossing_bytes.end());
+        const auto bombard_bytes = encode(std::vector<session_detail::LandBombardment>{});
+        searches_bytes.insert(searches_bytes.end(), bombard_bytes.begin(), bombard_bytes.end());
+        const auto count_bytes = encode(no_searches);
+        searches_bytes.insert(searches_bytes.end(), count_bytes.begin(), count_bytes.end());
         const auto tail_of = [&](const Bytes& bytes) { return bytes.size() - searches_bytes.size() - motion_bytes.size(); };
         bool layout = saved.size() > stamps_bytes.size() + motion_bytes.size() + searches_bytes.size()
             && std::equal(searches_bytes.begin(), searches_bytes.end(), saved.end() - static_cast<std::ptrdiff_t>(searches_bytes.size()))
             && std::equal(motion_bytes.begin(), motion_bytes.end(), saved.begin() + static_cast<std::ptrdiff_t>(tail_of(saved)))
             && std::equal(stamps_bytes.begin(), stamps_bytes.end(),
                 saved.begin() + static_cast<std::ptrdiff_t>(tail_of(saved) - stamps_bytes.size()));
-        expect(layout, "WLAB-08: the land section ends with the stamps map, ascending id to tick, the ability motion map, then the search count");
+        expect(layout, "WLAB-08: the land section ends with the stamps map, ascending id to tick, the ability motion map, then the (empty) base shield states and crossings and the search count");
         if (!layout) return;
         const auto with_stamps = [&](const std::map<EntityId, std::uint64_t>& stamps) {
             Bytes bytes(saved.begin(), saved.begin() + static_cast<std::ptrdiff_t>(tail_of(saved) - stamps_bytes.size()));
@@ -928,7 +1171,7 @@ void force_disabling(const std::shared_ptr<const LandTerrain>& terrain) {
         // Section 30 stores the duel list between effects and walker records.
         // This scene has no detached occupants.
         sim::tactical::checkpoint_detail::Writer walkers;
-        for (const auto& member : source.session.land_movement()->members()) walkers(member.walker);
+        for (const auto& member : source.session.land_movement()->members()) walkers(member.walker, member.hover, member.settling);
         const auto stamps_offset = tail_of(saved) - stamps_bytes.size();
         if (walkers.bytes.empty() || walkers.bytes.size() > stamps_offset) {
             expect(false, "the walker block fits before the stamps");
@@ -1339,6 +1582,60 @@ void movement_abilities(const std::shared_ptr<const LandTerrain>& terrain) {
         expect(slot_of(probe.session, units.a, AbilityKind::stim_pack).active
             && probe.session.durability_state(units.a).value().hull == whole(protected_before ? 100000 : 75000),
             "damage off suppresses stim hull loss from the next tick without preventing activation");
+    }
+    {
+        // #13483: the console's heal takes a squad by its own ID and fills every member's hull.
+        auto scene = make_movement_scene(terrain, Fixed::from_ratio(1, 4).value());
+        scene.setup.debug_permitted = true;
+        Driver hurt(std::move(scene));
+        hurt.step(serial, 2);
+        const auto units = find_ids(hurt.session);
+        auto members = std::vector<EntityId>{units.a, units.b};
+        std::ranges::sort(members);
+        const auto hull = [&](const EntityId id) { return hurt.session.durability_state(id).value().hull; };
+        must(hurt.session.submit({{hurt.session.completed_tick(), 1, hurt.sequence++}, members, DamagePayload{whole(40000)}}));
+        hurt.step(serial);
+        expect(hull(units.a) == whole(60000) && hull(units.b) == whole(60000), "the heal fixture damages both members");
+        PlayerCommand heal{{hurt.session.completed_tick(), 1, hurt.sequence++}, {units.container}, BattleCheatPayload{BattleCheatKind::heal, 0, 0}};
+        heal.debug = true;
+        must(hurt.session.submit(heal));
+        hurt.step(serial);
+        expect(hull(units.a) == whole(100000) && hull(units.b) == whole(100000)
+            && hurt.session.debug_use_records(0).back().verb == "heal" && hurt.session.debug_use_records(0).back().accepted,
+            "heal restores the whole squad");
+    }
+    // #13443: the standing recharge switch on land, across a save. Off by default, the same expiry recharges for its full length.
+    for (const bool instant : {true, false}) {
+        auto scene = make_movement_scene(terrain, Fixed::from_ratio(1, 4).value());
+        scene.setup.debug_permitted = true;
+        Driver quick(std::move(scene));
+        quick.step(serial, 2);
+        const auto units = find_ids(quick.session);
+        if (instant) {
+            PlayerCommand on{{quick.session.completed_tick(), 1, quick.sequence++}, {},
+                BattleCheatPayload{BattleCheatKind::instant_recharge, 1, 0}};
+            on.debug = true;
+            must(quick.session.submit(on));
+        }
+        const auto started = quick.session.completed_tick();
+        quick.order({units.container}, AbilityPayload{AbilityKind::sprint, AbilityAction::activate});
+        quick.step(serial, 4);
+        const auto saved = checkpoint_bytes(quick.session);
+        const auto identities = checkpoint::tactical_identities(quick.scene.setup.content_identity);
+        auto resumed = take(checkpoint::load_tactical_checkpoint(saved, identities, factory(quick.scene.content), serial));
+        expect(checkpoint_bytes(resumed.session) == saved
+            && resumed.session.debug_use().instant_recharge.size() == (instant ? 1U : 0U), "a save keeps the recharge switch");
+        quick.session = std::move(resumed.session);
+        quick.step(serial, sprint_exp - 3);
+        const auto spent = slot_of(quick.session, units.a, AbilityKind::sprint);
+        expect(!spent.active && spent.ready_tick == started + sprint_exp + (instant ? 1U : sprint_rech),
+            "the switch ends a land recharge on the next tick");
+        // B's untimed SPRINT ends without a recharge, so the next order can switch both members.
+        quick.order({units.container}, AbilityPayload{AbilityKind::sprint, AbilityAction::deactivate});
+        quick.step(serial);
+        quick.order({units.container}, AbilityPayload{AbilityKind::sprint, AbilityAction::activate});
+        quick.step(serial);
+        expect(slot_of(quick.session, units.a, AbilityKind::sprint).active == instant, "and the ability can be used again at once");
     }
     const auto one = Fixed::from_raw(Fixed::scale);
     const auto where = [&](const std::int64_t x, const std::int64_t y) { return std::optional<sim::math::Vec3>{{whole(x), whole(y), {}}}; };
@@ -1925,6 +2222,327 @@ void live_deployment_pose(Scene scene) {
         "WLAB-17: a builder uses its own fractional mounted FPS and rate even at deployed readiness");
 }
 
+void automatic_deployment(Scene source) {
+    std::erase_if(source.content.abilities.profiles.front().abilities,
+        [](const auto& ability) { return ability.kind == AbilityKind::deploy; });
+    auto& policy = source.content.land.fire_deployments.at(member_a);
+    policy.automatic = policy.shield_only_deployed = true;
+    policy.walk_distance = whole(45);
+    policy.walk_speed = whole(30);
+    policy.clocks = LandFireDeployment::Clocks{{14, whole(30), 5, 6}, {14, whole(30), 5, 6}, whole(2)};
+    auto& health = source.content.durability.profiles.front();
+    health.max_shields = whole(100);
+    health.shield_armor_type = 0;
+    source.content.durability.damage->default_damage_type = 0;
+    source.setup.units[1].position = {whole(800), whole(700), {}};
+    const sim::InlineExecutor serial;
+    test_support::ReverseOrderExecutor reverse(4);
+    Driver driver(source);
+    auto& game = driver.session;
+    const auto id = find_ids(game).a;
+    const auto body = [&]() -> const LandMovingMember& {
+        return *std::ranges::find(game.land_movement()->members(), id, &LandMovingMember::object);
+    };
+    const auto root = game.land_movement()->squads()[body().squad].object;
+    const auto resume = [&](std::uint64_t steps) {
+        const auto bytes = checkpoint_bytes(game);
+        auto loaded = take(checkpoint::load_tactical_checkpoint(bytes, checkpoint::tactical_identities(source.setup.content_identity),
+            factory(source.content), serial));
+        expect(loaded.work.resimulated_ticks == 0 && checkpoint_bytes(loaded.session) == bytes,
+            "LDA-03: restore a partial clip without replaying an order");
+        driver.step(serial, steps);
+        for (std::uint64_t i = 0; i < steps; ++i) take(loaded.session.step(reverse));
+        expect(checkpoint_bytes(game) == checkpoint_bytes(loaded.session),
+            "LDA-03: restored deployment continues identically in reversed partitions");
+    };
+    const auto issue = [&](EntityId target, CommandPayload payload) {
+        must(game.submit({{game.completed_tick(), 1, driver.sequence++}, {target}, std::move(payload)}));
+        driver.step(serial);
+    };
+    const auto origin = body().position;
+    driver.step(serial, 3);
+    expect(body().state == LandWalkState::deploying && body().deployment_frame == whole(4),
+        "LDA-01: idle without a target or manual slot starts the authored clip");
+    resume(5);
+    expect(body().state == LandWalkState::deployed && body().position == origin,
+        "LDA-01: the final stance holds at rest");
+    issue(id, DamagePayload{whole(10)});
+    expect(game.durability_state(id)->shields == whole(90) && game.durability_state(id)->hull == health.max_hull,
+        "LDA-04: deployed shield absorbs damage");
+    const MovePayload move{{whole(150), whole(50), {}}};
+    issue(root, move);
+    for (int i = 0; i < 10 && body().state == LandWalkState::deployed; ++i) driver.step(serial);
+    expect(body().state == LandWalkState::undeploying && body().position == origin,
+        "LDA-02: travel waits for the pack animation");
+    resume(2);
+    issue(root, StopPayload{});
+    expect(body().state == LandWalkState::deploying && body().deployment_frame == whole(8),
+        "LDA-03: stop during pack mirrors the partial pose");
+    resume(3);
+    expect(body().state == LandWalkState::deployed, "LDA-03: interruption returns to the standing pose");
+    issue(root, move);
+    driver.step(serial, 15);
+    expect(body().state < LandWalkState::deploying && body().position != origin, "LDA-02: packed unit moves");
+    issue(id, DamagePayload{whole(10)});
+    expect(game.durability_state(id)->shields == whole(90)
+        && game.durability_state(id)->hull.raw() == health.max_hull.raw() - whole(10).raw(),
+        "LDA-04: rolling preserves charge and passes damage to hull");
+    driver.step(serial, 120);
+    expect(body().state == LandWalkState::deployed, "LDA-01: arrival deploys again without a target");
+    const auto arrived = body().position;
+    issue(root, MovePayload{{whole(150), whole(80), {}}});
+    for (int tick = 0; tick < 60 && body().position == arrived; ++tick) driver.step(serial);
+    expect(body().state == LandWalkState::deployed && body().position != arrived
+        && body().speed <= policy.walk_speed, "LDA-02: short routes use the deployed gait");
+    issue(id, DamagePayload{whole(10)});
+    expect(game.durability_state(id)->shields == whole(80), "LDA-04: walking deployed retains the shield");
+    resume(5);
+}
+
+// WLAB-90: Auto_Deploys decides whether an order packs a deployed holder up. Neither the gun layout nor a second
+// ability counts. `scene` has one independent launcher (member_a), its spotter and a hostile squad 130 away.
+void deployed_orders(const Scene& scene) {
+    const sim::InlineExecutor serial;
+    test_support::ReverseOrderExecutor reverse(4);
+    const AbilityPayload deploy{AbilityKind::deploy, AbilityAction::activate};
+    const AbilityPayload pack{AbilityKind::deploy, AbilityAction::deactivate};
+    const MovePayload away{{whole(150), whole(450), {}}};
+    struct Run {
+        Driver driver;
+        EntityId body{}, root{};
+        explicit Run(Scene source) : driver(std::move(source)) {
+            body = find_ids(driver.session).a;
+            root = driver.session.land_movement()->squads()[member().squad].object;
+        }
+        LandMovingMember member() const {
+            const auto all = driver.session.land_movement()->members();
+            const auto found = std::ranges::find(all, body, &LandMovingMember::object);
+            if (found == all.end()) throw std::runtime_error("missing holder");
+            return *found;
+        }
+        void order(CommandPayload payload) {
+            must(driver.session.submit({{driver.session.completed_tick(), 1, driver.sequence++}, {root}, std::move(payload)}));
+        }
+        UnitState unit() const { return driver.session.unit_state(body).value(); }
+    };
+    // The restored session has to reach the same state as the one that never stopped.
+    const auto resume = [&](Run& run, const int ticks, const char* message) {
+        const auto bytes = checkpoint_bytes(run.driver.session);
+        auto peer = take(checkpoint::load_tactical_checkpoint(bytes,
+            checkpoint::tactical_identities(run.driver.scene.setup.content_identity), factory(run.driver.scene.content), serial));
+        expect(!peer.work.resimulated_ticks && checkpoint_bytes(peer.session) == bytes, message);
+        run.driver.step(serial, ticks);
+        for (int i = 0; i < ticks; ++i) take(peer.session.step(reverse));
+        expect(checkpoint_bytes(peer.session) == checkpoint_bytes(run.driver.session), message);
+    };
+    enum class Holder { launcher, swaps_weapons, fires_packed, mounted, builder };
+    const auto make = [&](const Holder holder, const bool automatic) {
+        auto result = scene;
+        for (auto& gun : result.content.combat.profiles) if (gun.type_id != member_a) gun.weapons.clear();
+        auto& land = result.content.land;
+        auto& policy = land.fire_deployments.at(member_a);
+        policy.auto_deploys = automatic;
+        if (holder == Holder::swaps_weapons)
+            result.content.abilities.profiles.front().abilities.push_back(row(AbilityKind::swap_weapons, 0, 0));
+        if (holder == Holder::fires_packed) policy.body = {true, false};
+        if (holder == Holder::mounted) {
+            policy.mounts = {{}, {true, false}};
+            for (auto& gun : result.content.combat.profiles) if (gun.type_id == member_a) {
+                auto weapon = gun.weapons.front();
+                weapon.hardpoint = 1;
+                gun.weapons.insert(gun.weapons.begin(), weapon);
+            }
+        }
+        if (holder == Holder::builder) {
+            land.builders[member_a] = {policy.clocks->deploy, policy.clocks->undeploy, policy.clocks->rate,
+                {whole(1), whole(2), whole(3)}, automatic};
+            land.fire_deployments.clear();
+        }
+        return result;
+    };
+    for (const auto holder : {Holder::launcher, Holder::swaps_weapons, Holder::fires_packed, Holder::mounted, Holder::builder}) {
+        // While it deploys and once it stands deployed.
+        for (const int wait : {3, 12}) {
+            Run run(make(holder, true));
+            run.order(deploy);
+            run.driver.step(serial, wait);
+            const auto origin = run.unit().position;
+            run.order(away);
+            run.driver.step(serial);
+            expect(run.member().state == LandWalkState::undeploying && run.member().deployment_frame == Fixed{}
+                && !slot_of(run.driver.session, run.body, AbilityKind::deploy).active
+                && run.unit().order.kind == OrderKind::move && run.unit().order.destination == away.destination,
+                "WLAB-90: a move order packs the holder up and keeps the destination");
+            resume(run, 4, "WLAB-90: a pending move restores during the pack-up");
+            expect(run.member().state == LandWalkState::undeploying && run.unit().position == origin,
+                "WLAB-90: nothing moves before the clip is almost finished");
+            run.driver.step(serial);
+            expect(run.member().state == LandWalkState::stopped && run.unit().position == origin,
+                "WLAB-90: the clip releases the holder");
+            run.driver.step(serial, 400);
+            expect(run.driver.session.unit_state(run.root)->position == away.destination
+                && run.member().state == LandWalkState::stopped && !slot_of(run.driver.session, run.body, AbilityKind::deploy).active,
+                "WLAB-90: it drives to the point and does not deploy there by itself");
+        }
+        Run manual(make(holder, false));
+        manual.order(deploy);
+        manual.driver.step(serial, 12);
+        const auto before = manual.unit();
+        manual.order(away);
+        const auto refused = take(manual.driver.session.step(serial));
+        manual.driver.step(serial, 60);
+        expect(refused.diagnostics.size() == 1 && manual.member().state == LandWalkState::deployed
+            && manual.unit().position == before.position && manual.unit().order == before.order,
+            "WLAB-90: Auto_Deploys No leaves the deployed holder out of the move");
+        // A pack-up under way takes the order whatever the flag says, on the clock that runs already.
+        manual.order(pack);
+        manual.driver.step(serial, 3);
+        const auto exit = manual.unit().order.issued_tick;
+        manual.order(MovePayload{{whole(150), whole(250), {}}});
+        manual.driver.step(serial);
+        manual.order(away);
+        manual.driver.step(serial);
+        expect(manual.member().state == LandWalkState::undeploying && manual.member().deployment_frame == whole(4)
+            && manual.unit().order.issued_tick == exit && manual.unit().order.destination == away.destination,
+            "WLAB-90: the last destination given during a pack-up counts and the clip goes on");
+        resume(manual, 400, "WLAB-90: a destination given during a pack-up restores");
+        expect(manual.driver.session.unit_state(manual.root)->position == away.destination,
+            "WLAB-90: it drives to the last destination");
+    }
+    // A holder that swaps weapons deploys on an attack order, as the plain launcher does.
+    {
+        Run run(make(Holder::swaps_weapons, true));
+        run.order(AttackPayload{2});
+        run.driver.step(serial);
+        expect(run.member().state == LandWalkState::deploying, "WLAB-90: an attack order in reach deploys it");
+        Run manual(make(Holder::swaps_weapons, false));
+        manual.order(AttackPayload{2});
+        manual.driver.step(serial, 40);
+        expect(manual.member().state == LandWalkState::stopped, "WLAB-90: Auto_Deploys No waits for the button");
+    }
+    // An attack order beyond the reach: pack up, walk in, deploy and fire.
+    {
+        auto distant = make(Holder::swaps_weapons, true);
+        distant.setup.units[1].position.x = whole(850);
+        Run run(std::move(distant));
+        run.order(deploy);
+        run.driver.step(serial, 12);
+        const auto origin = run.unit().position;
+        run.order(AttackPayload{2});
+        run.driver.step(serial);
+        expect(run.member().state == LandWalkState::undeploying && run.unit().order.kind == OrderKind::attack
+            && run.unit().order.target == 2, "WLAB-90: an attack order beyond the reach packs the holder up");
+        resume(run, 6, "WLAB-90: a pending attack restores during the pack-up");
+        bool fired = false;
+        for (int tick = 0; tick < 1800 && !fired; ++tick)
+            for (const auto& event : take(run.driver.session.step(serial)).snapshot->combat_events())
+                fired = fired || (event.shooter == run.body && event.kind == CombatEventKind::weapon_fired);
+        expect(fired && run.member().state == LandWalkState::deployed && run.unit().position.x > origin.x,
+            "WLAB-90: it walks into reach, deploys again and fires");
+    }
+    // A body gun that fires packed only, alone or beside mounts that fire deployed only (Dark Trooper III): the same
+    // order packs the holder up, and it fires packed.
+    for (const bool mounts : {true, false}) for (const bool automatic : {true, false}) for (const bool distant : {true, false}) {
+        auto input = make(Holder::fires_packed, automatic);
+        if (mounts) {
+            input.content.land.fire_deployments.at(member_a).mounts = {{}, {false, true}, {false, true}};
+            for (auto& gun : input.content.combat.profiles) if (gun.type_id == member_a) {
+                auto weapon = gun.weapons.front();
+                weapon.cone_width = whole(360);
+                weapon.cone_height = whole(180);
+                for (const std::uint32_t mount : {2U, 1U}) {
+                    weapon.hardpoint = mount;
+                    gun.weapons.insert(gun.weapons.begin(), weapon);
+                }
+            }
+        }
+        if (distant) input.setup.units[1].position.x = whole(850);
+        Run run(std::move(input));
+        run.order(deploy);
+        run.driver.step(serial, 12);
+        expect(run.member().state == LandWalkState::deployed, "setup: the holder that fires packed stands deployed");
+        const auto origin = run.unit().position;
+        run.order(AttackPayload{2});
+        run.driver.step(serial);
+        if (!automatic || !distant) {
+            run.driver.step(serial, 60);
+            expect(run.member().state == LandWalkState::deployed && run.unit().position == origin,
+                "WLAB-90: it stays deployed for a target in reach, and always with Auto_Deploys No");
+            continue;
+        }
+        expect(run.member().state == LandWalkState::undeploying && run.unit().order.kind == OrderKind::attack
+            && run.unit().order.target == 2, "WLAB-90: neither its mounts nor a gun that fires packed keeps it deployed");
+        resume(run, 6, "WLAB-90: its pending attack restores during the pack-up");
+        bool fired = false, deployed = false;
+        for (int tick = 0; tick < 1800 && !fired; ++tick) {
+            for (const auto& event : take(run.driver.session.step(serial)).snapshot->combat_events())
+                fired = fired || (event.shooter == run.body && event.kind == CombatEventKind::weapon_fired);
+            deployed = deployed || run.member().state >= LandWalkState::deploying;
+        }
+        expect(fired && !deployed && run.unit().position.x > origin.x,
+            "WLAB-90: it walks into reach and fires packed, without deploying again");
+    }
+    // A standing child holds its builder in place.
+    {
+        constexpr TypeId site = 17, result = 18;
+        auto input = make(Holder::builder, true);
+        input.setup.units[1].position.x = whole(850);
+        for (const auto type : {site, result}) {
+            auto health = input.content.durability.profiles.front();
+            health.type_id = type;
+            input.content.durability.profiles.push_back(health);
+        }
+        auto& seller = input.content.land.builder_sellers[member_a];
+        seller.blocking_radius = whole(10);
+        seller.offers.push_back({1, {site, result, whole(185), 10, 10, false}, {}, PadSaleProfile{result}});
+        Run run(std::move(input));
+        run.order(deploy);
+        run.driver.step(serial, 12);
+        must(run.driver.session.submit({{run.driver.session.completed_tick(), 1, run.driver.sequence++}, {run.body}, PadBuildPayload{site}}));
+        run.driver.step(serial);
+        expect(run.driver.session.pads().contains(run.body), "setup: the builder has a site");
+        const auto origin = run.unit().position;
+        run.order(away);
+        run.driver.step(serial, 60);
+        expect(run.member().state == LandWalkState::deployed && run.unit().position == origin
+            && run.driver.session.pads().contains(run.body), "WLAB-90: a builder with a site stays deployed");
+    }
+}
+
+// A-07: an enemy abeam, just beyond its reach to the packed launcher, finds it once it deploys wide and loses it again when it packs.
+void deployed_target_width(Scene source) {
+    const sim::InlineExecutor serial;
+    for (auto& row : source.content.combat.footprints) if (row.type_id == member_a) row.deployed_beam_extent = whole(20);
+    source.setup.units[0].position = {whole(400), whole(400), {}};
+    const auto places = [](const TacticalSession& session) {
+        const auto ids = find_ids(session);
+        return std::pair{session.unit_state(ids.a)->position, session.unit_state(ids.b)->position};
+    };
+    // 310 away on the side the spotter is not on: the guns reach 300 plus the target's half width (2 packed, 20 deployed).
+    const auto [launcher, spotter] = places(take(TacticalSession::create(source.setup, source.content)));
+    const auto aside = spotter.y > launcher.y ? whole(-310) : whole(310);
+    source.setup.units[1].position = {launcher.x, Fixed::from_raw(launcher.y.raw() + aside.raw()), {}};
+    Driver driver(source);
+    auto& session = driver.session;
+    const auto ids = find_ids(session);
+    EntityId enemy{}, root{};
+    for (const auto& instance : session.snapshot()->instances()) if (instance.type_id == enemy_member) enemy = instance.entity_id;
+    const auto body = [&] { return *std::ranges::find(session.land_movement()->members(), ids.a, &LandMovingMember::object); };
+    root = session.land_movement()->squads()[body().squad].object;
+    const auto order = [&](const AbilityAction action) {
+        must(session.submit({{session.completed_tick(), 1, driver.sequence++}, {root}, AbilityPayload{AbilityKind::deploy, action}}));
+    };
+    const auto held = [&] { return session.combat_state(enemy)->attack_target; };
+    driver.step(serial, 90);
+    expect(body().state == LandWalkState::stopped && held() == invalid_entity_id, "A-07: a packed launcher is out of reach");
+    order(AbilityAction::activate);
+    driver.step(serial, 90);
+    expect(body().state == LandWalkState::deployed && held() == ids.a, "A-07: its deployed width brings it into reach");
+    order(AbilityAction::deactivate);
+    driver.step(serial, 90);
+    expect(body().state == LandWalkState::stopped && held() == invalid_entity_id, "A-07: packed up, it is out of reach again");
+}
+
 // LC-31: body only, mobile escort mounts, then a mobile body with deployed mounts.
 // The second independent wrapper has no DEPLOY slot (the spotter shape).
 void deployment_fire(const std::shared_ptr<const LandTerrain>& terrain) {
@@ -1953,9 +2571,12 @@ void deployment_fire(const std::shared_ptr<const LandTerrain>& terrain) {
         }
         return result;
     };
+    automatic_deployment(scene(false, false));
     deployment_orders(scene(false, false));
+    deployed_target_width(scene(false, false));
     deployment_chase(scene(false, false));
     deployment_hunt(scene(false, false));
+    deployed_orders(scene(false, false));
     live_deployment_pose(scene(false, false));
     // The local HUD reads a particular published tick, even when the sim has
     // already completed the next one. Use the same independent launcher/spotter pair.
@@ -2062,9 +2683,8 @@ void deployment_fire(const std::shared_ptr<const LandTerrain>& terrain) {
     }
     for (const auto& [mount, mobile_body] : {std::pair{false, false}, std::pair{true, false}, std::pair{true, true}}) {
         auto manual = scene(mount, mobile_body);
-        // The old packed attack expectation was contradicted for the single launcher.
-        // Keep the closed-battery checks on the distinct WLAB-19 layout.
-        if (!mount) manual.content.abilities.profiles.front().abilities.push_back(row(AbilityKind::swap_weapons, 0, 0));
+        // WLAB-90: with Auto_Deploys No only the button switches the holder. deployed_orders covers the default.
+        manual.content.land.fire_deployments.at(member_a).auto_deploys = false;
         Driver driver(std::move(manual));
         auto& session = driver.session;
         driver.step(serial);
@@ -2121,7 +2741,7 @@ void deployment_fire(const std::shared_ptr<const LandTerrain>& terrain) {
         auto peer = take(checkpoint::load_tactical_checkpoint(saved, identities, factory(driver.scene.content), serial));
         expect(peer.work.resimulated_ticks == 0 && checkpoint_bytes(peer.session) == saved,
             "LC-31: restore the deployment start and the later attack order independently");
-        // Neither the swap-weapons nor the mounted layout can deploy on an attack chase.
+        // A holder with Auto_Deploys No cannot deploy on an attack chase.
         // Backdate both copies of the order, leaving the switch and clip in sync.
         {
             auto invalid = take(checkpoint::load_tactical_checkpoint(saved, identities, factory(driver.scene.content), serial));
@@ -2154,7 +2774,6 @@ void deployment_fire(const std::shared_ptr<const LandTerrain>& terrain) {
             && session.unit_state(ids.a)->position == at.position,
             "LC-31: reverse partitions agree through completion and the held frame");
         driver.order({root}, pack);
-        move();
         shots(5, std::nullopt);
         expect(body(ids.a).state == LandWalkState::undeploying && body(ids.a).deployment_frame == whole(4)
             && session.unit_state(ids.a)->order.kind == OrderKind::stop, "LC-31: pack-up keeps mobility and guns locked");
@@ -2392,7 +3011,7 @@ void builder_transitions(const std::shared_ptr<const LandTerrain>& terrain) {
         for (auto& source : company.company.members) source.create_team = false;
         company.members.back().type = member_a;
         result.content.land.builders[member_a] = {
-            {10, whole(15), 6, 8}, {11, whole(24), 5, 6}, whole(2), {whole(1), whole(2), whole(3)}};
+            {10, whole(15), 6, 8}, {11, whole(24), 5, 6}, whole(2), {whole(1), whole(2), whole(3)}, false};
         return result;
     };
     const AbilityPayload deploy{AbilityKind::deploy, AbilityAction::activate};
@@ -2433,7 +3052,7 @@ void builder_transitions(const std::shared_ptr<const LandTerrain>& terrain) {
         && !session.land_ability_motion(b)->deployed && !session.land_builder_attachment(b),
         "WLAB-17: a cancelled entry starts a separate exit and never opens a site");
     driver.order({commands.back()}, deploy);
-    must(driver.session.submit({{session.completed_tick(), 1, driver.sequence++}, commands,
+    must(driver.session.submit({{session.completed_tick(), 1, driver.sequence++}, {commands.front()},
         MovePayload{{whole(400), whole(150), {}}}}));
     driver.step(serial, 2);
     expect(body(a).state == LandWalkState::deploying && body(a).deployment_frame == whole(5)
@@ -2617,12 +3236,20 @@ void jump_and_deploy(const std::shared_ptr<const LandTerrain>& terrain) {
     const auto encode = [](const auto& value) { sim::tactical::checkpoint_detail::Writer out; out(value); return std::move(out.bytes); };
     const auto records_bytes = encode(records);
     const std::uint64_t no_searches = 0;
-    const auto searches_bytes = encode(no_searches);
+    // LBS-02/07, LC-66: the base shield states, the shield crossings and the bombardment records (none here) follow the
+    // motion map, before the search count.
+    auto searches_bytes = encode(std::vector<session_detail::LandBaseShield>{});
+    const auto crossing_bytes = encode(std::vector<session_detail::LandShieldCrossing>{});
+    searches_bytes.insert(searches_bytes.end(), crossing_bytes.begin(), crossing_bytes.end());
+    const auto bombard_bytes = encode(std::vector<session_detail::LandBombardment>{});
+    searches_bytes.insert(searches_bytes.end(), bombard_bytes.begin(), bombard_bytes.end());
+    const auto count_bytes = encode(no_searches);
+    searches_bytes.insert(searches_bytes.end(), count_bytes.begin(), count_bytes.end());
     const bool layout = section.size() > records_bytes.size() + searches_bytes.size()
         && std::equal(searches_bytes.begin(), searches_bytes.end(), section.end() - static_cast<std::ptrdiff_t>(searches_bytes.size()))
         && std::equal(records_bytes.begin(), records_bytes.end(),
             section.end() - static_cast<std::ptrdiff_t>(searches_bytes.size() + records_bytes.size()));
-    expect(layout, "WLAB-16/17: the land section ends with the ability motion map, ascending id, then the search count");
+    expect(layout, "WLAB-16/17: the land section ends with the ability motion map, ascending id, then the (empty) base shield states and crossings and the search count");
     if (!layout) return;
     const auto with_records = [&](const std::map<EntityId, session_detail::LandAbilityMotion>& changed) {
         Bytes bytes(section.begin(), section.end() - static_cast<std::ptrdiff_t>(searches_bytes.size() + records_bytes.size()));
@@ -2778,9 +3405,11 @@ void jump_capability(const std::shared_ptr<const LandTerrain>& terrain) {
         scene.content.land.companies.front().members.back().locomotion.acceleration = tiny;
         cannot_land(std::move(scene));
     }
-    // The point itself is level. B's offset along +Y puts it on the slope. With a blocked point
-    // the open position lies back toward the squad, on a rise absent from the requested column.
-    const auto field = [](const int height, const bool blocked) {
+    // The point itself is level. B's offset along +Y puts it on the slope. With a blocked point the search tries every ring from
+    // the squad's facing, +X here. The rings of 1, 2.8, 5.4 and 8.8 stay inside the closed cell, 10 to each side of the point. The
+    // first place on the ring of 13 is open, in the next column east. `rise` is that column, 31, or the one west of the point, 29,
+    // which the search does not reach. The requested column stays level.
+    const auto field = [](const int height, const bool blocked, const int rise = 31) {
         LandTerrainInput input;
         input.width = 48; input.height = 40; input.spacing = whole(20);
         input.movement_masks = {{"walker", walker}};
@@ -2788,7 +3417,7 @@ void jump_capability(const std::shared_ptr<const LandTerrain>& terrain) {
         input.heights[7 * 48 + 20] = whole(10); // intermediate ridge
         if (blocked) {
             input.passability[7 * 48 + 30] = wall;
-            input.heights[7 * 48 + 29] = input.heights[8 * 48 + 29] = whole(height);
+            input.heights[static_cast<std::size_t>(7 * 48 + rise)] = input.heights[static_cast<std::size_t>(8 * 48 + rise)] = whole(height);
         } else input.heights[8 * 48 + 30] = whole(height);
         return std::make_shared<const LandTerrain>(take(LandTerrain::build(std::move(input))));
     };
@@ -2802,6 +3431,19 @@ void jump_capability(const std::shared_ptr<const LandTerrain>& terrain) {
         auto scene = make_flight_scene(field(10, true), true);
         scene.content.land.jumps.back().lift_ratio = {};
         cannot_land(std::move(scene));
+    }
+    {
+        auto scene = make_flight_scene(field(10, true, 29), true);
+        scene.content.land.jumps.back().lift_ratio = {};
+        Driver driver(std::move(scene));
+        driver.step(serial, 2);
+        const auto crew = find_ids(driver.session);
+        wait(driver, point);
+        driver.step(serial);
+        const auto landing = state(driver, crew.container).position;
+        expect(motion(driver, crew.a).jump_phase == 2 && motion(driver, crew.b).jump_phase == 2
+            && landing.x > whole(612) && landing.x < whole(614) && landing.y > whole(139) && landing.y < whole(141),
+            "WLAB-16: beside a closed point the squad lands on the side it faces, whatever rises behind it");
     }
     {
         auto scene = make_flight_scene(terrain, true);
@@ -3188,7 +3830,7 @@ void jump_flight(const std::shared_ptr<const LandTerrain>& terrain) {
         expect(boarding.session.unit_state(carrier).value().contained.size() == 2, "G-02: the same order boards both members after landing");
     }
 
-    // A point on ground the enemy company holds: the squad flies there and lands on the nearest open position.
+    // A point the enemy company holds: seven frames before the landing the squad goes for a place at least 50 units away.
     {
         Driver blocked(make_flight_scene(terrain, true));
         blocked.step(serial, 2);
@@ -3202,8 +3844,51 @@ void jump_flight(const std::shared_ptr<const LandTerrain>& terrain) {
         Fixed away{};
         static_cast<void>(sim::math::try_length(sim::math::Vec2{Fixed::from_raw(there.x.raw() - enemy.x.raw()),
             Fixed::from_raw(there.y.raw() - enemy.y.raw())}, away));
-        expect(motion(blocked, blocked_ids.a).jump_phase == 0 && away > Fixed{} && away < whole(150),
-            "WLAB-16: a point the ground does not leave open lands the squad on the nearest open position");
+        expect(motion(blocked, blocked_ids.a).jump_phase == 0 && away > whole(49) && away < whole(150),
+            "WLAB-16: a squad whose landing place holds another body lands on a new one, 50 units or more away");
+        expect(position(blocked, 2) == enemy, "WLAB-16: the body on the ground is not pushed aside by the squad in the air");
+    }
+
+    // The place is looked at until it is found clear, not up to the last frame: a body that walks in after that does not send the
+    // squad away. The enemy company walks over the point, in each run two ticks later. Its box meets the squad's within 4 units.
+    {
+        int walked_in = 0;
+        for (int start = 0; start <= 60; start += 2) {
+            auto scene = make_flight_scene(terrain, true);
+            scene.setup.units[1].position = {whole(600), whole(290), {}};
+            Driver late(std::move(scene));
+            late.step(serial, 2);
+            const auto crew = find_ids(late.session);
+            const auto apart = [&](const EntityId unit) {
+                const auto now = position(late, unit);
+                return distance({now.x, now.y}, {point.x, point.y});
+            };
+            jump_to(late, crew.container);
+            bool arriving = false, clear_first = false, held_later = false;
+            Bytes saved;
+            std::uint64_t saved_at = 0;
+            for (int tick = 0; tick < 200 && motion(late, crew.a).jump_phase != 3; ++tick) {
+                if (tick == start)
+                    must(late.session.submit({{late.session.completed_tick(), 2, late.sequence++}, {2}, MovePayload{{whole(600), whole(30), {}}}}));
+                late.step(serial);
+                if (motion(late, crew.a).jump_phase != 2) continue;
+                if (arriving) {
+                    if (saved.empty()) { saved = checkpoint_bytes(late.session); saved_at = late.session.completed_tick(); }
+                    held_later = held_later || apart(2) < whole(3);
+                } else if (apart(crew.a) <= whole(46)) { // seven frames of 6.67 units are left
+                    arriving = true; clear_first = apart(2) > whole(8);
+                }
+            }
+            if (!clear_first || !held_later) continue;
+            ++walked_in;
+            expect(motion(late, crew.a).jump_phase == 3 && apart(crew.container) < whole(1),
+                "WLAB-16: a body that walks in after the place was found clear does not send the squad away");
+            auto resumed = take(checkpoint::load_tactical_checkpoint(saved, checkpoint::tactical_identities(late.scene.setup.content_identity),
+                factory(late.scene.content), serial));
+            while (saved_at++ < late.session.completed_tick()) static_cast<void>(take(resumed.session.step(serial)));
+            expect(checkpoint_bytes(resumed.session) == checkpoint_bytes(late.session), "WLAB-16: a save keeps that the place was found clear");
+        }
+        expect(walked_in > 0, "WLAB-16: a run has the enemy walk in during the last frames");
     }
 
     // A ground unit on the flight line neither stops nor pushes the flight: the enemy company stands on the line to the point.
@@ -3578,6 +4263,8 @@ void cloak_orders(const std::shared_ptr<const LandTerrain>& terrain) {
         if (revealed == invalid_entity_id) revealed = fired();
         expect(revealed != invalid_entity_id && !run.session.ability_state(revealed)->stealth_on
             && slot_of(run.session, revealed, kind).active, "WST-05: a fresh attack reveals its shooter but keeps the timer");
+        expect(revealed != invalid_entity_id && instance_of(run.session, revealed).stun_revealed,
+            "WST-05: the first shot ends the cloak with the 0.3 s fade");
 
         Driver moving(std::move(scene));
         must(moving.session.submit({{0, 1, moving.sequence++}, {ids.container}, MovePayload{{whole(500), whole(300), {}}}}));
@@ -3668,12 +4355,20 @@ void weapon_modes_and_swaps(const std::shared_ptr<const LandTerrain>& terrain) {
         const auto encode = [](const auto& value) { sim::tactical::checkpoint_detail::Writer out; out(value); return std::move(out.bytes); };
         const auto records_bytes = encode(records);
         const std::uint64_t no_searches = 0;
-        const auto searches_bytes = encode(no_searches);
+        // LBS-02/07, LC-66: the base shield states, the shield crossings and the bombardment records (none here) follow the
+        // motion map, before the search count.
+        auto searches_bytes = encode(std::vector<session_detail::LandBaseShield>{});
+        const auto crossing_bytes = encode(std::vector<session_detail::LandShieldCrossing>{});
+        searches_bytes.insert(searches_bytes.end(), crossing_bytes.begin(), crossing_bytes.end());
+        const auto bombard_bytes = encode(std::vector<session_detail::LandBombardment>{});
+        searches_bytes.insert(searches_bytes.end(), bombard_bytes.begin(), bombard_bytes.end());
+        const auto count_bytes = encode(no_searches);
+        searches_bytes.insert(searches_bytes.end(), count_bytes.begin(), count_bytes.end());
         const bool layout = section.size() > records_bytes.size() + searches_bytes.size()
             && std::equal(searches_bytes.begin(), searches_bytes.end(), section.end() - static_cast<std::ptrdiff_t>(searches_bytes.size()))
             && std::equal(records_bytes.begin(), records_bytes.end(),
                 section.end() - static_cast<std::ptrdiff_t>(searches_bytes.size() + records_bytes.size()));
-        expect(layout, "WLAB-19/71: the land section ends with the ability motion map carrying the projectile indices");
+        expect(layout, "WLAB-19/71: the land section ends with the ability motion map carrying the projectile indices, then the base shield states and crossings and the search count");
         if (layout) {
             const auto with_records = [&](const std::map<EntityId, session_detail::LandAbilityMotion>& changed) {
                 Bytes bytes(section.begin(), section.end() - static_cast<std::ptrdiff_t>(searches_bytes.size() + records_bytes.size()));
@@ -3993,6 +4688,97 @@ void check_control_restore(const Driver& driver, const char* message, EntityId r
     if (loaded && replacement != invalid_entity_id) check_restored_grid(loaded.value().session, replacement);
 }
 
+// WLAB-83: a unit a conversion blast turned keeps its shield but never recharges it, and loses its maximum hull over its
+// die time, a keyed tenth either way each frame, straight from the hull and with no killer.
+void land_conversion_decay(const std::shared_ptr<const LandTerrain>& terrain) {
+    const sim::InlineExecutor serial;
+    const auto scene = [&](const std::uint64_t categories) {
+        auto setup = make_scene(terrain);
+        setup.content.land.ability_effects = make_land_ability_effects();
+        setup.content.abilities.profiles.front().abilities = {row(AbilityKind::area_effect_convert, 0, 7)};
+        setup.content.land.conversion_blasts[member_a] = {whole(1000), categories};
+        setup.content.combat.profiles[1].category_bits = 4;
+        auto& enemy = setup.content.durability.profiles[1];
+        enemy.max_shields = whole(1000);
+        enemy.shield_refresh = whole(50);
+        return setup;
+    };
+    const auto target = [](const Driver& driver) -> EntityId {
+        for (const auto& unit : driver.session.snapshot()->instances())
+            if (unit.type_id == enemy_member) return unit.entity_id;
+        throw std::runtime_error("missing enemy member");
+    };
+    // A shield below its maximum, then the blast.
+    const auto start = [&](Driver& driver) {
+        const auto victim = target(driver);
+        must(driver.session.submit({{driver.session.completed_tick(), 1, driver.sequence++}, {victim}, DamagePayload{whole(500)}}));
+        driver.step(serial);
+        driver.order({1}, {AbilityKind::area_effect_convert, AbilityAction::activate});
+        driver.step(serial);
+        return victim;
+    };
+    // The share of one frame at 100000 hull: whole hull over the die time, then over 30 frames.
+    const auto share = [](const std::int64_t seconds) { return whole(100000).raw() / seconds / 30; };
+    const auto within = [](const std::int64_t loss, const std::int64_t frames, const std::int64_t each) {
+        return loss >= frames * (each - each / 10) - frames && loss <= frames * (each + each / 10) + frames;
+    };
+    // Mara Jade's variant converts infantry only; the Emperor's infantry and vehicles. Both mark the unit alike.
+    for (const std::uint64_t categories : {std::uint64_t{4}, std::uint64_t{4 | 8}}) {
+        auto setup = scene(categories);
+        Driver driver(setup);
+        const auto victim = start(driver);
+        expect(driver.session.unit_state(victim)->owner == 1, "WLAB-83: the blast turns the unit");
+        const auto shields = driver.session.durability_state(victim)->shields;
+        const auto hull = driver.session.durability_state(victim)->hull;
+        driver.step(serial, 60);
+        const auto after = *driver.session.durability_state(victim);
+        expect(shields < whole(1000) && after.shields == shields, "WLAB-83: a converted unit's shield never recharges");
+        expect(hull < whole(100000) && within(hull.raw() - after.hull.raw(), 60, share(120)),
+            "WLAB-83: without an authored time the unit loses its hull over 120 s, a tenth either way per frame");
+        check_control_restore(driver, "WLAB-83: the conversion mark restores with the battle");
+        auto resumed = take(checkpoint::load_tactical_checkpoint(checkpoint_bytes(driver.session),
+            checkpoint::tactical_identities(setup.setup.content_identity), factory(driver.scene.content), serial));
+        take(resumed.session.step(serial));
+        driver.step(serial);
+        expect(resumed.session.durability_state(victim)->hull == driver.session.durability_state(victim)->hull,
+            "WLAB-83: a restored battle draws the same decay");
+    }
+    {
+        auto setup = scene(2);
+        Driver driver(setup);
+        const auto victim = start(driver);
+        const auto shields = driver.session.durability_state(victim)->shields;
+        driver.step(serial, 60);
+        const auto after = *driver.session.durability_state(victim);
+        expect(driver.session.unit_state(victim)->owner == 2 && after.hull == whole(100000) && shields < whole(1000)
+            && after.shields > shields,
+            "WLAB-83: a unit the blast did not turn keeps its hull and recharges its shield");
+    }
+    {
+        auto setup = scene(4);
+        setup.content.land.converted_die_seconds[enemy_member] = whole(1);
+        Driver driver(setup);
+        const auto victim = start(driver);
+        std::uint64_t frames = 0;
+        while (driver.session.unit_state(victim) && frames < 40) { driver.step(serial); ++frames; }
+        expect(!driver.session.unit_state(victim) && frames >= 27 && frames <= 34 && driver.deaths.contains(victim),
+            "WLAB-83: an authored die time of 1 s destroys the unit in about 30 frames");
+        const auto losses = driver.session.snapshot()->losses();
+        expect(std::any_of(losses.begin(), losses.end(), [](const auto& loss) {
+            return loss.type == enemy_member && loss.owner == 1 && loss.killer == 0;
+        }), "WLAB-83: the decay death credits no player");
+    }
+    {
+        auto setup = scene(4);
+        setup.content.land.converted_die_seconds[enemy_member] = {};
+        Driver driver(setup);
+        const auto victim = start(driver);
+        driver.step(serial, 30);
+        expect(driver.session.unit_state(victim)->owner == 1 && driver.session.durability_state(victim)->hull == whole(100000),
+            "WLAB-83: a die time of 0 turns the unit without decay");
+    }
+}
+
 void land_conversions(const std::shared_ptr<const LandTerrain>& terrain) {
     const sim::InlineExecutor serial;
     const auto scene = [&](AbilityKind kind) {
@@ -4075,6 +4861,9 @@ void land_conversions(const std::shared_ptr<const LandTerrain>& terrain) {
         expect(driver.session.unit_state(2)->order.kind == OrderKind::move
             && slot_of(driver.session, actor, AbilityKind::force_confuse).ready_tick == 7,
             "WLAB-53: the confused leader moves its squad and the caster recharges");
+        const auto heard = cues_of(driver.session, Moment::activated);
+        expect(heard.size() == 1 && heard.front().object == actor && heard.front().kind == AbilityKind::force_confuse
+            && heard.front().tick + 1 == driver.session.completed_tick(), "WLAB-85: the wave sounds once, on its caster, with the order");
         const auto saved = checkpoint_bytes(driver.session);
         auto resumed = take(checkpoint::load_tactical_checkpoint(saved, checkpoint::tactical_identities(setup.setup.content_identity),
             factory(setup.content), serial));
@@ -4129,6 +4918,10 @@ void land_conversions(const std::shared_ptr<const LandTerrain>& terrain) {
         expect(driver.session.ledgers().front().credits.raw() == before.raw() - whole(600).raw()
             && slot_of(driver.session, actor, AbilityKind::tactical_bribe).ready_tick == 7,
             "WLAB-69: pay the container price once and start recharge on success");
+        const auto paid = cues_of(driver.session, Moment::succeeded);
+        expect(paid.size() == 1 && paid.front().object == actor && paid.front().target == victim && paid.front().holder == member_a
+            && paid.front().owner == 1 && (paid.front().visible_to & 1U) != 0 && cues_of(driver.session, Moment::refused).empty(),
+            "WLAB-85: a paid bribe sounds once on the caster");
         check(driver, victim);
         setup.content.land.bribe_prices[enemy_company] = whole(1001);
         Driver poor(setup);
@@ -4137,6 +4930,14 @@ void land_conversions(const std::shared_ptr<const LandTerrain>& terrain) {
         expect(poor.session.unit_state(victim)->owner == 2 && poor.session.ledgers().front().credits == before
             && slot_of(poor.session, actor, AbilityKind::tactical_bribe).ready_tick == 0,
             "WLAB-69: insufficient funds spend neither credits nor recharge");
+        const auto refused = cues_of(poor.session, Moment::refused);
+        expect(refused.size() == 1 && refused.front().object == actor && cues_of(poor.session, Moment::succeeded).empty(),
+            "WLAB-85: a bribe the player cannot pay gives the refusal");
+        poor.step(serial, land_cue_services + 1);
+        poor.order({1}, {AbilityKind::tactical_bribe, AbilityAction::activate, victim});
+        poor.step(serial);
+        const auto left = poor.session.snapshot()->land_cues();
+        expect(left.size() == 1 && left.front().tick + 1 == poor.session.completed_tick(), "WLAB-85: old cues leave the list");
     }
     {
         auto setup = scene(AbilityKind::area_effect_convert);
@@ -4182,6 +4983,12 @@ void land_conversions(const std::shared_ptr<const LandTerrain>& terrain) {
         expect(driver.session.unit_state(victim)->owner == 2
             && slot_of(driver.session, 1, AbilityKind::targeted_hack).ready_tick == hack_rech,
             "WLAB-67: the container recharges while the individual hacker animates");
+        const auto shown = driver.session.snapshot()->land_beams();
+        expect(shown.size() == 1 && shown.front().caster == find_ids(driver.session).a && shown.front().victim == victim
+            && shown.front().kind == AbilityKind::targeted_hack && shown.front().holder == container_type
+            && shown.front().started == shown.front().cast && shown.front().finish == shown.front().cast + 3
+            && checkpoint_detail::Access::state_for_testing(driver.session).land->held_by_attack(shown.front().caster),
+            "WLAB-67, WLAB-87: the hacker stands and its lightning runs from the order to the end of the clip");
         const auto pending = checkpoint_bytes(driver.session);
         auto hack = take(checkpoint::load_tactical_checkpoint(pending, checkpoint::tactical_identities(setup.setup.content_identity),
             factory(setup.content), serial));
@@ -4190,6 +4997,7 @@ void land_conversions(const std::shared_ptr<const LandTerrain>& terrain) {
         expect(hack.session.unit_state(victim)->owner == 1, "WLAB-67: restored hack completes at the original deadline");
         driver.step(serial);
         check(driver, victim);
+        expect(driver.session.snapshot()->land_beams().empty(), "WLAB-87: the hack's lightning ends with its clip");
     }
 }
 
@@ -4430,7 +5238,7 @@ void payload_contracts(const std::shared_ptr<const LandTerrain>& terrain) {
             "LR11-09: the carrier's death does not damage its teammate");
     }
     for (const auto kind : {K::self_destruct, K::untargeted_sticky_bomb, K::sticky_bomb, K::place_remote_bomb,
-             K::proximity_mines, K::radioactive_contaminate, K::summon, K::deploy_troopers}) {
+             K::radioactive_contaminate, K::summon, K::deploy_troopers}) {
         auto scene = make_scene(terrain);
         scene.content.land.ability_effects = make_land_ability_effects();
         auto ability = row(kind, kind == K::self_destruct ? 2 : 0, 30);
@@ -4444,11 +5252,12 @@ void payload_contracts(const std::shared_ptr<const LandTerrain>& terrain) {
         payload.delay = 1;
         payload.interval = 2;
         payload.fuse = kind == K::radioactive_contaminate ? 4 : 0;
-        if (kind == K::self_destruct) {
+        if (kind == K::self_destruct || kind == K::untargeted_sticky_bomb) {
             auto& spawn = ability.spawned.emplace();
             spawn.type = payload.object;
             spawn.blast.damage = payload.damage;
             spawn.blast.radius = payload.radius;
+            spawn.blast.max_delay = {}; // WAD-17: every stock blast sets it
         }
         auto& rows = scene.content.abilities.profiles.front().abilities;
         rows = {ability};
@@ -4489,6 +5298,10 @@ void payload_contracts(const std::shared_ptr<const LandTerrain>& terrain) {
             expect(driver.diagnostics == 1 && last_mentions(driver, "recharging"),
                 "WLAB-06: the original thrower remains subject to recharge before handler admission");
         }
+        const auto started = cues_of(driver.session, Moment::activated);
+        const bool sounds = kind == K::sticky_bomb || kind == K::radioactive_contaminate;
+        expect(started.size() == (sounds ? 1U : 0U) && (!sounds || started.front().object == ids.a),
+            "WLAB-85: a grenade and a spray sound on the caster with the order, and a second thrower adds nothing");
         auto slot = slot_of(driver.session, ids.a, kind);
         expect(kind == K::self_destruct ? slot.active : !slot.active && slot.ready_tick == (kind == K::summon ? 31U : 30U),
             "payload starts the authored countdown or cooldown");
@@ -4505,7 +5318,25 @@ void payload_contracts(const std::shared_ptr<const LandTerrain>& terrain) {
             expect(driver.session.durability_state(enemy)->hull == whole(100000), "remote charge waits for command");
             driver.order({ids.container}, {K::detonate_remote_bomb, AbilityAction::activate});
         }
-        driver.step(serial, 4);
+        if (kind == K::radioactive_contaminate) {
+            expect(cues_of(driver.session, Moment::contaminated).empty() && driver.session.snapshot()->land_runs().empty(),
+                "WLAB-85: the contamination is not there before its delay");
+            driver.step(serial);
+            const auto runs = driver.session.snapshot()->land_runs();
+            expect(runs.size() == 1 && runs.front().caster == ids.a && runs.front().kind == kind && runs.front().holder == member_a
+                && runs.front().started + 1 == driver.session.completed_tick(), "WLAB-85: the spray runs from the contamination on");
+        }
+        driver.step(serial, kind == K::radioactive_contaminate ? 3 : 4);
+        if (kind == K::radioactive_contaminate) {
+            const auto appeared = cues_of(driver.session, Moment::contaminated);
+            expect(appeared.size() == 1 && appeared.front().caster == ids.a && appeared.front().object == invalid_entity_id
+                && appeared.front().type == enemy_company && appeared.front().owner == 1 && appeared.front().position == victim_position
+                && (appeared.front().visible_to & 1U) != 0, "WLAB-85: the contamination sounds once, at its point, however often it hurts");
+        }
+        const auto arrived = cues_of(driver.session, Moment::summoned);
+        expect(arrived.size() == (kind == K::summon ? 1U : 0U), "WLAB-85: only a summoned creature has the arrival cue");
+        if (!arrived.empty()) expect(arrived.front().caster == ids.a && arrived.front().type == enemy_member
+            && driver.session.unit_state(arrived.front().object)->owner == 1, "WLAB-85: the creature itself sounds, not its command wrapper");
         if (kind == K::summon || kind == K::deploy_troopers) {
             const auto released = [&] {
                 for (const auto& body : driver.session.snapshot()->instances())
@@ -4534,6 +5365,236 @@ void payload_contracts(const std::shared_ptr<const LandTerrain>& terrain) {
                 "a placed blast or timed spray reaches the hostile body");
             if (kind == K::self_destruct) expect(!driver.session.unit_state(ids.a), "self destruct removes its carrier");
         }
+    }
+}
+
+// WLAB-70, WHZ-61: a team lays one set of mines. Each is a body with one point of health that can be shot, and its death makes
+// the blast, whether an enemy came near or a shot hit it.
+void land_mines(const std::shared_ptr<const LandTerrain>& terrain) {
+    constexpr TypeId mine_type = 17;
+    constexpr std::uint32_t count = 6, delay = 90, recharge = 300;
+    const sim::InlineExecutor serial;
+    using K = AbilityKind;
+    const auto mine_scene = [&](const std::int64_t scatter, const bool armed_enemy) {
+        auto scene = make_scene(terrain);
+        scene.content.land.ability_effects = make_land_ability_effects();
+        for (auto& gun : scene.content.combat.profiles)
+            if (gun.type_id != enemy_member || !armed_enemy) gun.weapons.clear();
+        DurabilityProfile health;
+        health.type_id = mine_type; health.max_hull = whole(1); health.allow_diminishing_firepower = false;
+        scene.content.durability.profiles.push_back(health);
+        CombatProfile body;
+        body.type_id = mine_type; body.living_projectile_collision = true;
+        body.collision = CollisionBox{{whole(-2), whole(-2), whole(-2)}, {whole(2), whole(2), whole(4)}};
+        ShotProfile blast;
+        blast.speed = whole(6); blast.damage_type = 0;
+        blast.blast.damage = whole(20); blast.blast.radius = whole(30); blast.blast.max_delay = {};
+        body.death_projectiles.push_back(blast);
+        scene.content.combat.profiles.push_back(body);
+        auto ability = row(K::proximity_mines, 0, recharge);
+        auto& payload = ability.land_payload.emplace();
+        payload.object = mine_type;
+        payload.max_range = whole(1400); payload.trigger_radius = whole(30);
+        payload.count = count; payload.delay = delay;
+        payload.scatter = whole(50);
+        for (auto& held : scene.content.abilities.profiles) held.abilities = {ability};
+        for (auto& held : scene.content.abilities.profiles)
+            if (held.type_id == container_type) held.abilities.front().land_payload->scatter = whole(scatter);
+        return scene;
+    };
+    const auto of_type = [](const TacticalSession& session, const TypeId type) {
+        std::vector<TacticalInstance> result;
+        for (const auto& unit : session.snapshot()->instances()) if (unit.type_id == type) result.push_back(unit);
+        return result;
+    };
+    const auto lay = [&](Driver& driver, const sim::math::Vec3 point, const sim::PartitionExecutor& executor) {
+        AbilityPayload order{K::proximity_mines, AbilityAction::activate};
+        order.position = point;
+        driver.order({find_ids(driver.session).container}, order);
+        driver.step(executor);
+    };
+    {
+        Driver driver(mine_scene(60, false));
+        const auto ids = find_ids(driver.session);
+        const sim::math::Vec3 marker{whole(300), whole(300), {}};
+        lay(driver, marker, serial);
+        const auto mines = of_type(driver.session, mine_type);
+        expect(driver.diagnostics == 0 && mines.size() == count, "WLAB-70: a team of two lays one set of six mines");
+        std::set<std::pair<std::int64_t, std::int64_t>> places;
+        std::int64_t widest = 0;
+        bool near = true, sound = true;
+        for (const auto& mine : mines) {
+            const auto at = driver.session.unit_state(mine.entity_id)->position;
+            const auto x = (at.x.raw() - marker.x.raw()) / Fixed::scale, y = (at.y.raw() - marker.y.raw()) / Fixed::scale;
+            places.emplace(at.x.raw(), at.y.raw());
+            near = near && x * x + y * y <= 60 * 60;
+            widest = std::max(widest, x * x + y * y);
+            const auto hull = driver.session.durability_state(mine.entity_id);
+            sound = sound && mine.owner == 1 && hull && hull->hull == whole(1)
+                && at.z == terrain->height_at(at.x, at.y).value_or(whole(-1));
+        }
+        expect(places.size() == count && near && widest > 15 * 15, "WLAB-70: the mines are scattered around the marker, not on it");
+        expect(sound, "WLAB-70: each mine stands on the ground, belongs to the player and has its own health");
+        expect(slot_of(driver.session, ids.a, K::proximity_mines).ready_tick == recharge
+            && slot_of(driver.session, ids.b, K::proximity_mines).ready_tick == recharge,
+            "WLAB-70: every member of the team recharges");
+        const auto saved = checkpoint_bytes(driver.session);
+        auto resumed = take(checkpoint::load_tactical_checkpoint(saved,
+            checkpoint::tactical_identities(driver.scene.setup.content_identity), factory(driver.scene.content), serial));
+        expect(resumed.work.resimulated_ticks == 0 && checkpoint_bytes(resumed.session) == saved, "laid mines restore directly");
+        lay(driver, marker, serial);
+        expect(driver.diagnostics == 1 && of_type(driver.session, mine_type).size() == count, "WLAB-06: no second set while it recharges");
+        driver.step(serial, delay + 20);
+        expect(of_type(driver.session, mine_type).size() == count, "WLAB-70: mines do not go off by themselves");
+    }
+    {
+        // The player's own team stands on the mines.
+        Driver driver(mine_scene(0, false));
+        lay(driver, driver.session.unit_state(find_ids(driver.session).a)->position, serial);
+        driver.step(serial, delay + 20);
+        expect(of_type(driver.session, mine_type).size() == count, "WHZ-61: a mine spares its own side");
+    }
+    const auto trigger = [&](const sim::PartitionExecutor& executor, const std::int64_t distance) {
+        Driver driver(mine_scene(0, false));
+        const auto enemy = of_type(driver.session, enemy_member).front().entity_id;
+        auto point = driver.session.unit_state(enemy)->position;
+        point.x = Fixed::from_raw(point.x.raw() + distance * Fixed::scale);
+        lay(driver, point, executor);
+        // Laid on frame 0, so armed on frame 91. The first look after that is on frame 95.
+        while (driver.session.completed_tick() < 95) driver.step(executor);
+        expect(of_type(driver.session, mine_type).size() == count && driver.session.durability_state(enemy)->hull == whole(100000),
+            "WHZ-61: a mine waits until it is armed and looks every fifth frame");
+        driver.step(executor);
+        const bool gone = of_type(driver.session, mine_type).empty();
+        driver.step(executor, 5);
+        return std::tuple{gone, driver.session.durability_state(enemy)->hull, driver.session.projectiles().size(),
+            driver.session.canonical_state_bytes()};
+    };
+    // The blast drifts along its facing until it ends (WPJ-33), here towards the enemy.
+    const auto close = trigger(serial, -25);
+    expect(std::get<0>(close), "WHZ-61: an armed mine goes off under an enemy");
+    expect(std::get<1>(close) == whole(100000 - 20 * std::int64_t{count}) && std::get<2>(close) == 0,
+        "WLAB-70: each mine deals its own blast once");
+    test_support::ReverseOrderExecutor reverse(4);
+    expect(trigger(reverse, -25) == close, "mines agree with reversed partitions");
+    const auto far = trigger(serial, 40);
+    expect(!std::get<0>(far) && std::get<1>(far) == whole(100000), "WHZ-61: an enemy outside the trigger radius is safe");
+    {
+        // Not armed yet, but a hit sets it off as well.
+        Driver driver(mine_scene(0, false));
+        const auto enemy = of_type(driver.session, enemy_member).front().entity_id;
+        lay(driver, driver.session.unit_state(enemy)->position, serial);
+        const auto mine = of_type(driver.session, mine_type).front().entity_id;
+        must(driver.session.submit({{driver.session.completed_tick(), 1, driver.sequence++}, {mine}, DamagePayload{whole(1)}}));
+        driver.step(serial, 5);
+        expect(!driver.session.unit_state(mine) && of_type(driver.session, mine_type).size() == count - 1,
+            "WLAB-70: one hit destroys a mine and leaves the others");
+        expect(driver.session.durability_state(enemy)->hull == whole(100000 - 20), "WLAB-70: a mine that is shot goes off too");
+    }
+    {
+        Driver driver(mine_scene(0, true));
+        auto place = driver.session.unit_state(of_type(driver.session, enemy_member).front().entity_id)->position;
+        place.x = Fixed::from_raw(place.x.raw() - 200 * Fixed::scale);
+        lay(driver, place, serial);
+        driver.step(serial, 600);
+        expect(of_type(driver.session, mine_type).size() < count, "WLAB-70: the enemy's guns pick the mines as targets");
+    }
+    // An order beyond the reach (70 plus the marker's 100): the squad walks towards the point and lays on the first frame in reach.
+    constexpr std::int64_t reach = 170;
+    const sim::math::Vec3 point{whole(550), whole(150), {}};
+    const auto far_scene = [&] {
+        auto scene = mine_scene(0, false);
+        for (auto& held : scene.content.abilities.profiles) {
+            auto& payload = *held.abilities.front().land_payload;
+            payload.max_range = whole(70);
+            payload.mark_front = payload.mark_side = whole(100);
+        }
+        return scene;
+    };
+    const auto centre = [&](const TacticalSession& session) {
+        const auto container = find_ids(session).container;
+        for (const auto& squad : session.land_movement()->squads())
+            if (squad.object == container) return sim::math::Vec3{squad.position.x, squad.position.y, {}};
+        return sim::math::Vec3{};
+    };
+    const auto inside = [&](const TacticalSession& session, const sim::math::Vec3& at, const std::int64_t distance) {
+        return within_range(centre(session), at, whole(distance), RangeMetric::planar);
+    };
+    const auto rested = [&](const TacticalSession& session) {
+        const auto ids = find_ids(session);
+        return slot_of(session, ids.a, K::proximity_mines).ready_tick == 0 && slot_of(session, ids.b, K::proximity_mines).ready_tick == 0;
+    };
+    // Steps until the mines lie there. Every frame before that one began out of reach.
+    const auto walk = [&](TacticalSession& session, const sim::math::Vec3& at, const sim::PartitionExecutor& executor) {
+        for (unsigned frame = 0; frame < 3000; ++frame) {
+            const bool reached = inside(session, at, reach);
+            const bool ready = rested(session);
+            take(session.step(executor));
+            const auto mines = of_type(session, mine_type);
+            if (mines.empty()) {
+                if (reached) return false;
+                continue;
+            }
+            const auto ids = find_ids(session);
+            const auto laid = session.completed_tick() - 1;
+            return reached && ready && mines.size() == count
+                && slot_of(session, ids.a, K::proximity_mines).ready_tick == laid + recharge
+                && slot_of(session, ids.b, K::proximity_mines).ready_tick == laid + recharge
+                && !slot_of(session, ids.container, K::proximity_mines).position
+                && std::all_of(mines.begin(), mines.end(), [&](const auto& mine) {
+                       const auto place = session.unit_state(mine.entity_id)->position;
+                       return place.x == at.x && place.y == at.y;
+                   });
+        }
+        return false;
+    };
+    {
+        Driver driver(far_scene());
+        const auto start = centre(driver.session);
+        lay(driver, point, serial);
+        expect(driver.diagnostics == 0 && of_type(driver.session, mine_type).empty() && rested(driver.session),
+            "WLAB-70: an order beyond the reach is accepted, lays nothing yet and leaves the ability ready");
+        const auto saved = checkpoint_bytes(driver.session);
+        auto resumed = take(checkpoint::load_tactical_checkpoint(saved,
+            checkpoint::tactical_identities(driver.scene.setup.content_identity), factory(driver.scene.content), serial));
+        expect(walk(driver.session, point, serial), "WLAB-70: the squad lays one set at the point on the first frame in reach");
+        test_support::ReverseOrderExecutor reverse(4);
+        expect(walk(resumed.session, point, reverse)
+            && resumed.session.canonical_state_bytes() == driver.session.canonical_state_bytes(),
+            "a waiting mine order survives a checkpoint and agrees with reversed partitions");
+        driver.step(serial, 300);
+        const auto stop = centre(driver.session);
+        driver.step(serial, 10);
+        expect(centre(driver.session) == stop && stop.x > start.x && !inside(driver.session, point, 50),
+            "WLAB-70: the squad stops after laying and does not walk on to the point");
+    }
+    {
+        Driver driver(far_scene());
+        const auto start = centre(driver.session);
+        lay(driver, {whole(250), whole(150), {}}, serial);
+        expect(of_type(driver.session, mine_type).size() == count && centre(driver.session) == start,
+            "WLAB-70: within the reach the mines are laid at once, without a walk");
+    }
+    for (const bool move : {true, false}) {
+        Driver driver(far_scene());
+        lay(driver, point, serial);
+        driver.step(serial);
+        testing::require(of_type(driver.session, mine_type).empty(), "the squad is still on its way");
+        const auto container = find_ids(driver.session).container;
+        const sim::CommandKey key{driver.session.completed_tick(), 1, driver.sequence++};
+        if (move) must(driver.session.submit({key, {container}, MovePayload{{whole(150), whole(400), {}}}}));
+        else must(driver.session.submit({key, {container}, StopPayload{}}));
+        driver.step(serial, 900);
+        expect(of_type(driver.session, mine_type).empty() && rested(driver.session)
+            && !slot_of(driver.session, container, K::proximity_mines).position,
+            move ? "WLAB-70: a move order replaces a waiting mine order" : "WLAB-70: Stop drops a waiting mine order");
+    }
+    {
+        Driver driver(far_scene());
+        lay(driver, point, serial);
+        const sim::math::Vec3 second{whole(150), whole(550), {}};
+        lay(driver, second, serial);
+        expect(walk(driver.session, second, serial), "WLAB-70: a second mine order replaces the first");
     }
 }
 
@@ -4569,6 +5630,18 @@ void thrown_bombs(const std::shared_ptr<const LandTerrain>& terrain) {
         for (const auto& unit : session.snapshot()->instances()) if (unit.type_id == enemy_member) return unit.entity_id;
         return invalid_entity_id;
     };
+    // BA-85: the blasts the viewer draws and sounds over these steps, read from the snapshots it gets.
+    const auto blasts = [&](Driver& driver, const std::uint32_t steps) {
+        std::uint32_t count = 0;
+        for (std::uint32_t step = 0; step < steps; ++step) {
+            const auto before = driver.session.snapshot();
+            driver.step(serial);
+            const auto after = driver.session.snapshot();
+            for (const auto& spawn : before->ability_spawns())
+                if (eawr::presentation::live::ability_spawn_blasted(spawn, after.get(), after->completed_tick())) ++count;
+        }
+        return count;
+    };
     {
         Driver driver(bomb_scene(AbilityKind::sticky_bomb));
         const auto ids = find_ids(driver.session);
@@ -4600,8 +5673,9 @@ void thrown_bombs(const std::shared_ptr<const LandTerrain>& terrain) {
             return std::max(x < 0 ? -x : x, y < 0 ? -y : y);
         };
         const auto stood = driver.session.unit_state(enemy)->position;
+        std::uint32_t early = 0;
         while (driver.session.completed_tick() + 1 < thrown + fuse) {
-            driver.step(serial);
+            early += blasts(driver, 1);
             if (driver.session.projectiles().empty()) break;
             // The body moves after the bomb was placed on it, by at most a frame's step.
             expect(offset() < 8 * Fixed::scale, "WPJ-44: the bomb rides on its host");
@@ -4609,7 +5683,7 @@ void thrown_bombs(const std::shared_ptr<const LandTerrain>& terrain) {
         expect(driver.session.unit_state(enemy)->position != stood, "the host moved with the bomb on it");
         expect(driver.session.projectiles().size() == 1 && driver.session.durability_state(enemy)->hull == whole(100000),
             "WLAB-41: the bomb waits for its fuse");
-        driver.step(serial, 2);
+        expect(early == 0 && blasts(driver, 2) == 1, "BA-85: one blast when the sticky bomb's fuse ends");
         expect(driver.session.projectiles().empty() && driver.session.durability_state(enemy)->hull == whole(99923),
             "WLAB-41: the fuse runs from the throw");
     }
@@ -4633,11 +5707,11 @@ void thrown_bombs(const std::shared_ptr<const LandTerrain>& terrain) {
         driver.order({ids.container}, place);
         driver.step(serial);
         expect(driver.diagnostics == 1, "WLAB-39: thrown bombs count against the player's cap");
-        driver.step(serial, 200);
+        expect(blasts(driver, 200) == 0, "BA-85: a waiting remote bomb has not blasted");
         expect(driver.session.projectiles().size() == 2 && driver.session.durability_state(enemy)->hull == whole(100000),
             "WLAB-39: a remote bomb has no fuse");
         driver.order({ids.container}, {AbilityKind::detonate_remote_bomb, AbilityAction::activate});
-        driver.step(serial, 3);
+        expect(blasts(driver, 3) == 2, "BA-85: each remote bomb blasts once when the order sets it off");
         expect(driver.session.projectiles().empty() && driver.session.durability_state(enemy)->hull == whole(100000 - 2 * 77),
             "WLAB-39: the order sets off every bomb of the player");
         driver.order({ids.container}, place);
@@ -4653,6 +5727,70 @@ void thrown_bombs(const std::shared_ptr<const LandTerrain>& terrain) {
         driver.order({ids.container}, {AbilityKind::sticky_bomb, AbilityAction::activate, enemy_of(driver.session)});
         driver.step(serial, wind + 2);
         expect(driver.diagnostics == 1 && driver.session.projectiles().empty(), "WLAB-41: no arc, no throw");
+    }
+}
+
+// WLAB-25/26: the speeder bike's bomb. It stays where it was dropped, spares its own side and outlives its unit.
+void dropped_bomb(const std::shared_ptr<const LandTerrain>& terrain) {
+    constexpr std::uint32_t fuse = 120;
+    auto scene = make_scene(terrain);
+    scene.content.land.ability_effects = make_land_ability_effects();
+    for (auto& gun : scene.content.combat.profiles) gun.weapons.clear(); // only the bomb does harm
+    auto ability = row(AbilityKind::untargeted_sticky_bomb, 0, 200);
+    auto& payload = ability.land_payload.emplace();
+    payload.object = 900;
+    payload.radius = whole(80); payload.damage = whole(77); payload.fuse = fuse;
+    auto& bomb = ability.spawned.emplace();
+    bomb.type = payload.object;
+    bomb.countdown_frames = fuse;
+    bomb.blast.damage = payload.damage; bomb.blast.radius = payload.radius; bomb.blast.max_delay = {}; // WAD-17, as stock
+    scene.content.abilities.profiles.front().abilities = {ability};
+    const sim::InlineExecutor serial;
+    // The dropper stands or rides, and lives or dies before the bomb goes off.
+    for (const auto& [rides, dies] : {std::pair{false, false}, std::pair{true, false}, std::pair{false, true}}) {
+        auto trial = scene;
+        trial.setup.units.back().position = {whole(190), whole(150), {}};
+        Driver driver(std::move(trial));
+        const auto ids = find_ids(driver.session);
+        EntityId enemy{};
+        for (const auto& unit : driver.session.snapshot()->instances()) if (unit.type_id == enemy_member) enemy = unit.entity_id;
+        if (rides) must(driver.session.submit({{0, 1, driver.sequence++}, {ids.container}, MovePayload{{whole(700), whole(150), {}}}}));
+        driver.order({ids.container}, {AbilityKind::untargeted_sticky_bomb, AbilityAction::activate});
+        const auto stood = driver.session.unit_state(ids.a)->position;
+        driver.step(serial);
+        const auto dropped = driver.session.completed_tick();
+        expect(driver.diagnostics == 0 && driver.session.projectiles().size() == 1
+            && driver.session.projectiles().front().position == stood
+            && driver.session.snapshot()->ability_spawns().size() == 1
+            && driver.session.snapshot()->ability_spawns().front().type == payload.object,
+            "WLAB-25: one bomb lies where its unit stood");
+        if (driver.session.projectiles().size() != 1) return;
+        expect(slot_of(driver.session, ids.a, AbilityKind::untargeted_sticky_bomb).ready_tick == 200,
+            "WLAB-05: the recharge starts at the drop");
+        if (dies) must(driver.session.submit({{driver.session.completed_tick(), 1, driver.sequence++}, {ids.a}, DamagePayload{whole(100000)}}));
+        driver.step(serial, 30);
+        expect(driver.session.unit_state(ids.a).has_value() != dies, "the dropper dies only where the scene kills it");
+        const auto saved = checkpoint_bytes(driver.session);
+        auto resumed = take(checkpoint::load_tactical_checkpoint(saved,
+            checkpoint::tactical_identities(driver.scene.setup.content_identity), factory(driver.scene.content), serial));
+        expect(resumed.work.resimulated_ticks == 0 && checkpoint_bytes(resumed.session) == saved, "a ticking bomb restores directly");
+        bool lies = true, harmless = true;
+        while (!driver.session.projectiles().empty() && driver.session.completed_tick() < dropped + 2 * fuse) {
+            lies = lies && driver.session.projectiles().front().position == stood;
+            harmless = harmless && driver.session.durability_state(enemy)->hull == whole(100000);
+            driver.step(serial);
+        }
+        expect(lies && harmless, "WLAB-26: the bomb lies still and harmless until its countdown ends");
+        expect(driver.session.completed_tick() == dropped + fuse, "WLAB-26: the countdown runs from the drop");
+        driver.step(serial);
+        expect(driver.session.durability_state(enemy)->hull == whole(99923), "WLAB-26: the blast reaches the enemy beside it");
+        expect(driver.session.durability_state(ids.b)->hull == whole(100000)
+            && (dies || driver.session.durability_state(ids.a)->hull == whole(100000)), "WAD-08: the blast spares its own side");
+        expect(!checkpoint_detail::Access::state_for_testing(driver.session).land->held_by_attack(enemy),
+            "WLAB-26: the countdown's blast does not stun");
+        expect(driver.session.snapshot()->ability_spawns().empty(), "a spent bomb leaves nothing behind");
+        if (rides) expect(driver.session.unit_state(ids.a)->position.x.raw() - stood.x.raw() > 80 * Fixed::scale,
+            "the rider left its bomb behind");
     }
 }
 
@@ -4770,6 +5908,33 @@ void healing_source_contract() {
     expect(run(std::move(muted)) == whole(99750), "Force suppression prevents a land heal without consuming its deadline");
 }
 
+// SND-33, WCC-54: a land step returns each hull loss it delivered, so the low and critical health calls can be made.
+void damage_change_contract() {
+    const auto field = make_field(std::vector<std::string>(40, std::string(48, '.')));
+    const sim::InlineExecutor serial;
+    const auto run = [&](const bool notify) {
+        Driver driver(make_scene(field.terrain));
+        driver.session.set_damage_notifications(notify);
+        const auto id = find_ids(driver.session).a;
+        const auto before = driver.session.durability_state(id)->hull;
+        must(driver.session.submit({{0, 1, 100}, {id}, DamagePayload{whole(250)}}));
+        const auto hit = take(driver.session.step(serial));
+        std::vector<DamageChange> rows;
+        for (const auto& change : hit.damage_changes) if (change.target.unit == id) rows.push_back(change);
+        const auto after = driver.session.durability_state(id)->hull;
+        if (notify) {
+            expect(rows.size() == 1 && rows.front().target.owner == 1 && rows.front().target.type_id == member_a
+                && rows.front().hull_before == before && rows.front().hull_after == after && after < before
+                && rows.front().max_hull >= before && !rows.front().source, "a land hit is published with its hull before and after");
+            const auto quiet = take(driver.session.step(serial));
+            expect(std::none_of(quiet.damage_changes.begin(), quiet.damage_changes.end(),
+                [&](const auto& change) { return change.target.unit == id; }), "the next tick does not repeat it");
+        } else expect(hit.damage_changes.empty(), "a session without listeners publishes none");
+        return hit.state_sha256;
+    };
+    expect(run(true) == run(false), "the published rows are no part of the state");
+}
+
 void garrison_protection(Scene scene, const bool bunker) {
     const sim::InlineExecutor serial;
     constexpr auto duration = 40U;
@@ -4842,6 +6007,136 @@ void garrison_protection(Scene scene, const bool bunker) {
         expect(game->durability_state(soldier).value().hull < before, "a soldier whose protection expired aboard takes damage");
     }
     expect(checkpoint_bytes(run.session) == checkpoint_bytes(saved.session), "expiry aboard survives restore identically");
+}
+
+// WLAB-72/73, WSH-01..06/09 (legacy #3245): land automatic healing on allies and the negative-amount damage pass on
+// enemies, on the shared interval; the team container is never a victim, a neutral source in a skirmish serves no one
+// at range (its self heal still runs), and a Force-disabled source neither heals nor damages.
+void healing_and_hazard_contract() {
+    const auto field = make_field(std::vector<std::string>(40, std::string(48, '.')));
+    struct Pulse { std::uint64_t tick{}; EntityId source{}, target{}; };
+    struct Outcome { std::vector<Pulse> pulses; Fixed a, b, enemy; Bytes state; };
+    constexpr std::uint32_t interval = 10;
+    const auto handler = [](const Fixed amount, const Fixed percent, const Fixed range, const bool single) {
+        SpecialAbilityProfile row;
+        row.name = "Synthetic_Pulse"; row.kind = SpecialAbilityKind::force_healing;
+        row.style = SpecialActivationStyle::ground_automatic; row.initially_enabled = true;
+        row.heal_amount = amount; row.heal_percent = percent; row.heal_range = range;
+        row.heal_interval_frames = interval; row.single_target_heal = single;
+        // An empty filter admits no one (WHE-14): name every fixture type, the team containers included.
+        row.filter.applicable_types = {member_a, container_type, enemy_company, enemy_member, member_b};
+        std::sort(row.filter.applicable_types.begin(), row.filter.applicable_types.end());
+        return row;
+    };
+    const auto scene_with = [&](const SpecialAbilityProfile& row) {
+        auto scene = make_scene(field.terrain);
+        scene.content.abilities.passive_damage_type = 0;
+        auto* healer = &scene.content.abilities.profiles.front();
+        expect(healer->type_id == member_a, "the pulse fixture binds member A");
+        healer->special = {row};
+        return scene;
+    };
+    const auto run = [](Scene scene, const sim::PartitionExecutor& executor, const Fixed a_hit, const Fixed b_hit,
+        const Fixed enemy_hit, const std::uint64_t ticks) {
+        Driver driver(std::move(scene));
+        const auto ids = find_ids(driver.session);
+        EntityId enemy{};
+        for (const auto& instance : driver.session.snapshot()->instances())
+            if (instance.type_id == enemy_member) enemy = instance.entity_id;
+        std::uint64_t sequence = 100;
+        for (const auto& [id, owner, hit] : {std::tuple{ids.a, PlayerId{1}, a_hit}, std::tuple{ids.b, PlayerId{1}, b_hit},
+                 std::tuple{enemy, PlayerId{2}, enemy_hit}})
+            if (hit.raw() > 0) must(driver.session.submit({{0, owner, sequence++}, {id}, DamagePayload{hit}}));
+        Outcome out;
+        for (std::uint64_t tick = 0; tick < ticks; ++tick) {
+            const auto stepped = take(driver.session.step(executor));
+            for (const auto& event : stepped.snapshot->combat_events())
+                if (event.kind == CombatEventKind::heal_pulse) out.pulses.push_back({event.tick, event.shooter, event.target});
+        }
+        out.a = driver.session.durability_state(ids.a)->hull;
+        out.b = driver.session.durability_state(ids.b)->hull;
+        out.enemy = driver.session.durability_state(enemy)->hull;
+        out.state = driver.session.canonical_state_bytes();
+        for (auto& pulse : out.pulses) pulse.target = pulse.target == enemy ? 3 : pulse.target == ids.b ? 2
+            : pulse.target == ids.a ? 1 : 100 + pulse.target;
+        return out;
+    };
+    const auto spaced = [](const std::vector<Pulse>& pulses) {
+        for (std::size_t i = 1; i < pulses.size(); ++i)
+            if (pulses[i].tick != pulses[i - 1].tick && pulses[i].tick - pulses[i - 1].tick != interval) return false;
+        return true;
+    };
+    const sim::InlineExecutor serial;
+    const auto full = whole(100000);
+    // WLAB-73: a negative amount damages every enemy member in range by the negated amount on each due pulse.
+    const auto hazard = scene_with(handler(whole(-30), {}, whole(1200), false));
+    const auto hit = run(hazard, serial, {}, {}, {}, 31);
+    expect(hit.pulses.size() >= 3 && std::all_of(hit.pulses.begin(), hit.pulses.end(),
+               [](const Pulse& p) { return p.target == 3; }) && spaced(hit.pulses),
+        "WLAB-73: the hazard pulses only the enemy member, never its team container or an ally, once per interval");
+    expect(hit.enemy == whole(100000 - 30 * static_cast<std::int64_t>(hit.pulses.size())) && hit.a == full && hit.b == full,
+        "WLAB-73: each pulse removes the negated amount; the source and its allies are untouched");
+    // WLAB-73: the enemy outside the range is never damaged.
+    const auto short_range = run(scene_with(handler(whole(-30), {}, whole(500), false)), serial, {}, {}, {}, 31);
+    expect(short_range.pulses.empty() && short_range.enemy == full, "WLAB-73: an enemy outside Heal_Range takes no pulse");
+    // WLAB-73, LR11-31: a neutral source in a skirmish has no defender to stand for, so it damages no one.
+    auto neutral_hazard = hazard;
+    neutral_hazard.content.combat.pad_neutral_factions = {1};
+    const auto neutral_hit = run(neutral_hazard, serial, {}, {}, {}, 31);
+    expect(neutral_hit.pulses.empty() && neutral_hit.enemy == full, "WLAB-73: a neutral hazard in a skirmish damages no one");
+    // WLAB-08, WSH-06: a Force-disabled source skips the pass.
+    auto muted_hazard = hazard;
+    muted_hazard.content.land.force_disablers = {{member_b, whole(100)}};
+    muted_hazard.content.land.force_disable_frames = 3;
+    const auto muted_hit = run(muted_hazard, serial, {}, {}, {}, 31);
+    expect(muted_hit.pulses.empty() && muted_hit.enemy == full, "WLAB-73: a Force-disabled hazard damages no one");
+    // Deterministic worker equality.
+    bool agree = true;
+    for (const std::size_t workers : {2U, 4U, 8U}) {
+        platform::ThreadWorkerAdapter threads(workers);
+        test_support::ReverseOrderExecutor reverse(workers);
+        agree = agree && run(hazard, threads, {}, {}, {}, 31).state == hit.state
+            && run(hazard, reverse, {}, {}, {}, 31).state == hit.state;
+    }
+    expect(agree, "WLAB-73: the hazard battle agrees at 1/2/4/8 workers and with reversed partitions");
+
+    // WLAB-72: a flat amount heals every damaged ally in range; the damaged enemy in range is not an ally.
+    const auto heal = scene_with(handler(whole(15), {}, whole(1200), false));
+    const auto healed = run(heal, serial, {}, whole(40), whole(40), 31);
+    expect(healed.b == full && healed.enemy == whole(100000 - 40) && healed.a == full
+        && std::none_of(healed.pulses.begin(), healed.pulses.end(), [](const Pulse& p) { return p.target != 2; }),
+        "WLAB-72: the heal reaches the damaged ally only, and stops at full health");
+    // WLAB-72, WSH-02/04: a percent heal with Single_Target_Heal picks the lowest fraction and adds max x percent.
+    // A quarter is exact in binary fixed point; a fifth of 100000 would fall short of 20000.
+    const auto bacta = scene_with(handler({}, Fixed::from_ratio(1, 4).value(), whole(1200), true));
+    // Over 16 ticks the first poll may come before the pre-damage lands, so one or two pulses are due.
+    const auto lowest = run(bacta, serial, whole(10000), whole(50000), {}, 1 + interval + interval / 2);
+    const auto count = static_cast<std::int64_t>(lowest.pulses.size());
+    expect(count >= 1 && count <= 2 && std::all_of(lowest.pulses.begin(), lowest.pulses.end(), [](const Pulse& p) { return p.target == 2; })
+        && lowest.b == whole(50000 + 25000 * count) && lowest.a == whole(90000),
+        "WLAB-72: the single target is the lowest fraction, healed by a quarter of its maximum");
+    // WLAB-72, WSH-01: a neutral healer at range heals no one in a skirmish; at range 0 it still heals itself.
+    auto neutral_heal = heal;
+    neutral_heal.content.combat.pad_neutral_factions = {1};
+    const auto neutral_healed = run(neutral_heal, serial, {}, whole(40), {}, 31);
+    expect(neutral_healed.pulses.empty() && neutral_healed.b == whole(100000 - 40),
+        "WLAB-72: a neutral healer in a skirmish heals no ally at range");
+    auto neutral_self = scene_with(handler(whole(15), {}, {}, true));
+    neutral_self.content.combat.pad_neutral_factions = {1};
+    const auto self_healed = run(neutral_self, serial, whole(40), whole(40), {}, 31);
+    expect(self_healed.a == full && self_healed.b == whole(100000 - 40)
+        && std::all_of(self_healed.pulses.begin(), self_healed.pulses.end(), [](const Pulse& p) { return p.target == 1; }),
+        "WLAB-72: a range-0 healer heals only itself, whatever its owner");
+    // Deterministic worker equality for the heal pass.
+    agree = true;
+    const auto base = run(heal, serial, whole(5000), whole(5000), whole(5000), 31).state;
+    for (const std::size_t workers : {2U, 4U, 8U}) {
+        platform::ThreadWorkerAdapter threads(workers);
+        test_support::ReverseOrderExecutor reverse(workers);
+        agree = agree && run(heal, threads, whole(5000), whole(5000), whole(5000), 31).state == base
+            && run(heal, reverse, whole(5000), whole(5000), whole(5000), 31).state == base;
+    }
+    expect(agree, "WLAB-72: the heal battle agrees at 1/2/4/8 workers and with reversed partitions");
 }
 
 void spawned_support_contract(const bool ping) {
@@ -4949,18 +6244,25 @@ void land_channel_contract(const bool sight) {
         run.order({id.container}, {kind, AbilityAction::activate});
         run.step(serial, 2);
         expect(!run.session.fog_cells()->revealed(0, far_corner), "Force Sight waits for the opening clip");
+        expect(run.session.snapshot()->land_runs().empty(), "WLAB-85: the opening clip has no loop");
         auto resumed = take(checkpoint::load_tactical_checkpoint(checkpoint_bytes(run.session),
             checkpoint::tactical_identities(run.scene.setup.content_identity), factory(run.scene.content), serial));
         run.step(serial);
         take(resumed.session.step(serial));
         expect(run.session.fog_cells()->revealed(0, far_corner) && !run.session.fog_cells()->revealed(1, far_corner),
             "Force Sight shows the whole map only to the owner's grid");
+        const auto runs = run.session.snapshot()->land_runs();
+        expect(runs.size() == 1 && runs.front().caster == id.a && runs.front().kind == kind
+            && runs.front().started + 1 == run.session.completed_tick(), "WLAB-85: the sight's loop runs from the reveal on");
+        const auto again = resumed.session.snapshot()->land_runs();
+        expect(std::equal(again.begin(), again.end(), runs.begin(), runs.end()), "WLAB-85: a load keeps the running loop");
         expect(resumed.session.canonical_state_bytes() == run.session.canonical_state_bytes(),
             "a checkpoint during the opening clip keeps the Force Sight pulse");
         expect(slot_of(run.session, id.a, kind).ready_tick == recharge + channel.windup_frames,
             "Force Sight starts recharge as the reveal begins");
         run.step(serial, 6);
         expect(!run.session.fog_cells()->revealed(0, far_corner), "the authored reveal period ends and fog regrows");
+        expect(run.session.snapshot()->land_runs().empty(), "WLAB-85: the loop ends with the reveal");
     } else {
         must(run.session.submit({{run.session.completed_tick(), 1, run.sequence++}, {id.b}, DamagePayload{whole(120)}}));
         run.step(serial);
@@ -4968,11 +6270,17 @@ void land_channel_contract(const bool sight) {
         run.order({id.container}, {kind, AbilityAction::activate, id.b});
         run.step(serial, 2);
         expect(run.session.durability_state(id.b)->hull == whole(99880), "repair waits for the team member's animation");
+        const auto shown = run.session.snapshot()->land_beams();
+        expect(shown.size() == 1 && shown.front().caster == id.a && shown.front().victim == id.b
+            && shown.front().kind == AbilityKind::targeted_repair && shown.front().holder == container_type
+            && shown.front().started == shown.front().cast && shown.front().finish == shown.front().cast + channel.windup_frames,
+            "WLAB-68, WLAB-87: the repair's lightning runs from the order to the end of the clip");
         auto resumed = take(checkpoint::load_tactical_checkpoint(checkpoint_bytes(run.session),
             checkpoint::tactical_identities(run.scene.setup.content_identity), factory(run.scene.content), serial));
         run.step(serial);
         take(resumed.session.step(serial));
         expect(run.session.durability_state(id.b)->hull == whole(100000), "the nested repair fills the specified friendly hull");
+        expect(run.session.snapshot()->land_beams().empty(), "WLAB-87: the repair's lightning ends with its clip");
         expect(resumed.session.canonical_state_bytes() == run.session.canonical_state_bytes(),
             "a checkpoint during repair keeps the actor, recipient and application frame");
         expect(slot_of(run.session, id.container, kind).ready_tick == issued + recharge, "repair recharges on the casting team");
@@ -5014,6 +6322,9 @@ void vehicle_theft(const std::shared_ptr<const LandTerrain>& terrain, bool reinf
         && slot_of(driver.session, ids.a, AbilityKind::capture_vehicle).active
         && slot_of(driver.session, vehicle, AbilityKind::eject_vehicle_thief).ready_tick == 4,
         "WLAB-34: capture switches the vehicle and its command root and starts the eject lockout");
+    const auto stolen = cues_of(driver.session, Moment::activated);
+    expect(stolen.size() == 1 && stolen.front().object == ids.a && stolen.front().target == vehicle && stolen.front().type == member_a,
+        "WLAB-85: only the admitted theft sounds, on the thief");
     const auto saved = checkpoint_bytes(driver.session);
     auto resumed = take(checkpoint::load_tactical_checkpoint(saved, checkpoint::tactical_identities(scene.setup.content_identity),
         factory(scene.content), serial));
@@ -5085,6 +6396,141 @@ void vehicle_theft(const std::shared_ptr<const LandTerrain>& terrain, bool reinf
     const auto capture = slot_of(driver.session, ids.a, AbilityKind::capture_vehicle);
     expect(!driver.session.unit_state(vehicle) && !capture.active && capture.ready_tick == 11,
         "WLAB-33: ejection destroys the host and starts the original thief's recharge");
+}
+
+// WLAB-84 (legacy #12462, #12464): a deployment through a land owner change.
+void owner_change_state(const std::shared_ptr<const LandTerrain>& terrain) {
+    const sim::InlineExecutor serial;
+    constexpr TypeId clone = 17;
+    const AbilityPayload deploy{AbilityKind::deploy, AbilityAction::activate};
+    const AbilityPayload pack{AbilityKind::deploy, AbilityAction::deactivate};
+    enum class Clone { deploys, other_clip, no_deploy };
+    // The independent launcher of deployment_fire (player 1) and a player-2 company whose member bribes and steals.
+    const auto launcher_scene = [&](const Clone stolen) {
+        auto scene = make_jump_scene(terrain);
+        scene.setup.units[1].position = {whole(230), whole(150), {}};
+        for (auto& member : scene.content.land.companies.front().company.members) member.create_team = false;
+        auto& table = scene.content.abilities.profiles;
+        std::erase_if(table[2].abilities, [](const auto& ability) { return ability.kind == AbilityKind::deploy; });
+        auto& land = scene.content.land;
+        auto& policy = land.fire_deployments[member_a];
+        policy.body = {false, true};
+        policy.clocks = LandFireDeployment::Clocks{{10, whole(15), 6, 8}, {11, whole(24), 5, 6}, whole(2)};
+        auto copy = policy;
+        if (stolen == Clone::other_clip) copy.clocks->deploy.held_ticks = 9;
+        if (stolen != Clone::no_deploy) land.fire_deployments[clone] = copy;
+        land.bribes[enemy_member] = {{}, whole(1000)};
+        land.bribe_prices[member_a] = whole(600);
+        land.vehicle_thieves[enemy_member] = {{}, whole(1000), whole(1), {member_a}};
+        land.captured_vehicles[member_a] = clone;
+        table.insert(table.begin() + 2, profile(enemy_member,
+            {row(AbilityKind::capture_vehicle, 0, 7), row(AbilityKind::tactical_bribe, 0, 7)}));
+        std::vector<AbilityProfile> rows{row(AbilityKind::eject_vehicle_thief, 0, 3)};
+        if (stolen != Clone::no_deploy) rows.push_back(row(AbilityKind::deploy, 0, 0));
+        table.push_back(profile(clone, std::move(rows)));
+        auto health = scene.content.durability.profiles.front();
+        health.type_id = clone;
+        scene.content.durability.profiles.push_back(health);
+        auto gun = scene.content.combat.profiles.front();
+        gun.type_id = clone;
+        scene.content.combat.profiles.push_back(gun);
+        auto footprint = scene.content.combat.footprints.front();
+        footprint.type_id = clone;
+        scene.content.combat.footprints.push_back(footprint);
+        return scene;
+    };
+    struct Launcher {
+        Driver driver;
+        EntityId body{}, root{};
+        LandMovingMember member() const {
+            const auto all = driver.session.land_movement()->members();
+            const auto found = std::ranges::find(all, body, &LandMovingMember::object);
+            if (found == all.end()) throw std::runtime_error("missing launcher");
+            return *found;
+        }
+        void command(const PlayerId player, CommandPayload payload) {
+            must(driver.session.submit({{driver.session.completed_tick(), player, driver.sequence++}, {root}, std::move(payload)}));
+        }
+        bool moves(const PlayerId player) {
+            const auto start = driver.session.unit_state(body)->position;
+            command(player, MovePayload{{whole(400), whole(450), {}}});
+            const sim::InlineExecutor run;
+            driver.step(run, 60);
+            return driver.session.unit_state(body)->position != start;
+        }
+    };
+    const auto launcher = [&](Scene scene) {
+        Launcher result{Driver(std::move(scene))};
+        result.body = find_ids(result.driver.session).a;
+        const auto all = result.driver.session.land_movement()->members();
+        const auto found = std::ranges::find(all, result.body, &LandMovingMember::object);
+        if (found == all.end()) throw std::runtime_error("missing launcher");
+        result.root = result.driver.session.land_movement()->squads()[found->squad].object;
+        return result;
+    };
+    const auto take_over = [&](Launcher& run, const AbilityKind kind) {
+        must(run.driver.session.submit({{run.driver.session.completed_tick(), 2, run.driver.sequence++}, {2},
+            AbilityPayload{kind, AbilityAction::activate, run.body}}));
+        run.driver.step(serial);
+        expect(run.driver.session.unit_state(run.body)->owner == 2, "setup: the launcher changed owner");
+    };
+    // #12464: a bribe keeps the switch, the clock and the lock; the order is the switch's stop at the clock's tick.
+    for (const int phase : {0, 1, 2}) {
+        auto run = launcher(launcher_scene(Clone::deploys));
+        run.command(1, deploy);
+        run.driver.step(serial, phase == 1 ? 3 : 30);
+        if (phase == 2) {
+            run.command(1, pack);
+            run.driver.step(serial, 2);
+        }
+        const auto before = run.member();
+        take_over(run, AbilityKind::tactical_bribe);
+        const auto after = run.member();
+        const auto order = run.driver.session.unit_state(run.body)->order;
+        expect(after.state == before.state && after.gates.animation_prevents_movement
+            && slot_of(run.driver.session, run.body, AbilityKind::deploy).active == (phase != 2)
+            && order.kind == OrderKind::stop && run.driver.session.unit_state(run.root)->order == order,
+            "WLAB-84: a bribed launcher keeps its deployment for the new owner");
+        check_control_restore(run.driver, "WLAB-84: a save right after the bribe of a deploying, deployed or packing launcher loads");
+        run.driver.step(serial, 40);
+        check_control_restore(run.driver, "WLAB-84: a save after the bribed launcher's clip loads");
+        if (phase != 2) {
+            run.command(2, pack);
+            run.driver.step(serial, 10);
+        }
+        expect(run.member().state == LandWalkState::stopped && run.moves(2),
+            "WLAB-84: the new owner packs the bribed launcher up and moves it");
+    }
+    // #12462: a theft keeps the deployment when the captured type deploys with the same clip, else the vehicle stands free.
+    for (const auto stolen : {Clone::deploys, Clone::other_clip, Clone::no_deploy}) {
+        auto run = launcher(launcher_scene(stolen));
+        run.command(1, deploy);
+        run.driver.step(serial, 30);
+        take_over(run, AbilityKind::capture_vehicle);
+        const auto member = run.member();
+        expect(run.driver.session.unit_state(run.body)->type_id == clone, "setup: the stolen launcher is the captured type");
+        if (stolen == Clone::deploys) {
+            expect(member.state == LandWalkState::deployed && slot_of(run.driver.session, run.body, AbilityKind::deploy).active,
+                "WLAB-84: a captured type with the same clip stays deployed");
+        } else {
+            expect(member.state == LandWalkState::stopped && !member.gates.animation_prevents_movement
+                && member.deployment_frame == Fixed{}, "WLAB-84: a captured type without the clip stands free");
+        }
+        check_control_restore(run.driver, "WLAB-84: a save right after the theft of a deployed launcher loads");
+        if (stolen == Clone::deploys) {
+            run.command(2, pack);
+            run.driver.step(serial, 10);
+            check_control_restore(run.driver, "WLAB-84: a save after the thief packs the launcher up loads");
+        }
+        expect(run.moves(2), "WLAB-84: the stolen launcher obeys its new owner");
+        check_control_restore(run.driver, "WLAB-84: a save of the moving stolen launcher loads");
+    }
+    {
+        auto run = launcher(launcher_scene(Clone::deploys));
+        take_over(run, AbilityKind::capture_vehicle);
+        expect(run.moves(2), "WLAB-34: a packed stolen launcher still moves");
+        check_control_restore(run.driver, "WLAB-34: a save of the packed stolen launcher loads");
+    }
 }
 
 void land_attacks(const std::shared_ptr<const LandTerrain>& terrain) {
@@ -5174,6 +6620,11 @@ void land_attacks(const std::shared_ptr<const LandTerrain>& terrain) {
         expect(driver.diagnostics == 1 && slot_of(driver.session, ids.a, kind).ready_tick == start + 20
             && driver.session.durability_state(enemy)->hull == whole(100000),
             "a named physical holder starts recharge before the first pulse or distant wave hit");
+        const auto casts = cues_of(driver.session, Moment::activated);
+        const auto lifted = cues_of(driver.session, Moment::lifted);
+        expect(casts.size() == 1 && casts.front().object == ids.a && casts.front().kind == kind && lifted.size() == (hold ? 1U : 0U)
+            && (!hold || (lifted.front().object == enemy && lifted.front().caster == ids.a && lifted.front().holder == member_a)),
+            "WLAB-85: one cue on the caster, and a hold lifts its target");
         const auto bytes = checkpoint_bytes(driver.session);
         auto resumed = take(checkpoint::load_tactical_checkpoint(bytes,
             checkpoint::tactical_identities(driver.scene.setup.content_identity), factory(driver.scene.content), serial));
@@ -5185,6 +6636,10 @@ void land_attacks(const std::shared_ptr<const LandTerrain>& terrain) {
             && driver.session.durability_state(ids.b)->hull == whole(100000)
             && checkpoint_bytes(resumed.session) == checkpoint_bytes(driver.session),
             "a restored hold deals two max-health pulses and a restored expanding wave hits once");
+        expect(cues_of(driver.session, Moment::damaged).size() == (hold ? 2U : 0U)
+            && cues_of(resumed.session, Moment::damaged).size() == (hold ? 2U : 0U)
+            && cues_of(resumed.session, Moment::lifted).empty(),
+            "WLAB-85: every damage step sounds, and a load does not lift the target again");
         cast(hold ? enemy : invalid_entity_id);
         expect(driver.diagnostics == 2 && last_mentions(driver, "recharg"),
             "recharge blocks a second cast");
@@ -5674,6 +7129,117 @@ void land_drain_and_stun(const std::shared_ptr<const LandTerrain>& terrain) {
     }
 }
 
+// WLAB-42: the heading of a Force lightning cast in a company and alone, a load in the middle of it, and its early end.
+void land_lightning_facing(const std::shared_ptr<const LandTerrain>& terrain) {
+    const auto kind = AbilityKind::force_lightning;
+    auto scene = make_scene(terrain);
+    scene.content.land.ability_effects = make_land_ability_effects();
+    auto ability = row(kind, 0, 20);
+    ability.gui_activated_ability_name = "synthetic-lightning";
+    scene.content.abilities.profiles.front().abilities = {ability};
+    auto& attack = scene.content.land.attacks[member_a].emplace_back();
+    attack.name = ability.gui_activated_ability_name;
+    attack.kind = kind;
+    attack.style = LandAttackStyle::manual;
+    attack.range.activation_max = whole(1200);
+    attack.filter.applicable_types = {enemy_member};
+    attack.interval = 2;
+    attack.chance = whole(1);
+    attack.max_victims = 1;
+    attack.cast_frames = 6;
+    attack.bolt_frames = 2;
+    auto lone = scene; // the caster is the only body of its squad
+    auto& company = lone.content.land.companies.front();
+    company.company.members.pop_back();
+    company.members.pop_back();
+    company.company.max_squad_size = 1;
+    const auto body = [](TacticalSession& session, const EntityId id) {
+        const auto members = session.land_movement()->members();
+        const auto found = std::ranges::find(members, id, &LandMovingMember::object);
+        if (found == members.end()) throw std::runtime_error("missing lightning caster");
+        return *found;
+    };
+    const auto held = [](TacticalSession& session, const EntityId id) {
+        return checkpoint_detail::Access::state_for_testing(session).land->held_by_attack(id);
+    };
+    struct Result {
+        std::vector<Fixed> facings;
+        std::vector<Bytes> bytes;
+        std::vector<std::string> hashes;
+        bool operator==(const Result&) const = default;
+    };
+    enum class Case { company, lone, caster_dies };
+    const auto cast = [&](const sim::PartitionExecutor& executor, const Case which, const bool check) {
+        Driver driver(which == Case::lone ? lone : scene);
+        const auto caster = find_ids(driver.session).a;
+        EntityId victim{};
+        for (const auto& unit : driver.session.snapshot()->instances()) if (unit.type_id == enemy_member) victim = unit.entity_id;
+        driver.order({1}, {kind, AbilityAction::activate, victim});
+        driver.step(executor);
+        Result result;
+        const auto faced = body(driver.session, caster).facing;
+        const auto note = [&] {
+            result.facings.push_back(body(driver.session, caster).facing);
+            result.bytes.push_back(checkpoint_bytes(driver.session));
+            result.hashes.push_back(driver.session.state_sha256());
+        };
+        note();
+        const auto shown = driver.session.snapshot()->land_beams();
+        const std::vector<LandBeamView> rows(shown.begin(), shown.end());
+        // The victim stands at (800, 700) and the caster at about (150, 150): a little under an eighth of a turn.
+        if (check) expect(!driver.diagnostics && !driver.session.unit_state(victim) && rows.size() == 1 && held(driver.session, caster)
+            && faced > Fixed::from_ratio(1, 10).value() && faced < Fixed::from_ratio(3, 20).value(),
+            "WLAB-42: the caster faces its victim in the service of the order");
+        const auto finish = rows.empty() ? driver.session.completed_tick() : rows.front().finish;
+        driver.step(executor, 2);
+        note();
+        const auto saved = checkpoint_bytes(driver.session);
+        auto loaded = take(checkpoint::load_tactical_checkpoint(saved,
+            checkpoint::tactical_identities(driver.scene.setup.content_identity), factory(driver.scene.content), executor));
+        if (check) {
+            const auto again = loaded.session.snapshot()->land_beams();
+            expect(!rows.empty() && std::equal(again.begin(), again.end(), rows.begin(), rows.end()),
+                "WLAB-42: the first snapshot after a load shows the running cast");
+            expect(checkpoint_bytes(loaded.session) == saved && loaded.session.state_sha256() == driver.session.state_sha256(),
+                "the snapshot published after the land section changes neither the save nor a hash");
+        }
+        if (which == Case::caster_dies) {
+            must(driver.session.submit({{driver.session.completed_tick(), 1, driver.sequence++}, {caster}, DamagePayload{whole(200000)}}));
+            driver.step(executor, 2);
+            if (check) expect(!driver.session.unit_state(caster) && !held(driver.session, caster)
+                && driver.session.snapshot()->land_beams().empty(), "WLAB-42: the death of the caster ends the cast");
+            result.bytes.push_back(checkpoint_bytes(driver.session));
+            result.hashes.push_back(driver.session.state_sha256());
+            return result;
+        }
+        while (driver.session.completed_tick() < finish) {
+            driver.step(executor);
+            static_cast<void>(take(loaded.session.step(executor)));
+            note();
+        }
+        if (check) expect(held(driver.session, caster) && std::ranges::all_of(result.facings, [&](const Fixed at) { return at == faced; }),
+            "WLAB-42: the caster keeps its heading for the whole clip, although its victim is dead");
+        driver.step(executor, 5);
+        for (int step = 0; step < 5; ++step) static_cast<void>(take(loaded.session.step(executor)));
+        note();
+        if (check) {
+            expect(checkpoint_bytes(loaded.session) == checkpoint_bytes(driver.session), "a restored cast ends in the same battle");
+            expect(!held(driver.session, caster), "WLAB-42: the cast lets go of its caster when the clip ends");
+        }
+        return result;
+    };
+    const sim::InlineExecutor serial;
+    for (const auto which : {Case::company, Case::lone, Case::caster_dies}) {
+        const auto expected = cast(serial, which, true);
+        for (const unsigned workers : {1U, 2U, 4U, 8U}) {
+            platform::ThreadWorkerAdapter threads(workers);
+            expect(cast(threads, which, false) == expected, "WLAB-42: a cast gives the same headings, saves and hashes at 1/2/4/8 workers");
+            test_support::ReverseOrderExecutor reverse(workers);
+            expect(cast(reverse, which, false) == expected, "WLAB-42: a cast gives the same battle with reversed partitions");
+        }
+    }
+}
+
 void land_lightning_and_quake(const std::shared_ptr<const LandTerrain>& terrain) {
     const sim::InlineExecutor serial;
     const auto kind = AbilityKind::force_lightning;
@@ -5709,6 +7275,67 @@ void land_lightning_and_quake(const std::shared_ptr<const LandTerrain>& terrain)
                     "Earthquake requires a marked victim already within reach");
             }
         } else {
+            {
+                // WLAB-42, WLAB-87: the clip holds its caster, and the snapshot names the dead victims until it ends.
+                auto cast = scene;
+                auto& bolt = cast.content.land.attacks.at(member_a).front();
+                bolt.max_victims = 4;
+                bolt.radius = whole(125);
+                bolt.cast_frames = 6;
+                bolt.bolt_frames = 2;
+                for (const auto x : {710, 750}) {
+                    auto other = cast.setup.units.back();
+                    ++other.entity_id;
+                    other.position.x = whole(x);
+                    cast.setup.units.push_back(other);
+                }
+                Driver probe(std::move(cast));
+                const auto caster = find_ids(probe.session).a;
+                std::vector<EntityId> enemies;
+                for (const auto& unit : probe.session.snapshot()->instances())
+                    if (unit.type_id == enemy_member) enemies.push_back(unit.entity_id);
+                // Not the lowest id: the commanded victim leads the rows.
+                const auto primary = enemies.at(1);
+                const auto held = [&](TacticalSession& session) {
+                    return checkpoint_detail::Access::state_for_testing(session).land->held_by_attack(caster);
+                };
+                expect(probe.session.snapshot()->land_beams().empty(), "no lightning before the order");
+                probe.order({1}, {kind, AbilityAction::activate, primary});
+                probe.step(serial);
+                const auto shown = probe.session.snapshot()->land_beams();
+                const std::vector<LandBeamView> rows(shown.begin(), shown.end());
+                expect(rows.size() == 3 && rows.front().victim == primary && !probe.session.unit_state(primary),
+                    "WLAB-87: a row per victim, the commanded one first, although it is dead");
+                std::set<EntityId> struck;
+                for (const auto& row : rows) {
+                    struck.insert(row.victim);
+                    expect(row.caster == caster && row.kind == kind && row.holder == member_a && !row.directed
+                        && row.started == row.cast + 2 && row.finish == row.cast + 6,
+                        "WLAB-42: the bolts start at the authored frame and the cast ends with its clip");
+                }
+                expect(struck == std::set<EntityId>(enemies.begin(), enemies.end()), "every victim of the chain has a row");
+                expect(held(probe.session), "WLAB-42: the clip locks its caster");
+                const auto& members = checkpoint_detail::Access::state_for_testing(probe.session).land->movement.members();
+                const auto body = std::find_if(members.begin(), members.end(), [&](const auto& row) { return row.object == caster; });
+                // The enemies stand at (710..800, 700) and the caster at about (150, 150): an eighth of a turn.
+                expect(body != members.end() && body->facing > Fixed::from_ratio(1, 10).value()
+                    && body->facing < Fixed::from_ratio(3, 20).value(), "WLAB-42: the caster faces its target at once");
+                auto resumed = take(checkpoint::load_tactical_checkpoint(checkpoint_bytes(probe.session),
+                    checkpoint::tactical_identities(probe.scene.setup.content_identity), factory(probe.scene.content), serial));
+                const auto again = resumed.session.snapshot()->land_beams();
+                expect(held(resumed.session) && std::equal(again.begin(), again.end(), rows.begin(), rows.end()),
+                    "a checkpoint during the cast keeps its victims and its clock");
+                const auto last = rows.empty() ? 0U : rows.front().finish;
+                while (probe.session.completed_tick() < last) {
+                    expect(held(probe.session) && probe.session.snapshot()->land_beams().size() == 3, "the cast runs to the end of its clip");
+                    probe.step(serial);
+                    take(resumed.session.step(serial));
+                }
+                probe.step(serial);
+                take(resumed.session.step(serial));
+                expect(!held(probe.session) && probe.session.snapshot()->land_beams().empty(), "the end of the clip frees the caster");
+                expect(checkpoint_bytes(resumed.session) == checkpoint_bytes(probe.session), "a restored cast ends in the same tick");
+            }
             for (const auto limit : {2U, 4U}) {
                 auto chain = scene;
                 auto& bolt = chain.content.land.attacks.at(member_a).front();
@@ -5751,6 +7378,10 @@ void land_lightning_and_quake(const std::shared_ptr<const LandTerrain>& terrain)
             driver.step(serial, 3);
             expect(driver.session.durability_state(enemy)->hull == whole(75000),
                 "a special attack against a marked type starts periodic damage without a button");
+            const auto shaken = cues_of(driver.session, Moment::lifted);
+            expect(shaken.size() == 1 && shaken.front().object == enemy && shaken.front().kind == AbilityKind::none
+                && cues_of(driver.session, Moment::damaged).size() == 1 && cues_of(driver.session, Moment::released).empty(),
+                "WLAB-85: the attack on a structure gives the start and the damage steps of a hold");
             const auto identities = checkpoint::tactical_identities(driver.scene.setup.content_identity);
             auto restored = take(checkpoint::load_tactical_checkpoint(checkpoint_bytes(driver.session),
                 identities, factory(driver.scene.content), serial));
@@ -5773,11 +7404,16 @@ void land_lightning_and_quake(const std::shared_ptr<const LandTerrain>& terrain)
             expect(driver.session.durability_state(enemy)->hull == whole(50000)
                 && driver.session.durability_state(next)->hull == whole(75000),
                 "retargeting replaces the old Earthquake and repeating the order keeps its interval");
+            const auto freed = cues_of(driver.session, Moment::released);
+            expect(freed.size() == 1 && freed.front().object == enemy && cues_of(driver.session, Moment::lifted).size() == 2,
+                "WLAB-85: retargeting releases the old structure once, and a repeated order starts nothing again");
             must(driver.session.submit({{driver.session.completed_tick(), 1, driver.sequence++},
                 {ids.container}, StopPayload{}}));
             driver.step(serial, 3);
             expect(driver.session.durability_state(next)->hull == whole(75000),
                 "stopping ends Earthquake damage");
+            const auto ends = cues_of(driver.session, Moment::released);
+            expect(ends.size() == 2 && ends.back().object == next, "WLAB-85: stopping releases the structure");
         } else {
             driver.order({ids.container}, {kind, AbilityAction::activate, enemy});
             driver.step(serial);
@@ -5849,10 +7485,18 @@ void land_melee(const std::shared_ptr<const LandTerrain>& terrain) {
                 auto sweep = scene;
                 auto& arc = sweep.content.land.attacks.at(member_a).front();
                 arc.arc_max = whole(500);
-                arc.travel = 2;
+                arc.travel = 3;
+                arc.arc_step = Fixed::from_raw(arc.arc_width.raw() * 2 / 5);
                 arc.reverse_sweep = right_to_left;
-                const auto where = [](int x, int y) { return sim::math::Vec3{whole(x), whole(y), {}}; };
-                for (const auto& position : {where(380, 50), where(380, 250), where(960, 150)}) {
+                for (auto& footprint : sweep.content.combat.footprints)
+                    if (footprint.type_id == enemy_member) footprint.radius = whole(40);
+                const auto where = [](int x, int y) { return sim::math::Vec3{whole(150 + x), whole(300 + y), {}}; };
+                sweep.setup.units[0].position = where(0, 0);
+                sweep.setup.units[1].position = where(650, 0);
+                // Right, left, far, ring edge inside and outside, behind the end side and behind the start side.
+                const int end_side = right_to_left ? 1 : -1;
+                for (const auto& position : {where(230, -100), where(230, 100), where(780, 0), where(502, 135),
+                         where(429, 360), where(-85, 235 * end_side), where(-85, -235 * end_side)}) {
                     auto other = sweep.setup.units.back();
                     ++other.entity_id;
                     other.position = position;
@@ -5865,23 +7509,23 @@ void land_melee(const std::shared_ptr<const LandTerrain>& terrain) {
                         if (land.movement.squads()[member.squad].object == company) return member.object;
                     throw std::runtime_error("missing sweep target");
                 };
-                const auto primary = victim(2), right = victim(3), left = victim(4), far = victim(5);
+                const auto primary = victim(2), right = victim(3), left = victim(4), far = victim(5), inside = victim(6),
+                    outside = victim(7), overshoot = victim(8), behind = victim(9);
+                const auto hit = [&](EntityId id) { return probe.session.durability_state(id)->hull == whole(99877); };
                 must(probe.session.submit({{0, 1, probe.sequence++}, {1}, AttackPayload{primary}}));
                 platform::ThreadWorkerAdapter threads(4);
                 probe.step(threads, 3);
-                expect(probe.session.durability_state(right)->hull == whole(right_to_left ? 99877 : 100000)
-                    && probe.session.durability_state(left)->hull == whole(right_to_left ? 100000 : 99877),
+                expect(hit(right_to_left ? right : left) && !hit(right_to_left ? left : right),
                     "the first sweep slice follows Apply_Damage_Right_To_Left");
                 auto restored = take(checkpoint::load_tactical_checkpoint(checkpoint_bytes(probe.session),
                     checkpoint::tactical_identities(probe.scene.setup.content_identity), factory(probe.scene.content), serial));
-                probe.step(threads);
-                take(restored.session.step(serial));
-                expect(probe.session.durability_state(primary)->hull == whole(99877)
-                    && probe.session.durability_state(far)->hull == whole(100000),
-                    "the sweep reaches one and a half times the authored radius and no farther");
-                expect(probe.session.durability_state(right)->hull == whole(99877)
-                    && probe.session.durability_state(left)->hull == whole(99877)
-                    && checkpoint_bytes(probe.session) == checkpoint_bytes(restored.session),
+                probe.step(threads, 2);
+                for (int i = 0; i < 2; ++i) take(restored.session.step(serial));
+                expect(hit(right) && hit(left) && hit(inside) && !hit(outside) && !hit(primary) && !hit(far),
+                    "the sweep ring is measured to the victim's soft footprint; one and a half times the radius only bounds the search");
+                expect(hit(overshoot) && !hit(behind),
+                    "the last slice runs past the far edge of the arc by the rest of its step");
+                expect(checkpoint_bytes(probe.session) == checkpoint_bytes(restored.session),
                     "restoring a parallel sweep resumes at the next slice without repeating damage");
             }
         }
@@ -6000,6 +7644,7 @@ void land_area_attacks(const std::shared_ptr<const LandTerrain>& terrain) {
                 expect(turn.session.unit_state(actor.a)->rotation != before
                     && turn.session.durability_state(victim)->hull == whole(100000),
                     "a slow caster pivots before damaging the primary even without a delay");
+                expect(turn.session.snapshot()->land_cues().empty(), "WLAB-85: the flame is silent while its caster turns");
                 auto copy = take(checkpoint::load_tactical_checkpoint(checkpoint_bytes(turn.session),
                     checkpoint::tactical_identities(turn.scene.setup.content_identity), factory(turn.scene.content), serial));
                 platform::ThreadWorkerAdapter parallel(4);
@@ -6009,6 +7654,9 @@ void land_area_attacks(const std::shared_ptr<const LandTerrain>& terrain) {
                 expect(spraying != before && turn.session.unit_state(actor.a)->rotation == spraying
                     && !checkpoint_detail::Access::state_for_testing(turn.session).land->held_by_attack(actor.a),
                     "a lone caster keeps its spray heading after release");
+                const auto spray = cues_of(turn.session, Moment::activated);
+                expect(spray.size() == 1 && spray.front().object == actor.a && spray.front().target == victim && spray.front().kind == kind,
+                    "WLAB-85: the flame sounds once, when it starts");
                 for (int step = 0; step < 36; ++step) take(copy.session.step(parallel));
                 expect(turn.session.durability_state(victim)->hull == whole(model ? 99970 : 100000),
                     "only modeled victims take the full spray after the pivot");
@@ -6867,6 +8515,218 @@ void troop_drop_contracts(const std::shared_ptr<const LandTerrain>& terrain) {
     }
 }
 
+// ---- G9 (legacy #3246): how a land cloak ends ---------------------------------------------------------------------------
+
+void bind_cloak(UnitAbilityProfile& holder, const AbilityProfile& cloak) {
+    auto& handler = holder.special.emplace_back();
+    handler.kind = SpecialAbilityKind::stealth;
+    handler.style = SpecialActivationStyle::user_input;
+    handler.name = cloak.gui_activated_ability_name;
+}
+
+AbilityProfile cloak_row(const AbilityKind kind, const std::uint32_t expiration, const std::uint32_t recharge) {
+    auto cloak = row(kind, expiration, recharge);
+    cloak.gui_activated_ability_name = "Hide";
+    return cloak;
+}
+
+// WLAB-31: a switch-off before the time limit fades out in 0.3 s; the expiry keeps the handler's fade.
+void cloak_switch_fades(const std::shared_ptr<const LandTerrain>& terrain) {
+    const sim::InlineExecutor serial;
+    for (const auto kind : {AbilityKind::stealth, AbilityKind::force_cloak}) {
+        auto scene = make_movement_scene(terrain, Fixed::from_ratio(1, 4).value());
+        const auto cloak = cloak_row(kind, 6, 9);
+        auto& holder = scene.content.abilities.profiles[2];
+        holder.abilities = {cloak};
+        bind_cloak(holder, cloak);
+        Driver mode(std::move(scene));
+        mode.step(serial, 2);
+        const auto ids = find_ids(mode.session);
+        mode.order({ids.container}, AbilityPayload{kind, AbilityAction::activate});
+        mode.step(serial);
+        const bool on = mode.session.ability_state(ids.b)->stealth_on && !instance_of(mode.session, ids.b).stun_revealed;
+        mode.order({ids.container}, AbilityPayload{kind, AbilityAction::deactivate});
+        mode.step(serial);
+        expect(on && !mode.session.ability_state(ids.b)->stealth_on && instance_of(mode.session, ids.b).stun_revealed,
+            "WLAB-31: a switch-off before the time limit ends the cloak with the 0.3 s fade");
+        mode.step(serial);
+        expect(!instance_of(mode.session, ids.b).stun_revealed, "WLAB-31: the fade mark lasts one frame");
+        mode.step(serial, 12);
+        mode.order({ids.container}, AbilityPayload{kind, AbilityAction::activate});
+        bool marked = false;
+        for (int i = 0; i < 8; ++i) {
+            mode.step(serial);
+            marked = marked || instance_of(mode.session, ids.b).stun_revealed;
+        }
+        expect(mode.diagnostics == 0 && !mode.session.ability_state(ids.b)->stealth_on && !marked,
+            "WLAB-31: the time limit ends the cloak with the handler's own fade");
+    }
+}
+
+// WLAB-31, WLAB-58: Force disabling ends an active Force cloak with the handler's fade and leaves the countdown running.
+void force_cloak_disabled(const std::shared_ptr<const LandTerrain>& terrain) {
+    const sim::InlineExecutor serial;
+    auto scene = force_scene(terrain, 800);
+    const auto cloak = cloak_row(AbilityKind::force_cloak, 240, 9);
+    auto& holder = scene.content.abilities.profiles[0];
+    holder.abilities = {cloak};
+    bind_cloak(holder, cloak);
+    scene.content.land.ability_effects = make_land_ability_effects();
+    Driver driver(std::move(scene));
+    driver.step(serial, 2);
+    const auto ids = find_ids(driver.session);
+    const auto start = driver.session.completed_tick();
+    driver.order({ids.container}, AbilityPayload{AbilityKind::force_cloak, AbilityAction::activate});
+    driver.step(serial);
+    expect(driver.diagnostics == 0 && driver.session.ability_state(ids.a)->stealth_on
+        && !driver.session.land_force_disable_stamp(ids.a).has_value(), "the Force cloak starts outside the carrier's radius");
+    must(driver.session.submit({{driver.session.completed_tick(), 2, driver.sequence++}, {2},
+        MovePayload{{whole(700), whole(650), {}}}}));
+    bool ended = false, marked = false;
+    for (int i = 0; i < 200 && !ended; ++i) {
+        driver.step(serial);
+        ended = !driver.session.ability_state(ids.a)->stealth_on;
+        marked = instance_of(driver.session, ids.a).stun_revealed;
+    }
+    const auto slot = slot_of(driver.session, ids.a, AbilityKind::force_cloak);
+    expect(ended && driver.session.land_force_disable_stamp(ids.a).has_value() && slot.active && !marked,
+        "WLAB-31: Force disabling ends the Force cloak with its own fade and leaves the slot on");
+    while (driver.session.completed_tick() < start + 241) driver.step(serial);
+    const auto expired = slot_of(driver.session, ids.a, AbilityKind::force_cloak);
+    expect(!expired.active && expired.ready_tick == start + 240 + 9,
+        "WLAB-58: the countdown runs on to its end and recharges as after an expiry");
+}
+
+// The earthquake scene: member A holds the cloak and an earthquake special attack on the marked enemy type.
+Scene quake_scene(const std::shared_ptr<const LandTerrain>& terrain, const AbilityKind kind) {
+    auto scene = make_scene(terrain);
+    scene.content.land.ability_effects = make_land_ability_effects();
+    const auto cloak = cloak_row(kind, 240, 9);
+    auto& holder = scene.content.abilities.profiles.front();
+    holder.abilities = {cloak};
+    bind_cloak(holder, cloak);
+    auto& attack = scene.content.land.attacks[member_a].emplace_back();
+    attack.name = "synthetic-quake";
+    attack.kind = AbilityKind::none;
+    attack.style = LandAttackStyle::earthquake;
+    attack.range.activation_max = whole(1200);
+    attack.filter.applicable_types = {enemy_member};
+    attack.interval = 2;
+    attack.chance = whole(1);
+    attack.percentage = Fixed::from_ratio(1, 1000).value();
+    scene.content.land.earthquake_targets = {enemy_member};
+    return scene;
+}
+
+EntityId enemy_of(const TacticalSession& session) {
+    for (const auto& unit : session.snapshot()->instances()) if (unit.type_id == enemy_member) return unit.entity_id;
+    return invalid_entity_id;
+}
+
+struct QuakeRun { Bytes state; std::vector<std::uint64_t> marks; };
+
+// A cloaked caster starts an earthquake; later an uncloaked caster's earthquake is ended by the cloak's switch-on.
+QuakeRun quake_script(const Scene& source, const AbilityKind kind, const sim::PartitionExecutor& executor, const bool check) {
+    Driver driver(source);
+    driver.step(executor, 2);
+    const auto ids = find_ids(driver.session);
+    const auto enemy = enemy_of(driver.session);
+    QuakeRun run;
+    const auto step = [&](const std::uint64_t count) {
+        for (std::uint64_t i = 0; i < count; ++i) {
+            driver.step(executor);
+            if (instance_of(driver.session, ids.a).stun_revealed) run.marks.push_back(driver.session.completed_tick());
+        }
+    };
+    driver.order({ids.container}, AbilityPayload{kind, AbilityAction::activate});
+    step(1);
+    const bool cloaked = driver.session.ability_state(ids.a)->stealth_on;
+    must(driver.session.submit({{driver.session.completed_tick(), 1, driver.sequence++}, {ids.container}, AttackPayload{enemy}}));
+    step(1);
+    const auto& land = *checkpoint_detail::Access::state_for_testing(driver.session).land;
+    const bool quaking = land.held_by_attack(ids.a);
+    const auto marks = run.marks.size();
+    if (check) {
+        expect(cloaked && quaking && !driver.session.ability_state(ids.a)->stealth_on
+            && slot_of(driver.session, ids.a, kind).active,
+            "WLAB-47: an earthquake start ends the caster's cloak and leaves its countdown running");
+        expect(marks == (kind == AbilityKind::force_cloak ? 0U : 1U),
+            "WLAB-58: the earthquake ends a Force cloak with its own fade and another cloak with the 0.3 s fade");
+    }
+    step(250);
+    const auto before = driver.session.durability_state(enemy)->hull;
+    must(driver.session.submit({{driver.session.completed_tick(), 1, driver.sequence++}, {ids.container}, AttackPayload{enemy}}));
+    step(3);
+    const bool restarted = land.held_by_attack(ids.a) && driver.session.durability_state(enemy)->hull < before;
+    driver.order({ids.container}, AbilityPayload{kind, AbilityAction::activate});
+    step(1);
+    const auto after = driver.session.durability_state(enemy)->hull;
+    step(6);
+    if (check) {
+        expect(restarted && driver.session.ability_state(ids.a)->stealth_on && !land.held_by_attack(ids.a)
+            && driver.session.durability_state(enemy)->hull == after,
+            "WLAB-58: the cloak's switch-on ends the caster's earthquake");
+    }
+    run.state = driver.session.canonical_state_bytes();
+    return run;
+}
+
+void cloak_and_quake(const std::shared_ptr<const LandTerrain>& terrain) {
+    const sim::InlineExecutor serial;
+    for (const auto kind : {AbilityKind::stealth, AbilityKind::force_cloak}) {
+        const auto scene = quake_scene(terrain, kind);
+        const auto base = quake_script(scene, kind, serial, true);
+        for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+            platform::ThreadWorkerAdapter threads(workers);
+            const auto run = quake_script(scene, kind, threads, false);
+            test_support::ReverseOrderExecutor reverse(workers);
+            const auto reversed = quake_script(scene, kind, reverse, false);
+            expect(run.state == base.state && run.marks == base.marks && reversed.state == base.state
+                && reversed.marks == base.marks, "G9: cloak ends and fade marks agree at 1/2/4/8 workers and reversed partitions");
+        }
+    }
+}
+
+// WST-06: an ordinary stun ends a cloak only while it hides the unit, with the 0.3 s fade.
+void stun_reveals_hidden_cloak(const std::shared_ptr<const LandTerrain>& terrain) {
+    const sim::InlineExecutor serial;
+    for (const bool hidden : {true, false}) {
+        auto scene = make_scene(terrain);
+        scene.content.land.ability_effects = make_land_ability_effects();
+        auto ability = row(AbilityKind::stun, 0, 20);
+        ability.gui_activated_ability_name = "synthetic-wave";
+        scene.content.abilities.profiles.front().abilities = {ability};
+        auto& attack = scene.content.land.attacks[member_a].emplace_back();
+        attack.name = ability.gui_activated_ability_name;
+        attack.kind = AbilityKind::stun;
+        attack.filter.applicable_types = {enemy_member};
+        attack.duration = 4;
+        attack.radius = whole(1200);
+        scene.content.land.stunnable_types = {enemy_member};
+        const auto cloak = cloak_row(AbilityKind::stealth, 240, 9);
+        auto& profiles = scene.content.abilities.profiles;
+        auto& holder = *profiles.insert(profiles.end() - 1, profile(enemy_member, {cloak}));
+        holder.stealth_detection_frames = hidden ? 0U : 1000U;
+        bind_cloak(holder, cloak);
+        Driver driver(std::move(scene));
+        const auto victim = enemy_of(driver.session);
+        must(driver.session.submit({{0, 2, 1}, {2}, AbilityPayload{AbilityKind::stealth, AbilityAction::activate}}));
+        driver.step(serial, 2);
+        const bool on = driver.session.ability_state(victim)->stealth_on;
+        driver.order({1}, {AbilityKind::stun, AbilityAction::activate});
+        bool marked = false, stunned = false;
+        for (int i = 0; i < 4; ++i) {
+            driver.step(serial);
+            marked = marked || instance_of(driver.session, victim).stun_revealed;
+            const auto& land = *checkpoint_detail::Access::state_for_testing(driver.session).land;
+            stunned = stunned || land.held_by_attack(victim);
+        }
+        const auto state = driver.session.ability_state(victim);
+        expect(on && stunned && state->stealth_on == !hidden && marked == hidden,
+            hidden ? "WST-06: a stun ends a hiding cloak with the 0.3 s fade" : "WST-06: a stun leaves a cloak that does not hide the unit");
+    }
+}
+
 void contracts() {
     charge_and_stock_contracts();
     vocabulary_and_flags();
@@ -6877,10 +8737,14 @@ void contracts() {
     session_contracts(field.terrain);
     payload_contracts(field.terrain);
     thrown_bombs(field.terrain);
+    dropped_bomb(field.terrain);
+    land_mines(field.terrain);
     vehicle_theft(field.terrain, false);
     land_conversions(field.terrain);
     takeover_bookkeeping(field.terrain);
+    land_conversion_decay(field.terrain);
     vehicle_theft(field.terrain, true);
+    owner_change_state(field.terrain);
     paid_recharge(field.terrain);
     movement_abilities(field.terrain);
     jump_and_deploy(field.terrain);
@@ -6898,6 +8762,7 @@ void contracts() {
     autofired_targeted_abilities(field.terrain);
     land_directed_drain(field.terrain);
     land_drain_and_stun(field.terrain);
+    land_lightning_facing(field.terrain);
     land_lightning_and_quake(field.terrain);
     land_melee(field.terrain);
     land_flame_contracts();
@@ -6908,7 +8773,13 @@ void contracts() {
     lure_transit(field.terrain);
     land_throws(field.terrain);
     force_disabling(field.terrain);
+    base_shields(field.terrain);
+    shield_crossings(field.terrain);
     force_disabling_in_flight(field.terrain);
+    cloak_switch_fades(field.terrain);
+    force_cloak_disabled(field.terrain);
+    cloak_and_quake(field.terrain);
+    stun_reveals_hidden_cloak(field.terrain);
     determinism(field.terrain);
     autofire_preference(field.terrain);
     no_content(field.terrain);
@@ -6919,7 +8790,8 @@ void contracts() {
 
 int main(int argc, char** argv) {
     try {
-        if (argc == 2 && std::string_view(argv[1]) == "healing") healing_source_contract();
+        if (argc == 2 && std::string_view(argv[1]) == "healing") { healing_source_contract(); damage_change_contract(); }
+        else if (argc == 2 && std::string_view(argv[1]) == "hazard") healing_and_hazard_contract();
         else if (argc == 2 && std::string_view(argv[1]) == "ping") spawned_support_contract(true);
         else if (argc == 2 && std::string_view(argv[1]) == "protection") spawned_support_contract(false);
         else if (argc == 2 && std::string_view(argv[1]) == "sight") land_channel_contract(true);

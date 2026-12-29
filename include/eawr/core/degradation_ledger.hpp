@@ -29,6 +29,7 @@ inline constexpr std::size_t code_limit = 64;
 inline constexpr std::size_t source_limit = 128;
 inline constexpr std::size_t object_limit = 256;
 inline constexpr std::size_t detail_limit = 512;
+inline constexpr std::size_t listed_limit = 256; // objects one class names in full (record_listed)
 
 enum class Ended : std::uint8_t { ok, failed, aborted };
 [[nodiscard]] std::string_view to_string(Ended value) noexcept;
@@ -51,6 +52,11 @@ struct SessionInfo {
 // One (code, source) class. `objects` counts distinct objects (the gate compares this); `occurrences` counts every
 // record call and can differ with frame rate. The example is the lexically smallest (object, detail) pair at the highest
 // severity seen, so a warning cannot hide an error and arrival order does not affect it.
+struct ListedObject {
+    std::string object;
+    std::string detail; // the lexically smallest one recorded for the object
+    friend bool operator==(const ListedObject&, const ListedObject&) = default;
+};
 struct ClassEntry {
     std::string code;
     std::string source;
@@ -59,6 +65,7 @@ struct ClassEntry {
     std::string example_object;
     std::string example_detail;
     Severity severity{Severity::warning}; // highest severity observed in this class
+    std::vector<ListedObject> listed; // what record_listed named, sorted by object: the first listed_limit of them
     friend bool operator==(const ClassEntry&, const ClassEntry&) = default;
 };
 
@@ -75,6 +82,11 @@ struct LedgerSnapshot {
 // keeps using LoadNoteBuffer and the owner records at the merge/publish point. `source` is the mod id or chain layer
 // ("stock" for retail data, "unknown" when the site cannot tell). An empty code is ignored.
 void record(std::string_view code, std::string_view source, std::string_view object, std::string_view detail,
+    Severity severity = Severity::warning);
+
+// The same, and the summary names this object with its detail in the class's `listed`, once however often it is recorded. For
+// objects a person has to find one by one, such as a file the runtime refuses; not for what can come in thousands.
+void record_listed(std::string_view code, std::string_view source, std::string_view object, std::string_view detail,
     Severity severity = Severity::warning);
 
 // Load-note adapter: records every note that is a degradation (class C, or a skipped object/placement or runtime

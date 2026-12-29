@@ -94,6 +94,8 @@ core::Result<void> TacticalSessionAdapter::validate(const SeatInput& input) cons
     if (!bound) return refused<void>(session_errors::admission, "tactical input has unbound seat");
     const auto command = decode_tactical_input(input, *bound, session_.debug_permitted());
     if (!command) return core::Result<void>::failure(command.error());
+    if (tactical::movement_command(command.value().payload) && input.key.seat != bindings_.front().seat)
+        return refused<void>(session_errors::admission, "Only the host can change space movement rules.");
     return core::Result<void>::success();
 }
 core::Result<void> TacticalSessionAdapter::install(std::span<const SeatInput> canonical) {
@@ -103,6 +105,8 @@ core::Result<void> TacticalSessionAdapter::install(std::span<const SeatInput> ca
         if (!bound) return refused<void>(session_errors::admission, "tactical input has unbound seat");
         auto command = decode_tactical_input(input, *bound, session_.debug_permitted());
         if (!command) return core::Result<void>::failure(command.error());
+        if (tactical::movement_command(command.value().payload) && input.key.seat != bindings_.front().seat)
+            return refused<void>(session_errors::admission, "Only the host can change space movement rules.");
         decoded.push_back(std::move(command).value());
     }
     routed_.clear();

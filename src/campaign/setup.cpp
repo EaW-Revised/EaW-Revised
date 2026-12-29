@@ -1004,6 +1004,7 @@ core::Result<CampaignSetupPlan> plan_campaign_setup(const data::galactic::Galact
     plan.galaxy_.debug_commands = options.debug_commands; // DC-7 #8374
     plan.galaxy_.pending_retreat_allowed = options.pending_retreat_allowed; // DEV-43
     plan.galaxy_.untagged_story_events = options.untagged_story_events; // WST-D1
+    plan.galaxy_.space_fleet_grouping = options.space_fleet_grouping;
     plan.debug_spawn_types_ = options.debug_spawn_types;
     std::map<std::string, const CampaignPlayerBinding*> players;
     std::set<gc::FactionId> faction_ids;
@@ -1375,6 +1376,7 @@ core::Result<CampaignRoot> CampaignRoot::create(CampaignSetupPlan plan, const Ca
     const auto object_budget = std::min(services.object_budget, gc::galactic_max_objects);
     std::uint64_t object_count = setup.planets.size() + setup.routes.size();
     bool placement_budget_full{};
+    std::uint64_t start_record{}; // the record being placed: starting forces, then heroes, from one (starting_creation_notices counts alike)
     // The station chain is data: a starting base fits up to the planet's own maximum station level (never below the stock 5).
     const auto base_level_fits = [&](gc::PlanetId planet, std::int64_t level) {
         if (!placement_context) return level <= 5;
@@ -1406,6 +1408,7 @@ core::Result<CampaignRoot> CampaignRoot::create(CampaignSetupPlan plan, const Ca
             if (placement_context) for (const auto& row : placement_context->census.objects) ids.insert(row.id);
             object_count = ids.size();
             placement_budget_full = additional > object_budget - std::min<std::uint64_t>(object_count, object_budget);
+            if (placement_budget_full) setup.first_omitted_start_record = start_record;
         }
         if (placement_budget_full) {
             setup_load_note(load_buffer, "EAWR-LOAD-1033", plan.campaign_name(), "Starting_Forces",
@@ -1452,6 +1455,7 @@ core::Result<CampaignRoot> CampaignRoot::create(CampaignSetupPlan plan, const Ca
         }
         for (const auto& request : plan.forces()) {
             if (request.planet != planet) continue;
+            ++start_record;
             auto& targets = allegiance[planet];
             auto target = std::find_if(targets.begin(), targets.end(), [&](const auto& row) { return row.player == request.owner; });
             // WGS-70's target amount is code 1.0; it is not a current political-owner assignment.
@@ -1569,6 +1573,7 @@ core::Result<CampaignRoot> CampaignRoot::create(CampaignSetupPlan plan, const Ca
     // Keep duplicate authored records; a newly live original type guards later repeats.
     std::map<gc::PlayerId, std::set<gc::TypeId>> created_originals;
     for (const auto& hero : plan.multiplayer_heroes()) {
+        ++start_record;
         if (placement_context && placement_context->omitted_templates.contains(hero.original_type_id)) continue;
         if (!admit_initial_base(hero.original_type, hero.home)) continue;
         const StartingForceRequest context{hero.home, hero.player, hero.original_type_id, hero.original_type, false, {}};
@@ -1675,8 +1680,7 @@ core::Result<CampaignRoot> CampaignRoot::create(CampaignSetupPlan plan, const Ca
     }
     if (setup.production) {
         normalize_campaign_offers(*setup.production, load_buffer, plan.campaign_name());
-        if (placement_context) for (auto& planet : setup.production->planets) for (auto& offer : planet.offers.mutable_rows())
-            if (placement_context->omitted_templates.contains(offer.type)) offer.direct_build_allowed = false;
+        if (placement_context) close_omitted_offers(*setup.production, placement_context->omitted_templates);
     }
     if (setup.census) (void)normalize_campaign_census(*setup.census, load_buffer, plan.campaign_name());
     if (setup.fiscal) normalize_campaign_fiscal(*setup.fiscal, setup.planets.size(), load_buffer, plan.campaign_name());

@@ -192,6 +192,7 @@ std::vector<EmitterRenderPlan> plan_system(const SystemDefinition& system) {
     for (std::size_t index = 0; index < system.emitters.size(); ++index) {
         plans.push_back(plan_emitter(system.emitters[index], index));
         plans.back().base_level_sampling = system.base_level_sampling && plans.back().kite_geometry;
+        plans.back().depth_scale = system.depth_scale;
     }
     return plans;
 }

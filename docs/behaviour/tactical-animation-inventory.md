@@ -224,7 +224,7 @@ column describes the applicable role only, such as land for movement.
 | `FB_ATTACK` | 16 / 26 / 182 / 59 | 2 / 2 / 0 / 0 | — | No selector |
 | `FB_HOLD` | 16 / 26 / 182 / 59 | 2 / 2 / 0 / 0 | — | No selector |
 | `FB_RELEASE` | 16 / 26 / 182 / 59 | 2 / 2 / 0 / 0 | — | No selector |
-| `FL_ATTACK` | 12 / 22 / 41 / 31 | 0 / 2 / 0 / 0 | — | No selector |
+| `FL_ATTACK` | 12 / 22 / 41 / 31 | 0 / 2 / 0 / 0 | — | Force lightning cast (WLAB-42) |
 | `FL_DIE` | 244 / 557 / 623 / 942 | 0 / 0 / 0 / 1 | — | Clone |
 | `FORCE_RUN` | 1 / 1 / 2 / 11 | — | — | No selector |
 | `LAND` | 297 / 609 / 865 / 1010 | 18 / 14 / 91 / 32 | — | Bound |
@@ -273,8 +273,8 @@ column describes the applicable role only, such as land for movement.
 | `ATTACKFLINCHB` | 82 / 374 / 96 / 780 | 0 / 0 / 0 / 1 | — | No selector |
 | `TALK` | 112 / 422 / 551 / 811 | 2 / 2 / 0 / 1 | — | No selector |
 | `TALKGESTURE` | 96 / 393 / 524 / 769 | 2 / 2 / 0 / 1 | — | No selector |
-| `HACKING` | 1 / 82 / 148 / 372 | — | — | No selector |
-| `REPAIRING` | 1 / 1 / 3 / 11 | — | — | No selector |
+| `HACKING` | 1 / 82 / 148 / 372 | — | — | Hack cast (WLAB-67) |
+| `REPAIRING` | 1 / 1 / 3 / 11 | — | — | Repair cast (WLAB-68) |
 | `CHOKE` | 3 / 9 / 5 / 6 | 2 / 2 / 0 / 0 | — | No selector |
 | `CHOKEDEATH` | 24 / 262 / 390 / 681 | 0 / 0 / 0 / 1 | — | Clone |
 | `TROOPDROP` | 14 / 30 / 35 / 13 | — | — | No selector |

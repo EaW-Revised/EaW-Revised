@@ -832,7 +832,8 @@ bool GalacticMode::State::process_battle_transition(double delta) {
         map.corruption_mission = frame.conflict->corruption_mission;
         // #9404: a campaign battle shows the Mission Objectives panel; its primary line depends on the layer and the local side.
         // A battle with a mission plot (a story battle or a corruption mission) shows the plot's objectives instead (WGP-209).
-        if (frame.conflict->story_plot.empty())
+        // WST-146: the local tutorial player's battles load no sandbox objectives.
+        if (frame.conflict->story_plot.empty() && !local_tutorial_player())
             map.campaign_objective = MapMode::Options::CampaignObjective{frame.conflict->layer == campaign::BattleLayer::space,
                 galactic_view::handoff_objective_defender(frame, sim::SeatId{galaxy->local.seat},
                     spectator_on_map && watch_conflict == frame.conflict->id, prepared->replay.setup.players)};
@@ -856,6 +857,7 @@ bool GalacticMode::State::process_battle_transition(double delta) {
             map.controller_names.emplace_back(identity.seat, identity.player);
         map.chat_seats = viewer::galactic::battle_chat_seats(options.lan_players);
         map.observer_multiplayer = options.lan_match != nullptr;
+        map.movement_host = options.lan_match && options.lan_match->is_host();
         map.story_faction_names = story_campaign && !options.lan_match;
         if (options.lan_match) map.shared_roster = [this] { return battle_roster(); };
         // #5130: the player fallback remains faction-wide; mobile names use the
@@ -1238,7 +1240,7 @@ bool GalacticMode::State::process_handoff(double delta) {
         map.interactive = true;
         map.content = battle_content;
         map.shaders = shaders;
-        if (entry->story_plot.empty()) // #9404; a mission plot's battle shows the plot's objectives (WGP-209)
+        if (entry->story_plot.empty() && !local_tutorial_player()) // #9404, WST-146; a mission plot's battle shows its objectives (WGP-209)
             map.campaign_objective = MapMode::Options::CampaignObjective{entry->layer == campaign::BattleLayer::space,
                 galactic_view::battle_objective_defender(prepared->replay.setup.players, battle_player, entry->defender)};
         // The handoff owns its loading screen. MapMode's externally supplied
@@ -1251,6 +1253,7 @@ bool GalacticMode::State::process_handoff(double delta) {
         battle_view_player = battle_player;
         map.controller_seat = sim::SeatId{galaxy->local.seat};
         map.observer_multiplayer = options.lan_match != nullptr;
+        map.movement_host = options.lan_match && options.lan_match->is_host();
         if (handoff_frame.latest) { copy_colour_roster(map, *handoff_frame.latest); map.colour_looks = match_colour_looks(map.colour_seats); }
         for (const auto& identity : options.lan_players)
             map.controller_names.emplace_back(identity.seat, identity.player);

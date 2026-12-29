@@ -21,6 +21,8 @@ public:
     EawrFleetDrag();
     void source(Begin begin, std::function<void()> click);
     void right_action(std::function<void(godot::Vector2)> action) { right_ = std::move(action); }
+    // A left press on the source, before any drag or click it may become.
+    void press_action(std::function<void()> action) { press_ = std::move(action); }
     void receiver(Drop drop, std::function<void()> end, Hover hover);
     // The receiver draws above the HUD; `ghost` (when set) follows the pointer,
     // offset by where the source was grabbed, until the drag ends.
@@ -48,7 +50,7 @@ private:
     Begin begin_;
     Drop drop_;
     Hover hover_;
-    std::function<void()> click_, end_;
+    std::function<void()> click_, end_, press_;
     godot::Control* ghost_{};
     // Weak identities allow a publication or scene teardown to remove a source.
     std::vector<std::pair<std::uint64_t, godot::Control*>> lifted_;

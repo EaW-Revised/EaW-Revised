@@ -109,6 +109,14 @@ void test_interpolation() {
     expect(!half.empty() && near(half[0].roll_degrees, 0.0), "a level unit draws no roll");
 }
 
+void test_wind_disturbance_behavior() {
+    expect(live::wind_disturbance_behavior({}, "ABILITY_COUNTDOWN, BIKE_LOCOMOTOR, IDLE, wind_disturbance,DAMAGE_TRACKING")
+        && live::wind_disturbance_behavior("WIND_DISTURBANCE", {}),
+        "WLEN-44: WIND_DISTURBANCE in either behavior list, in any case, makes a disturbance source");
+    expect(!live::wind_disturbance_behavior("WALK_LOCOMOTOR, IDLE", "WIND_DISTURBANCE_X, NOT_WIND_DISTURBANCE")
+        && !live::wind_disturbance_behavior({}, {}), "WLEN-44: only the whole behavior token counts");
+}
+
 void test_map_prop_fog_visibility() {
     const std::string idle{"SPACE_OBSTACLE, IDLE, UNIT_AI"};
     const std::string hidden{"HIDE_WHEN_FOGGED"};
@@ -447,6 +455,10 @@ void test_script_view_lists() {
     rows[4].script_unselectable = false;
     index.refresh(std::make_shared<const tactical::TacticalSnapshot>(6, players, rows, std::vector<tactical::Event>{}), 1);
     expect(index.script_hidden().empty() && index.script_unselectable().empty(), "TL-14/TL-15: cleared flags leave the lists");
+    rows[2].unloading = true;
+    index.refresh(std::make_shared<const tactical::TacticalSnapshot>(7, players, rows, std::vector<tactical::Event>{}), 1);
+    expect(index.script_unselectable() == std::vector<eawr::sim::EntityId>{12} && index.script_hidden().empty()
+               && index.visible().size() == 5, "LR5-14: a unit of an unloading company is unselectable and stays visible");
 }
 
 void test_script_mesh_hide() {
@@ -745,6 +757,7 @@ void test_pose_worker_budget() {
 int main() {
     test_interpolation();
     test_map_prop_fog_visibility();
+    test_wind_disturbance_behavior();
     test_roll();
     test_reveal();
     test_no_fog_flag();

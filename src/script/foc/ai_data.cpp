@@ -395,6 +395,7 @@ core::Result<AiData> load_ai_data_files(
             set("Low_Threat_Reachability_Tolerance", constants.low_threat_tolerance);
             set("Medium_Threat_Reachability_Tolerance", constants.medium_threat_tolerance);
             set("High_Threat_Reachability_Tolerance", constants.high_threat_tolerance);
+            set("AI_BuildTaskReservationSeconds", constants.build_reservation_seconds);
             Real cells = real(constants.fog_cells_per_threat_cell);
             set("AI_FogCellsPerThreatCell", cells);
             constants.fog_cells_per_threat_cell = std::max<std::int64_t>(1, truncate(cells));

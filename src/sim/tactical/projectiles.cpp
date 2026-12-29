@@ -735,6 +735,26 @@ core::Result<ProjectileStep> step_projectile(const CombatWorld& world, const Pro
             break;
         }
     }
+    // LBS-05: a raised dome of a hostile base shield stops a shield-damaging projectile, and an upgraded one every
+    // projectile. The nearer of the dome crossing and the contact above is the hit (LR-DOME-ORDER).
+    for (const auto& dome : world.domes) {
+        const auto* unit = &world.units[dome.unit];
+        if (unit->id == projectile.shooter || !world.hostile(projectile.owner, unit->owner)
+            || (!projectile.shield_damage && !dome.upgraded)) continue;
+        const auto& profile = *unit->profile;
+        auto gate = segment_enters_box(*profile.dome_bounds, unit->transform, from, to);
+        if (!gate) return core::Result<ProjectileStep>::failure(gate.error());
+        if (!gate.value()) continue;
+        auto met = segment_hits_meshes(std::span<const CollisionMesh>(&*profile.dome, 1),
+            [](std::size_t) { return true; }, unit->transform, from, to, mesh_work);
+        if (!met) return core::Result<ProjectileStep>::failure(met.error());
+        if (!met.value() || (best && *best <= met.value()->fraction)) continue;
+        best = met.value()->fraction;
+        result.hit = unit->id;
+        result.mesh_hardpoint = no_hardpoint;
+        result.meshed = true;
+        result.dome = true;
+    }
     if (best) {
         result.contact = math::Vec3{q.take(math::add(from.x, q.take(math::multiply(step.x, *best)))),
             q.take(math::add(from.y, q.take(math::multiply(step.y, *best)))),

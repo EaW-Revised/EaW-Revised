@@ -2,7 +2,7 @@
 
 With a separate render thread each value-returning engine call makes the presentation thread wait. The adapter creates
 every mesh surface itself and every shader it reflects gets its code once, so it counts surfaces and reads each
-shader's uniform list once. These checks count the calls against a stand-in server, without Godot.
+shader's uniform list once, and its text once for the fog stage contract. These checks count the calls against a stand-in server, without Godot.
 """
 
 import os
@@ -24,6 +24,7 @@ ADAPTER = ROOT / 'src/presentation/godot'
 ALLOWED = {
     'mesh_get_surface_count': {'renderer_fog.cpp': 1, 'renderer_instances.cpp': 1, 'renderer_materials.cpp': 2},
     'get_shader_parameter_list': {'shader_parameter_list.hpp': 1},
+    'shader_get_code': {'renderer_fog.cpp': 2, 'shader_parameter_list.hpp': 1},
     'global_shader_parameter_get_list': {},
     'get_video_adapter_name': {'renderer.cpp': 1},
     'get_video_adapter_vendor': {'renderer.cpp': 1},
@@ -38,6 +39,8 @@ namespace godot {
 struct RID {
     std::uint64_t id{};
     std::uint64_t get_id() const { return id; }
+    bool is_valid() const { return id != 0; }
+    bool operator==(const RID&) const = default;
 };
 }
 ''',
@@ -58,6 +61,7 @@ template <class T> struct TypedArray {
     'godot_cpp/classes/rendering_server.hpp': r'''
 #pragma once
 #include <map>
+#include <string>
 #include <vector>
 #include "godot_cpp/variant/dictionary.hpp"
 #include "godot_cpp/variant/rid.hpp"
@@ -65,7 +69,9 @@ template <class T> struct TypedArray {
 namespace godot {
 struct RenderingServer {
     std::map<std::uint64_t, int> uniforms;   // shader RID -> reflected uniforms (0: the compiler refused it)
-    int list_reads{}, surface_queries{};
+    std::map<std::uint64_t, std::string> texts;
+    int list_reads{}, surface_queries{}, text_reads{};
+    std::string shader_get_code(const RID& shader) { ++text_reads; return texts[shader.id]; }
     int names{}, vendors{}, versions{};
     static RenderingServer* get_singleton() { static RenderingServer adapter; return &adapter; }
     const char* get_current_rendering_method() { return "mobile"; }
@@ -88,7 +94,12 @@ struct RenderingServer {
 
 HARNESS = r'''
 #include "__CACHE_HEADER__"
+#include "eawr/core/result.hpp"
 #include <iostream>
+#include <map>
+#include <memory>
+#include <optional>
+#include <string>
 
 using godot::RID;
 using godot::RenderingServer;
@@ -106,6 +117,62 @@ struct GodotRenderer {
 
 __DEVICE_READER__
 __SET_SURFACE_MATERIAL__
+
+// The registration of a fog material whose shader someone else owns: the renderer's own functions on a stand-in fog runtime.
+namespace eawr::presentation::godot_backend::external {
+using godot::RID;
+using godot::RenderingServer;
+namespace fog { using ConsumerId = std::uint64_t; }
+namespace fog_diagnostic_codes { inline constexpr std::string_view unsupported_consumer = "unsupported"; }
+core::Diagnostic diagnostic(const std::string_view code, std::string message) {
+    core::Diagnostic result;
+    result.code = std::string(code);
+    result.message = std::move(message);
+    return result;
+}
+struct Backend {
+    fog::ConsumerId next{1};
+    fog::ConsumerId register_material(const RID&) { return next++; }
+    void forget_material(fog::ConsumerId) {}
+};
+struct Cache {
+    bool refuses{};
+    core::Result<void> add_consumer(fog::ConsumerId) {
+        return refuses ? core::Result<void>::failure(diagnostic("cache", "not attached")) : core::Result<void>::success();
+    }
+    core::Result<void> remove_consumer(fog::ConsumerId) { return core::Result<void>::success(); }
+};
+struct Fog {
+    std::unique_ptr<Backend> backend = std::make_unique<Backend>();
+    std::unique_ptr<Cache> cache = std::make_unique<Cache>();
+};
+struct GodotRenderer {
+    using ExternalFogHandle = std::uint64_t;
+    struct Impl {
+        struct ExternalFogConsumer { RID material; RID shader; fog::ConsumerId id{}; };
+        struct Diagnostics { int count{}; void push(const core::Diagnostic&) { ++count; } } diagnostics_;
+        std::optional<Fog> fog_;
+        std::map<ExternalFogHandle, ExternalFogConsumer> external_fog_consumers_;
+        ExternalFogHandle next_external_fog_handle_{1};
+
+        core::Diagnostic make_diagnostic(const std::string_view code, std::string message) const {
+            return diagnostic(code, std::move(message));
+        }
+        // The same two readers in the same order as the renderer's check.
+        static std::optional<std::string> fog_uniform_problem(RenderingServer& rendering, const RID& shader) {
+            if (shader_parameter_list(rendering, shader).is_empty()) return "has no uniforms";
+            return fog_declaration_problem(rendering, shader, [](const std::string& text) {
+                return text == "good" ? std::optional<std::string>{} : std::optional<std::string>{"refused: " + text};
+            });
+        }
+        core::Result<ExternalFogHandle> register_external_fog_material(const RID& material, const RID& shader);
+        void unregister_external_fog_material(ExternalFogHandle handle);
+        std::optional<core::Diagnostic> attach_external_fog_consumer(ExternalFogConsumer& consumer);
+        void detach_external_fog_consumer(ExternalFogConsumer& consumer);
+    };
+};
+__EXTERNAL_FOG__
+} // namespace eawr::presentation::godot_backend::external
 
 int main() {
     using namespace eawr::presentation;
@@ -137,6 +204,60 @@ int main() {
     check(shader_parameter_list(server, RID{1}).values.size() == 5 && server.list_reads == 5,
         "a forgotten shader is read again");
 
+    // The fog stage contract reads the text of a shader once, however many consumers share it (#13250).
+    server.texts = {{11, "good"}, {12, "good"}, {13, "bad"}};
+    const auto problem = [&](const std::uint64_t id) {
+        return fog_declaration_problem(server, RID{id}, [](const std::string& text) {
+            return text == "good" ? std::optional<std::string>{} : std::optional<std::string>{"refused: " + text};
+        });
+    };
+    for (int consumer = 0; consumer < 5; ++consumer) check(!problem(11), "an accepted text stays accepted");
+    check(server.text_reads == 1, "one text read per accepted shader");
+    check(!problem(12) && server.text_reads == 2, "each shader's text is read itself");
+    check(problem(13) == "refused: bad" && problem(13) == "refused: bad" && server.text_reads == 4,
+        "a refused text is read and refused again, with the same message");
+    server.texts[13] = "good";
+    check(!problem(13) && !problem(13) && server.text_reads == 5, "a refusal does not outlive its text");
+    server.texts[11] = "changed";
+    forget_shader_parameter_list(RID{11}); // freed and made again under the same id, or its code set anew by its owner
+    check(problem(11) == "refused: changed" && server.text_reads == 6, "no old answer for a forgotten shader");
+    check(!problem(12) && server.text_reads == 6, "forgetting one shader keeps the others");
+
+    // Nothing stays about a shader that someone else owns, whichever way its registration ends.
+    {
+        auto& kept = detail::shader_parameter_list_cache();
+        const auto nothing = [&](const std::uint64_t id) { return !kept.lists.contains(id) && !kept.fog_declarations.contains(id); };
+        external::GodotRenderer::Impl renderer;
+        renderer.fog_.emplace();
+        adapter.uniforms = {{21, 5}, {22, 5}, {23, 5}, {24, 0}, {25, 5}};
+        adapter.texts = {{21, "good"}, {22, "bad"}, {23, "good"}, {24, "good"}, {25, "good"}};
+        const auto first = renderer.register_external_fog_material(RID{31}, RID{21});
+        check(first.has_value() && nothing(21), "nothing stays after a registration");
+        check(adapter.text_reads == 1 && adapter.list_reads == 1, "a registration reads the shader once");
+        const auto duplicate = renderer.register_external_fog_material(RID{31}, RID{23});
+        check(!duplicate && duplicate.error().message == "external fog material RID is already registered" && nothing(23),
+            "nothing stays after a refused duplicate material");
+        renderer.unregister_external_fog_material(first.value());
+        check(renderer.external_fog_consumers_.empty() && nothing(21), "nothing stays after an unregistration");
+        const int texts = adapter.text_reads, lists = adapter.list_reads;
+        check(renderer.register_external_fog_material(RID{31}, RID{21}).has_value() && adapter.text_reads == texts + 1
+            && adapter.list_reads == lists + 1 && nothing(21), "a second registration of the same id reads the shader again");
+        adapter.texts[21] = "changed";
+        const auto changed = renderer.register_external_fog_material(RID{32}, RID{21});
+        check(!changed && changed.error().message == "external fog material refused: changed" && nothing(21),
+            "a text set anew by its owner is refused for what it says now");
+        const auto refused = renderer.register_external_fog_material(RID{33}, RID{22});
+        check(!refused && refused.error().message == "external fog material refused: bad" && nothing(22),
+            "nothing stays after a refused text");
+        check(!renderer.register_external_fog_material(RID{34}, RID{24}) && nothing(24), "nothing stays after a refused compile");
+        renderer.fog_->cache->refuses = true;
+        const auto unattached = renderer.register_external_fog_material(RID{35}, RID{25});
+        check(!unattached && unattached.error().message == "not attached" && renderer.diagnostics_.count == 1
+            && renderer.external_fog_consumers_.size() == 1 && nothing(25), "nothing stays after a failed attachment");
+        check(kept.fog_declarations.contains(12) && !problem(12) && server.text_reads == 6,
+            "the renderer's own shaders are still read once");
+    }
+
     // Surfaces as upload_mesh numbers them: one without a vertex or an index stream takes no index.
     struct Stream { bool vertices_empty, indices_empty; };
     GodotRenderer::Impl::Resource target;
@@ -167,6 +288,33 @@ def block(text: str, opening: str, closing: str) -> str:
     return text[start:text.index(closing, start) + len(closing)]
 
 
+def stand_in_program(directory: Path) -> Path:
+    """The program of the counting test, with the adapter's own functions in it, and the stand-in headers beside it."""
+    renderer, fog = source('renderer.cpp'), source('renderer_fog.cpp')
+    parts = {
+        '__CACHE_HEADER__': (ADAPTER / 'shader_parameter_list.hpp').as_posix(),
+        '__DEVICE_READER__': block(renderer, 'BackendInfo GodotRenderer::Impl::read_backend_info()', '\n}\n'),
+        '__DEVICE_MEMBER__': block(source('renderer_internal.hpp'), 'const BackendInfo backend_', ';'),
+        '__SET_SURFACE_MATERIAL__': block(fog, 'void GodotRenderer::Impl::set_surface_material(', '\n}\n'),
+        '__ADD_SURFACE__': block(source('renderer_mesh_upload.cpp'),
+                                 '            if (!submesh.vertices.empty() && !submesh.indices.empty()) {', '\n            }\n'),
+        '__EXTERNAL_FOG__': '\n'.join(block(fog, opening, '\n}\n') for opening in (
+            '[[nodiscard]] core::Result<GodotRenderer::ExternalFogHandle> GodotRenderer::Impl::register_external_fog_material(',
+            'void GodotRenderer::Impl::unregister_external_fog_material(',
+            '[[nodiscard]] std::optional<core::Diagnostic> GodotRenderer::Impl::attach_external_fog_consumer(',
+            'void GodotRenderer::Impl::detach_external_fog_consumer(')),
+    }
+    for name, text in STAND_INS.items():
+        (directory / name).parent.mkdir(parents=True, exist_ok=True)
+        (directory / name).write_text(text, encoding='utf-8')
+    text = HARNESS
+    for mark, part in parts.items():
+        text = text.replace(mark, part)
+    program = directory / 'render_sync.cpp'
+    program.write_text(text, encoding='utf-8')
+    return program
+
+
 class RenderSyncQueries(unittest.TestCase):
     def test_no_query_outside_the_listed_sites(self):
         for call, allowed in ALLOWED.items():
@@ -180,6 +328,13 @@ class RenderSyncQueries(unittest.TestCase):
                 if count:
                     found[path.name] = count
             self.assertEqual(found, allowed, f'{call}: a call waits for the render thread; keep the fact instead')
+
+    def test_a_shader_owned_elsewhere_is_read_inside_the_scope_that_keeps_nothing(self):
+        body = block(source('renderer_fog.cpp'), 'GodotRenderer::Impl::register_external_fog_material(', '\n}\n')
+        # At the function's own level, so that every later return leaves it.
+        scope = body.index('\n    const ForeignShaderRead reading(shader);\n')
+        self.assertLess(scope, body.index('fog_uniform_problem(*rendering, shader)'))
+        self.assertEqual(source('renderer_fog.cpp').count('ForeignShaderRead'), 1)
 
     def test_a_freed_particle_shader_leaves_the_list_cache(self):
         # Particle shaders are freed and made again all battle long; a kept list per dead shader would only grow (#10110).
@@ -208,25 +363,13 @@ class RenderSyncQueries(unittest.TestCase):
         if toolchain is None:
             self.skipTest('requires C++ compiler')
         renderer = source('renderer.cpp')
-        reader = block(renderer, 'BackendInfo GodotRenderer::Impl::read_backend_info()', '\n}\n')
-        member = block(source('renderer_internal.hpp'), 'const BackendInfo backend_', ';')
         self.assertEqual(renderer.count('read_backend_info('), 1)
         self.assertIn('const BackendInfo& info = backend_;', renderer)
         self.assertIn('GodotRenderer::backend_info() const { return impl_->backend_; }', renderer)
-        swap = block(source('renderer_fog.cpp'), 'void GodotRenderer::Impl::set_surface_material(', '\n}\n')
-        numbering = block(source('renderer_mesh_upload.cpp'),
-                          '            if (!submesh.vertices.empty() && !submesh.indices.empty()) {', '\n            }\n')
         with tempfile.TemporaryDirectory(prefix='eawr-render-sync-') as temp:
             directory = Path(temp)
-            for name, text in STAND_INS.items():
-                (directory / name).parent.mkdir(parents=True, exist_ok=True)
-                (directory / name).write_text(text, encoding='utf-8')
-            program = directory / 'render_sync.cpp'
+            program = stand_in_program(directory)
             executable = directory / ('render_sync.exe' if os.name == 'nt' else 'render_sync')
-            program.write_text(HARNESS.replace('__CACHE_HEADER__', (ADAPTER / 'shader_parameter_list.hpp').as_posix())
-                               .replace('__DEVICE_READER__', reader).replace('__DEVICE_MEMBER__', member)
-                               .replace('__SET_SURFACE_MATERIAL__', swap).replace('__ADD_SURFACE__', numbering),
-                               encoding='utf-8')
             compile_fixture(toolchain, program, executable, (directory, ROOT / 'include'))
             ran = subprocess.run([str(executable)], capture_output=True, text=True, timeout=10)
             self.assertEqual(ran.returncode, 0, ran.stdout + ran.stderr)

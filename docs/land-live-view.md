@@ -166,9 +166,8 @@ release to drop.
   keeps nothing, draws no random number and changes no state, so it does not touch the save, the replay or the land state
   version. The company always lands under the player's own reinforcement facing (LR-FACING), so the pane's rotate wheel does
   not change a land drop.
-- The legal ground is drawn as one plain ring per allied reinforcement point at its enabling radius, only while a company is
-  being dragged. **Zone drawing not captured from retail:** the ring is a project presentation (a green line loop that reads
-  through models); how the retail game marks the legal ground, and how it draws the dragged company, were not captured.
+- The legal ground is marked at every reinforcement point allied to the player (LDZ-01 to LDZ-04 below).
+- How the original draws the dragged company was not captured.
   The dragged company uses private member-model clones and the shared good/bad colours from GameConstants.
   Project choice, retail capture pending (legacy EAWR-7210): member layout uses authored formation geometry, each clone
   stands at its terrain height, rotation follows the shared space preview and an illegal spot uses the bad colour.
@@ -176,6 +175,21 @@ release to drop.
   simulation's own reason (`invalid_position`, `no_population_room`, `not_in_pool`, `cannot_produce`, `battle_decided`) and the
   open pane shows a plain label of that reason under the population for four seconds. An accepted drop takes the company out of
   the list; it lands after the reinforcement delay and the landing clip (LC-51).
+
+### The marked landing ground (legacy EAWR-13089)
+
+| Rule | Behaviour | Evidence |
+|---|---|---|
+| LDZ-01 | Every reinforcement point allied to the local player is marked while the player's reinforcement pane is open, whether or not a company is being dragged, and while the player's own retreat runs. It follows ownership: a point that changes hands gains or loses the mark. We refresh ownership once a second of game time. | debug build; original capture on Bespin, pane open without a drag (retreat not captured) |
+| LDZ-02 | The mark is a square of twice the point's `Reinforcement_Enabling_Radius` around the point, laid on the ground's own vertices, 0.1 above them, and drawn as part of the ground. The art is projected straight down, so the circle keeps its shape seen from above, bends over a cliff, and is hidden by whatever stands in front. It is never drawn through models. | debug build, data; original capture on Bespin: the platform wall cuts the circle where the ground falls away |
+| LDZ-03 | The art is `Texture_Name` of the material that the point's type names in `Reinforcement_Region_Blob_Name` (`ShadowBlobMaterials.xml`), untinted, with that material's `Render_Mode`. The stock circle lies just inside the square: its outer line is at 0.94 of the enabling radius, with two fainter lines inside it. | debug build, data; original capture on Bespin |
+| LDZ-04 | A type that names no material, or whose texture does not resolve, is not marked and is listed in the report (`land_live.deploy_zone.unresolved`). Project choice: what the original shows then is not captured. | project |
+
+Before this the mark was a line loop at the enabling radius that ignored depth. On stock Bespin the ground falls from 234 to about 70
+under the platform edge, inside two of the four circles, and the loop showed that fall through the platform.
+
+Two differences remain. The original darkens the circle where a shadow falls on the ground; ours keeps its full brightness there. The
+original also lets the marked point's own model pulse slowly; ours does not.
 
 ### Landing transports in the live view
 
@@ -203,6 +217,10 @@ override and owner colour. Simultaneous copies reuse the assets with
 independent poses. The viewer omits the slot on removal or loss of sight
 and reuses it on later arrivals of that type. Unsupported models or clips
 get no substitute animation.
+
+The landing and takeoff sounds are the `AnimationSFXMaps.txt` rows of those two
+clips. Every motion tick records the part of the clip it played, so a skipped
+frame loses no sound, and the same fog test as the model decides who hears it.
 
 Simulation frame N first appears at completed tick N + 1. The viewer samples
 the fractional time since that tick at the clip's own frame rate. During

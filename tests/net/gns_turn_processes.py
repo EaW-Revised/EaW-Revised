@@ -13,7 +13,8 @@ containing it with 403, as coturn does: the allowed peer must still be refreshed
 
 The `timeout` case answers no CreatePermission for the first PERMISSION_OUTAGE seconds, longer than one whole STUN
 retransmit chain (about 5.3 s). The client must ask again soon after the chain gives up: the ICE checks that need the
-permission do not wait for the 30 s retry of a refused address.
+permission do not wait for the 30 s retry of a refused address. Those checks have used up their own sends by then, so the
+client must also repeat them once the permission is granted (#12881).
 The `relay-only-host` and `relay-only-guest` cases set relay-only ("Hide my IP") on one peer while the other allows every
 candidate and also advertises a witness socket of this test. The pair must be relayed for both, and the witness must be
 reached from the TURN server only: a packet from any other port shows the relay-only player's own address to the peer.

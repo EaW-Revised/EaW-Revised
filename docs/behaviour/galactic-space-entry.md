@@ -182,7 +182,8 @@ has no upgrade object in the scene's tables (a planet's automatic corruption
 marker, a mod's galactic-only upgrade) is not instantiated and never refuses the
 battle: the original passes a null type over and leaves rows of another game mode
 untouched (WGT-14), so entry skips it and the return keeps the row in the
-planet's list. Native completed-build
+planet's list. A child built on a pad is no such row; see
+[Pad children](#pad-children-wgt-84). Native completed-build
 records preserve the holder/source lifetime, with campaign-only relocation on
 holder loss. Galaxy upgrades visit invader then defender lists, require affiliation
 and a qualified first-level declaration, and deduplicate against all same-owner
@@ -216,6 +217,51 @@ fallback. Unused galactic factions receive no explicit entry slot, though the
 shared map builder can still create background players. Original numeric teams and
 faction relationships are separate mechanisms; copying the default team zero
 would incorrectly ally tactical enemies in this representation.
+
+
+## Pad children (WGT-84)
+
+What a space battle finishes on a build pad is a record of the planet
+(`ControlPlanet::built_structures`): type, world position, the pad's map enable
+level and the owner. The record is written at the moment the child is finished
+(`GameSession::Impl::record_pad_children`). It goes when the child is sold or killed,
+also by the death of its pad. Removal compares the type, X and Y. The battle's return
+changes nothing, so the rows of both sides stay, whoever won (the winner filter of
+WGM-187 is for land). A linked battle writes no record.
+
+A place holds one record. While any record has that X and Y, whatever its type, owner
+or height, a new child gets none and the old record stays. A child that a script
+despawned, or whose pad it despawned, was only detached (WBP-27/49), so its record
+stays. This makes the order on one pad decide: finished, sold, finished again ends with
+the last child; finished, despawned, finished again keeps the first.
+
+The write goes into the galaxy's own journal and state while the battle runs, so a
+battle needs no saved field for it. A full replay repeats the battle and takes the
+records from the journal instead of writing them again. It applies them when the galaxy
+reaches the battle, as it does the removals of a story battle's reinforcements, so
+during that battle a replay's state hash can differ from the live one. After the battle
+both are the same.
+
+On entry each pad looks up its own X and Y in these records. The match is exact and
+ignores the height; the first match gives the child's type and owner. No other pad is
+tried, and neither the pad's owner nor its build list is read. Without a match nothing
+is created, and the lookup never removes a record.
+
+- The child stands at the pad's build attachment with the pad's facing. A
+  construction finished in the battle stands 0.1 higher (WBP-18).
+- The pad keeps its owner: a neutral pad stays neutral under a child of either side.
+  Capture leaves an occupied pad alone (WBP-05). A pad without capture behaviour gets
+  its child too.
+- The record holds the child's position and the lookup uses the pad's. A pad whose
+  attachment lies beside it therefore never finds its own child, as in the original.
+- An owner who has no place in the battle gets no child there, and the record waits.
+
+The setup of the battle, and so its replay header and its save, needs no field for the
+link: a unit of a type that a construction makes, exactly at a pad's attachment and with
+its rotation, is that pad's child (`standing_pad_children`). Two consequences are
+differences from the original. A satellite that the map itself places exactly there is
+linked as well. A child whose construction type is gone from the game data is not
+restored; its record stays.
 
 ## TSW-01 Tactical super weapon start
 

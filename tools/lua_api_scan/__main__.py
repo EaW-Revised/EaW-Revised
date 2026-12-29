@@ -29,7 +29,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--check-baseline", action="store_true", help="exit 1 when an unbound call is not in the baseline")
     parser.add_argument("--update-baseline", action="store_true")
     parser.add_argument("--baseline-scope", default="all", choices=["all", "present"],
-                        help="'present': only profiles scanned now take part in the comparison (fixture runs)")
+                        help="'present': only the profiles whose layers are all installed are compared or rewritten; "
+                             "the rows of the others stay")
     args = parser.parse_args(argv)
 
     roots_file = args.roots or (Path(os.environ["EAWR_LUA_SCAN_ROOTS"]) if os.environ.get("EAWR_LUA_SCAN_ROOTS") else None)
@@ -50,12 +51,20 @@ def main(argv: list[str] | None = None) -> int:
         args.markdown_doc.write_text(report.summary_markdown(result, config), encoding="utf-8", newline="\n")
     keys = report.baseline_keys(result)
     status = 0
+    if args.baseline_scope == "present":
+        scanned = {p["id"] for p in result["profiles"] if p.get("complete")}
+        keys = {k for k in keys if k.split("|", 1)[0] in scanned}
+        for profile in result["profiles"]:
+            if profile["id"] not in scanned:
+                print(f"not installed completely, baseline rows left alone: {profile['id']}", file=sys.stderr)
     if args.update_baseline:
+        if args.baseline_scope == "present":
+            keys |= {k for k in json.loads(args.baseline.read_text(encoding="utf-8"))["unbound"]
+                     if k.split("|", 1)[0] not in scanned}
         args.baseline.write_text(json.dumps({"schema_version": 1, "unbound": sorted(keys)}, indent=1) + "\n",
                                  encoding="utf-8", newline="\n")
     elif args.check_baseline:
         known = set(json.loads(args.baseline.read_text(encoding="utf-8"))["unbound"])
-        scanned = {p["id"] for p in result["profiles"] if p.get("available")}
         if args.baseline_scope == "present":
             known = {k for k in known if k.split("|", 1)[0] in scanned}
         new, gone = sorted(keys - known), sorted(known - keys)
@@ -64,6 +73,14 @@ def main(argv: list[str] | None = None) -> int:
         for key in gone:
             print(f"fixed (drop from baseline): {key}")
         status = 1 if new else 0
+    for row in result["skipped_calls"]:
+        for profile, cell in sorted(row["per_profile"].items()):
+            print(f"not checked: {profile} {row['host']}: {cell['call_sites']} call sites, {row['reason']}", file=sys.stderr)
+    for profile in result["profiles"]:
+        for problem in profile.get("parse_diagnostics", []):
+            print(f"read by tokens only: {profile['id']} {problem}", file=sys.stderr)
+        for name in profile.get("modules_not_found", []) + profile.get("campaign_files_not_found", []):
+            print(f"not found: {profile['id']} {name}", file=sys.stderr)
     missing = [c for c in result["runtime_crosscheck"] if c["static"] == "MISSING"]
     for item in missing:
         print(f"runtime unbound not in the static result: {item['name']}", file=sys.stderr)

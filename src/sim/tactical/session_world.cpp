@@ -251,12 +251,13 @@ core::Result<detail::CombatWorld> TacticalSession::Impl::combat_world(std::vecto
                             [](const auto& row, EntityId id) { return row.object < id; });
                         if (member != members.end() && member->object == state.entity_id && member->state >= LandWalkState::deploying) {
                             entry.fire_form = member->state == LandWalkState::deployed && member->gates.deployment_almost_finished
-                                && land->movement.builder_locked(member->squad)
+                                && (fire->second.automatic || land->movement.builder_locked(member->squad))
                                 ? detail::CombatUnit::FireForm::deployed : detail::CombatUnit::FireForm::changing;
                         }
                     }
                 }
                 entry.footprint = land_wrapper ? nullptr : combat.footprint(state.type_id);
+                entry.deployed_extents = deployed_extents(state.entity_id, entry.footprint);
                 entry.durability_profile = land_wrapper ? nullptr : health_profile(unit);
                 entry.durability = unit.durability ? &*unit.durability : nullptr;
                 entry.combat = unit.combat ? &*unit.combat : nullptr;

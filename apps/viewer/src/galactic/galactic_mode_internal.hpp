@@ -51,6 +51,7 @@
 #include "planet_info_card.hpp"
 #include "command_control_state.hpp"
 #include "command_press.hpp"
+#include "story_feed_pass.hpp"
 #include "story_hud_state.hpp"
 #include "tray_script_state.hpp"
 #include "story_gui_properties.hpp"
@@ -159,7 +160,7 @@ namespace godot { class Polygon2D; class ColorRect; class LineEdit; }
 namespace pugi { class xml_document; }
 namespace eawr::net { class MatchChatHub; }
 namespace eawr::data::ui { struct TextDatabase; }
-namespace eawr::presentation::godot_backend { class GalaxyAssetAhead; struct LanRosterColourSource; struct ShaderActivationReceipt; }
+namespace eawr::presentation::godot_backend { class EawrUiLabel; class GalaxyAssetAhead; struct LanRosterColourSource; struct ShaderActivationReceipt; }
 namespace eawr::presentation::shader_activation { struct Generation; }
 namespace eawr::sim::galactic { struct GalacticClock; }
 
@@ -299,6 +300,7 @@ struct GalacticMode::State final {
     std::string profile;
     std::string difficulty{"Normal_Default"}; // the preview and direct-start default; a solo start sets the staging level's entry, a restored save names its own
     std::optional<platform::LiveSaveCampaign> restore_campaign; // #3035: identity of options.restore_save
+    std::optional<bool> restore_grouping;
     std::optional<std::uint64_t> restore_seed; // #10153: its header seed
     [[nodiscard]] bool resolve_restore_save();
     std::vector<std::string> layers;
@@ -360,6 +362,7 @@ struct GalacticMode::State final {
     std::uint64_t seen_session_tick{}, unchanged_publications{};
     std::map<std::string, std::uint64_t, std::less<>> paused_refreshes;
     bool published_system_hold{};
+    std::uint32_t published_story_pause{}; // the levels of the pause counter a story took
     // #9283: this seat stays out of the running child battle: the galaxy stays held for the clock, but its independent orders
     // are open (the sim refuses the ones that touch the battle; stayout_lock_reason names them first).
     bool stayout_orders_open{};
@@ -383,11 +386,23 @@ struct GalacticMode::State final {
     std::vector<sim::galactic::FleetId> stayout_proof_fleets;
     std::uint64_t stayout_proof_next_tick{};
     void service_stayout_proof(const platform::LiveGameFrame& frame);
-    void submit_order(platform::LiveGameOrder order);
+    // Only a temporary hold should be retried. A stay-out refusal is final for this attempt.
+    enum class OrderDispatch { held, refused, sent };
+    void submit_order(platform::LiveGameOrder order, OrderDispatch* result = nullptr);
     void submit_orders(std::vector<platform::LiveGameOrder> orders);
     void show_stayout_reason(const std::string& reason);
+    // #12690: this seat's battle is loading, so nothing on its galaxy map reacts. `battle_load_closed` is the state of this frame,
+    // for the input events; an order asks the newest publication (battle_load_holds_orders), which can be ahead of the frame.
+    bool battle_load_closed{};
+    [[nodiscard]] bool battle_load_closes_input() const { return battle_load_closed && !tactical; }
+    [[nodiscard]] bool battle_load_holds_orders() const;
     godot::Label* departure_hint{};
     godot::Label* cheats_marker{}; // DC-3 #8377: "CHEATS" beside the top bar once a debug command was applied
+    // DC-7 #8374: "Cheats allowed" in the same place from the start of a multiplayer game whose host allowed them, for every
+    // player; the marker above takes over once one is used.
+    presentation::godot_backend::EawrUiLabel* cheats_allowed_label{};
+    godot::Vector2 cheats_allowed_size; // the HUD size its theme was made for
+    void service_cheats_marker();
     std::unique_ptr<presentation::console::GalaxyLink> console_link; // DC-5 #8378: made on the console's first use
     [[nodiscard]] bool pause_allows(presentation::GalacticPausedAction action) const {
         return published_snapshot && galaxy && presentation::galactic_pause_allows(*published_snapshot,
@@ -808,8 +823,8 @@ struct GalacticMode::State final {
     godot::Vector2 planet_hover_position, planet_hover_target;
     godot::Rect2 planet_hover_rect;
     void service_planet_hover();
-    // #10014: the debug ID viewer. The gate is the console's own: `debug_ids on` typed there (#10137), the developer console switched
-    // on, the agreed setup permitting debug commands (single human, or a multiplayer room with cheats), a live campaign (no battle on
+    // #10014: the debug ID viewer. The gate is the console's own: `debug_ids on` typed there (#10137),
+    // the agreed setup permitting debug commands (single human, or a multiplayer room with cheats), a live campaign (no battle on
     // screen). `visible` is whether the hovered object is in the local player's fog-filtered view.
     [[nodiscard]] presentation::console::DebugIdContext debug_id_context(bool visible) const;
     bool debug_ids_on{}; // #10137: the console's switch on the galaxy map; off until typed, never saved (a battle has its own)
@@ -989,6 +1004,7 @@ struct GalacticMode::State final {
     [[nodiscard]] bool build_command_bar();
     void update_command_bar();
     [[nodiscard]] galactic_view::ClockGates clock_gates() const;
+    [[nodiscard]] bool local_tutorial_player() const; // WST-146
     [[nodiscard]] bool build_fleet_hud();
     void update_fleet_hud();
     void rebuild_fleet_projection();
@@ -1112,11 +1128,9 @@ struct GalacticMode::State final {
     const sim::galactic::FleetIntelligence& fleet_intelligence{fleet_projection_cache.result()};
     // The publications fleet_visibility and the presentation-index pruning were last brought to.
     std::shared_ptr<const sim::galactic::GalacticSnapshot> fleet_visibility_for, fleet_indices_pruned_for;
-    // Planets whose stack icons must be recomputed: every planet a projection update changed since the last icon pass.
-    std::vector<galactic_view::ObjectId> fleet_icon_dirty;
-    bool fleet_icons_all_dirty{true};
-    std::size_t fleet_icon_textures{};
-    std::map<galactic_view::ObjectId, std::vector<viewer::galactic::FleetStackIcon>> fleet_icon_cache;
+    galactic_view::FleetIconCache fleet_icon_cache;
+    // A loaded game is a new timeline: nothing projected for the old one is compared with or kept for it.
+    void reset_fleet_projection();
     viewer::galactic::OrbitLandingView orbit_landing_view;
     std::uint64_t orbit_landing_event_cursor{};
     std::vector<sim::EntityId> departing_transports;
@@ -1922,6 +1936,9 @@ struct GalacticMode::State final {
     void toggle_pause(); // a press on what the pause button shows (the request in flight, else the agreed state)
     // WST-37: raises a clicked HUD component to this seat's story plots as STORY_CLICK_GUI.
     void submit_gui_click(const std::string& component);
+    // WST-140: a STORY_GENERIC name the command bar raises (a click token), sent only while a plot listens for it and the
+    // tutorial leaves the controls free.
+    void raise_story_generic(std::string_view token);
     // #5922: a press of a command-bar control with an action of its own (production card, queue slot, help button) reaches the
     // plots that listen for it, like the generic press path does. No control name is excluded.
     void raise_story_click(const std::string& component);
@@ -1944,15 +1961,18 @@ struct GalacticMode::State final {
     galactic_view::CommandPresses command_presses; // the press path, and the (control, reason) pairs already warned about
     // #236: the local HUD state a story plot drives (flash, control lock, scroll lock); presentation only.
     bool apply_story_camera(const sim::galactic::story::ConsumerRequest& request); // WST-76
+    void force_special_slots(); // WST-145
+    void read_story_feed(); // called by the summary's service; the HUD's service takes the same rows
     void service_story_hud();
     void drop_pointer_holds();
     [[nodiscard]] bool lan_dialog_at(godot::Vector2 point) const;
     // WST-124: the tutorial cursor arrows and the planet points they hang from (projected this label pass).
     TutorialArrowsState tutorial_arrows;
     std::unordered_map<galactic_view::ObjectId, std::pair<godot::Vector2, std::uint64_t>> tutorial_planet_points;
-    bool apply_tutorial_cursor(const sim::galactic::story::ConsumerRequest& request);
+    bool apply_tutorial_cursor(const galactic_view::StoryFeedPass::Request& request);
     void service_tutorial_arrows();
     galactic_view::StoryHudState story_hud;
+    galactic_view::StoryFeedPass story_feed;
     // docs/ui/tray-lua-api.md: what the story scripts asked of this seat's build tray, the refresh order already sent
     // for this game (LiveGameSession::tray_refresh_epoch) and the control names reported as missing.
     galactic_view::TrayScriptState tray_script;
@@ -1960,7 +1980,7 @@ struct GalacticMode::State final {
     std::set<std::string> tray_reported;
     void apply_tray_request(const sim::galactic::story::ConsumerRequest&);
     void service_tray_refresh();
-    std::uint64_t story_hud_cursor{}, story_hud_ticks{};
+    std::uint64_t story_hud_ticks{};
     // WST-48: the story's command-bar movie (the speaker's hologram) in the galactic command bar's movie slot; a running battle's
     // HUD plays it in its own. Presentation only, never saved or replayed.
     CommandBarMovie galactic_movie;
@@ -1969,7 +1989,7 @@ struct GalacticMode::State final {
     void service_story_movie();
     // Starts a movie in the galactic command bar's slot, over the one that plays there.
     void play_galactic_movie(const std::string& movie, bool loop);
-    // WST-137: the pause that an open mission page takes holds neither a speech nor a hologram; any other pause does.
+    // WST-109/137: the pause that an open mission page or a story takes does not hold a speech; any other pause does.
     [[nodiscard]] bool speech_paused() const;
     // WST-73: the story's full-screen movies (galactic_story_movie.cpp). `full_movie_cursor` names the request that plays, 0
     // when none does. Its end, also a skipped one's, is reported to the story.

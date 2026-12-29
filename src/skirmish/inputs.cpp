@@ -7,6 +7,7 @@
 
 #include "eawr/assets/map.hpp"
 #include "eawr/units/content_selection.hpp"
+#include "eawr/units/revised_fixes.hpp"
 #include "eawr/core/load_profile.hpp"
 #include "eawr/core/sha256.hpp"
 #include "eawr/data/retail_values.hpp"
@@ -159,16 +160,25 @@ static core::Result<DataIdentity> read_data_identity_impl(const vfs::Vfs& filesy
             if (lower == candidates.value().end()) continue;
             selected = *lower;
         }
-        auto source = filesystem.open(selected);
-        if (!source) return Result::failure(source.error());
-        if (!hash_content) continue;
+        core::Sha256Hasher hasher;
+        if (record.canonical_path == units::revised_fixes_path) {
+            if (!hash_content) continue;
+            const auto settings = units::read_revised_fixes(filesystem, nullptr, consumed_inputs).canonical();
+            if (settings.empty()) continue;
+            hasher.update(std::span(reinterpret_cast<const std::uint8_t*>(settings.data()), settings.size()));
+            identity.revised_fixes_digest = hasher.hex_digest();
+        } else {
+            auto source = filesystem.open(selected);
+            if (!source) return Result::failure(source.error());
+            if (!hash_content) continue;
+            hasher.update(std::span(reinterpret_cast<const std::uint8_t*>(source.value().data()), source.value().size()));
+            if (consumed_inputs)
+                consumed_inputs->push_back({selected.canonical_path, selected.source_id, selected.layer_id, hasher.hex_digest()});
+        }
         const auto size = static_cast<std::uint32_t>(record.canonical_path.size());
         for (unsigned shift = 0; shift < 32; shift += 8) listing.push_back(static_cast<std::uint8_t>(size >> shift));
         listing.insert(listing.end(), record.canonical_path.begin(), record.canonical_path.end());
-        core::Sha256Hasher hasher;
-        hasher.update(std::span(reinterpret_cast<const std::uint8_t*>(source.value().data()), source.value().size()));
         const auto digest = hasher.digest();
-        if (consumed_inputs) consumed_inputs->push_back({selected.canonical_path, selected.source_id, selected.layer_id, hasher.hex_digest()});
         listing.insert(listing.end(), digest.begin(), digest.end());
     }
     if (hash_content) identity.ai_data_digest = core::sha256_hex(listing);
@@ -995,6 +1005,7 @@ core::Result<Fixture> fixture_from_options(
     }
     fixture.match = options.match;
     fixture.cheats_permitted = options.cheats_permitted;
+    fixture.space_fleet_grouping = options.space_fleet_grouping;
     if (auto valid = validate_fixture_lobby(fixture.map, fixture.slots, catalog); !valid)
         return Result::failure(valid.error());
     auto record = filesystem.stat(fixture.map);

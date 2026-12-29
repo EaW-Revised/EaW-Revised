@@ -136,6 +136,17 @@ int main(const int argc, const char* const argv[]) {
         check(std::any_of(rows.begin(), rows.end(), [](const auto& name) { return name.display == "p2 FACTION_B (AI)"; }),
             "the suggestions carry slot and human or AI");
     }
+    // #13445: the standing build switch is always the typist's own faction, and the session decides a flip.
+    for (const auto& [line, mode] : {std::pair{"instantbuild", gc::debug_switch_flip}, std::pair{"instantbuild on", std::uint8_t{1}},
+             std::pair{"InstantBuild off", std::uint8_t{0}}}) {
+        const auto result = execute_galaxy_line(line, world);
+        const auto* envelope = result.commands.size() == 1 ? std::get_if<gc::DebugConsoleCommand>(&result.commands.front()) : nullptr;
+        check(!result.refused && envelope && gc::decode_debug_instant_build(*envelope) == gc::DebugInstantBuildArgs{world.me, mode},
+            std::string(line) + " sends the typist's faction and the wanted state");
+    }
+    check(execute_galaxy_line("instantbuild p2", world).refused && execute_galaxy_line("instantbuild on p2", world).refused,
+        "instantbuild takes no player");
+    check(execute_galaxy_line("instantbuild", denied).refused, "instantbuild needs the game's cheat permission");
     // #10012: the id a player needs for `kill`: `selected` names the selected fleet, and every fleet name carries its planet.
     {
         auto map = world;

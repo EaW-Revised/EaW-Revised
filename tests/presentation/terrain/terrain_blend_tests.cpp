@@ -115,6 +115,44 @@ void corner_normal_tests() {
     expect(corner_normals(map).empty(), "no terrain, no normals");
 }
 
+// Where a shadow falls on level ground, on a step up and beyond the map.
+void shadow_landing_tests() {
+    using namespace eawr::presentation::terrain;
+    auto map = synthetic_map(9, 9);
+    for (auto& sample : map.terrain->samples) sample.height_sample = 0;
+    const float cell = static_cast<float>(map.terrain->cell_spacing);
+    const auto meets = [](const std::optional<eawr::assets::Vec3f>& at, const float x, const float y, const float z) {
+        return at && near_value(at->x, x, 0.01F) && near_value(at->y, y, 0.01F) && near_value(at->z, z, 0.01F);
+    };
+    const auto level = ground_heights(map);
+    expect(level.width == 9 && level.height == 9 && level.samples.size() == 81, "one height for each sample");
+    const eawr::assets::Vec3f top{6.3F * cell, 4.0F * cell, 2.0F * cell};
+    expect(meets(shadow_landing(level, top, {1.0F, 0.0F, 1.0F}), 4.3F * cell, 4.0F * cell, 0.0F), "on level ground the shadow is as long as the point is high");
+    expect(meets(shadow_landing(level, top, {0.0F, 0.0F, 1.0F}), 6.3F * cell, 4.0F * cell, 0.0F), "under a light from straight above it lies below");
+    auto stepped = level;
+    for (std::size_t row = 0; row < 9; ++row) for (std::size_t column = 0; column <= 5; ++column) stepped.samples[row * 9 + column] = cell;
+    // The ground rises between the samples 6 and 5: the ray x - 4.3 meets the slope 6 - x.
+    expect(meets(shadow_landing(stepped, top, {1.0F, 0.0F, 1.0F}), 5.15F * cell, 4.0F * cell, 0.85F * cell), "rising ground catches it earlier");
+    // A crest one sample wide is not stepped over, along the grid or across it, nor in the last cell before the edge of the map.
+    auto crest = level;
+    for (std::size_t row = 0; row < 9; ++row) crest.samples[row * 9 + 4] = cell;
+    expect(meets(shadow_landing(crest, {6.25F * cell, 4.0F * cell, 1.5F * cell}, {1.0F, 0.0F, 0.25F}), 4.05F * cell, 4.0F * cell, 0.95F * cell), "a narrow crest catches the shadow");
+    auto turned = level;
+    for (std::size_t column = 0; column < 9; ++column) turned.samples[4 * 9 + column] = cell;
+    expect(meets(shadow_landing(turned, {4.0F * cell, 1.75F * cell, 1.5F * cell}, {0.0F, -1.0F, 0.25F}), 4.0F * cell, 3.95F * cell, 0.95F * cell), "and so does one across the other axis");
+    expect(meets(shadow_landing(level, {0.7F * cell, 4.0F * cell, 0.6F * cell}, {1.0F, 0.0F, 1.0F}), 0.1F * cell, 4.0F * cell, 0.0F), "the last cell counts up to the edge");
+    // One raised sample in the way of a ray that runs diagonally: inside a cell the ground is curved.
+    auto peak = level;
+    peak.samples[4 * 9 + 4] = cell;
+    expect(meets(shadow_landing(peak, {6.0F * cell, 6.0F * cell, 0.5F * cell}, {1.0F, 1.0F, 0.0001F}), (5.0F - std::sqrt(0.5F)) * cell,
+           (5.0F - std::sqrt(0.5F)) * cell, 0.5F * cell), "on a single peak the curved ground is met on its near side");
+    expect(!shadow_landing(level, {1.0F * cell, 4.0F * cell, 2.0F * cell}, {1.0F, 0.0F, 1.0F}), "a shadow that leaves the map lands nowhere");
+    expect(!shadow_landing(level, top, {1.0F, 0.0F, -1.0F}) && !shadow_landing(level, {6.0F * cell, 4.0F * cell, -1.0F}, {1.0F, 0.0F, 1.0F}),
+           "nor does one of a light from below or of a point in the ground");
+    map.terrain.reset();
+    expect(ground_heights(map).samples.empty() && !shadow_landing(ground_heights(map), top, {1.0F, 0.0F, 1.0F}), "no terrain, no landing");
+}
+
 void layer_order_tests() {
     using namespace eawr::presentation::terrain;
     // One cell with three slots: 0 at two corners, 1 and 2 at one each.
@@ -642,6 +680,7 @@ void water_tests() {
 void run_blend_tests() {
     blend_descriptor_tests();
     corner_normal_tests();
+    shadow_landing_tests();
     layer_order_tests();
     hole_corner_tests();
     shared_corner_tests();

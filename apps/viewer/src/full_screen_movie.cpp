@@ -1,6 +1,7 @@
 #include "full_screen_movie.hpp"
 
 #include "audio_buses.hpp"
+#include "bink_child.hpp"
 #include "ui/movie_player.hpp"
 
 #include "eawr/presentation/ui/loading_screen.hpp"
@@ -182,6 +183,8 @@ struct FullScreenMovie::State final {
     TextureRect* picture{};
     Ref<ImageTexture> texture;
     std::unique_ptr<BinkWorker> worker;
+    // Why this film's decoder did not open. Its worker writes it before it reports the failure, and nothing writes it after that.
+    std::shared_ptr<std::string> why;
     std::unique_ptr<MovieSound> sound;
     std::shared_ptr<MovieSoundFeed> feed;
     BinkFrame held;
@@ -256,6 +259,7 @@ void FullScreenMovie::close() {
     state.sound.reset();
     if (state.feed) { state.feed->close(); state.feed.reset(); }
     state.worker.reset();
+    state.why.reset(); // a worker that is still ending keeps its own
     state.texture.unref();
     state.frames = state.total = state.taken = state.numerator = state.denominator = 0;
     state.elapsed = 0;
@@ -291,8 +295,11 @@ bool FullScreenMovie::open(const vfs::Vfs& filesystem, const data::ui::MovieDefi
     ahead.bytes = read_ahead_bytes;
     ahead.decoded = [feed = state.feed](const BinkFrame& frame) { feed->add(frame); };
     ahead.idle = [feed = state.feed] { feed->pump(); };
-    state.worker = std::make_unique<BinkWorker>([decoder = std::move(decoder), bytes = std::move(source).value()](std::shared_ptr<std::atomic_bool> cancelled) mutable {
-        return decoder(std::move(bytes), std::move(cancelled));
+    state.why = std::make_shared<std::string>();
+    state.worker = std::make_unique<BinkWorker>([decoder = std::move(decoder), bytes = std::move(source).value(), why = state.why](std::shared_ptr<std::atomic_bool> cancelled) mutable {
+        auto opened = decoder(std::move(bytes), std::move(cancelled));
+        if (!opened) *why = take_bink_child_problem();
+        return opened;
     }, std::move(ahead));
     state.open_crawl(movie, texts);
     state.wait.reset();
@@ -334,7 +341,8 @@ bool FullScreenMovie::service(const double delta) {
             ++state.taken;
         } else if (state.worker->failed()) {
             if (state.taken == 0 && state.play_cached()) { state.worker.reset(); return true; }
-            state.complain("could not be decoded");
+            const auto& why = *state.why;
+            state.complain(why.empty() ? std::string("could not be decoded") : "could not be decoded (" + why + ")");
             return false;
         }
     }

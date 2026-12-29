@@ -63,17 +63,17 @@ reading scripts and code; none of these effects has been reproduced in a run.
 | Functions | Script host | Status | Stock | Remake | TR | AotR | RaW | AaW | BFC | Ticket |
 |---|---|---|---:|---:|---:|---:|---:|---:|---:|---|
 | `Spawn_From_Reinforcement_Pool` | battle story | missing | 10 | 10 | 10 | 14 | 10 | 10 | 10 | (legacy EAWR-11902) |
-| `Is_Under_Effects_Of_Ability` | battle story, battle object | missing | 6 | 6 | 6 | 8 | 6 | 6 | 9 | (legacy EAWR-11903) |
+| `Is_Under_Effects_Of_Ability` | battle story, battle object, battle AI | served since the sweep (foc-tactical-ai FH-24a) | 6 | 6 | 6 | 8 | 6 | 6 | 9 | (legacy EAWR-11903) |
 | `Enable_Behavior` | battle object, land story | served for 24 (`REVEAL`); 78 (`HOLSTER_WEAPON`) no effect | 3 | 3 | 3 | 5 | 3 | 3 | 3 | (legacy EAWR-11904, EAWR-11895); foc-tactical-ai TL-29. The 3 stock calls are in the land missions `story_empire_actiii_m09_land.lua` (78) and `story_underworld_actiii_m11_land.lua` (24) |
 | `Cinematic_Zoom`, `Create_Cinematic_Transport`, `Play_Cinematic_Engine_Flyby`, `In_End_Cinematic`, `Do_End_Cinematic_Cleanup`, `Promote_To_Space_Cinematic_Layer`, `Start_Cinematic_Space_Retreat`, `Zoom_Camera`, `Rotate_Camera_By` | battle story | missing | 109 | 109 | 111 | 110 | 109 | 109 | 109 | (legacy EAWR-11907) |
-| `Enable_As_Actor` | battle object, battle story | no effect | 3 | 14 | 4 | 28 | 3 | 3 | 3 | (legacy EAWR-11908) |
+| `Enable_As_Actor` | battle object, battle story | served since the sweep: a computer side's battle AI always stays; none is created for another player with an AI type, which is noted (foc-tactical-ai TL-27) | 3 | 14 | 4 | 28 | 3 | 3 | 3 | (legacy EAWR-11908) |
 | `Add_Objective` | battle object, battle story | no effect | 1 | 1 | 1 | 13 | 1 | 1 | 1 | (legacy EAWR-11909) |
 | `FogOfWar.Temporary_Reveal` | battle object, battle story | missing | 4 | 5 | 4 | 5 | 4 | 4 | 4 | (legacy EAWR-11910) |
 | `Assemble_Fleet`, `Add_Force` | galactic AI plan | missing | - | - | 1 | 3 | - | - | - | (legacy EAWR-11911) |
 | `Set_In_Limbo`, `Lock_Build_Pad_Contents`, `Disable_Orbital_Bombardment`, `Remove_Orbital_Bombardment`, `Disable_Bombing_Run`, `Force_Weather`, `Enable_Distance_Fog`, `Play_Lightning_Effect`, `Retreat`, `Enable_Dynamic_LOD`, `Is_In_Garrison` | land story, land object | missing | 57 | 58 | 77 | 72 | 62 | 57 | 57 | (legacy EAWR-11913); the counts include `Get_Hint`, bound since (BHR-11) |
 | `Fire_Orbital_Bombardment`, `Bombing_Run`, `Release_Credits_For_Tactical`, `Sell`, `Set_Single_Ability_Autofire`, `Get_Bribe_Cost`, `Has_Garrison`, `Eject_Garrison`, `Can_Garrison_Fire`, `Are_On_Opposite_Sides_Of_Shield` | land AI plan | missing | 13 | 21 | 15 | 19 | 12 | 13 | 22 | (legacy EAWR-11914) |
 | `Enable_Advisor_Hints` | galactic story | no effect | 4 | 4 | 4 | 4 | 55 | 4 | 4 | (legacy EAWR-11915) |
-| `Should_Switch_Weapons` | battle AI | no effect | 1 | - | 1 | 1 | 1 | 1 | - | (legacy EAWR-11917) |
+| `Should_Switch_Weapons` | battle AI | served since the sweep (foc-tactical-ai FH-25) | 1 | - | 1 | 1 | 1 | 1 | - | (legacy EAWR-11917) |
 | `Give_Random_Sliceable_Tech` | battle | missing | 1 | 1 | 1 | 1 | 1 | 1 | 1 | (legacy EAWR-8641) |
 | `EvaluateTypeList` | battle | partial | 1 | 1 | 1 | 1 | 1 | 1 | 1 | (legacy EAWR-8641) |
 | `Set_Black_Market_Tutorial`, `Set_Sabotage_Tutorial` | galactic story | partial | 6 | 6 | 6 | 6 | 6 | 6 | 6 | (legacy EAWR-8134) |

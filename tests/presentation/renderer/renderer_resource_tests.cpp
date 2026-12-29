@@ -841,6 +841,15 @@ void gpu_memory_ledger_contracts() {
     rgb.mips[0].bytes.assign(48, std::byte{1});
     check(detail::texture_item(rgb).bytes == 64 && !detail::texture_item(rgb).compressed,
         "three-channel textures are padded to four channels on the GPU");
+    assets::Texture alpha = texture;
+    alpha.format = assets::PixelFormat::a8;
+    alpha.mips = {{4, 4, 4, std::vector<std::byte>(16, std::byte{9})}, {2, 2, 2, std::vector<std::byte>(4, std::byte{9})}};
+    const auto alpha_item = detail::texture_item(alpha);
+    const auto alpha_digest = assets::compute_texture_digest(alpha);
+    check(alpha_item.bytes == 2U * (16U + 4U + 1U) && !alpha_item.compressed,
+        "an alpha-only texture counts two device bytes per texel, its generated level included");
+    check(alpha_item.key == alpha_digest.key && alpha_item.check == alpha_digest.check && alpha.mips[0].bytes.size() == 16,
+        "its key is of the stored bytes, which stay one per texel");
     const std::array<std::uint64_t, 2> layers{detail::texture_item(texture).key, detail::texture_item(other).key};
     const auto unpacked = detail::texture_array_item(layers, 16, false), packed = detail::texture_array_item(layers, 16, true);
     check(unpacked.bytes == 2U * (16U * 16U * 4U * 4U / 3U) && !unpacked.compressed,

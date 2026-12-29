@@ -1,5 +1,6 @@
 #include "renderer_internal.hpp"
 #include "renderer_battle_trial.hpp"
+#include "floating_depth.hpp" // include-guard: keep (holds_floating_depth)
 #include <godot_cpp/classes/performance.hpp>
 #include <chrono>
 #include "eawr/presentation/translated_camera.hpp"
@@ -427,6 +428,21 @@ bool GodotRenderer::admitted_shader(std::string_view shader) const {
     const auto identity = route::mounted_identity(*impl_->translation_->generation, shader);
     return identity && shader_material::find(*impl_->translation_->generation, identity.value());
 }
+void GodotRenderer::visit_shader_samplers(const std::string_view shader,
+    const std::function<void(std::string_view, std::string_view)>& visit) const {
+    if (!impl_->translation_ || !impl_->translation_->tries(shader)) return;
+    const auto& generation = *impl_->translation_->generation;
+    const auto identity = route::mounted_identity(generation, shader);
+    if (!identity) return;
+    // A higher variant can be refused during binding. Include its possible replacements
+    // without binding geometry, evaluating registers or decoding images here.
+    for (std::size_t rank = 0;; ++rank) {
+        const auto* resident = shader_material::find(generation, identity.value(), rank);
+        if (!resident) return;
+        for (const auto& sampler : resident->program.textures)
+            if (!sampler.engine) visit(sampler.parameter, sampler.default_name);
+    }
+}
 GodotRenderer::TranslationWork GodotRenderer::translation_work() const {
     if (!impl_->translation_) return {};
     auto work = impl_->translation_->work;
@@ -670,7 +686,7 @@ core::Result<std::unique_ptr<route::Surface>> GodotRenderer::Impl::bind_translat
         });
 }
 core::Result<std::optional<GodotRenderer::TranslatedPass>> GodotRenderer::upload_shader_material(const sim::AssetId asset, const assets::Model& model,
-    const ShaderScene scene) {
+    const ShaderScene scene, const float depth_scale) {
     using Result = core::Result<std::optional<TranslatedPass>>;
     if (!impl_->translation_ || assets::geometry_stripped(model)) return Result::success({});
     // Every sampled native image is carried by a named binding. This unused
@@ -678,7 +694,7 @@ core::Result<std::optional<GodotRenderer::TranslatedPass>> GodotRenderer::upload
     assets::Texture unused;
     unused.width = 1U; unused.height = 1U;
     unused.mips.push_back({1U, 1U, 4U, std::vector<std::byte>(4U, std::byte{255U})});
-    const auto uploaded = impl_->upload_translation(asset, model, unused, {}, nullptr, scene);
+    const auto uploaded = impl_->upload_translation(asset, model, unused, {}, nullptr, scene, nullptr, depth_scale);
     if (!uploaded) return Result::failure(uploaded.error());
     if (!uploaded.value()) return Result::success({});
     const auto& surface = *impl_->translation_->surfaces.at(asset).surface;
@@ -686,7 +702,7 @@ core::Result<std::optional<GodotRenderer::TranslatedPass>> GodotRenderer::upload
 }
 core::Result<bool> GodotRenderer::Impl::upload_translation(const sim::AssetId asset, const ModelView& model,
     const assets::Texture& texture, ModelUpload retained_model, const MaterialDescription* overrides,
-    const GodotRenderer::ShaderScene scene, ComposeTextureCache* compose) {
+    const GodotRenderer::ShaderScene scene, ComposeTextureCache* compose, const float depth_scale) {
     using Result = core::Result<bool>;
     if (!translation_) return Result::success(false);
     const assets::Submesh* selected{};
@@ -726,12 +742,13 @@ core::Result<bool> GodotRenderer::Impl::upload_translation(const sim::AssetId as
             const bool streamable = selected->skin_bones.empty() && std::ranges::none_of(model.bones,
                 [](const assets::Bone& bone) { return (bone.billboard & 15U) != 0; });
             auto drawn = shader_material::drawn_material(*surface->program, surface->instance);
-            // The one text that is not prepared with the effect: hardly any sky has a solid effect, and it is made before the map shows.
+            // The one text that is not prepared with the effect: a map has few skies and planets, and it is made before the map shows.
+            const bool banded = depth_scale != 1.0F && holds_floating_depth(*RenderingServer::get_singleton());
             bool own_text{};
-            if (scene == ShaderScene::sky) {
-                auto sky = shader_material::sky_program(drawn.shared_program);
-                own_text = sky != drawn.shared_program;
-                drawn.shared_program = std::move(sky);
+            if (scene == ShaderScene::sky || banded) {
+                auto placed = shader_material::background_program(drawn.shared_program);
+                own_text = placed != drawn.shared_program;
+                drawn.shared_program = std::move(placed);
             }
             // The mesh of a map or of a unit may set the value itself, as the effect's own update does (G-10).
             if (drawn.clump_centres) for (const auto& parameter : selected->parameters) {
@@ -740,12 +757,15 @@ core::Result<bool> GodotRenderer::Impl::upload_translation(const sim::AssetId as
                 else if (const auto* whole = std::get_if<std::int32_t>(&parameter.value)) drawn.clump_bend = static_cast<float>(*whole);
             }
             auto uploaded = upload_resource(asset, model, texture, drawn, resolved, retained_model, {}, streamable);
-            if (own_text) UtilityFunctions::print("EAWR translated sky: ", String::utf8(selected->shader.c_str()), " got a text of its own");
+            if (own_text) UtilityFunctions::print("EAWR translated background: ", String::utf8(selected->shader.c_str()), " got a text of its own");
             else translation_->work.late_compiles += compiled() - before;
             if (uploaded) {
                 if (scene != ShaderScene::world)
                     RenderingServer::get_singleton()->material_set_param(resources_.at(asset).material,
                         StringName(std::string(shader_material::background_uniform).c_str()), scene == ShaderScene::sky ? 2.0F : 1.0F);
+                if (banded)
+                    RenderingServer::get_singleton()->material_set_param(resources_.at(asset).material,
+                        StringName(std::string(shader_material::depth_scale_uniform).c_str()), depth_scale);
                 TranslationState::Prepared retained;
                 retained.plan = &translation_->plans.try_emplace(surface->program, *surface->program).first->second;
                 retained.surface = std::move(surface); retained.scene = scene;

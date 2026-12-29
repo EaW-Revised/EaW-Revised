@@ -8,6 +8,7 @@
 #include "galactic_mode_internal.hpp"
 
 #include "eawr/data/tag_trace.hpp"
+#include "eawr/presentation/audio/audio_degradation.hpp"
 #include "eawr/data/retail_values.hpp"
 #include "eawr/presentation/space/space.hpp"
 #include <godot_cpp/classes/audio_stream_mp3.hpp>
@@ -214,7 +215,8 @@ void GalacticAudio::consume(const platform::LiveGalacticEvent& published, const 
     if (published.pending_alert) pending = audio::GalacticPendingAlert{
         published.pending_alert->invader, published.pending_alert->defender, published.pending_alert->land};
     const auto cue = audio::galactic_event_sound(published.event, local, published.previous_owner, pending,
-        published.new_owner_playable, published.construction_options_player, published.feedback);
+        published.new_owner_playable, published.construction_options_player, published.feedback,
+        published.land_invader);
     if (!cue) return;
     if (*cue == audio::GalacticSound::space_battle_pending || *cue == audio::GalacticSound::land_battle_pending)
         battle_pending(*cue == audio::GalacticSound::land_battle_pending);
@@ -317,10 +319,11 @@ void GalacticAudio::play_event(const std::string_view name) {
 void GalacticAudio::negative_feedback() {
     play_event(value(audio_fields_, "SFXEvent_GUI_Negative_Feedback"));
 }
-void GalacticAudio::ability_sound(const std::string_view name, const audio::Vec3 position) {
+void GalacticAudio::ability_sound(const std::string_view name, const audio::Vec3 position, const bool bearer_seen) {
     if (name.empty()) return;
     const auto* event = registry_.find(std::string(name));
     if (!event) { if (problems_.size() < 256) problems_.push_back("missing SFX event: " + std::string(name)); return; }
+    if (!audio::galactic_sound_heard(event->is_3d, bearer_seen)) return;
     ++sounds_[std::string(name)];
     const auto location = event->is_3d ? std::optional(position) : std::nullopt;
     if (location && !space_) return;
@@ -484,16 +487,17 @@ godot::Ref<godot::AudioStream> wave_stream(const audio::WavPcm& pcm) {
     return wav;
 }
 
-godot::Ref<godot::AudioStream> decoded_stream(const std::span<const std::byte> bytes) {
-    std::string error;
+godot::Ref<godot::AudioStream> decoded_stream(const std::span<const std::byte> bytes, std::string& error) {
     return audio::decode_stream(bytes, error, wave_stream,
-        [](const std::span<const std::byte> input) -> godot::Ref<godot::AudioStream> {
+        [&error](const std::span<const std::byte> input) -> godot::Ref<godot::AudioStream> {
             godot::PackedByteArray data;
             data.resize(static_cast<std::int64_t>(input.size()));
             std::memcpy(data.ptrw(), input.data(), input.size());
             godot::Ref<godot::AudioStreamMP3> mp3;
             mp3.instantiate(); mp3->set_data(data); mp3->set_loop(false);
-            return mp3->get_length() > 0 ? godot::Ref<godot::AudioStream>(mp3) : godot::Ref<godot::AudioStream>{};
+            if (mp3->get_length() > 0) return godot::Ref<godot::AudioStream>(mp3);
+            error = "Godot's MP3 decoder read no audio";
+            return godot::Ref<godot::AudioStream>{};
         });
 }
 } // namespace
@@ -521,7 +525,9 @@ void GalacticAudio::update_speech(const bool paused) {
     if (const auto cached = streams_.find(key); cached != streams_.end()) loaded = cached->second;
     else {
         if (const auto bytes = filesystem_.open(path)) {
-            loaded = decoded_stream(bytes.value());
+            std::string error;
+            loaded = decoded_stream(bytes.value(), error);
+            audio::record_refused_file(file, error); // once: streams_ keeps the refusal
         }
         if (loaded.is_null() && problems_.size() < 256) problems_.push_back("missing or undecodable speech: " + path);
         streams_.emplace(key, loaded);
@@ -545,11 +551,10 @@ godot::Ref<godot::AudioStream> GalacticAudio::stream(const std::string_view file
     if (const auto found = streams_.find(key); found != streams_.end()) return found->second;
     godot::Ref<godot::AudioStream> result;
     if (const auto bytes = music_file ? filesystem_.open(path) : audio::open_sfx_sample(filesystem_, path)) {
-        if (music_file) result = decoded_stream(bytes.value());
-        else {
-            std::string error;
-            if (const auto pcm = audio::parse_wav(bytes.value(), error)) result = wave_stream(*pcm);
-        }
+        std::string error;
+        if (music_file) result = decoded_stream(bytes.value(), error);
+        else if (const auto pcm = audio::parse_wav(bytes.value(), error)) result = wave_stream(*pcm);
+        audio::record_refused_file(file, error); // once: streams_ keeps the refusal
     }
     if (result.is_null() && problems_.size() < 256) problems_.push_back("missing or undecodable audio: " + path);
     streams_.emplace(key, result);

@@ -83,7 +83,7 @@ build's default:
 | build | default |
 |---|---|
 | development build, tests, replay checks | mimalloc |
-| private kit (label `<version>-kit.<n>`) | mimalloc |
+| private kit (label `<version>-preview.<p>.kit.<n>`) | mimalloc |
 | public preview or release | system |
 
 `-DEAWR_GAME_HEAP_DEFAULT=system|mimalloc` sets another default for a build. The log names the heap once at the start:

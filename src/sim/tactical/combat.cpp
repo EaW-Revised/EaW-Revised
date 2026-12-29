@@ -122,7 +122,9 @@ core::Result<void> validate_combat(const CombatTable& table) {
     for (std::size_t index = 0; index < table.footprints.size(); ++index) {
         const auto& footprint = table.footprints[index];
         if ((index != 0 && table.footprints[index - 1].type_id >= footprint.type_id)
-            || !distance_ok(footprint.radius) || !distance_ok(footprint.x_extent) || !distance_ok(footprint.y_extent)) {
+            || !distance_ok(footprint.radius) || !distance_ok(footprint.x_extent) || !distance_ok(footprint.y_extent)
+            || !distance_ok(footprint.deployed_bow_extent.value_or(math::Fixed{}))
+            || !distance_ok(footprint.deployed_beam_extent.value_or(math::Fixed{}))) {
             return invalid("invalid target footprint");
         }
     }
@@ -237,6 +239,9 @@ core::Result<void> validate_combat(const CombatTable& table) {
                 || !std::all_of(weapon.muzzle_axes.begin(), weapon.muzzle_axes.end(), launch_axis_ok)) {
                 return invalid(name + "invalid muzzle bones of weapon " + std::to_string(weapon.hardpoint));
             }
+            if (weapon.muzzle_delays.size() > weapon.muzzles.size() || std::any_of(weapon.muzzle_delays.begin(), weapon.muzzle_delays.end(),
+                    [](const std::uint32_t frames) { return frames > max_appearance_delay_frames; }))
+                return invalid(name + "invalid muzzle bones of weapon " + std::to_string(weapon.hardpoint));
             if (weapon.deployed) {
                 const auto& bones = *weapon.deployed;
                 if (weapon.hardpoint != object_weapon || bones.muzzles.size() != weapon.muzzles.size()
@@ -253,6 +258,7 @@ core::Result<void> validate_combat(const CombatTable& table) {
                 const auto& turret = *weapon.object_turret;
                 if (!weapon.object_turret_required || weapon.hardpoint != object_weapon
                     || weapon.object_turret_rest_delay.raw() < 0 || weapon.object_turret_rest_delay.raw() > 3600 * one_raw
+                    || weapon.object_turret_power_up_frames > max_object_turret_power_up_frames
                     || !point_in_bounds(turret.pivot) || !axes_ok(turret.axes)
                     || !cone_ok(turret.speed) || !cone_ok(turret.yaw_extent) || !cone_ok(turret.pitch_extent)
                     || !within_distance(turret.rest.y, 720) || !within_distance(turret.rest.z, 720)
@@ -303,7 +309,7 @@ core::Result<void> validate_combat(const CombatTable& table) {
                     && blast.max_delay.raw() >= 0 && blast.max_delay.raw() <= 3600 * one_raw;
                 const auto inaccuracy_ok = std::all_of(shot.inaccuracy.begin(), shot.inaccuracy.end(),
                     [&](const InaccuracyRow& row) { return distance_ok(row.distance); });
-                if (shot.damage_delay.raw() > 3600 * one_raw || shot.appearance_delay_frames > 108000 || !damage_ok || !blast_ok || shot.speed.raw() <= 0 || !distance_ok(shot.speed) || !range_ok(shot.max_travel)
+                if (shot.damage_delay.raw() > 3600 * one_raw || shot.appearance_delay_frames > max_appearance_delay_frames || !damage_ok || !blast_ok || shot.speed.raw() <= 0 || !distance_ok(shot.speed) || !range_ok(shot.max_travel)
                     || !within_distance(shot.acceleration, max_combat_distance) || !cone_ok(shot.turn_rate)
                     || !inaccuracy_ok || (shot.ion_stun && !valid_ion_stun(*shot.ion_stun))) {
                     return invalid(name + "invalid projectile of " + weapon_name);
@@ -329,13 +335,22 @@ core::Result<void> validate_combat(const CombatTable& table) {
                 && point.y.raw() >= -limit && point.y.raw() <= limit
                 && point.z.raw() >= -limit && point.z.raw() <= limit;
         };
-        for (const auto& mesh : profile.meshes) {
+        if (profile.dome.has_value() != profile.dome_bounds.has_value()
+            || (profile.dome_bounds && (!in_mesh_extent(profile.dome_bounds->min) || !in_mesh_extent(profile.dome_bounds->max)))
+            || (profile.dome && (profile.dome->hardpoint != no_hardpoint || profile.dome->source_hardpoint != no_hardpoint)))
+            return invalid(name + "invalid base shield dome");
+        std::vector<const CollisionMesh*> checked;
+        checked.reserve(profile.meshes.size() + 1);
+        for (const auto& mesh : profile.meshes) checked.push_back(&mesh);
+        if (profile.dome) checked.push_back(&*profile.dome);
+        for (std::size_t checked_index = 0; checked_index < checked.size(); ++checked_index) {
+            const auto& mesh = *checked[checked_index];
             if (mesh.triangles.empty() || mesh.nodes.empty()
                 || (mesh.hardpoint != no_hardpoint && mesh.hardpoint >= max_hardpoints_per_type)
                 || (mesh.source_hardpoint != no_hardpoint && mesh.source_hardpoint >= max_hardpoints_per_type)) {
                 return invalid(name + "invalid collision mesh");
             }
-            const auto mesh_name = name + "collision mesh " + std::to_string(&mesh - profile.meshes.data()) + ": ";
+            const auto mesh_name = name + "collision mesh " + std::to_string(checked_index) + ": ";
             for (const auto& triangle : mesh.triangles) {
                 for (const auto* point : {&triangle.a, &triangle.b, &triangle.c})
                     for (const auto coordinate : {point->x, point->y, point->z})
@@ -454,6 +469,9 @@ std::int64_t CombatRandom::symmetric_raw(const std::int64_t magnitude) noexcept 
 CombatState initial_combat(
     const CombatProfile& profile, const std::uint64_t seed, const std::uint64_t frame, const EntityId unit) {
     CombatState state;
+    // FC-06: targeting initialization puts the first scan one scan period after creation.
+    CombatRandom first_scan(seed, frame, unit, first_scan_slot);
+    state.next_scan_frame = frame + logical_frames_per_second + first_scan.uniform(0, logical_frames_per_second / 2U);
     state.weapons.reserve(profile.weapons.size());
     for (std::uint32_t slot = 0; slot < profile.weapons.size(); ++slot) {
         const auto& weapon = profile.weapons[slot];
@@ -607,6 +625,14 @@ void append_combat(std::vector<std::uint8_t>& bytes, const CombatState& state) {
         sim::detail::append_u64(bytes, state.handed_target);
         sim::detail::append_u32(bytes, state.handed_hardpoint == no_hardpoint ? 0U : state.handed_hardpoint + 1U);
         sim::detail::append_u32(bytes, state.formationless ? 1U : 0U);
+    }
+    // A-02: an attack order's handoff follows an all-ones word (never a muzzle pair's first word),
+    // so a unit without one hashes as before.
+    if (state.ordered_split || state.ordered_target != invalid_entity_id || state.ordered_hardpoint != no_hardpoint) {
+        sim::detail::append_u32(bytes, 0xffffffffU);
+        sim::detail::append_u32(bytes, state.ordered_split ? 1U : 0U);
+        sim::detail::append_u64(bytes, state.ordered_target);
+        sim::detail::append_u32(bytes, state.ordered_hardpoint == no_hardpoint ? 0U : state.ordered_hardpoint + 1U);
     }
 }
 

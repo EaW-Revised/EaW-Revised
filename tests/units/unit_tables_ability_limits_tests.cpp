@@ -1944,6 +1944,18 @@ void unit_type_policy_refusals() {
                 return profile.passive_missile_shield_radius.raw() == raw(t::max_combat_distance)
                     && profile.ranged_target_z_adjust.raw() == raw(-t::max_combat_distance);
             }},
+        // One weapon above the bound: every hardpoint index stays legal, so the count is the only refusal.
+        {"weapon count", "too many weapons (65536, at most 65535)", "the weapons beyond the supported count are dropped",
+            [](Tables&, Unit& unit, Point& hardpoint) {
+                unit.weapon = *hardpoint.weapon;
+                const Point armed = hardpoint;
+                unit.hardpoints.assign(t::max_weapons_per_type, armed);
+            },
+            [](const Profile& profile) {
+                return profile.weapons.size() == t::max_weapons_per_type && profile.weapons.front().hardpoint == 0
+                    && profile.weapons.back().hardpoint == t::max_weapons_per_type - 1
+                    && profile.hardpoints.size() == t::max_weapons_per_type;
+            }},
         {"planetary weapon", "invalid planetary weapon profile", "the planetary weapon is dropped",
             [](Tables&, Unit& unit, Point& hardpoint) {
                 unit.weapon = *hardpoint.weapon;
@@ -2115,6 +2127,79 @@ void unit_type_policy_refusals() {
     }
 }
 
+// SKP-15: an object script's stand-in and the deploy poses serve one ability. When the check drops that row and the type
+// keeps another one, the flag goes with it; while the row stays, so does the flag.
+void dropped_row_clears_its_flag() {
+    TempTree tree;
+    write_fixture(tree.root, with_second_frigate(layer_xml("15", "0.8")));
+    const auto base = load_layers({tree.root});
+    expect(base.has_value(), "SKP-15 flags: the policy fixture loads");
+    if (!base) return;
+    struct Case {
+        std::string_view type;
+        t::AbilityKind kind;
+        std::string_view script;
+        bool t::UnitAbilityProfile::* flag;
+        std::string_view other_type;
+        t::AbilityKind other;
+    };
+    using Kind = t::AbilityKind;
+    using Profile = t::UnitAbilityProfile;
+    const std::vector<Case> cases{
+        {"DEFEND", Kind::defend, "ObjectScript_PowerToShields", &Profile::defend_script, "SPOILER_LOCK", Kind::spoiler_lock},
+        {"SELF_DESTRUCT", Kind::self_destruct, "ObjectScript_Krayt", &Profile::self_destruct_script, "DEFEND", Kind::defend},
+        {"CLUSTER_BOMB", Kind::cluster_bomb, "ObjectScript_MC30", &Profile::mc30_script, "DEFEND", Kind::defend},
+        {"SPOILER_LOCK", Kind::spoiler_lock, "", &Profile::deploy_poses, "DEFEND", Kind::defend},
+    };
+    // The type authors the row under test and a second one; `broken` names the row that fails the check, if any.
+    const auto load = [&](const Case& row, const std::string_view broken, std::vector<eawr::core::Diagnostic>& notes) {
+        auto tables = *base;
+        for (auto& unit : tables.units) {
+            if (unit.id != "Test_Frigate" || unit.abilities.empty()) continue;
+            const auto authored = unit.abilities.front(); // the fixture's DEFEND row
+            unit.abilities.clear();
+            for (const auto type : {row.type, row.other_type}) {
+                auto ability = authored;
+                ability.type = ability.authored_type = std::string(type);
+                if (type == "CLUSTER_BOMB") ability.gui_activated_ability_name = "Test_Cluster";
+                if (type == broken) for (auto& modifier : ability.modifiers) modifier.value = Fixed::from_raw(raw(2097152));
+                unit.abilities.push_back(std::move(ability));
+            }
+            unit.lua_script = std::string(row.script);
+            if (row.kind == Kind::cluster_bomb) {
+                auto& bomb = unit.cluster_bomb.emplace();
+                bomb.name = "Test_Cluster";
+                bomb.style = t::SpecialActivationStyle::user_input;
+            }
+            if (row.kind == Kind::spoiler_lock) unit.deploy_poses.emplace();
+        }
+        return eawr::units::ability_table(tables, std::vector<t::PlayerId>{1}, nullptr, true,
+            eawr::units::ContentErrors::skip_object, &notes);
+    };
+    const auto type_id = eawr::assets::object_type_crc("Test_Frigate");
+    for (const auto& row : cases) {
+        const auto label = "SKP-15 flags, " + std::string(row.type) + ": ";
+        std::vector<eawr::core::Diagnostic> notes;
+        const auto intact = load(row, "", notes);
+        const auto* profile = intact ? intact.value().find(type_id) : nullptr;
+        expect(profile != nullptr && t::ability_slot(*profile, row.kind) && profile->*row.flag && !has_warning(notes, "SKP-15"),
+            label + "a sound row sets its flag");
+        notes.clear();
+        const auto other = load(row, row.other_type, notes);
+        profile = other ? other.value().find(type_id) : nullptr;
+        expect(profile != nullptr && t::ability_slot(*profile, row.kind) && !t::ability_slot(*profile, row.other)
+                && profile->*row.flag && has_warning(notes, "SKP-15"),
+            label + "the flag stays when another row is dropped");
+        notes.clear();
+        const auto dropped = load(row, row.type, notes);
+        profile = dropped ? dropped.value().find(type_id) : nullptr;
+        expect(profile != nullptr && !t::ability_slot(*profile, row.kind) && t::ability_slot(*profile, row.other)
+                && has_warning(notes, "SKP-15") && !has_type_skip(notes),
+            label + "the bad row is dropped and the type keeps its other row");
+        expect(profile != nullptr && !(profile->*row.flag), label + "the flag goes with its dropped row");
+    }
+}
+
 // SKP-12, SKP-13 (owner 11-26): the ability table degrades the offending part instead of skipping the type.
 void unit_type_policy_abilities() {
     TempTree tree;
@@ -2252,6 +2337,7 @@ void ability_limits() {
     unit_type_policy_combat();
     unit_type_policy_geometry();
     unit_type_policy_refusals();
+    dropped_row_clears_its_flag();
     unit_type_policy_abilities();
     solo_buzz_entries();
     area_decal_distance_is_authored();

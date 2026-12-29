@@ -1,5 +1,6 @@
 #include "report.hpp"
 #include "eawr/core/json_text.hpp"
+#include "eawr/data/ui/text_database.hpp"
 #include <algorithm>
 namespace eawr::loadcheck {
 namespace {
@@ -55,6 +56,11 @@ void add(Groups& groups, const core::Diagnostic& diagnostic, const std::span<con
         ++groups[diagnostic.code].sources[{layer_of(diagnostic, layers), *diagnostic.logical_path}];
     }
     add(groups, diagnostic.code, std::move(example), diagnostic.severity);
+}
+void add_text_lists(Groups& groups, const std::span<const core::Diagnostic> diagnostics) {
+    for (const auto& d : diagnostics)
+        if (d.code == data::ui::diagnostic_codes::text_list_line || d.code == data::ui::diagnostic_codes::text_list_replaced)
+            add(groups, d.code, d.logical_path.value_or("") + ": " + d.message, d.severity);
 }
 std::size_t count(const Groups& groups, core::Severity severity) {
     std::size_t total{};

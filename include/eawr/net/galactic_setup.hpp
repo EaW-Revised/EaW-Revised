@@ -68,6 +68,8 @@ inline constexpr std::string_view setup_difference_start_state = "start-state";
 // The offer-level rules of the domain: a canonical payload, a roster the content-free rules accept, a peer for every
 // active human seat and no other, the quotas the local session applies and an identity that carries the same tick-zero
 // claim as the payload. Called by the offer encoder and decoder for galactic_setup_domain.
+// A seat of a loaded save that was admitted after the campaign's start is not in the roster (#12287): this check bounds its id and
+// faction only, and the restore on every peer holds it to the save's own seat table.
 [[nodiscard]] core::Result<void> validate_galactic_offer(const SetupOffer& offer);
 
 } // namespace eawr::net

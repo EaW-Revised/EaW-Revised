@@ -35,6 +35,7 @@
 #include "eawr/mods/window_icon.hpp"
 #include "eawr/vfs/vfs.hpp"
 #include "revised_layer.hpp"
+#include "viewer_log_path.hpp"
 #include <chrono>
 #include <sstream>
 #include <godot_cpp/classes/display_server.hpp>
@@ -194,13 +195,13 @@ void ViewerHost::apply_window_icon() {
     std::vector<std::string> skipped;
     const auto choice = window_icon::choose(folders, fallbacks, apply, display, &skipped);
     for (const auto& path : skipped)
-        UtilityFunctions::print(String("EAWR window icon: skipped (not a readable picture) ") + String::utf8(path.c_str()));
+        UtilityFunctions::print(String("EAWR window icon: skipped (not a readable picture) ") + viewer_log_path(path));
     if (!choice) {
         UtilityFunctions::print(String("LoadNote: ") + String::utf8(std::string(window_icon::missing_code).c_str())
             + " no window icon could be read; keeping the startup icon.");
         return;
     }
-    UtilityFunctions::print(String("EAWR window icon: ") + (choice->from_mod ? "mod " : "revised ") + String::utf8(choice->path.c_str()));
+    UtilityFunctions::print(String("EAWR window icon: ") + (choice->from_mod ? "mod " : "revised ") + viewer_log_path(choice->path));
 }
 
 // Exceptions must not escape a GDExtension callback into the engine.
@@ -305,7 +306,7 @@ void ViewerHost::_ready() try {
     if (options_->front_end || options_->skirmish_setup) MenuTimeline::begin();
     MenuTimeline::mark("host_ready_options");
     const auto& profile_options = viewer_profile_options();
-    for (const auto& line : profile_options.report) UtilityFunctions::print(String::utf8(line.c_str()));
+    for (const auto& line : profile_options.report) UtilityFunctions::print(viewer_log_text(line));
     if (profile_options.error) options_->profile_error = profile_options.error->code + ": " + profile_options.error->message;
 
     if (options_->profile_error.empty() && !options_->profile.empty()
@@ -314,7 +315,7 @@ void ViewerHost::_ready() try {
     }
     if (!options_->profile_error.empty()) {
         status_message_ = options_->profile_error;
-        UtilityFunctions::printerr(String(status_message_.c_str()));
+        UtilityFunctions::printerr(viewer_log_text(status_message_));
         static_cast<void>(write_report("failed"));
         stop(2);
         return;
@@ -507,7 +508,7 @@ void ViewerHost::_ready() try {
             std::string error;
             if (core::perf_diag::FeedWriter::start_process(std::move(feed), error)) {
                 core::perf_diag::FeedWriter::set_context_active(perf_context_fields());
-                UtilityFunctions::print(String("EAWR telemetry feed on: ") + String::utf8(ViewerPath::utf8(telemetry).c_str()));
+                UtilityFunctions::print(String("EAWR telemetry feed on: ") + viewer_log_path(ViewerPath::utf8(telemetry)));
             }
             else UtilityFunctions::print(String("EAWR telemetry feed off: ") + String::utf8(error.c_str()));
         }
@@ -599,7 +600,7 @@ void ViewerHost::_ready() try {
 } catch (const std::exception& error) {
     status_message_ = std::string("Viewer startup failed: ") + error.what() +
         ". Check read permissions for this account and verify or repair the FoC installation.";
-    UtilityFunctions::printerr(String::utf8(status_message_.c_str()));
+    UtilityFunctions::printerr(viewer_log_text(status_message_));
     if (options_) static_cast<void>(write_report("failed"));
     stop(2);
 }
@@ -619,7 +620,7 @@ void ViewerHost::begin_front_end_startup() {
     if (!skirmish_setup_->prepare_startup(*this)) {
         status_message_ = skirmish_setup_->failure();
         // #6181: the log says why the neutral image stayed (ready() prints the same failure for the setup path).
-        UtilityFunctions::printerr(String::utf8(status_message_.c_str()));
+        UtilityFunctions::printerr(viewer_log_text(status_message_));
         static_cast<void>(write_report("failed"));
         stop(2);
         return;
@@ -787,7 +788,7 @@ void ViewerHost::ready_battle_setup() {
         front_end_ = std::make_unique<FrontEndMode>(std::move(front_options));
         if (!front_end_->ready(*this, *skirmish_setup_)) {
             status_message_ = front_end_->failure();
-            UtilityFunctions::printerr(String::utf8(status_message_.c_str()));
+            UtilityFunctions::printerr(viewer_log_text(status_message_));
             static_cast<void>(write_report("failed"));
             stop(2);
             return;

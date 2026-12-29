@@ -118,7 +118,7 @@ struct IntentCommitOptions {
     // The same for native invasion handles. Non-zero also means the lane's invasion block is reserved in the world, so an
     // invasion intent is readmitted with the world's invasion counter rewound to its own handle.
     std::uint64_t invasion_floor{};
-    // WGS-P10: players the AI no longer plays (a human took the faction over). What their AI decided before is refused; its cash,
+    // WGS-P10: players the AI no longer plays (a human took the faction over). What their AI ordered before (ordering_player) is refused; its cash,
     // journal and release records keep their rules, so nothing the world already took is left open.
     std::vector<sim::galactic::PlayerId> stood_down;
 };
@@ -143,7 +143,12 @@ struct PlannedIntent {
 // Whether the apply refuses `record` wholesale as stale (identity floor). Judged at the step, against the session as it is then,
 // by the commit and the overlay alike, so the overlay never admits a record the apply refuses.
 [[nodiscard]] bool slice_step_stale(const sim::galactic::GalacticSession&, const IntentRecord&, const IntentCommitOptions&);
-// Whether the apply refuses this step without readmitting it: stale, or an order of a player in `stood_down`.
+// The player who gave the order. PlayerIntent::player is only the player whose segment holds the record: every request of the shared
+// script phase sits in the segment of the player selected last. So the request's own player counts; a record that names none (a finish, an
+// invasion release, a journal row) is the segment player's.
+[[nodiscard]] sim::galactic::PlayerId ordering_player(const PlayerIntent&) noexcept;
+// Whether the apply refuses this step without readmitting it: stale, or an order given by a player (ordering_player) in `stood_down`.
+// The overlay and the commit both ask here.
 [[nodiscard]] bool slice_step_refused(const sim::galactic::GalacticSession&, const PlayerIntent&, const IntentCommitOptions&);
 // The plan over `intents` in the order of order_slice_intents; it points into `intents`, which stay as they are.
 [[nodiscard]] std::vector<PlannedIntent> plan_slice(const std::vector<PlayerIntent>& intents);
@@ -155,6 +160,12 @@ struct PlannedIntent {
     std::vector<PlayerIntent> intents, const sim::PartitionExecutor&, const IntentCommitOptions& = {});
 [[nodiscard]] core::Result<IntentCommitReport> commit_ordered_intents(sim::galactic::GalacticSession&,
     IntentLedger&, const sim::PartitionExecutor&, const IntentCommitOptions& = {});
+
+// Drops the script commands of a slice whose AI player is in `stood_down` (IntentCommitOptions::stood_down). `slots` is the setup's
+// player list, whose positions the plan instances' identity slots name. Every command goes, whatever its verb: each is a step of the
+// AI's plan, and nothing in the world waits for one. Commands of the other players keep their order.
+void drop_stood_down_commands(std::vector<authoritative::ScriptCommand>& commands, std::span<const sim::galactic::PlayerId> stood_down,
+    std::span<const sim::galactic::PlayerId> slots);
 
 // The Despawn calls among a slice's script commands, in call order: each removes its object from the world, journalled as a story
 // script's Despawn is. A target that is gone by then, or is not an object of the galaxy a script may remove (a planet), is

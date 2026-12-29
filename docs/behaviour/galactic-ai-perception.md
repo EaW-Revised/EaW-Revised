@@ -271,7 +271,17 @@ publishing. The whole-game owner supplies callback wiring, clocks and complete
 load/fixup order.
 
 `evaluate_in_galactic_context` requires a campaign child, retained manager,
-selected AI player and actual conflict planet. It evaluates immediately through
+a player with an AI player type and the actual conflict planet. That is a selected
+AI player, or a human seat to whom the campaign assigns a type (legacy EAWR-13332): its
+context is made from the parent's setup when it is asked, and the seat gets no
+engine player, goal, budget or stream.
+A campaign without a computer player serves such seats too: it binds the
+completed galaxy and keeps its planets as targets once per window length of the
+AI's schedule and when a battle is entered. No lifecycle, budget, free store,
+plan or random stream runs for that. A save then holds the targets and the
+observed planets in the AI section; an older save of such a campaign answers
+from the first galactic step after its load. Without a number the answer names the reason
+(no parent, unknown equation, no type, no manager, failed evaluation). It evaluates immediately through
 the parent's equation table and store without pumping parent services or
 blanket-refreshing perception (WGA-80/81). The owner updates synchronization
 time independently while the parent mode clock remains frozen. Lua dispatch

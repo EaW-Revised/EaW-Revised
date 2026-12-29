@@ -1,5 +1,6 @@
 #pragma once
 
+#include "ground_sheet_mesh.hpp"
 #include "live_session_view.hpp"
 #include "path_line_view.hpp"
 #include "script_highlight_view.hpp"
@@ -169,7 +170,6 @@ private:
         std::array<float, 3> local{};
         std::optional<std::uint32_t> land_bone;
         sim::math::Vec3 land_bind{};
-        float max_health{};
     };
     struct TypeUi final {
         std::string name;
@@ -187,6 +187,7 @@ private:
         float max_thrust{}; // WSU-34: the leader type accelerates the icon's world anchor
         struct HealingBlob final {
             godot::Ref<godot::PlaneMesh> mesh;
+            godot::Ref<godot::ShaderMaterial> ground_material; // the same art on land ground, made when first drawn there
             float diameter{};
             std::string material;
             std::array<std::uint8_t, 4> colour{};
@@ -287,34 +288,29 @@ private:
     godot::Ref<godot::PlaneMesh> area_preview_mesh_;
     godot::Ref<godot::StandardMaterial3D> area_preview_material_;
     godot::RID area_preview_instance_;
+    godot::Ref<godot::ShaderMaterial> area_ground_material_; // the same art on land ground, made when first drawn there
+    GroundRing area_ground_;
     float area_preview_scale_{1.0F};
     std::optional<float> area_preview_side_drawn_;
     godot::RID scenario_;
     std::size_t healing_blobs_drawn_{};
     std::vector<TypeUi::HealingBlob> healing_blobs_last_;
     std::vector<godot::RID> healing_blob_instances_;
+    std::vector<GroundRing> healing_blob_grounds_; // parallel to healing_blob_instances_
     struct Circle final {
         std::array<float, 3> at{};
         float side{};
         bool garrison{}; // WU-02c: a land garrison unit's own ring material
     };
     std::vector<Circle> circle_scratch_;
-    std::vector<godot::RID> circles_;  // RenderingServer instances of ring_mesh_ (or of a draped mesh)
-    // #7191: a land circle is a mesh draped on the ground, rebuilt when its unit or size changes.
+    std::vector<godot::RID> circles_;  // RenderingServer instances of ring_mesh_ (or of a ground ring)
+    std::vector<GroundRing> ground_circles_; // WU-02a: the land rings, parallel to circles_
     // WU-02b: the land ring materials. Each is the cut-out mask pass chained to the ring pass.
     godot::Ref<godot::ShaderMaterial> land_ring_material_, land_garrison_material_;
     std::vector<godot::Ref<godot::ImageTexture>> land_ring_art_;
-    std::vector<godot::Ref<godot::Shader>> land_ring_shaders_;
+    bool land_ring_fallback_{}; // the faction's land art did not resolve, so the land ring shows the space ring's picture
     [[nodiscard]] godot::Ref<godot::ShaderMaterial> land_ring_material(const vfs::Vfs& filesystem, const std::string& material,
         std::string* texture_name);
-    struct DrapedCircleSlot final {
-        godot::RID mesh;
-        bool draped{};
-        ui::DrapedSampleCache samples;
-        float height_span{}; // highest minus lowest vertex of the draped mesh
-        godot::RID material; // the surface material the mesh was last given
-    };
-    std::vector<DrapedCircleSlot> draped_circles_; // parallel to circles_
     godot::Ref<godot::ImageTexture> atlas_;
     std::map<std::string, godot::Rect2> atlas_regions_;
     std::map<std::string, godot::Ref<godot::ImageTexture>> component_textures_;

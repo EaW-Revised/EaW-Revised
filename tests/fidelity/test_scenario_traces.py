@@ -149,9 +149,12 @@ def check_spawned_attack(program: pathlib.Path, scenarios: pathlib.Path, tool: p
         for row in csv.DictReader(stream):
             rows[(int(row["tick"]), row["object"], row["field"])] = row["value"]
     check([rows[(tick, "target", "alive")] for tick in (9, 10)] == ["0", "1"], "spawned attack: target spawns at 10")
-    # Dead astern nothing is acquired idle; the tick-10 order is the target from tick 11 (A-01).
-    targets = {tick: rows[(tick, "shooter/hp_tartan_cruiser_02", "target")] for tick in (10, 11, 59)}
-    check(targets == {10: "", 11: "target", 59: "target"}, f"spawned attack: the order takes effect: {targets}")
+    # Dead astern nothing is acquired idle. The tick-10 order gives the ship no target of its own; the ship locks it,
+    # in reach, at its next targeting turn and keeps it (A-01, OR-12).
+    targets = [rows[(tick, "shooter/hp_tartan_cruiser_02", "target")] for tick in range(10, 60)]
+    first = next((10 + n for n, value in enumerate(targets) if value == "target"), None)
+    check(first == 12 and all(value == "target" for value in targets[first - 10:]),
+          f"spawned attack: the order takes effect: first {first}, {targets}")
 
 
 def check_squadron_container_health(program: pathlib.Path, scenarios: pathlib.Path, root: str,

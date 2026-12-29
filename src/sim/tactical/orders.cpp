@@ -147,7 +147,8 @@ core::Result<std::optional<math::Vec3>> open_approach_slot(const math::Vec3& slo
     // One arc of the ring at the signed distance `ring` (positive on the unit's side): the direct line, then alternately
     // left and right of it in growing steps while the angle stays under `limit` degrees.
     const auto arc = [&](const Fixed ring, const Fixed extent, const std::int64_t step, const Fixed limit) -> std::optional<math::Vec3> {
-        query.x_extent = query.y_extent = extent;
+        query.parking = footprint.parking_room.raw() > 0;
+        query.x_extent = query.y_extent = query.parking ? footprint.parking_room : extent;
         const auto rx = calc.mul(direction.x, ring);
         const auto ry = calc.mul(direction.y, ring);
         for (std::int64_t index = 0; calc.ok(); ++index) {

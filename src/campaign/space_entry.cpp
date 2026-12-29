@@ -739,6 +739,17 @@ core::Result<void> SpaceEntryPreparation::bind_scene_owners() {
             active.insert(retained.owner); legacy_map_owners.erase(retained.owner);
         }
     }
+    // WGT-84: the owner of a record that one of the map's pads finds. It never refuses the battle: an owner whose relations do
+    // not fit stays out, and the record waits.
+    for (const auto& row : input.built_structures) {
+        if (!sides.contains(row.owner) || active.contains(row.owner)) continue;
+        if (std::any_of(input.map.placements.begin(), input.map.placements.end(), [&](const auto& placement) {
+                const auto* type = placement.position && row.stands_at(*placement.position) ? input.map.tables->find(placement.type) : nullptr;
+                return type && type->build_pad;
+            })) {
+            active.insert(row.owner); legacy_map_owners.insert(row.owner);
+        }
+    }
     for (const auto& player : input.upgrade_players) for (const auto& name : player.planet) {
         const auto* type = input.map.tables->find(name);
         if (!type || !type->production.upgrade_object) continue;
@@ -1247,6 +1258,69 @@ core::Result<std::vector<tt::CampaignUpgrade>> space_entry_upgrades(const Confli
     return Result::success(std::move(result));
 }
 
+namespace {
+// WGT-84: each build pad of the scene looks up its own X and Y in the planet's records; the first match gives the child's type
+// and owner. The pad's owner, its build list and its attachment play no part, no other pad is tried, and a record that no pad
+// finds stays as it is. The children get their final place once the pads' attachments are known (stand_pad_children).
+core::Result<std::vector<tt::PadChild>> create_pad_children(battle::BattleStart& start, const SpaceEntryInputs& input) {
+    using Result = core::Result<std::vector<tt::PadChild>>;
+    std::vector<tt::PadChild> links;
+    if (input.built_structures.empty()) return Result::success(std::move(links));
+    const auto& tables = *input.map.tables;
+    std::vector<battle::StartUnit> children;
+    for (const auto& pad : start.units) {
+        const auto* pad_type = tables.find(pad.type);
+        if (!pad_type || !pad_type->build_pad) continue;
+        // A pad the battle rules cannot bind (a capture point without its radius or time) holds nothing and refuses nothing.
+        if (pad_type->capture_point ? !pad_type->capture_radius || !pad_type->capture_seconds : !tables.campaign_scene) continue;
+        const auto row = std::find_if(input.built_structures.begin(), input.built_structures.end(),
+            [&](const auto& candidate) { return candidate.stands_at(pad.state.position); });
+        if (row == input.built_structures.end()) continue;
+        const auto type = std::find_if(tables.units.begin(), tables.units.end(), [&](const auto& t) { return battle::type_id(t.id) == row->type; });
+        // The link of a battle's setup is read back from the construction that makes this type.
+        if (type == tables.units.end() || std::none_of(tables.units.begin(), tables.units.end(), [&](const auto& site) {
+                return site.under_construction && site.production.build_time_seconds && folded(site.constructed_type) == folded(type->id);
+            })) continue;
+        // The owner has no place in this battle; a background player of the map may carry the same number.
+        const auto side = std::find_if(input.sides.begin(), input.sides.end(), [&](const auto& s) { return s.player == row->owner; });
+        if (side == input.sides.end() || std::none_of(start.setup.players.begin(), start.setup.players.end(), [&](const auto& p) {
+                return p.player_id == side->player && p.faction_id == battle::faction_id(side->faction);
+            })) continue;
+        auto& next = *start.setup.first_free_entity_id;
+        if (next == std::numeric_limits<sim::EntityId>::max()) return fail<std::vector<tt::PadChild>>("pad child allocator exhausted");
+        battle::StartUnit child;
+        child.state.entity_id = next++; child.state.type_id = row->type; child.state.owner = row->owner;
+        child.state.position = pad.state.position; child.state.rotation = pad.state.rotation;
+        child.type = type->id; child.role = battle::UnitRole::placed; child.yaw_degrees = pad.yaw_degrees;
+        child.map_record = false; // no map placement stands behind it (#8103)
+        links.push_back({pad.state.entity_id, child.state.entity_id});
+        children.push_back(std::move(child));
+    }
+    start.units.insert(start.units.end(), std::make_move_iterator(children.begin()), std::make_move_iterator(children.end()));
+    std::sort(start.units.begin(), start.units.end(), [](const auto& a, const auto& b) { return a.state.entity_id < b.state.entity_id; });
+    return Result::success(std::move(links));
+}
+// The attachment without the rise of a construction finished in the battle (WBP-18).
+core::Result<void> stand_pad_children(ConflictEntry& entry, const std::vector<tt::PadChild>& links) {
+    if (links.empty()) return core::Result<void>::success();
+    const auto unit_of = [&](const sim::EntityId id) {
+        return std::find_if(entry.start.units.begin(), entry.start.units.end(), [&](const auto& unit) { return unit.state.entity_id == id; });
+    };
+    for (const auto& link : links) {
+        const auto pad = unit_of(link.pad), child = unit_of(link.child);
+        const auto* profile = entry.content.economy.pads.point(pad->state.type_id);
+        if (!profile) return fail<void>("a build pad has no profile");
+        const auto position = tt::pad_attachment_position(*profile, pad->state.position, pad->state.rotation);
+        if (!position) return core::Result<void>::failure(position.error());
+        child->state.position = position.value();
+    }
+    entry.start.setup.units.clear();
+    for (const auto& unit : entry.start.units) entry.start.setup.units.push_back(unit.state);
+    entry.conflict.tactical = entry.start.setup;
+    return tt::validate_setup(entry.conflict.tactical);
+}
+} // namespace
+
 core::Result<ConflictEntry> build_space_entry(const ConflictRecord& record, const SpaceEntryInputs& input,
     sim::EntityId first_free, std::uint64_t session_seed) {
     auto prepared = prepare_space_entry(record, input, first_free, session_seed);
@@ -1351,6 +1425,8 @@ core::Result<ConflictEntry> build_space_entry(const ConflictRecord& record, cons
         entry.start.setup.opening_arrival = tt::OpeningArrivalSetup{formed.value().arriving,
             cinematic_mode == 2 && !record.story_plot.empty()};
     entry.notes.insert(entry.notes.end(), formed.value().notes.begin(), formed.value().notes.end());
+    const auto pad_children = create_pad_children(entry.start, input);
+    if (!pad_children) return core::Result<ConflictEntry>::failure(pad_children.error());
     entry.start.setup.units.clear();
     for (const auto& u : entry.start.units) entry.start.setup.units.push_back(u.state);
     entry.conflict.tactical = entry.start.setup;
@@ -1360,6 +1436,7 @@ core::Result<ConflictEntry> build_space_entry(const ConflictRecord& record, cons
     auto content = space_entry_content(entry.conflict.tactical, plan.map);
     if (!content) return core::Result<ConflictEntry>::failure(content.error());
     entry.content = std::move(content).value();
+    if (auto standing = stand_pad_children(entry, pad_children.value()); !standing) return core::Result<ConflictEntry>::failure(standing.error());
     entry.controller_policy = record.tactical.controllers;
     phase.emplace(gc_profile::Phase::bld_arrivals);
     entry.start.arrivals = battle::plan_start_arrivals(entry.start, *input.map.tables, &entry.content.economy);

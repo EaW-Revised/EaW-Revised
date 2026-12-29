@@ -24,14 +24,14 @@ void fragment() {
 }
 )GODOT";
 
-// Each vertex is tested as if it stood nearer to the camera on its own line of sight, so it covers the same pixels: 10 world
-// units (the cells are flatter than the ground they lie on), or 400 for a cell that shows through the object on it.
+// Keep ordinary cells at their terrain depth so they cannot cover nearby units. Only object cells move toward the
+// camera along the line of sight to show through their blocker without changing the pixels they cover.
 constexpr const char* triangle_shader = R"GODOT(
 shader_type spatial;
 render_mode unshaded, cull_disabled, depth_draw_never, blend_mix, skip_vertex_transform;
 void vertex() {
     VERTEX = (MODELVIEW_MATRIX * vec4(VERTEX, 1.0)).xyz;
-    float reach = UV.x > 0.5 ? 400.0 : 10.0;
+    float reach = UV.x > 0.5 ? 400.0 : 0.0;
     if (PROJECTION_MATRIX[3][3] == 0.0) {
         VERTEX *= 1.0 - min(reach / max(length(VERTEX), 0.001), 0.9);
     } else {

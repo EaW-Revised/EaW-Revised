@@ -553,6 +553,107 @@ private:
 };
 // no_publish: the battle publishes nothing. refused: it publishes, then the layer refuses the result before the campaign applies it.
 enum class Route { victory, retreat, no_publish, refused };
+// The two-human space battle the registry cases share.
+struct GlobalsBattle {
+    gc::GalacticSetup setup;
+    campaign::ConflictRecord conflict;
+    tactical::TacticalContent content;
+};
+GlobalsBattle globals_battle() {
+    auto setup = galaxy();
+    setup.player_economy = gc::PlayerEconomySetup{{{1, f(100), f(1000), 0, 0}, {2, f(100), f(1000), 0, 0}}};
+    setup.seats.push_back({{3}, 1, gc::SeatKind::human, 0, true, 1});
+    setup.seat_control.emplace(); setup.seat_control->teams = {{1, {1}, false}};
+    setup.seat_control->controllers = {{1, gc::FactionControl::human, gc::FactionControl::ai, {}, {}},
+        {2, gc::FactionControl::ai, gc::FactionControl::ai, {}, {}}};
+    auto c = conflict(setup);
+    c.seats.push_back({{3}, 1});
+    c.tactical.campaign.emplace(); c.tactical.controllers.emplace();
+    c.tactical.campaign->reserves = {{22, 1, 1, false, 0, {}}};
+    for (const auto owner : {1U, 2U}) {
+        tactical::EconomyPlayer account; account.player = owner; account.credit_cap = f(1000);
+        account.credits = f(100); account.population_cap = 20;
+        c.tactical.campaign->players.push_back(account);
+    }
+    for (const auto& seat : setup.seats)
+        c.tactical.controllers->seats.push_back({seat.seat_id, seat.player, seat.kind, seat.active});
+    c.tactical.controllers->factions = {{1, tactical::FactionController::humans}, {2, tactical::FactionController::ai}};
+    auto binding = content(c); binding.economy.campaign = true;
+    binding.economy.players = c.tactical.campaign->players;
+    binding.economy.campaign_population = {{1, 1}, {3, 0}};
+    binding.retreat->prevention.clear(); binding.retreat->attrition_factor = {};
+    tactical::RetreatActor reserve_actor{22, 1, true, true, true, true}; reserve_actor.persistent = true;
+    binding.retreat->actors.push_back(reserve_actor);
+    return {std::move(setup), std::move(c), std::move(binding)};
+}
+// #13067: a player who rejoins during a battle restores the running child before the campaign owner installs its link
+// (the checkpoint loads the owner state first, the AI services after). The restored battle's registry must still reach
+// the campaign at the battle end, exactly as on a peer that never left.
+void restored_battle_campaign_globals() {
+    using Store = eawr::campaign::GalacticStoryGlobals;
+    using Link = eawr::campaign::CampaignBattleGlobals;
+    using eawr::script::authoritative::Value;
+    const auto [setup, c, binding] = globals_battle();
+    const eawr::platform::ThreadWorkerAdapter executor(1);
+    // Every copy resolves the battle's own content, as it was staged.
+    const auto resolve = [&binding](const auto&) { return eawr::core::Result<tactical::TacticalContent>::success(binding); };
+    // The layer as the space entry wires it: the link is read when the child's scripts are prepared, and the host
+    // publishes its registry once the child is bound, fresh or restored (tactical_ai.cpp).
+    const auto install_layer = [&resolve](campaign::GameSession& game) {
+        const auto held = std::make_shared<std::shared_ptr<eawr::script::foc::CampaignGlobals>>();
+        campaign::GameSession::ConflictLayerServices layer;
+        layer.script_requirement = campaign::ScriptRequirement::none;
+        layer.content = resolve;
+        layer.scripts = [held, link = game.child_globals()](const auto&) {
+            *held = link();
+            return eawr::script::authoritative::ScriptScheduler::create({}, {});
+        };
+        layer.configure = [held](auto&) {
+            if (*held) (*held)->publish({{"FROM_BATTLE", Value::text("yes")}});
+            return eawr::core::Result<void>::success();
+        };
+        return game.install_conflict_layer(campaign::BattleLayer::space, std::move(layer));
+    };
+    const auto install_campaign = [](campaign::GameSession& game, const std::shared_ptr<Store>& store) {
+        const auto link = std::make_shared<Link>(std::make_shared<StoryStoreAdapter>(store));
+        game.set_child_globals({link, [link] { return link->write_back(); }});
+        return game.set_galactic_ai_services({std::make_shared<RegistryState>(store), {}});
+    };
+    const auto store = std::make_shared<Store>();
+    store->activate({{"Galactic_Map", std::string("SYN")}});
+    auto game = checked(campaign::GameSession::create(setup));
+    okay(install_layer(game));
+    okay(install_campaign(game, store));
+    okay(game.stage_battle(c, binding, campaign::ScriptRequirement::none));
+    for (int tick = 0; tick < 3; ++tick) (void)checked(game.step(executor));
+    expect(game.battle() != nullptr, "#13067: the child battle runs");
+    if (!game.battle()) return;
+
+    const auto identities = eawr::checkpoint::game_identities(setup);
+    const auto saved = checked(eawr::checkpoint::save_game_checkpoint(game, identities));
+    const auto restored_store = std::make_shared<Store>();
+    eawr::checkpoint::GameLoadOptions options; options.script_requirement = campaign::ScriptRequirement::none;
+    options.content = resolve;
+    options.configure_session = install_layer;
+    options.configure_native_ai = [&](auto& restored) { return install_campaign(restored, restored_store); };
+    auto loaded = checked(eawr::checkpoint::load_game_checkpoint(saved, identities, options, executor));
+
+    const gc::GameCommand kill{{game.completed_tick(), {2}, 1}, envelope(c, {{0, 2, 1}, {40}, tactical::DamagePayload{f(1000)}})};
+    okay(game.submit(kill));
+    okay(loaded.session.submit(kill));
+    bool returned = false;
+    for (unsigned frame = 0; frame < 700 && game.battle(); ++frame) {
+        const auto expected = checked(game.step(executor));
+        const auto actual = checked(loaded.session.step(executor));
+        returned = expected.result.has_value();
+        expect(actual.state_hash.get() == expected.state_hash.get(),
+            "#13067: the restored copy stays identical through tick " + std::to_string(game.completed_tick()));
+        if (actual.state_hash.get() != expected.state_hash.get()) return;
+    }
+    expect(returned && !loaded.session.battle(), "#13067: both copies return to the galaxy");
+    expect(restored_store->values() == store->values() && text_in(*restored_store, "FROM_BATTLE") == "yes",
+        "#13067: the restored battle's registry reaches the campaign");
+}
 void campaign_globals_round_trip() {
     using Store = eawr::campaign::GalacticStoryGlobals;
     using Link = eawr::campaign::CampaignBattleGlobals;
@@ -561,30 +662,7 @@ void campaign_globals_round_trip() {
         const std::string label = std::string(route == Route::victory ? "return" : route == Route::retreat ? "retreat"
             : route == Route::no_publish ? "battle that publishes nothing" : "published battle whose result the layer refuses")
             + (quota ? " at the row quota: " : ": ");
-        auto setup = galaxy();
-        setup.player_economy = gc::PlayerEconomySetup{{{1, f(100), f(1000), 0, 0}, {2, f(100), f(1000), 0, 0}}};
-        setup.seats.push_back({{3}, 1, gc::SeatKind::human, 0, true, 1});
-        setup.seat_control.emplace(); setup.seat_control->teams = {{1, {1}, false}};
-        setup.seat_control->controllers = {{1, gc::FactionControl::human, gc::FactionControl::ai, {}, {}},
-            {2, gc::FactionControl::ai, gc::FactionControl::ai, {}, {}}};
-        auto c = conflict(setup);
-        c.seats.push_back({{3}, 1});
-        c.tactical.campaign.emplace(); c.tactical.controllers.emplace();
-        c.tactical.campaign->reserves = {{22, 1, 1, false, 0, {}}};
-        for (const auto owner : {1U, 2U}) {
-            tactical::EconomyPlayer account; account.player = owner; account.credit_cap = f(1000);
-            account.credits = f(100); account.population_cap = 20;
-            c.tactical.campaign->players.push_back(account);
-        }
-        for (const auto& seat : setup.seats)
-            c.tactical.controllers->seats.push_back({seat.seat_id, seat.player, seat.kind, seat.active});
-        c.tactical.controllers->factions = {{1, tactical::FactionController::humans}, {2, tactical::FactionController::ai}};
-        auto binding = content(c); binding.economy.campaign = true;
-        binding.economy.players = c.tactical.campaign->players;
-        binding.economy.campaign_population = {{1, 1}, {3, 0}};
-        binding.retreat->prevention.clear(); binding.retreat->attrition_factor = {};
-        tactical::RetreatActor reserve_actor{22, 1, true, true, true, true}; reserve_actor.persistent = true;
-        binding.retreat->actors.push_back(reserve_actor);
+        auto [setup, c, binding] = globals_battle();
 
         // The campaign registry: the quota run holds a store at the row quota whose battle deletes the LAST key and sets one
         // that sorts first; the plain run sets, changes and deletes a few rows.
@@ -3885,9 +3963,90 @@ void installed() {
     }
     squadron_return(&services, eawr::assets::object_type_crc("Rebel_X-Wing_Squadron"), eawr::assets::object_type_crc("Nebulon_B_Frigate"));
 }
+// #12776: a fought space battle that the attacker leaves (its own retreat, or a defeat with no retreat) keeps the station of the
+// side that stays: untouched, damaged, or owned by an ally of either side. The attacker's own station goes with its retreat (WGM-58).
+void attacker_leaves_station() {
+    enum class End { retreat, defeat };
+    struct Case { const char* label; End end; gc::PlayerId holder, friendly; std::int64_t damage; bool kept; };
+    const Case cases[] = {
+        {"the attacker retreats", End::retreat, 2, 0, 0, true},
+        {"the attacker retreats from a damaged station", End::retreat, 2, 0, 60, true},
+        {"the attacker retreats from the station of its own ally", End::retreat, 3, 1, 0, true},
+        {"the attacker retreats from the station of the defender's ally", End::retreat, 3, 2, 60, true},
+        {"the attacker is beaten without a retreat", End::defeat, 2, 0, 0, true},
+        {"the attacker is beaten at a damaged station", End::defeat, 2, 0, 60, true},
+        {"the attacker retreats and gives its own station up", End::retreat, 1, 0, 0, false}};
+    for (const auto& row : cases) {
+        const auto label = std::string(row.label) + ": ";
+        auto setup = galaxy();
+        for (const gc::PlayerId extra : {3U, 4U}) { // 3 owns a station and no fleet; 4 is the neutral player
+            setup.players.push_back({extra, extra, 0});
+            setup.movement->players.push_back({extra, f(1), f(3), false});
+            for (const auto& planet : setup.planets) setup.movement->access.push_back({extra, planet.id, true, false});
+        }
+        setup.control.emplace(); auto& control = *setup.control;
+        control.change_seconds = f(7); control.max_ground_forces = 10;
+        control.players = {{1, false, true, 1}, {2, false, true, 2}, {3, false, true, 3}, {4, true, false, 4}};
+        for (const auto& a : control.players) for (const auto& b : control.players)
+            control.relations.push_back({a.player, b.player, a.player == b.player
+                || (row.friendly && (a.player == 3 || b.player == 3) && (a.player == row.friendly || b.player == row.friendly))});
+        control.types = {{1, 0, false, false}, {2, 0, false, false}, {3, 0, false, false}};
+        for (const auto& planet : setup.planets) {
+            gc::ControlPlanet presence; presence.planet = planet.id; presence.type = 100 + planet.id; presence.surface_accessible = true;
+            control.planets.push_back(presence);
+        }
+        for (const auto& route : setup.routes) control.routes.push_back({route.id, {}});
+        control.planets.front().starbase = {row.holder, 3};
+        auto c = conflict(setup);
+        // A station of neither side fights for the defender and keeps its real owner on the record (WGM-202).
+        c.station_owner = row.holder; c.station_level = 3;
+        const auto side = campaign::station_side(c);
+        for (auto& force : c.forces) if (force.id == c.station) force.owner = side;
+        for (auto& unit : c.tactical.units) if (unit.entity_id == c.station) unit.owner = side;
+        auto binding = content(c); binding.retreat->prevention.clear(); binding.retreat->attrition_factor = {};
+        std::vector<std::string> reference;
+        for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            auto game = checked(campaign::GameSession::create(setup));
+            okay(game.stage_battle(c, binding, campaign::ScriptRequirement::none));
+            (void)checked(game.step(executor));
+            expect(game.battle() != nullptr, label + "the battle runs");
+            if (!game.battle()) break;
+            std::uint64_t engine = 0;
+            const auto hit = [&](const eawr::sim::EntityId target, const std::int64_t amount) {
+                ++engine;
+                okay(game.submit({{game.completed_tick(), {2}, engine}, envelope(c, {{0, 2, engine}, {target}, tactical::DamagePayload{f(amount)}})}));
+            };
+            if (row.damage) {
+                hit(c.station, row.damage);
+                (void)checked(game.step(executor));
+                const auto view = game.battle()->snapshot();
+                expect(std::any_of(view->instances().begin(), view->instances().end(), [&](const auto& unit) {
+                    return unit.entity_id == c.station && unit.durability && unit.durability->hull < unit.durability->max_hull;
+                }), label + "the damaged station stands");
+            }
+            if (row.end == End::retreat) {
+                okay(game.submit({{game.completed_tick(), {1}, 1}, envelope(c, {{0, 1, 1}, {}, tactical::RetreatPayload{tactical::RetreatAction::start}})}));
+            } else for (const auto& unit : c.tactical.units) if (unit.owner == 1) hit(unit.entity_id, 1000);
+            std::optional<campaign::BattleResult> result;
+            for (unsigned frame = 0; frame < 900 && !result; ++frame) {
+                const auto tick = checked(game.step(executor));
+                if (tick.result) result = tick.result;
+            }
+            expect(result && !game.battle() && result->winner == 2, label + "the battle returns with the defender as the winner");
+            if (!result) break;
+            expect(result->station_level == (row.kept ? 3U : 0U), label + "the result states the station's fate");
+            const auto& starbase = game.galaxy().snapshot()->control()->planets.front().starbase;
+            expect(starbase == (row.kept ? gc::ControlBase{row.holder, 3} : gc::ControlBase{}),
+                label + (row.kept ? "the station stays on the galaxy map" : "the station is gone"));
+            const std::vector<std::string> hashes{game.state_sha256()};
+            if (reference.empty()) reference = hashes; else expect(hashes == reference, label + "equal on 1/2/4/8 workers");
+        }
+    }
+}
 }
 int case_galactic_tactical_return_tests(int argc, char** argv) {
-    try { if (argc > 1 && std::string_view(argv[1]) == "--nonadjacent-retreat") parent_return(true); else if (argc > 1) installed(); else { purchased_station_upgrade_return(); retreat_destination_ties(); retreat_orbital_occupation(); retreat_reported_geometry(); gift_keeps_campaign_return(); campaign_globals_round_trip(); pure_policy(); hero_fallback(); cinematic_authority(); countdown_turn(); countdown_turn_craft(); station_explosion(); faction_factors(); parent_return(); parent_return(true); hero_victory_return(); hero_space_battle_story(); land_loss_story_notices(); company_loss_scoring(); rider_company_loss_scoring(); rider_company_played_battle(); removed_company_return(); removed_company_played_battle(); stealth_loser_fleet_retreats(); despawned_family_return(); hero_respawn_negative_default(); selected_recording(); same_tick_landing(); vanished_force_begin(); vanished_side_begin(); squadron_return(); deployed_reserve(); paused_battle_call_in(); land_return_keeps_orbit(); surface_retreat_without_alternative(); nonwinner_space_return(); nonwinner_departure_edges(); linked_resolution_return(); third_side_story_victory(); battle_only_story_victory(); battle_only_return_ids(); retreat_clears_space_structures(); stock_faction_retreat(); stock_interdiction(); } }
+    try { if (argc > 1 && std::string_view(argv[1]) == "--nonadjacent-retreat") parent_return(true); else if (argc > 1) installed(); else { purchased_station_upgrade_return(); retreat_destination_ties(); retreat_orbital_occupation(); retreat_reported_geometry(); gift_keeps_campaign_return(); campaign_globals_round_trip(); restored_battle_campaign_globals(); pure_policy(); hero_fallback(); cinematic_authority(); countdown_turn(); countdown_turn_craft(); station_explosion(); faction_factors(); parent_return(); parent_return(true); hero_victory_return(); hero_space_battle_story(); land_loss_story_notices(); company_loss_scoring(); rider_company_loss_scoring(); rider_company_played_battle(); removed_company_return(); removed_company_played_battle(); stealth_loser_fleet_retreats(); despawned_family_return(); hero_respawn_negative_default(); selected_recording(); same_tick_landing(); vanished_force_begin(); vanished_side_begin(); squadron_return(); deployed_reserve(); paused_battle_call_in(); land_return_keeps_orbit(); surface_retreat_without_alternative(); nonwinner_space_return(); nonwinner_departure_edges(); linked_resolution_return(); third_side_story_victory(); battle_only_story_victory(); battle_only_return_ids(); retreat_clears_space_structures(); attacker_leaves_station(); stock_faction_retreat(); stock_interdiction(); } }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

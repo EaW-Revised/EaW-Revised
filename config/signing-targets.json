@@ -9,8 +9,6 @@
     "eawr_mods_service.exe",
     "uninstall.exe",
     "project/bin/libeawr_viewer.*.dll",
-    "project/common/eawr_bink_helper.exe",
-    "project/common/eawr_shader_helper.exe",
     "project/bin/eawr_movie.dll",
     "tools/*.exe",
     "bin/*.exe"
@@ -21,8 +19,7 @@
     "eawr_steam_start.exe",
     "eawr_loadcheck.exe",
     "eawr_mods_service.exe",
-    "project/bin/libeawr_viewer.*.dll",
-    "project/common/eawr_shader_helper.exe"
+    "project/bin/libeawr_viewer.*.dll"
   ],
   "never_sign": [
     {

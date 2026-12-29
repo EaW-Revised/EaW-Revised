@@ -23,6 +23,10 @@ listener. Each higher-index client connects to each lower-index client. The
 existing transport version/build handshake precedes a pair handshake containing
 the pair's secret and both seat indices. Duplicate seats, duplicate pairs,
 wrong-session pairs, malformed controls and unbound application data are refused.
+A wrong control from another client closes only that client's stream; the room or
+opened match goes on. During a join a wrong control from the host still ends the
+receiver's join. In an open match it closes only the receiver's stream to the host,
+like any other malformed message, and the session treats it as a lost host.
 Unbound attempts must provide mesh identity within the handshake deadline;
 TCP keepalives do not extend it. Refused unbound streams also have a bounded drain,
 so a mistaken two-seat join cannot occupy the waiting host's admission slots forever.

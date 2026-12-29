@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -575,6 +576,197 @@ void initial_goal_budget() {
     ai::EngineContractAccess::initialize_goals(engine, sparse);
     expect(sparse.per_frame == 5,
         "GS-05: three-faction FFA with Empire/Underworld AI and two faction players counts only the human");
+}
+
+
+// PE-06: a human seat with an AI player type gets the same choice at the same service, without an engine player. It outlives a
+// later alliance, the enemy's losses and a load into the changed battle; only a battle with such a seat saves anything for it.
+void seat_enemy_chosen_once() {
+    auto world = std::make_shared<ModeWorld>(); world->mode = "SPACE";
+    const auto host_of = [&](const bool profile) {
+        auto made = std::make_shared<ai::Host>();
+        made->ai_world = world;
+        made->setup.journal = std::make_shared<foc::AiJournal>();
+        made->setup.players = {{1, "FIRST", false, false, ""}, {2, "SECOND", false, false, ""}, {3, "THIRD", false, false, ""}};
+        made->setup.players[1].human = true;
+        made->setup.players[1].profile = profile;
+        for (const auto& entry : made->setup.players) made->players.emplace(entry.player, &entry);
+        return made;
+    };
+    const auto show = [&](const std::uint64_t frame, const tactical::TeamId first_team, const tactical::PlayerId owner) {
+        world->frame = frame;
+        auto view = std::make_shared<ai::WorldView>(); view->tick = frame;
+        view->players = {foc::detail::ViewPlayer{1, first_team, 0}, foc::detail::ViewPlayer{2, 2, 1}, foc::detail::ViewPlayer{3, 3, 2}};
+        for (const auto& [id, holder] : {std::pair{20U, owner}, {21U, tactical::PlayerId{2}}}) {
+            ai::ViewUnit unit; unit.id = id; unit.type = 1; unit.owner = holder; view->units.push_back(unit);
+        }
+        world->world_view = std::move(view);
+    };
+    const std::string identity(64, 'a');
+    const eawr::sim::InlineExecutor executor;
+    std::vector<std::uint8_t> with, without;
+    for (const bool profile : {true, false}) {
+        auto host = host_of(profile);
+        ai::Engine served(host, ai::AiData{}, std::vector<ai::PlanDef>{});
+        auto scripts = auth::ScriptScheduler::create({}, {});
+        std::uint64_t sequence{};
+        expect(served.kept_enemy(2) == nullptr, "PE-06: no choice before the first service");
+        for (std::uint64_t frame = 1; frame <= 2; ++frame) {
+            show(frame, frame == 1 ? 1 : 2, frame == 1 ? 1 : 3); // then player 1 is an ally without objects, and player 3 owns one
+            host->ai_suspended = frame == 1;
+            expect(served.before_service(*world, scripts.value(), sequence).has_value() && scripts.value().service(executor).has_value(),
+                "PE-06: the battle services");
+            const auto* kept = served.kept_enemy(2);
+            expect(profile ? kept && *kept == 1U : kept == nullptr, "PE-06: the seat's first choice stands; a human without a type has none");
+        }
+        expect(!served.has_ai_player(2) && !host->ai(2) && served.kept_enemy(1) == nullptr, "PE-06: the seat is no computer player");
+        const auto state = served.save_tactical_native(identity, scripts.value());
+        expect(state.has_value(), "PE-06: the battle saves");
+        if (!state) return;
+        (profile ? with : without) = state.value();
+        if (profile) {
+            auto rebuilt = host_of(true);
+            rebuilt->view = world->world_view;
+            ai::Engine loaded(rebuilt, ai::AiData{}, std::vector<ai::PlanDef>{});
+            expect(loaded.restore_tactical_native(with, identity, scripts.value()).has_value(), "PE-06: the seat's choice loads");
+            const auto* kept = loaded.kept_enemy(2);
+            expect(kept && *kept == 1U, "PE-06: the loaded choice is the one of the battle's start");
+            const auto again = loaded.save_tactical_native(identity, scripts.value());
+            expect(again && again.value() == with, "PE-06: the loaded battle saves the same bytes");
+        } else {
+            auto rebuilt = host_of(true);
+            rebuilt->view = world->world_view;
+            ai::Engine loaded(rebuilt, ai::AiData{}, std::vector<ai::PlanDef>{});
+            const auto refused = loaded.restore_tactical_native(without, identity, scripts.value());
+            expect(!refused && refused.error().message.find("the campaign now assigns") != std::string::npos,
+                "PE-06: a save from before the campaign assigned the human a type is refused by its cause");
+        }
+    }
+    expect(with.size() > without.size() && std::equal(without.begin(), without.end(), with.begin()),
+        "PE-06: a battle without such a seat saves none of the added bytes");
+}
+
+// PE-06: the enemy is chosen once, by player ID, among hostile non-neutral players that own an object; the campaign
+// conflict's attacker or defender replaces the first choice; later alliance changes and losses keep it.
+void enemy_chosen_once() {
+    World world;
+    auto& setup = world.host->setup;
+    setup.players = {{1, "REBEL", false, true, ""}, {2, "EMPIRE", false, false, ""},
+        {3, "UNDERWORLD", false, false, ""}, {4, "NEUTRAL", true, false, ""}};
+    world.host->players.clear();
+    for (const auto& player : setup.players) world.host->players.emplace(player.player, &player);
+    world.view->players = {foc::detail::ViewPlayer{1, 1, 0}, foc::detail::ViewPlayer{2, 2, 1},
+        foc::detail::ViewPlayer{3, 3, 2}, foc::detail::ViewPlayer{4, 4, 3}};
+    for (const auto& [id, owner] : {std::pair{11U, 3U}, {12U, 4U}}) {
+        ai::ViewUnit unit = world.view->units.front(); unit.id = id; unit.owner = owner;
+        world.view->units.push_back(unit);
+    }
+    ai::Engine engine(world.host, ai::AiData{}, {});
+    auto& rebel = ai::EngineContractAccess::add_player(engine, 1);
+    const auto enemy = [&] { return ai::EngineContractAccess::context_of(engine, rebel).enemy; };
+    const auto chosen = [&] { ai::EngineContractAccess::choose_enemy(engine, rebel); return enemy(); };
+    expect(chosen() == 2U, "PE-06: the first hostile, non-neutral player by ID that owns an object is the enemy");
+    world.view->players[1].team = 1;
+    expect(enemy() == 2U, "PE-06: an alliance made after the choice keeps the chosen enemy");
+    world.view->units.erase(world.view->units.begin());
+    expect(enemy() == 2U, "PE-06: an enemy that loses every object stays the enemy");
+    expect(chosen() == 3U, "PE-06: an allied player and a player without objects are not chosen");
+    world.view->players[1].team = 2;
+    world.view->units.insert(world.view->units.begin(), world.view->units.front());
+    world.view->units.front().id = 10; world.view->units.front().owner = 2;
+    setup.perception.campaign_attacker = 3;
+    expect(chosen() == 3U, "PE-06: the conflict's attacker replaces the first choice");
+    setup.perception.campaign_attacker.reset();
+    setup.perception.campaign_defender = 3;
+    expect(chosen() == 3U, "PE-06: the conflict's defender replaces the first choice");
+    setup.perception.campaign_defender = 1;
+    expect(chosen() == 2U, "PE-06: the AI's own conflict role does not replace the first choice");
+    setup.perception.campaign_defender.reset();
+    world.view->units.erase(world.view->units.begin(), world.view->units.begin() + 2);
+    expect(!chosen().has_value(), "PE-06: a neutral player's objects never make it the enemy");
+    {
+        ai::ViewUnit unit = world.view->units.front(); unit.id = 13; unit.owner = 2;
+        world.view->units.push_back(unit);
+    }
+    expect(!enemy().has_value(), "PE-06: a hostile object created after an empty choice does not make an enemy");
+
+    const auto opening_host = [](const std::shared_ptr<ModeWorld>& world) {
+        auto made = std::make_shared<ai::Host>();
+        made->ai_world = world;
+        made->setup.journal = std::make_shared<foc::AiJournal>();
+        made->setup.players = {{1, "SYNTHETIC", false, true, "OPENING"}, {2, "SYNTHETIC", false, false, ""},
+            {3, "SYNTHETIC", false, false, ""}};
+        for (const auto& entry : made->setup.players) made->players.emplace(entry.player, &entry);
+        return made;
+    };
+    const auto opening_data = [] {
+        const ai::ConverterFunction converters = [](std::string_view, std::string_view) -> std::optional<Real> { return std::nullopt; };
+        ai::AiData data;
+        data.equations = std::move(ai::EquationSet::parse({{"Opening.xml", "<Root><Positive>2</Positive></Root>"}}, converters)).value();
+        ai::PlayerType type; type.name = "OPENING"; type.function_sets = {"OPENING"}; data.players["OPENING"] = type;
+        ai::GoalType goal; goal.mode = "SPACE"; goal.application = {"GLOBAL"};
+        data.goals["OPENING"] = goal; data.function_sets["OPENING"] = {{"OPENING", "Positive"}};
+        return data;
+    };
+    auto mode = std::make_shared<ModeWorld>(); mode->mode = "SPACE";
+    auto host = opening_host(mode);
+    ai::Engine served(host, opening_data(), std::vector<ai::PlanDef>{});
+    auto scripts = auth::ScriptScheduler::create({}, {});
+    std::uint64_t sequence{};
+    const eawr::sim::InlineExecutor executor;
+    for (mode->frame = 1; mode->frame <= 3; ++mode->frame) {
+        auto view = std::make_shared<ai::WorldView>(); view->tick = mode->frame;
+        view->players = {foc::detail::ViewPlayer{1, 1, 0}, foc::detail::ViewPlayer{2, static_cast<tactical::TeamId>(mode->frame == 1 ? 2 : 1), 1},
+            foc::detail::ViewPlayer{3, 3, 2}};
+        for (const auto& [id, owner] : {std::pair{20U, 2U}, {21U, 3U}}) {
+            ai::ViewUnit unit; unit.id = id; unit.type = 1; unit.owner = owner; view->units.push_back(unit);
+        }
+        mode->world_view = std::move(view);
+        host->ai_suspended = mode->frame == 1;
+        expect(served.before_service(*mode, scripts.value(), sequence).has_value(), "PE-06: the AI services");
+        expect(scripts.value().service(executor).has_value(), "PE-06: the scheduler advances with the AI");
+        const auto* player = ai::EngineContractAccess::player(served, 1);
+        expect(player && player->enemy_chosen && player->enemy == 2U,
+            "PE-06: the first service chooses the enemy even while the AI is held, and a later alliance keeps it");
+    }
+    const std::string identity(64, 'a');
+    auto state = served.save_tactical_native(identity, scripts.value());
+    expect(static_cast<bool>(state), "PE-06: the AI state saves");
+    auto& held = ai::EngineContractAccess::fixture_owner(served, 1);
+    ai::EngineContractAccess::choose_enemy(served, held);
+    expect(held.enemy == 3U, "PE-06: a choice made now skips the allied player");
+    expect(state && served.restore_tactical_native(state.value(), identity, scripts.value()), "PE-06: the AI state restores");
+    expect(ai::EngineContractAccess::player(served, 1)->enemy == 2U && ai::EngineContractAccess::player(served, 1)->enemy_chosen,
+        "PE-06: the chosen enemy survives a save and restore");
+    if (state) {
+        auto older = state.value();
+        constexpr std::string_view tag = "eawr-tactical-ai-v16";
+        const auto at = std::search(older.begin(), older.end(), tag.begin(), tag.end());
+        expect(at != older.end(), "PE-06: the AI record carries the v16 tag");
+        if (at != older.end()) {
+            *(at + static_cast<std::ptrdiff_t>(tag.size()) - 1) = '5';
+            expect(!served.restore_tactical_native(older, identity, scripts.value()), "PE-06: a v15 tactical AI record is refused");
+        }
+    }
+
+    auto bare = std::make_shared<ModeWorld>(); bare->mode = "SPACE";
+    auto bare_host = opening_host(bare);
+    ai::Engine late(bare_host, opening_data(), std::vector<ai::PlanDef>{});
+    auto late_scripts = auth::ScriptScheduler::create({}, {});
+    std::uint64_t late_sequence{};
+    for (bare->frame = 1; bare->frame <= 3; ++bare->frame) {
+        auto view = std::make_shared<ai::WorldView>(); view->tick = bare->frame;
+        view->players = {foc::detail::ViewPlayer{1, 1, 0}, foc::detail::ViewPlayer{2, 2, 1}, foc::detail::ViewPlayer{3, 3, 2}};
+        if (bare->frame > 1) {
+            ai::ViewUnit unit; unit.id = 30; unit.type = 1; unit.owner = 2; view->units.push_back(unit);
+        }
+        bare->world_view = std::move(view);
+        expect(late.before_service(*bare, late_scripts.value(), late_sequence).has_value(), "PE-06: the AI services without objects");
+        expect(late_scripts.value().service(executor).has_value(), "PE-06: the scheduler advances with the AI");
+        const auto* player = ai::EngineContractAccess::player(late, 1);
+        expect(player && player->enemy_chosen && !player->enemy,
+            "PE-06: with no hostile object at the first service there is no enemy, and objects created later do not add one");
+    }
 }
 
 
@@ -1424,6 +1616,7 @@ void shared_view_prepass() {
         rows.front().formation_moving = true;
         rows.front().proximity_bounds.emplace();
         rows.front().attack_target = 17;
+        rows.front().combat_cell = true;
         const std::array<t::ObjectTurnWallet, 1> wallets{{{1, {}, 2}}};
         const t::ObjectTurnView turn{99, rows, wallets};
         auto transient = foc::detail::build_turn_view(executor, turn, previous, &buffers);
@@ -1433,7 +1626,8 @@ void shared_view_prepass() {
             && transient->units.back().script_object_id == 4321 && transient->script_objects == 1
             && transient->script_references == previous.script_references
             && transient->players.front().turn_tech_level == 2 && transient->passengers.size() == 1
-            && !transient->capture_candidates.front().eligible && transient->units.front().proximity_bounds,
+            && !transient->capture_candidates.front().eligible && transient->units.front().proximity_bounds
+            && transient->units.front().combat_cell,
             "shared view: object turn inherits the hidden tail, references and passengers with its own turn values");
         const std::weak_ptr<const foc::detail::WorldView> retired = transient;
         transient.reset();
@@ -1454,7 +1648,7 @@ void shared_view_prepass() {
             "shared view: failed worker slots can be reused without retaining any turn metadata or script rows");
         const auto& first = retry->units.front();
         expect(first.id == inputs.front().entity_id && first.visible_to == 0 && first.craft && !first.container
-            && first.members.empty() && !first.proximity_bounds && !first.formation_moving && !first.attack_target
+            && first.members.empty() && !first.proximity_bounds && !first.formation_moving && !first.attack_target && !first.combat_cell
             && retry->capture_candidates.front().eligible && held->units.front().visible_to == inputs.front().visible_to
             && held->capture_candidates.front().eligible && held->units.front().craft,
             "shared view: sparse retry replaces whole rows and leaves earlier evaluator reads intact");
@@ -1515,6 +1709,8 @@ void shared_view_formation_join() {
     // first-emplace contract picks the earlier container, whose movement differs.
     auto& duplicate_owner = const_cast<t::Squadron&>(world.squadrons()[1]);
     duplicate_owner.members.push_back(11);
+    // PL-21: a recorded combat cell reaches the AI view of its container only.
+    const_cast<t::SquadronState*>(world.find_squadron_state(30))->cell = t::CombatCell{3, 4};
     for (const auto workers : {1U, 2U, 4U, 8U}) for (const bool reverse : {false, true}) {
         QueryExecutor executor(workers); executor.reverse = reverse;
         const auto view = foc::detail::build_view(world, *world.snapshot(), &executor);
@@ -1529,6 +1725,8 @@ void shared_view_formation_join() {
         check(std::array<eawr::sim::EntityId, 3>{10, 11, 12}, 0, true);
         check(std::array<eawr::sim::EntityId, 3>{20, 21, 22}, 1000, false);
         check(std::array<eawr::sim::EntityId, 3>{30, 31, 32}, 1001, false);
+        expect(view->find(30)->combat_cell && !view->find(20)->combat_cell && !view->find(10)->combat_cell,
+            "PL-21: the view marks the container that records a combat cell, and no other");
         const auto* duplicate = view->find(11);
         expect(duplicate && duplicate->squadron == 10 && duplicate->formation_target == 0 && duplicate->formation_moving,
             "formation join: duplicate member keeps the first container instead of its attacking neighbour");
@@ -1554,6 +1752,82 @@ void shared_view_formation_join() {
             expect(view->units[index].id == census[index].entity_id,
                 "formation join: current publication identity domain matches the exact live census after staging");
     }
+}
+
+// FH-23, PL-21, PL-30: a team object's health share is its live members' average in every view the AI reads (the completed
+// view and an object turn's), so the free store leaves out a team whose craft average below Health_Low_Percent_Threshold
+// and a plan counts it at that share of its power. A team with no live member left answers 0.
+void team_health_view() {
+    namespace t = eawr::sim::tactical;
+    namespace m = eawr::sim::math;
+    const auto q = [](std::int64_t value) { return m::Fixed::from_integer(value).value(); };
+    const auto at = [&](std::int64_t x) { return m::Vec3{q(x), {}, {}}; };
+    t::TacticalSetup start;
+    start.players = {{1, 1, 100, t::player_flag_commandable}, {2, 2, 200, t::player_flag_commandable}};
+    start.units = {{10, 100, 1, at(0)}, {11, 101, 1, at(0)}, {12, 101, 1, at(10)},
+        {30, 100, 1, at(100)}, {31, 101, 1, at(100)}, {32, 101, 1, at(110)}, {1000, 102, 2, at(5000)}};
+    start.squadrons = {{10, {11, 12}}, {30, {31, 32}}};
+    t::MotionTable motion;
+    t::CraftProfile craft;
+    craft.type_id = 101; craft.max_speed = q(5); craft.min_speed = q(1); craft.rate_of_turn = q(6);
+    craft.lift = q(6); craft.thrust = q(1); craft.roll_rate = q(6); craft.bank_angle = q(70); craft.strafe_distance = q(200);
+    motion.squadrons.craft = {craft};
+    motion.squadrons.squadrons = {{100, {101, 101}, {at(0), at(10)}, q(1000), q(200), q(300), q(20)}};
+    t::DurabilityProfile health; health.type_id = 101; health.max_hull = q(100);
+    t::DurabilityTable durability; durability.profiles = {health};
+    auto made = t::TacticalSession::create(start, {}, durability, motion);
+    expect(made.has_value(), "FH-23: team health fixture creates");
+    if (!made) return;
+    auto& world = made.value();
+    expect(world.submit({{0, 1, 0}, {11}, t::DamagePayload{q(80), t::attack_hull}}).has_value()
+        && world.submit({{0, 1, 1}, {12}, t::DamagePayload{q(70), t::attack_hull}}).has_value()
+        && world.submit({{0, 1, 2}, {31}, t::DamagePayload{q(50), t::attack_hull}}).has_value(),
+        "FH-23: craft damage submits");
+    const eawr::sim::InlineExecutor inline_executor;
+    expect(world.step(inline_executor).has_value(), "FH-23: the damage commits");
+    const auto near = [](Real value, double want) {
+        const double got = std::bit_cast<double>(value.repr);
+        return got > want - 1e-9 && got < want + 1e-9;
+    };
+    QueryExecutor executor(2);
+    const auto view = foc::detail::build_view(world, *world.snapshot(), &executor);
+    expect(view->find(10) && near(view->find(10)->health, 0.25) && view->find(30) && near(view->find(30)->health, 0.75),
+        "FH-23: a team row's health share is its craft's average (0.2 and 0.3; 0.5 and 1)");
+    expect(near(view->find(11)->health, 0.2) && near(view->find(32)->health, 1.0), "FH-23 guard: the team pass leaves a craft its own health share");
+
+    std::vector<t::ObjectTurnRow> rows;
+    for (const auto& instance : world.snapshot()->instances()) {
+        t::ObjectTurnRow row;
+        row.state = *world.unit_state(instance.entity_id);
+        row.published = instance;
+        const auto* unit = view->find(instance.entity_id);
+        row.container = unit->container;
+        row.members = unit->members;
+        row.squadron_parent = unit->craft ? unit->squadron : 0;
+        rows.push_back(std::move(row));
+    }
+    for (auto& row : rows) if (row.state.entity_id == 30) row.members = {};
+    const t::ObjectTurnView turn{world.completed_tick(), rows, {}};
+    const auto turn_view = foc::detail::build_turn_view(executor, turn, *view);
+    expect(near(turn_view->find(10)->health, 0.25) && near(turn_view->find(30)->health, 0.0),
+        "FH-23: an object turn's view gives a team its members' average, 0 with none left");
+
+    auto host = ai::make_tactical_host();
+    foc::AiType type;
+    type.type_id = 100; type.locomotor = true; type.category_bits = 1;
+    host->setup.content.types = {type};
+    host->types.emplace(100, &host->setup.content.types[0]);
+    host->view = view;
+    ai::AiData data;
+    data.constants.health_low_threshold = ai::to_single(ai::real(33) / ai::real(100));
+    ai::Engine selection(host, data, {});
+    ai::PlayerAi player;
+    player.player = 1;
+    ai::PlanDef plan;
+    plan.allow_engaged = true;
+    const ai::Goal goal;
+    expect(ai::EngineContractAccess::eligible(selection, player, goal, plan) == std::vector<eawr::sim::EntityId>{30},
+        "PL-21: the free store leaves out a team whose craft average below Health_Low_Percent_Threshold");
 }
 
 
@@ -2646,14 +2920,25 @@ void squadron_ability_context() {
         player.player = 1;
         ai::PlanDef plan;
         plan.allow_engaged = false;
-        const ai::Goal goal;
+        ai::Goal goal;
+        goal.id = 7;
+        expect(!host->view->find(10)->combat_cell, "PL-21: a squadron far from its target team holds no combat cell");
         expect(ai::EngineContractAccess::eligible(selection, player, goal, plan) == std::vector<eawr::sim::EntityId>{10},
             "PL-21: a fighter approaching its commanded target can still join an unengaged-only plan");
         auto combat_view = std::make_shared<foc::detail::WorldView>(*host->view);
-        for (auto& unit : combat_view->units) if (unit.id == 11) unit.attack_target = 20;
+        for (auto& unit : combat_view->units) if (unit.id == 10 || unit.id == 11) unit.attack_target = 20;
         host->view = combat_view;
+        expect(ai::EngineContractAccess::eligible(selection, player, goal, plan) == std::vector<eawr::sim::EntityId>{10},
+            "PL-21: a squadron firing without a combat cell (a ship or a lone craft) can join an unengaged-only plan");
+        auto cell_view = std::make_shared<foc::detail::WorldView>(*combat_view);
+        for (auto& unit : cell_view->units) if (unit.id == 10) unit.combat_cell = true;
+        host->view = cell_view;
         expect(ai::EngineContractAccess::eligible(selection, player, goal, plan).empty(),
-            "PL-21: actual craft combat excludes the squadron from an unengaged-only plan");
+            "PL-21: a squadron holding a combat cell is left out of an unengaged-only plan");
+        player.reserved[10] = goal.id;
+        expect(ai::EngineContractAccess::eligible(selection, player, goal, plan) == std::vector<eawr::sim::EntityId>{10},
+            "PL-21: the goal that holds an engaged squadron is still offered it");
+        player.reserved.clear();
         plan.allow_engaged = true;
         expect(ai::EngineContractAccess::eligible(selection, player, goal, plan) == std::vector<eawr::sim::EntityId>{10},
             "PL-21: a plan allowing engaged fighters can take the same squadron");
@@ -3416,6 +3701,55 @@ void refused_attack_block() {
         ai::EngineContractAccess::movement_service(engine, 1801);
         expect(block.finished && ai::EngineContractAccess::event_sequence(engine) == 0,
             "EX-31: the target's new non-enemy owner ends the wait");
+    }
+    }
+}
+
+
+// EX-33: a space TaskForce attack-move on an object is admitted like an attack: a non-hostile object refuses its
+// TARGETING movers, and with every mover refused the block waits as EX-31's does. A land attack-move is not affected.
+void refused_attack_move_block() {
+    for (const auto domain : {eawr::sim::tactical::BattleDomain::space, eawr::sim::tactical::BattleDomain::land}) {
+    for (const std::uint32_t owner : {4U, 2U}) { // the neutral player's, an enemy's
+        World world;
+        world.host->setup.domain = domain;
+        world.host->setup.players.push_back(foc::AiPlayer{4, "NEUTRAL", true, false, ""});
+        world.host->players.clear();
+        for (const foc::AiPlayer& player : world.host->setup.players) world.host->players.emplace(player.player, &player);
+        world.host->setup.content.types.front().targeting = true;
+        ai::ViewUnit target;
+        target.id = 20;
+        target.type = 1;
+        target.owner = owner;
+        world.view->units.push_back(target);
+        auth::ModuleManifest modules;
+        expect(modules.add("ATTACK.LUA", "function MainForce_Unit_Move_Finished(tf, unit) end\n").has_value(),
+            "EX-33: attack-move handler loads");
+        auth::SessionConfig config;
+        config.tick_duration = {1, 30};
+        auto scripts = auth::ScriptScheduler::create(config, std::move(modules));
+        expect(scripts && scripts.value().create_instance(1, "ATTACK.LUA").has_value(), "EX-33: attack-move instance starts");
+        if (!scripts) return;
+        ai::PlanDef definition;
+        definition.name = "DestroyUnit";
+        ai::Engine engine(world.host, {}, {definition});
+        std::uint64_t sequence = 0;
+        const auto& block = ai::EngineContractAccess::attack_fixture(engine, scripts.value(), sequence, 20,
+            ai::Block::Order::attack_move);
+        const bool refused = owner == 4 && domain == eawr::sim::tactical::BattleDomain::space;
+        expect(block.movers.empty() == refused && (block.held_owner == 4) == refused && !block.finished
+            && ai::EngineContractAccess::order_count(engine) == (refused ? 0U : 1U),
+            "EX-33: a space attack-move on a non-hostile object refuses its TARGETING mover, without an order");
+        if (!refused) continue;
+        for (const std::int64_t frame : {2, 1800}) {
+            ai::EngineContractAccess::movement_service(engine, frame);
+            expect(!block.finished && ai::EngineContractAccess::event_sequence(engine) == 0,
+                "EX-33: a fully refused attack-move waits silently");
+        }
+        world.view->units.back().owner = 1;
+        ai::EngineContractAccess::movement_service(engine, 1801);
+        expect(block.finished && ai::EngineContractAccess::event_sequence(engine) == 0,
+            "EX-33: the target's new non-enemy owner ends the wait");
     }
     }
 }

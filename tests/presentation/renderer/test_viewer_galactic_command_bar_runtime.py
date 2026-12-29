@@ -240,6 +240,45 @@ func _process(_delta):
                                     (x + width / 2, bx + bw / 2), (y + height / 2, by + bh / 2)):
                     self.assertAlmostEqual(now, wanted, delta=0.1, msg=row)
 
+    def test_flash_with_its_own_picture_ignores_the_button_scale(self):
+        """#13029: a layer with the stock bar in which the pause button has Scale 0.7 and a flash picture of its own."""
+        import xml.etree.ElementTree as ET
+        from tools.inventory.corpus import Corpus
+        from tools.inventory.mtd_inventory import parse_mtd
+        corpus = Corpus(GAME_ROOT)
+        sizes = {entry.name.lower(): (entry.width, entry.height) for entry in parse_mtd(
+            corpus.read_effective("foc", "Data/Art/Textures/mt_commandbar.mtd").data)}
+        flash, factor = "i_button_flash.tga", 0.7
+        tree = ET.fromstring(corpus.read_effective("foc", "Data/XML/CommandBarComponents.xml").data)
+        pause = next(node for node in tree if node.get("Name") == "b_play_pause")
+        blank = pause.findtext("Blank_Texture_Name").strip().lower()
+        self.assertNotEqual(sizes[flash], sizes[blank])
+        for tag, value in (("Flash_Texture_Name", flash), ("Scale", str(factor))):
+            for old in pause.findall(tag):
+                pause.remove(old)
+            ET.SubElement(pause, tag).text = value
+        directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-gc-own-flash-"))
+        target = directory / "mod/Data/XML/CommandBarComponents.xml"
+        target.parent.mkdir(parents=True)
+        target.write_bytes(ET.tostring(tree, encoding="utf-8"))
+        report = directory / "report.json"
+        result = subprocess.run([os.environ["EAWR_GODOT_EXECUTABLE"], "--resolution", "1280x720",
+            "--path", str(ROOT / "apps/viewer/project"), "--", "--eawr-galactic", "synthetic",
+            "--eawr-galactic-seat", "1", "--eawr-game-root", GAME_ROOT, "--eawr-mod-root", str(directory / "mod"),
+            "--eawr-galactic-paused", "yes", "--eawr-galactic-hud-fixture", "accessible", "--eawr-report", str(report),
+            "--eawr-capture", str(directory / "capture.png")],
+            cwd=ROOT, capture_output=True, text=True, timeout=300, check=False)
+        (directory / "viewer.log").write_text(result.stdout + result.stderr, encoding="utf-8")
+        self.assertTrue(report.is_file(), result.stdout + result.stderr)
+        row = next(control for control in json.loads(report.read_text(encoding="utf-8"))["command_bar"]["controls"]
+                   if control["name"] == "b_play_pause")
+        x, y, width, height = row["flash_rect"]
+        bx, by, bw, bh = row["rect"]
+        shell = bw / (sizes[blank][0] * factor)
+        for now, wanted in ((width, sizes[flash][0] * shell), (height, sizes[flash][1] * shell),
+                            (x + width / 2, bx + bw / 2), (y + height / 2, by + bh / 2)):
+            self.assertAlmostEqual(now, wanted, delta=0.1, msg=row)
+
     def test_multiplayer_preview_disables_clock_controls(self):
         data, _ = self.capture(1)
         self.assertEqual(data["command_bar"]["cycle"], "")

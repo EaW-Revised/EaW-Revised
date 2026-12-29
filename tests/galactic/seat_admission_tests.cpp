@@ -10,6 +10,8 @@
 #include "galactic_ai_economic_replay.hpp"
 #include "galactic_ai_intent_commit.hpp"
 #include "galactic_ai_outbox.hpp"
+#include "galactic_ai_outbox_state.hpp"
+#include "../../src/campaign/galactic_ai_lane_inbox.hpp"
 
 #include <algorithm>
 #include <array>
@@ -933,6 +935,72 @@ void several_finishes_in_one_window() {
         expect(replayed && replayed.value().session.state_sha256() == game.state_sha256(), what + "the recording gives the same game");
     }
 }
+// #13153: the AI orders a unit in a window; a human takes the faction for a moment and leaves it again before the order falls due. The AI
+// plays the faction then, and the old order is void all the same. The seat command itself tells the AI's owner, so a human who comes and
+// goes within one tick, or within a pause, is seen too. `saved`: the outbox and the takeovers go through a save while the human plays.
+void short_human_turn_voids_old_orders() {
+    for (const bool taken : {false, true}) for (const bool saved : {false, true}) {
+        const std::string what = std::string(taken ? "a short human turn" : "no human turn") + (saved ? ", saved in between: " : ": ");
+        std::string reference;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            const auto config = buying_setup(false, f(2));
+            const auto home = home_of(config, 2);
+            NativeAi first, ai;
+            auto start = take(campaign::GameSession::create(config));
+            check(install_native_ai(start, first)); (void)take(start.step(executor));
+            const auto bytes = take(cp::save_game_checkpoint(start, cp::game_identities(config)));
+            auto game = take(cp::load_game_checkpoint(bytes, cp::game_identities(config), native_load_options(ai), executor)).session;
+            check(game.admit_human_seats(std::vector<galactic::PlayerId>{2})); (void)take(game.step(executor));
+            std::uint64_t sequence{};
+            const auto send = [&](galactic::CommandPayload payload) { check(game.submit({{game.completed_tick(), {13}, ++sequence}, std::move(payload)})); };
+            send(galactic::SeatLeave{}); (void)take(game.step(executor));
+            auto& world = *ai.world;
+            campaign::GalacticAiTakeovers takeovers;
+            std::uint64_t ai_tick = 1; // the window below was cut at AI tick 0
+            world.set_faction_taken_handler([&](const galactic::PlayerId player) { takeovers.note(player, ai_tick); });
+            ga::IntentOutbox outbox(ga::standard_async_schedule);
+            const auto from = outbox.begin_batch(0, {world.next_entity_id(), world.next_native_invasion_id()});
+            {
+                const std::array<galactic::PlayerId, 2> players{2, 3};
+                galactic::GalacticSession::NativeBarrierOptions options;
+                options.first_id = from.id; options.first_invasion = from.invasion; options.intent_sink = outbox.sink(); options.lane = true;
+                options.id_end = outbox.frontier().id; options.invasion_end = outbox.frontier().invasion;
+                check(world.reserve_native_frontiers(world.next_entity_id(), options.id_end, world.next_native_invasion_id(), options.invasion_end));
+                auto barrier = take(world.begin_native_barrier(players, 64, std::move(options)));
+                take(barrier->begin_players());
+                outbox.begin_virtual_tick(1);
+                take(barrier->select_player(2));
+                (void)ai.order(home, 7);
+                take(barrier->discard());
+            }
+            outbox.end_batch();
+            expect(outbox.pending_intents() > 0 && queue_at(game, home).empty(), what + "the order waits for its tick");
+            if (taken) { send(galactic::SeatRejoin{}); if (saved) (void)take(game.step(executor)); }
+            if (saved) {
+                auto decoded = take(ga::decode_outbox_state(take(ga::encode_outbox_state(outbox, ai_tick))));
+                outbox.restore(decoded.frontier, decoded.floor, std::move(decoded.slices));
+                std::vector<std::uint8_t> kept; takeovers.encode(kept);
+                takeovers = {};
+                expect(take(takeovers.restore_prefix(kept)) == kept.size() && takeovers.empty() != taken, what + "the save holds the takeover");
+            }
+            if (taken) send(galactic::SeatLeave{}); // unsaved: in the tick of the return, so no tick ever ended with the human there
+            (void)take(game.step(executor));
+            expect(controller(game, 2).kind == galactic::FactionControl::ai && !policy(game, 2).human, what + "the AI plays the faction when the order falls due");
+            ga::IntentCommitOptions options; options.refuse_stale_identities = true; options.identity_floor = outbox.lane_floor();
+            options.invasion_floor = outbox.lane_invasion_floor();
+            const galactic::GalacticSession::PreparedNotifications prepared(world); // the AI heard of its own decisions when it made them
+            for (auto& slice : outbox.take_due(1000)) {
+                options.stood_down.clear(); if (takeovers.voids(2, slice.snapshot_tick)) options.stood_down = {2};
+                (void)take(ga::commit_ordered_intents(world, std::move(slice.intents), executor, options));
+            }
+            expect(queue_at(game, home).size() == (taken ? 0U : 1U), what + (taken ? "the old order does not come back" : "the order runs"));
+            const auto hash = world.state_sha256();
+            if (reference.empty()) reference = hash;
+            expect(hash == reference, what + "every worker count gives the same world");
+        }
+    }
+}
 // A save written by the build before #12717 (main 7ca4fa3b08) with buying_setup(false, f(2)), after a human took faction 2: the seat is a
 // human's, the production row still the AI's. It loads and goes on; the human's rules come with the next change of the faction's controller.
 void save_of_the_old_build(const std::string& path) {
@@ -975,7 +1043,7 @@ void save_of_the_old_build(const std::string& path) {
 int case_galactic_seat_admission_tests(int argc, char** argv) {
     try { shared_seat_and_takeover(); refusals(); leave_rejoin_and_determinism(); departed_seat_taken_back(); load_then_leave(); command_before_admission(); amended_lockstep(); joiner_has_a_view(); taken_faction_buys();
         unpaid_orders_at_departure(); taken_faction_credits(); paid_orders_left_for_the_ai(); native_payments_to_a_taken_faction();
-        native_payments_cross_a_seat_change(); finish_a_human_kept(); several_finishes_in_one_window();
+        native_payments_cross_a_seat_change(); finish_a_human_kept(); several_finishes_in_one_window(); short_human_turn_voids_old_orders();
         if (argc != 2) throw std::runtime_error("expected the old build's save");
         save_of_the_old_build(argv[1]); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

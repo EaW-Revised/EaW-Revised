@@ -178,6 +178,8 @@ public:
     [[nodiscard]] bool story_movie_playing() const;
     // HCB-69: a story's LOCK_CONTROLS drops this mouse press before the HUD and the map see it.
     [[nodiscard]] bool story_lock_drops(const godot::Ref<godot::InputEvent>& event) const;
+    // #12690: a battle of this seat is loading: the event stops here, before the HUD and the map see it.
+    [[nodiscard]] bool battle_load_takes(const godot::Ref<godot::InputEvent>& event) const;
     // LOAD_CAMPAIGN (WST-95): the campaign a plot asked to start, already resolved (campaign entry, the faction its player
     // takes, the level), until the host acts. The mode keeps running; the host stops it and starts the target through the
     // setup screen's start path, or calls decline_campaign_switch() to keep this campaign.

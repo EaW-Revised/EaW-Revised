@@ -131,5 +131,15 @@ if(TARGET map_effect_plan_tests)
     add_test(NAME map_effect_plan_contracts COMMAND map_effect_plan_tests)
 endif()
 
+# BP-51 to BP-54: atlas cell and size of the debris sprites, on a made-up emitter and on the installed game's effects.
+if(TARGET eawr::vfs AND COMMAND eawr_add_game_data_test)
+    add_executable(debris_sprite_tests debris_sprite_tests.cpp)
+    target_link_libraries(debris_sprite_tests PRIVATE eawr::presentation eawr::assets eawr::data eawr::vfs)
+    target_compile_features(debris_sprite_tests PRIVATE cxx_std_20)
+    eawr_target_project_warnings(debris_sprite_tests)
+    add_test(NAME debris_sprite_cells COMMAND debris_sprite_tests)
+    eawr_add_game_data_test(NAME debris_sprites_stock COMMAND debris_sprite_tests --stock)
+endif()
+
 # Tier labels (cmake/EawrTestTiers.cmake).
 eawr_label_tests()

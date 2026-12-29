@@ -16,6 +16,7 @@
 #include "particle_culling.hpp"
 #include "particle_latch.hpp"
 #include "distance_band.hpp"
+#include "floating_depth.hpp" // include-guard: keep (holds_floating_depth)
 
 #include "eawr/presentation/lighting/lighting.hpp"
 
@@ -253,12 +254,7 @@ public:
         bool census_identical{};
         // Merged emitters (set_merge_additive) own no draw resources; see Group.
         Group* group{};
-        std::vector<std::uint32_t> raw_indices;
-        std::size_t live_vertices{};
-        detail::MergedEmitterBytes merged_bytes;
-        std::size_t committed_vertices{};
-        bool stream_unchanged{};
-        bool in_live{};
+        detail::MergedEmitterStream merged;
         AABB bounds;
         detail::ParticleSubmissionCache<AABB> submission;
         Array arrays;
@@ -647,18 +643,20 @@ public:
     }
 
     void leave_group(const std::uint64_t id, Emitter& emitter) {
-        if (emitter.group == nullptr || !emitter.in_live) return;
+        if (emitter.group == nullptr || !emitter.merged.leave()) return;
         emitter.group->live.erase(id);
         emitter.group->dirty = true;
-        emitter.in_live = false;
     }
 
-    void free_group(RenderingServer* rendering, Group& group) {
-        if (rendering != nullptr) {
-            if (group.instance.is_valid()) free_rid(*rendering, group.instance);
-            if (group.mesh.is_valid()) free_rid(*rendering, group.mesh);
-            if (group.material.is_valid()) free_rid(*rendering, group.material);
-        }
+    // Takes away what a group draws with. This comes before the last member lets go of the texture: a freed texture makes
+    // every material that names it wait for an update, and freeing an instance brings the waiting materials up to date. In
+    // the other order the engine looks for the texture that is already gone.
+    void free_group_draw(RenderingServer* rendering, const RID& instance, const RID& geometry, const RID& material) {
+        if (rendering == nullptr) return;
+        for (const RID& rid : {instance, geometry, material}) if (rid.is_valid()) free_rid(*rendering, rid);
+    }
+
+    void erase_group(Group& group) {
         std::erase(group_order_, &group);
         const std::string key = group.key;
         groups_.erase(key);
@@ -667,13 +665,9 @@ public:
     // Worker: pack one merged emitter's stream; the group strides are read-only here.
     void pack_merged(Emitter& emitter, const particles::VertexStream& stream) {
         const Group& group = *emitter.group;
-        const bool same_topology = emitter.committed_vertices == stream.vertices.size()
-            && emitter.raw_indices == stream.indices;
-        emitter.merged_bytes.prepare(stream.vertices.size() * group.vertex_stride,
-            stream.vertices.size() * group.attribute_stride);
-        emitter.live_vertices = stream.vertices.size();
-        auto* const vertex_out = emitter.merged_bytes.vertices();
-        auto* const attribute_out = emitter.merged_bytes.attributes();
+        emitter.merged.begin_pack(stream.vertices.size(), group.vertex_stride, group.attribute_stride);
+        auto* const vertex_out = emitter.merged.vertices();
+        auto* const attribute_out = emitter.merged.attributes();
         // prepare() set the bounds already when the stream carries them.
         const bool known_bounds = stream.bounds_valid;
         for (std::size_t index = 0; index < stream.vertices.size(); ++index) {
@@ -683,30 +677,20 @@ public:
                 attribute_out + index * group.attribute_stride + group.uv_offset);
             if (!known_bounds) emitter.bounds.expand_to(axis_convert(vertex.position));
         }
-        emitter.stream_unchanged = same_topology && emitter.merged_bytes.unchanged();
-        if (!same_topology) emitter.raw_indices.assign(stream.indices.begin(), stream.indices.end());
+        emitter.merged.end_pack(stream.indices);
     }
 
     // Caller thread, once per nonempty upload of a merged emitter.
     void stage_merged(const std::uint64_t id, Emitter& emitter, const particles::VertexStream& stream) {
         Group& group = *emitter.group;
         if (stream.vertices.empty()) {
-            emitter.live_vertices = 0;
-            emitter.committed_vertices = 0;
-            emitter.merged_bytes.commit();
+            emitter.merged.commit_empty();
             leave_group(id, emitter);
             return;
         }
         emitter.quads = stream.quads + stream.triangles;
-        if (!emitter.in_live) {
-            group.live.emplace(id, &emitter);
-            emitter.in_live = true;
-            group.dirty = true;
-        } else if (!emitter.stream_unchanged) {
-            group.dirty = true;
-        }
-        emitter.committed_vertices = emitter.live_vertices;
-        emitter.merged_bytes.commit();
+        if (!emitter.merged.in_group()) group.live.emplace(id, &emitter);
+        if (emitter.merged.commit()) group.dirty = true;
         if (measure_uploads && batch_census.load(std::memory_order_relaxed)) record_census(emitter, stream);
     }
 
@@ -724,8 +708,8 @@ public:
         std::size_t vertices = 0, indices = 0;
         for (const auto& [id, emitter] : group.live) {
             static_cast<void>(id);
-            vertices += emitter->live_vertices;
-            indices += emitter->raw_indices.size();
+            vertices += emitter->merged.live_vertices();
+            indices += emitter->merged.indices().size();
         }
         const auto set_visible = [&](const bool value) {
             group.submission.visibility.apply(value, [&](const bool shown) {
@@ -780,12 +764,12 @@ public:
         bool first = true;
         for (const auto& [id, emitter] : group.live) {
             static_cast<void>(id);
-            const std::size_t count = emitter->live_vertices;
-            std::memcpy(vertex_out + offset * group.vertex_stride, emitter->merged_bytes.vertices(),
+            const std::size_t count = emitter->merged.live_vertices();
+            std::memcpy(vertex_out + offset * group.vertex_stride, emitter->merged.vertices(),
                 count * group.vertex_stride);
-            std::memcpy(attribute_out + offset * group.attribute_stride, emitter->merged_bytes.attributes(),
+            std::memcpy(attribute_out + offset * group.attribute_stride, emitter->merged.attributes(),
                 count * group.attribute_stride);
-            detail::append_rebased_indices(emitter->raw_indices, static_cast<std::uint32_t>(offset), group.scratch);
+            detail::append_rebased_indices(emitter->merged.indices(), static_cast<std::uint32_t>(offset), group.scratch);
             if (first) {
                 bounds = emitter->bounds;
                 first = false;
@@ -960,12 +944,7 @@ public:
         emitter.in_ilive = true;
     }
 
-    void free_igroup(RenderingServer* rendering, IGroup& group) {
-        if (rendering != nullptr) {
-            if (group.instance.is_valid()) free_rid(*rendering, group.instance);
-            if (group.multimesh.is_valid()) free_rid(*rendering, group.multimesh);
-            if (group.material.is_valid()) free_rid(*rendering, group.material);
-        }
+    void erase_igroup(IGroup& group) {
         std::erase(igroup_order_, &group);
         igroups_.erase(group.keys.compose(igroup_lookup_));
     }
@@ -1303,9 +1282,7 @@ public:
             return;
         }
         if (emitter.group != nullptr) {
-            emitter.live_vertices = 0;
-            emitter.committed_vertices = 0;
-            emitter.merged_bytes.commit();
+            emitter.merged.commit_empty();
             leave_group(id, emitter);
             return;
         }
@@ -1564,7 +1541,7 @@ public:
         emitter.census_identical = false;
         if (stream.vertices.empty()) {
             emitter.census_hash = 0;
-            emitter.live_vertices = 0;
+            emitter.merged.pack_empty();
             return;
         }
         const bool census = batch_census.load(std::memory_order_relaxed);
@@ -1795,16 +1772,20 @@ public:
         RenderingServer* rendering = RenderingServer::get_singleton();
         if (IGroup* const group = found->second.igroup) {
             leave_igroup(id, found->second);
+            const bool last = --group->refs == 0;
+            if (last) free_group_draw(rendering, group->instance, group->multimesh, group->material);
             release_emitter(found->second, rendering);
             emitters_.erase(found);
-            if (--group->refs == 0) free_igroup(rendering, *group);
+            if (last) erase_igroup(*group);
             return;
         }
         if (Group* const group = found->second.group) {
             leave_group(id, found->second);
+            const bool last = --group->refs == 0;
+            if (last) free_group_draw(rendering, group->instance, group->mesh, group->material);
             release_emitter(found->second, rendering);
             emitters_.erase(found);
-            if (--group->refs == 0) free_group(rendering, *group);
+            if (last) erase_group(*group);
             return;
         }
         cancel_empty(id, found->second);
@@ -2302,10 +2283,9 @@ void GodotParticleBackend::set_emitter_visible(const std::uint64_t resource, con
     if (emitter.group != nullptr) {
         if (!visible) {
             impl_->leave_group(resource, emitter);
-        } else if (!emitter.in_live && emitter.live_vertices != 0) {
+        } else if (emitter.merged.can_rejoin()) {
             emitter.group->live.emplace(resource, &emitter);
-            emitter.group->dirty = true;
-            emitter.in_live = true;
+            if (emitter.merged.rejoin()) emitter.group->dirty = true;
         }
         return;
     }
@@ -2413,6 +2393,15 @@ RenderPass GodotParticleBackend::pass_for(const particles::DrawPhase phase) noex
 
 MaterialDescription GodotParticleBackend::material_for(const particles::EmitterRenderPlan& plan,
     const bool fog) {
+    // As the surfaces do: a depth buffer that cannot hold the bands keeps the real depth, of the object and of its effect.
+    if (plan.depth_scale != 1.0F) {
+        auto* const rendering = RenderingServer::get_singleton();
+        if (rendering == nullptr || !holds_floating_depth(*rendering)) {
+            particles::EmitterRenderPlan real = plan;
+            real.depth_scale = 1.0F;
+            return material_for(real, fog);
+        }
+    }
     MaterialDescription material{
         .schema_version = MaterialDescription::current_schema_version,
         .route = MaterialRoute::modern_spatial,

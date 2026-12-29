@@ -12,6 +12,7 @@
 #include "eawr/campaign/galactic_ai_services.hpp"
 #include "eawr/script/authoritative/tactical_bridge.hpp"
 #include "eawr/script/authoritative/galactic_bridge.hpp"
+#include "eawr/script/foc/galactic_context.hpp"
 #include "eawr/sim/galactic/commands.hpp"
 #include "eawr/sim/galactic/debug_console.hpp"
 #include "eawr/sim/galactic/replay.hpp"
@@ -109,6 +110,8 @@ struct GameTick {
     sim::StateHash battle_state_hash;
     std::vector<sim::tactical::AsteroidImpact> asteroid_impacts;
     std::vector<sim::tactical::DamageChange> damage_changes; // transient child presentation facts, not campaign state
+    std::vector<sim::tactical::LandNotice> land_notices; // BA-L-04, in child service order
+    std::vector<sim::tactical::LandDuelWin> duel_wins; // LDU-04, likewise
     std::vector<script::authoritative::ScriptCommand> battle_presentation; // transient child script presentation
     std::vector<script::authoritative::ScriptDiagnostic> battle_scripts; // the child scripts' diagnostics of this tick; not campaign state
     std::optional<BattleResult> result;
@@ -135,6 +138,8 @@ struct GameTick {
     [[nodiscard]] std::vector<GameStoryNotice> observer_story_notices(sim::galactic::PlayerId) const;
     // WGP-26: retain emission context even when this step selects or retires the conflict.
     std::map<sim::EntityId, PendingConflictAlert> pending_alerts;
+    // WGP-206: the invader of each land conflict admitted in this step, except a corruption mission. Presentation only.
+    std::map<sim::EntityId, sim::galactic::PlayerId> land_invasions;
     std::vector<TacticalInputExecution> tactical_input_executions{};
     std::vector<sim::galactic::HeroReturnView> hero_returns; // WGUI-89: canonical humans; platform filters per requested seat.
 };
@@ -223,7 +228,7 @@ struct SeatBattleView {
 // Pure presentation boundary; works on published LiveGameSession ticks without a live owner.
 [[nodiscard]] core::Result<SeatBattleView> seat_battle_view(const GameTick& tick, sim::SeatId seat);
 
-using GalacticParentQuery = std::function<std::optional<script::numeric::LuaNumber>(std::string_view, sim::tactical::PlayerId)>;
+using GalacticParentQuery = std::function<script::foc::GalacticContextAnswer(std::string_view, sim::tactical::PlayerId)>;
 using GalacticParentQueryFactory = std::function<GalacticParentQuery(const ConflictRecord&)>;
 inline constexpr std::string_view missing_conflict_scripts = "EAWR-CONFLICT-MISSING-SCRIPTS";
 inline constexpr std::string_view unavailable_conflict_tactical = "EAWR-CONFLICT-TACTICAL-UNAVAILABLE";
@@ -354,6 +359,10 @@ public:
         const ConflictRecord&, const BattleResult&)>;
     using ResultDecorator = std::function<core::Result<void>(const ConflictRecord&,
         const sim::tactical::TacticalSession&, BattleResult&)>;
+    // WGT-84: reads what one step of the child battle changed on its pads, see tactical_built_changes.
+    using BuiltChangesReader = std::function<core::Result<TacticalBuiltChanges>(const ConflictRecord&,
+        const sim::tactical::TacticalSession&, std::span<const sim::tactical::StandingPadChild> before,
+        std::span<const std::pair<sim::EntityId, sim::tactical::PlayerId>> gone)>;
     using HeroDefeatResolver = std::function<core::Result<std::optional<sim::galactic::HeroDefeat>>(
         const ConflictRecord&, const ConflictForce&, const ForceResult&, const sim::galactic::GalacticSnapshot&)>;
     void set_hero_defeat_resolver(HeroDefeatResolver resolver);
@@ -527,6 +536,7 @@ public:
         ScriptFactory scripts;
         ChildConfigurator configure;
         ResultDecorator decorate;
+        BuiltChangesReader built; // absent: this layer records nothing that was built on its pads
         LayerResultApplier apply; // absent preserves the default land persistence writer
         ConflictService admission;
         NativeConflictService native_admission;
@@ -558,7 +568,8 @@ public:
     // commit into the campaign registry; unset (the default) does nothing.
     using AutoResolveRegistryReset = std::function<core::Result<void>()>;
     void set_auto_resolve_registry_reset(AutoResolveRegistryReset reset);
-    // The link installed when a child is built (the owner may install it after the layer services were wired).
+    // The link installed when a child is built (the owner may install it after the layer services were wired). A child
+    // built before that, as a restored one is, gets a stand-in that hands over to the link when it arrives (#13067).
     [[nodiscard]] std::function<std::shared_ptr<script::foc::CampaignGlobals>()> child_globals() const;
 
     using CorruptionMissionService = std::function<core::Result<std::optional<RecordedAdmission>>(
@@ -681,6 +692,8 @@ public:
     [[nodiscard]] const sim::galactic::DebugUsedLatch& debug_used() const noexcept;
     // A direct checkpoint restore sets the latch from section 23; a restore by recording rebuilds it by executing the commands.
     void restore_debug_used(const sim::galactic::DebugUsedLatch& latch) noexcept;
+    // #13445: the standing instant build switches the same section carries.
+    void restore_instant_build(std::span<const sim::galactic::PlayerId> players);
     // WGS-170/173: callback-completed active-mode boundary, never parent fallback.
     [[nodiscard]] sim::galactic::story::RewardResult apply_story_reward(
         const sim::galactic::story::Reward&, const sim::PartitionExecutor&);

@@ -39,4 +39,12 @@ namespace eawr::presentation::godot_backend {
     return loaded;
 }
 
+// The same for the renderer of a land map. Levels that were made while the map loaded are left out, because making them again would
+// hold up the frame that asks. Levels named for a worker are named again, so they come back after the texture left the card.
+[[nodiscard]] inline core::Result<assets::Texture> reload_land_texture(const vfs::Vfs& filesystem, const assets::Source& source) {
+    auto loaded = assets::load_texture(filesystem, source.logical_path);
+    if (loaded && source.chain_wanted) assets::want_mip_chain(loaded.value(), source.generated_chain);
+    return loaded;
+}
+
 } // namespace eawr::presentation::godot_backend

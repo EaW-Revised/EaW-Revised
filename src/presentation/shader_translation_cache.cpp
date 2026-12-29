@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <fstream>
+#include <functional>
 #include <limits>
 #include <mutex>
 #include <string_view>
@@ -68,8 +69,8 @@ struct Lease final {
 #endif
     bool held{};
     bool invalid{};
-    explicit Lease(const fs::path& root) {
-        const auto path = root / ".writer";
+    fs::path path;
+    explicit Lease(const fs::path& root) : path(root / ".writer") {
         std::error_code error;
         const auto status = fs::symlink_status(path, error);
         if (!error && status.type() != fs::file_type::not_found &&
@@ -96,7 +97,8 @@ struct Lease final {
             invalid = true;
             ::close(handle); handle = -1; return;
         }
-        if (::flock(handle, LOCK_EX | LOCK_NB) != 0) {
+        if (::flock(handle, LOCK_EX | LOCK_NB) != 0
+            || ::fstat(handle, &info) != 0 || info.st_nlink == 0) { // no link left: remove() took it away before the lock was ours
             ::close(handle); handle = -1; return;
         }
         held = true;
@@ -104,6 +106,18 @@ struct Lease final {
     }
     Lease(const Lease&) = delete;
     Lease& operator=(const Lease&) = delete;
+    // Lets go and deletes the lock file, but never one that another writer holds by then.
+    void remove() {
+        std::error_code error;
+#ifdef _WIN32
+        CloseHandle(handle); handle = INVALID_HANDLE_VALUE;
+        fs::remove(path, error); // refused while another writer has it open
+#else
+        fs::remove(path, error); // under the lock; who opened it before sees that it has no link left
+        ::close(handle); handle = -1;
+#endif
+        held = false;
+    }
     ~Lease() {
 #ifdef _WIN32
         if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
@@ -143,12 +157,52 @@ Result read(const fs::path& path, const Key& key, const Limits& limits, const Va
     if (!std::equal(hash.begin(), hash.end(), bytes.begin() + 84) || !valid(validate, payload)) return {Status::corrupt, {}};
     return {Status::hit, Bytes(payload.begin(), payload.end())};
 }
+// Whether a file name is one an entry has.
+bool entry_name(const fs::path& path, std::string& name) {
+    const auto native_name = path.filename().native();
+    name.clear();
+    if (native_name.size() != 75) return false;
+    for (const auto c : native_name) {
+        if (static_cast<std::uint32_t>(c) > 127) return false;
+        name.push_back(static_cast<char>(c));
+    }
+    return name.ends_with(".eawrshader") && digest(std::string_view(name).substr(0, 64));
+}
 struct Entry final {
     fs::path path;
     std::uint64_t bytes{};
     fs::file_time_type recency;
     std::string name;
 };
+struct Scan final {
+    std::vector<Entry> entries;
+    std::uint64_t bytes{};
+    bool complete{}; // the whole directory was read
+};
+// The entries in a directory; a link or a folder with an entry's name is none. Reads `most` names, and stops when told to.
+Scan scan(const fs::path& root, const std::size_t most, const std::function<bool()>& stop) {
+    Scan found;
+    std::error_code error;
+    std::size_t seen{};
+    std::string name;
+    fs::directory_iterator at(root, error);
+    const fs::directory_iterator end;
+    for (; !error && at != end; at.increment(error)) {
+        if (seen++ >= most || stop()) return found;
+        if (!entry_name(at->path(), name)) continue;
+        const auto status = at->symlink_status(error);
+        if (error) break; // the next step would forget it
+        if (!fs::is_regular_file(status) || fs::is_symlink(status)) continue;
+        const auto bytes = at->file_size(error);
+        if (error) break;
+        const auto recency = at->last_write_time(error);
+        if (error) break;
+        found.bytes += bytes;
+        found.entries.push_back({at->path(), bytes, recency, name});
+    }
+    found.complete = !error;
+    return found;
+}
 Status reserve(const fs::path& root, const Limits& limits, const std::uint64_t incoming) {
     std::error_code error;
     fs::directory_iterator at(root, error), end;
@@ -159,15 +213,8 @@ Status reserve(const fs::path& root, const Limits& limits, const std::uint64_t i
     for (; at != end; at.increment(error)) {
         if (error) return Status::io_error;
         if (++scanned > limits.scan_entries) return Status::budget;
-        const auto native_name = at->path().filename().native();
-        if (native_name.size() != 75) continue;
         std::string name;
-        bool ascii = true;
-        for (const auto c : native_name) {
-            if (static_cast<std::uint32_t>(c) > 127) { ascii = false; break; }
-            name.push_back(static_cast<char>(c));
-        }
-        if (!ascii || !name.ends_with(".eawrshader") || !digest(std::string_view(name).substr(0, 64))) continue;
+        if (!entry_name(at->path(), name)) continue;
         const auto status = at->symlink_status(error);
         if (error || !fs::is_regular_file(status) || fs::is_symlink(status)) return Status::io_error;
         const auto bytes = at->file_size(error);
@@ -324,5 +371,63 @@ Status Cache::invalidate(const Key& key, const bool translation_allowed) const {
     if (status.type() == fs::file_type::not_found) return Status::miss;
     if (error || !fs::is_regular_file(status) || fs::is_symlink(status)) return Status::io_error;
     return fs::remove(path, error) && !error ? Status::invalidated : Status::io_error;
+}
+
+Status Cache::clear() const {
+    if (!directory_.is_absolute()) return Status::io_error;
+    std::error_code error;
+    if (!directory(directory_, false))
+        return fs::symlink_status(directory_, error).type() == fs::file_type::not_found ? Status::miss : Status::io_error;
+    std::lock_guard guard(writer_mutex);
+    Lease lease(directory_);
+    if (!lease.held) return lease.invalid ? Status::io_error : Status::busy;
+    const auto found = scan(directory_, limits_.scan_entries, [] { return false; });
+    bool all = found.complete;
+    for (const auto& entry : found.entries) all = fs::remove(entry.path, error) && !error && all;
+    return all ? Status::invalidated : Status::io_error;
+}
+
+std::size_t Cache::adopt(const fs::path& old_directory, const std::chrono::milliseconds patience) const {
+    if (!directory_.is_absolute() || !old_directory.is_absolute() || !directory(old_directory, false)) return 0;
+    const auto until = std::chrono::steady_clock::now() + patience;
+    const auto late = [until] { return std::chrono::steady_clock::now() >= until; };
+    std::lock_guard guard(writer_mutex);
+    Lease from(old_directory);
+    if (!from.held || !directory(directory_, true)) return 0;
+    const Lease to(directory_);
+    if (!to.held) return 0;
+    const auto here = scan(directory_, limits_.scan_entries, late);
+    if (!here.complete) return 0;
+    auto count = here.entries.size(), moved = std::size_t{};
+    auto total = here.bytes;
+    auto old = scan(old_directory, limits_.scan_entries, late);
+    // Where not all of them find room, the ones used last do.
+    std::sort(old.entries.begin(), old.entries.end(), [](const Entry& a, const Entry& b) {
+        return a.recency == b.recency ? a.name < b.name : a.recency > b.recency;
+    });
+    std::error_code error;
+    for (const auto& entry : old.entries) {
+        if (late()) return moved;
+        const auto target = directory_ / entry.name;
+        const bool taken = fs::symlink_status(target, error).type() != fs::file_type::not_found;
+        const bool room = count < limits_.entries && entry.bytes <= limits_.entry_bytes
+            && total <= limits_.total_bytes && entry.bytes <= limits_.total_bytes - total;
+        // One that is there already, or finds no room, is not needed: at worst its stage is translated once more.
+        if (taken || !room) {
+            fs::remove(entry.path, error);
+            continue;
+        }
+        fs::rename(entry.path, target, error);
+        if (error) continue;
+        ++moved;
+        ++count;
+        total += entry.bytes;
+    }
+    const auto pending = old_directory / ".pending";
+    const auto status = fs::symlink_status(pending, error);
+    if (fs::is_regular_file(status) && !fs::is_symlink(status)) fs::remove(pending, error);
+    from.remove();
+    fs::remove(old_directory, error); // only when it is empty
+    return moved;
 }
 } // namespace eawr::presentation::shader_cache

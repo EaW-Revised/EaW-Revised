@@ -1278,8 +1278,105 @@ void join_prompt_times_out() {
     const auto waiting = view::live_battle_dialog_view(frame, {1}, 1, {}, names);
     expect(!waiting.join_closed && view::battle_prompt_notice_key(waiting).empty(), "join timeout: a waiting fighter's panel is unchanged");
 }
+// #12690: from the accepted Begin until the battle view is up, the galaxy map of a seat that is going into the battle takes no
+// input. Everything before that, every seat outside the fight and a load that failed keep the map open.
+void battle_load_closes_the_map() {
+    gc::SyntheticGalaxyOptions three; three.players = 3; three.human_sides = 3; // seats 1..3 are the humans of players 1..3
+    auto session = checked(gc::GalacticSession::create(gc::synthetic_galaxy(three)));
+    eawr::platform::LiveGameFrame frame; frame.latest = session.snapshot();
+    const auto closed = [&](const unsigned seat, const bool on_map = false, const eawr::sim::EntityId failed = 0) {
+        return view::battle_load_closes_galaxy(frame, {seat}, on_map, failed);
+    };
+    expect(!closed(1), "battle load: a galaxy without a battle is open");
+    const auto publish = [&](const cp::ConflictRoute route, const bool ready, const bool zoom, std::vector<std::pair<gc::PlayerId, bool>> votes) {
+        auto pending = std::make_shared<cp::PendingConflictView>();
+        pending->conflict.id = 70; pending->conflict.planet = 2; pending->conflict.invader = 1; pending->conflict.defender = 2;
+        pending->arbitration.route = route; pending->choice_ready = ready; pending->zoom_wait = zoom; pending->votes = std::move(votes);
+        frame.pending_conflict = pending;
+    };
+    using Route = cp::ConflictRoute;
+    publish(Route::pending_tactical, false, false, {});
+    expect(!closed(1), "battle load: an announced battle leaves the map open");
+    publish(Route::pending_tactical, true, false, {});
+    expect(!closed(1), "battle load: an open prompt leaves the map open");
+    publish(Route::tactical, false, false, {});
+    expect(!closed(1), "battle load: an announced battle without a prompt may wait for the player's own pause, so the map stays open");
+    publish(Route::pending_tactical, true, false, {{1, true}});
+    expect(!closed(1), "battle load: a refused Begin opens the prompt and the map again");
+    publish(Route::vote, true, false, {{1, true}});
+    expect(!closed(1) && !closed(2), "battle load: a side that waits for the other side's vote keeps its map");
+    publish(Route::instant_auto, false, false, {{1, false}});
+    expect(!closed(1), "battle load: an auto-resolve loads no battle");
+    publish(Route::tactical, false, true, {{1, true}});
+    expect(closed(1) && closed(2), "battle load: the camera flight after Begin closes the map of the fighting seats");
+    publish(Route::tactical, false, false, {{1, true}});
+    expect(closed(1) && closed(2) && !closed(3) && !closed(9), "battle load: the set-up closes it too, and only for the seats in the fight");
+
+    frame.pending_conflict.reset();
+    auto record = std::make_shared<cp::ConflictRecord>();
+    record->id = 70; record->planet = 2; record->invader = 1; record->defender = 2; record->seats = {{{1}, 1}, {{2}, 2}, {{3}, 0}};
+    frame.conflict = record;
+    expect(closed(1) && closed(2) && !closed(3), "battle load: the loading battle closes the map of its seats, a seat that stays out plays on");
+    expect(!closed(1, false, 70) && closed(1, false, 69), "battle load: a battle whose view failed opens the map, another battle's failure does not");
+    auto join = std::make_shared<eawr::platform::LiveBattleJoin>();
+    join->conflict = 70; join->first_player = 1; join->second_player = 2; join->pending = {{3}};
+    frame.battle_join = join;
+    expect(!closed(1) && !closed(2) && !closed(3), "battle load: nobody loads while a side can still be joined");
+    frame.battle_join.reset(); frame.conflict.reset();
+    expect(!closed(1), "battle load: the map is open after the battle");
+
+    // The gate itself: everything stops at a closed map, but the loading screen and an open window keep their own input.
+    using Gate = view::BattleLoadGate;
+    static_assert(Gate{true, false, false}.takes(false) && !Gate{false, false, false}.takes(false));
+    static_assert(!Gate{true, true, false}.takes(false) && !Gate{true, false, true}.takes(false));
+    static_assert(!Gate{true, false, false}.takes(true), "a button pressed before the gate closed is let go");
+}
+// #12690: the same rule on a real session with a presentation seat: Begin, the camera flight, the running child, no gap between.
+void battle_load_closes_the_map_live() {
+    namespace platform = eawr::platform;
+    using namespace std::chrono_literals;
+    auto initial = gc::synthetic_galaxy({7, 2, 2, 1, 1, true});
+    initial.seats[1].kind = gc::SeatKind::ai; initial.seats[1].human_side_id = 0; // one human side: Begin needs no second vote
+    auto services = std::make_shared<platform::CampaignServiceConfiguration>();
+    cp::ConflictRecord entry;
+    services->configure = [&](auto& game) {
+        entry.id = game.galaxy().next_entity_id(); entry.planet = initial.planets.front().id;
+        entry.invader = 1; entry.defender = 2;
+        entry.tactical.content_identity = initial.content_identity;
+        entry.tactical.first_free_entity_id = entry.id + 1;
+        entry.tactical.players = {{1, 1, 1, 1}, {2, 2, 2, 1}};
+        entry.seats = {{{1}, 1}, {{2}, 2}};
+        game.set_conflict_service([](const auto&, const auto&, auto) {
+            return eawr::core::Result<std::optional<cp::RecordedAdmission>>::success({});
+        }, [](const auto&) { return eawr::core::Result<eawr::sim::tactical::TacticalContent>::success({}); }, {}, cp::ScriptRequirement::none);
+        return game.queue_conflict(entry, {cp::ConflictRoute::pending_tactical, false});
+    };
+    platform::LiveGameSession::Options options;
+    options.pacing = platform::LiveGameSession::Pacing::driven; options.services = services; options.interactive_seat = {1};
+    auto live = checked(platform::LiveGameSession::start(initial, options));
+    const auto step = [&](const std::uint64_t tick) {
+        live->advance_to(tick);
+        expect(live->wait_for(tick, 5s), "battle load: tick " + std::to_string(tick) + " is published");
+        return live->frame({1});
+    };
+    const auto closed = [](const platform::LiveGameFrame& frame) { return view::battle_load_closes_galaxy(frame, {1}); };
+    static_cast<void>(step(1));
+    const auto prompt = step(2);
+    const auto begin = platform::battle_choice_order(prompt, {1}, entry.id, true);
+    expect(begin && !closed(prompt), "battle load: the live prompt leaves the map open");
+    if (!begin) { live->stop(); return; }
+    live->submit(*begin);
+    const auto flight = step(3);
+    expect(flight.pending_conflict && flight.pending_conflict->zoom_wait && !live->loading({1}) && closed(flight),
+        "battle load: the map is closed as soon as Begin is accepted, before anything is loading");
+    live->submit(platform::LiveGameOrder{{1}, gc::ConflictZoomDone{entry.id}, {}});
+    const auto child = step(4);
+    expect(!child.pending_conflict && child.conflict && child.battle && closed(child), "battle load: it stays closed when the battle takes over");
+    live->stop();
+    expect(!live->failure(), "battle load: the live fixture stops cleanly");
+}
 int case_galactic_live_battle_dialog_tests() {
-    try { retained_results_drain(); joiner_reads_side_summary(); saved_auto_summary_roundtrip(); live_retained_results_drain(); campaign_seats(); bounty_mapping(); publication(); vote_trace(); prompt_refusals(); battle_roles_trace(); join_prompt_times_out(); uninvolved_conflict_lifecycle(); linked_start_opens_no_prompt(); }
+    try { retained_results_drain(); joiner_reads_side_summary(); saved_auto_summary_roundtrip(); live_retained_results_drain(); campaign_seats(); bounty_mapping(); publication(); vote_trace(); prompt_refusals(); battle_roles_trace(); join_prompt_times_out(); uninvolved_conflict_lifecycle(); linked_start_opens_no_prompt(); battle_load_closes_the_map(); battle_load_closes_the_map_live(); }
     catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

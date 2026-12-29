@@ -144,6 +144,7 @@ bool MapMode::State::write_report() const {
         output << ",\"pad_trace\":[";
         for (std::size_t i = 0; i < land_pad_trace.size(); ++i) { if (i) output << ","; output << land_pad_trace[i]; }
         output << "],\"deploy_zone_frames\":" << land_deploy_zone_frames << ",\"deploy_zone_rings\":" << land_deploy_zone_rings
+               << ",\"deploy_zone\":" << (land_deploy_zones ? land_deploy_zones->report() : std::string("null"))
                << ",\"deploy_rings\":[";
         const auto rings = live_session->land_deploy_rings();
         for (std::size_t i = 0; i < rings.size(); ++i)

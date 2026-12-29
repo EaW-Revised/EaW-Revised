@@ -61,7 +61,10 @@ namespace eawr::checkpoint {
 // v88: the latest battle result stores every player's collected salvage (GHUD-S88), each planet's corruption row the story's
 // black-market restriction (WGEP-139), and the income offer basis is stored once, in the offer-pool section (#9463).
 // v89: the campaign owner blob ends with the story rewards that wait for the next story service, when any do (WST-20).
-inline constexpr std::uint16_t galaxy_section_version = 89;
+// v90: a galaxy player stores whether a story made it the tutorial player (WST-146).
+// v91: a planet's credit siphon stores its source's type and the type of the transport it came in (WGCH-105).
+// v92: the ability set-up stores which types carry the generic-hero mark (WGCH-52).
+inline constexpr std::uint16_t galaxy_section_version = 92;
 inline constexpr std::uint16_t mod_list_section_version = 1;
 
 // Transport starts a fresh epoch at completed_tick. Both cursors denote the first

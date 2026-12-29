@@ -5,6 +5,7 @@
 #include "fleet_member_placement.hpp"
 #include "land_tray_hud.hpp"
 #include "eawr/presentation/ui/fleet_pathfinder.hpp"
+#include "eawr/sim/galactic/story_engine.hpp"
 #include "ui/tactical_hud_internal.hpp"
 #include <godot_cpp/classes/base_button.hpp>
 #include <godot_cpp/classes/input.hpp>
@@ -32,7 +33,7 @@ bool allowed(const GalacticMode::State& state) {
     const auto& gates = state.map_input.gates;
     return state.game && state.galaxy && state.published_snapshot && !state.tactical && !state.loading
         && gates.galactic && gates.hud_enabled && gates.world_allowed() && !gates.tutorial_locked
-        && !gates.action_menu && !gates.selection_locked && !state.retreat_dialog_open
+        && !gates.action_menu && !state.retreat_dialog_open
         && !state.battle_prompt_holds_orders()
         && (state.pause_allows(presentation::GalacticPausedAction::fleet_management)
             || state.pause_allows(presentation::GalacticPausedAction::fleet_move)
@@ -59,6 +60,12 @@ void GalacticMode::State::attach_fleet_drag(Control* control, const std::string&
     const bool base_only = authored && authored->flag(data::ui::Field::ghost_base_only);
     const bool drag_back = authored && authored->flag(data::ui::Field::drag_back);
     drag->set_grabbable(authored && authored->flag(data::ui::Field::drag_and_drop));
+    // WST-140: a press on a planet's fleet icon begins its drag in the original and raises STORY_GENERIC start_fleet_drag.
+    if (component == "g_planet_fleet")
+        drag->press_action([this, control] {
+            if (control->is_visible_in_tree() && !static_cast<EawrHudButton*>(control)->is_disabled())
+                raise_story_generic(sim::galactic::story::start_fleet_drag_generic);
+        });
     drag->right_action([this, identity, component](Vector2 point) {
         const auto picked = identity();
         if (component.ends_with("_0000")) {

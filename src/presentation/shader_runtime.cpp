@@ -166,6 +166,7 @@ Status Runtime::open_checked(const std::filesystem::path& directory, const std::
     std::vector<std::filesystem::path> unpinned;
     bool marked{}; // a folder has a reparse point that is no link: the final paths have to show that it leads nowhere else
     std::string directory_problem;
+    bool waited{};
     constexpr std::string_view elsewhere = "; it helps to move the game to another folder, for example C:/Games";
     constexpr std::string_view cloud = "; if the game lies in a cloud folder such as OneDrive, it helps to move it to another folder, for example C:/Games";
     // What a folder is, without the right to list it. It asks about a link itself, not about its target.
@@ -198,8 +199,17 @@ Status Runtime::open_checked(const std::filesystem::path& directory, const std::
         const auto display = place_of(path);
         // Attribute-only opens are exempt from some Windows sharing checks;
         // GENERIC_READ is required to exclude reparse-data writers as well.
-        const auto handle = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-                                       FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        const auto open_directory = [&] {
+            return CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+                               FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        };
+        auto handle = open_directory();
+        if (handle == INVALID_HANDLE_VALUE && !above_package && GetLastError() == ERROR_SHARING_VIOLATION && !waited) {
+            // Another program has the package's folder open for a moment: one short second try for the whole package.
+            waited = true;
+            Sleep(250);
+            handle = open_directory();
+        }
         if (handle == INVALID_HANDLE_VALUE) {
             const auto windows_error = GetLastError();
             // Above the package that is no reason to refuse. The final path of the opened package folder has to show then that no

@@ -35,7 +35,7 @@ inline constexpr std::string_view galactic_lobby_options_tag = "gc";
 inline constexpr std::string_view galactic_prepare_locked_note = "Room locked while preparing.";
 // gc3 added the host's cheats flag (DC-7 #8374); gc4 adds the room's retreat rule after it (DEV-43 #9634). One format per build: the
 // rule is a field of every text (off = 0). gc5 adds the story-event rule after the retreat rule (WST-D1) and only gc5 decodes.
-inline constexpr unsigned galactic_lobby_options_version = 5;
+inline constexpr unsigned galactic_lobby_options_version = 6;
 // Stock MP_Default_Allow_Auto_Resolve (WAR-01): 0 always, 1 never, 2 ask, 3 overwhelming odds.
 inline constexpr std::uint32_t galactic_lobby_default_auto_resolve = 2;
 inline constexpr std::uint32_t galactic_lobby_max_auto_resolve = 3;
@@ -146,6 +146,7 @@ struct GalacticLobbyOptions {
     bool pending_retreat{};
     // WST-D1: story events without the `Multiplayer` flag run in this room. No lobby control: the host's RevisedFeatures.xml value.
     bool untagged_story_events{};
+    bool space_fleet_grouping{};
     std::vector<GalacticLobbyRow> rows;
     friend bool operator==(const GalacticLobbyOptions&, const GalacticLobbyOptions&) = default;
 };

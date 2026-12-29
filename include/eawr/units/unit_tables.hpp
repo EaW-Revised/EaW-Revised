@@ -77,7 +77,8 @@ struct UnitType final {
     // content identity.
     bool squadron_member{}, ground_company_member{};
     AuthoredSource source; // #9052: the type's own definition, for load notes; not part of the content identity
-    std::vector<TagSource> economy_sources; // #5382: the node behind each economy tag (`economy_tags`), as `source`
+    // Shared by economy and durability notes. Only authored fields have rows.
+    std::vector<TagSource> economy_sources;
     UnitKind kind{UnitKind::ship};
     std::string campaign_ship_class; // WGT-45: opt-in Ship_Class, independent of movement layer
     bool campaign_hyperspace{};      // WSL-16a: opt-in Hyperspace tag; a station-spawned ship with it arrives by hyperspace
@@ -164,11 +165,36 @@ struct UnitType final {
     };
     std::optional<CrowdControl> confusion, cable;
     std::string conversion_replacement;
+    // WLAB-83: Converted_To_Enemy_Die_Time_Seconds as authored; absent when the type does not author it.
+    std::optional<Fixed> converted_die_seconds;
     std::string vehicle_thief_inside_clone;
     std::optional<Fixed> force_disable_range;
+    // LBS-01: a land BASE_SHIELD type. Land tables only; a type without the behaviour has none.
+    struct BaseShield {
+        Fixed radius{};              // Base_Shield_Radius, type default 0
+        bool always_off{};           // Base_Shield_Always_Off, default no
+        bool requires_power{true};   // Shield_Requires_Base_Power, default yes
+        CollisionMesh dome{};        // LBS-05: the model's noncollidable "shield" mesh; no triangles without one
+        bool operator==(const BaseShield&) const = default;
+    };
+    std::optional<BaseShield> base_shield;
+    // LBS-07: a land AFFECTED_BY_SHIELD type and its Base_Shield_Penetration_Particle (empty: none authored).
+    bool affected_by_shield{};
+    std::string base_shield_penetration_particle;
     bool telekinesis_target{}, stunnable{}, earthquake_target{}, destroy_stunned_over_water{};
     std::optional<sim::tactical::LandBurnRule> burning; // LR11-38: present only for an Is_Combustible type
+    std::optional<sim::tactical::LandWanderRule> wander; // WLEN-46: present only for a type with INDIGENOUS_UNIT
+    std::optional<sim::tactical::LandDeathBlast> death_blast; // WLEN-48: present only when a death explosion has EXPLOSION
     std::vector<sim::tactical::LandAttackProfile> land_attacks;
+    // WLAB-85: the sound tags of the nested handlers the land abilities name. Kind none: the attack on structures (WLAB-47).
+    // Presentation only, excluded from content identity.
+    struct AbilitySounds {
+        sim::tactical::AbilityKind kind{};
+        sim::tactical::AbilityLook look{};
+        std::uint32_t loop_frames{}; // the spray's authored time
+        bool operator==(const AbilitySounds&) const = default;
+    };
+    std::vector<AbilitySounds> land_ability_sounds;
     // WLAB-16 (#3239): the locomotor names of a land type with Uses_Multiple_Locomotors. Land tables only; both names stay empty
     // when the type does not use several. A jet-pack carrier names a secondary locomotor beside its walking one.
     bool uses_multiple_locomotors{};
@@ -203,6 +229,7 @@ struct UnitType final {
     std::optional<Fixed> fire_inaccuracy_fixed_radius; // DG-24: Targeting_Fire_Inaccuracy_Fixed_Radius
     bool powered{};  // POWERED in its Behavior or domain behaviour list: it has an energy pool (#361)
     bool land_obstacle{}; // LAND_OBSTACLE in its Behavior or LandBehavior list: it blocks the ground (LC-31)
+    std::optional<LandFlightBounds> flight_bounds;
     bool requires_base_power{}; // Requires_Base_Power (BP-01)
     bool provides_base_power{}; // an automatic Base_Power_Ability (BP-01)
     bool ion_stun_effect{}; // ION_STUN_EFFECT in its Behavior or SpaceBehavior list: it can be ion stunned (#561)
@@ -283,9 +310,11 @@ struct UnitType final {
     std::size_t ground_only_abilities{}; // WPR-78: authored upgrade nodes excluded from space by Ground_Automatic
     SpaceFootprint footprint; // #71
     std::optional<Spawner> spawner;
+    std::optional<IndigenousSpawner> indigenous_spawner;
     std::vector<SquadronMember> members;
     bool homogeneous{true}; // L-2: Is_Homogeneous controls card folding; presentation only.
     std::string lua_script;
+    bool script_on_type{}; // SOS-34: Execute_Script_On_Type, the type itself has the script too; objects attach it either way
     std::int32_t build_cost_credits{}; // #10144: Build_Cost_Credits (own or inherited), what Lua Get_Build_Cost answers
     // #75: craft attack runs (Strafe_Distance) and a squadron's diversion ranges and formation
     // tolerance (Guard_Chase_Range, Idle_Chase_Range, Squadron_Formation_Error_Tolerance); #452
@@ -334,6 +363,7 @@ struct UnitType final {
     using SpecialUnlock = table_rows::SpecialUnlock;
     std::vector<SpecialUnlock> special_unlocks{}; // WSW-10/46: space-automatic battlefield effects.
     bool consume_after_special_fire{}; // WSW-09: authored marker, independent of unlock kind.
+    bool consume_after_bombard{}; // LC-68: DUMMY_DESTROY_AFTER_PLANETARY_BOMBARD
     // WLEN-15, land only; empty reads the Default modifiers. Outside this table's identity: the land start binds the
     // modifiers it resolves to.
     std::string weather_category;
@@ -514,10 +544,21 @@ struct LandSurfaceSelector {
 struct UnitTables final {
     struct Duel {
         std::array<std::string, 2> heroes{};
+        std::array<std::string, 2> win_speech{}; // LDU-04: presentation only, outside the rule
         sim::tactical::LandDuelRule rule;
         bool operator==(const Duel&) const = default;
     };
-    std::vector<Duel> land_duels;
+    // One hero of a clash record, read when only that hero may be in this load. Its rule holds the shared values
+    // and this side's clip clocks.
+    struct DuelSide {
+        std::uint32_t record{}; // position in the clash database
+        std::uint32_t side{};
+        bool valid{};
+        Duel duel;
+        bool operator==(const DuelSide&) const = default;
+    };
+    std::vector<DuelSide> land_duel_sides; // by record, then side
+    std::vector<Duel> land_duels; // in database order; derived from the sides, see register_land_duels
     sim::tactical::BattleDomain domain{sim::tactical::BattleDomain::space}; // BF-2: which variant of the domain tags was read
     bool campaign_scene{}; // opt-in identity for GC-only scene metadata
     bool campaign_multiplayer{}; // WGCH-65: tactical bounty table selection
@@ -596,7 +637,8 @@ struct LoadInput final {
     // load_unit_tables returns a "cancelled" failure. Never changes the result of a load that is not cancelled.
     const std::atomic<bool>* cancel{};
     FileDigest digest;
-    std::vector<std::string> types; // empty = pinned_m2_types()
+    std::vector<std::string> types; // empty = pinned_m2_types(), unless `types_may_be_empty`
+    bool types_may_be_empty{}; // an empty `types` selects no type: the caller's data authored none
     std::vector<std::string> obstacles; // empty with empty `types` = pinned_m2_obstacles()
     // #10887, land only: requested types that also get a placement-only direct company when they are mobile bodies.
     std::vector<std::string> placement_bodies;
@@ -605,6 +647,9 @@ struct LoadInput final {
     std::string space_map; // WHZ-01: load effective profiles for this map's actual placed types
     // SSU-09: also load the declared game object types the mounted scripts name to Find_Object_Type (after the closure).
     bool script_named_types{true};
+    // WRB-05: keep an upgrade's named switch when no loaded type authors its handler. For a load that holds only a seller
+    // and its cards; the caller checks the names against the battle's own types.
+    bool keep_unmatched_switches{};
     // SSU-09: the scan (script_type_names) when the caller has already scanned the same mounted corpus; null = the loader
     // scans. The space-entry campaign load keeps the names for its battles (#8454). The loader loads `names`, then (#9138)
     // the `candidates` the catalog declares as game object types.
@@ -622,6 +667,10 @@ struct LoadInput final {
 // gap becomes an Unresolved row instead.
 [[nodiscard]] core::Result<UnitTables> load_unit_tables(const LoadInput& input);
 
+// LDU-01: rebuild `land_duels` from `land_duel_sides`, for every record whose two heroes are in `units`. The loader does it;
+// call it again after merging tables. Returns a row for each such record whose data cannot make a pair.
+[[nodiscard]] std::vector<Unresolved> register_land_duels(UnitTables& tables);
+
 // BHR-10: whether a type's Abilities list holds a handler with an explicit automatic Activation_Style for `domain`. A
 // placed marker of such a type is a live map object that serves the ability; any other marker stays a script view row.
 [[nodiscard]] bool authors_automatic_ability(const data::EffectiveObject& object, sim::tactical::BattleDomain domain);
@@ -629,6 +678,15 @@ struct LoadInput final {
 // Land-only scene/proxy decoding without combat, model or company expansion.
 [[nodiscard]] UnitTables load_land_static_tables(const data::Catalog&, std::span<const std::string> types,
     ModelLookup model = {}, FileDigest digest = {});
+// LC-66/67: the projectiles a faction's land strikes fire, decoded alone so the battle's own tables keep their rows. `base`
+// supplies the category dictionary the projectile masks read. Its constants hold only the Damage_To_Armor_Mod rows of the
+// damage types `base` does not index, against `base`'s armor types.
+[[nodiscard]] UnitTables load_land_strike_projectiles(const vfs::Vfs&, const data::Catalog&, const UnitTables& base,
+    std::span<const std::string> ids);
+// LC-67: the shot of `projectile` (one of load_land_strike_projectiles' rows) against `tables`, the battle's own tables,
+// whose damage types it is indexed by. Empty when the projectile has no speed.
+[[nodiscard]] core::Result<std::optional<sim::tactical::ShotProfile>> land_strike_shot(const UnitTables& tables,
+    const Projectile& projectile);
 
 // WLAB-17 / WBP-06: skirmish data for a mover that gains construction on deployment.
 // Read against the catalog that supplied the tables. No live pad or purchase permission.
@@ -657,6 +715,7 @@ struct LandDeployment final {
     LandDeployedConstruction construction;
     Clip deploy, undeploy;
     Vec3 held_attachment{}; // last playable DEPLOY frame in model space, before Scale_Factor
+    bool auto_deploys{true}; // WLAB-90
 };
 [[nodiscard]] std::optional<LandDeployment> load_land_deployment(
     const LoadInput&, const UnitTables&, std::string_view producer);

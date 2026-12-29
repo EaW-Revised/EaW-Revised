@@ -407,6 +407,36 @@ void hull_textures_reach_the_renderer_with_a_full_chain() {
         });
     };
     {
+        // The hull's family reads its normal first. The translated effect overrides the
+        // default for that slot and reads a second texture absent from the family.
+        eawr::scene::TexturePrefetchOptions options;
+        options.fixed_readers = 1;
+        eawr::scene::TexturePrefetch prefetch(vfs, options);
+        ComposeTextureCache cache;
+        cache.set_prefetch(&prefetch);
+        const std::array bindings{eawr::scene::TextureBinding{"NormalTexture", "Hull_Normal.tga", normal_path}};
+        cache.plan_use(normal_path, TextureProcessing::normal_mip_chain, 0);
+        prefetch.offer(normal_path, 0, TextureProcessing::normal_mip_chain);
+        const auto extra = cache.plan_shader_sampler(vfs, bindings, "NormalTexture", "hull.dds", 0);
+        const auto detail = cache.plan_shader_sampler(vfs, bindings, "DetailTexture", "hull.dds", 0);
+        expect(detail == base_path, "an effect-only default is offered before the first upload");
+        expect(cache.plan_shader_sampler(vfs, bindings, "Unset", "", 0).empty(), "an unset texel has no file");
+        const auto family = upload_texture(cache, normal_path, TextureProcessing::normal_mip_chain);
+        const auto translated = cache.shader_texture(vfs, ComposeTextureCache::shader_path(vfs, bindings[0].declared));
+        const auto sampled = cache.shader_texture(vfs, base_path);
+        prefetch.finish();
+        const auto counts = prefetch.stats();
+        expect(family && translated && sampled && counts.unplanned == 0,
+               "every file the translated surface reads has the right processing in the plan");
+        if constexpr (!eawr::assets::renormalize_normal_chains) {
+            expect(extra.empty() && translated == family && counts.planned == 2 && cache.stats().decodes == 2,
+                   "one read-ahead key and one decoded image per file for identical box filters");
+        } else {
+            expect(extra == normal_path && translated != family && counts.planned == 3,
+                   "a renormalizing family filter cannot replace a plain colour chain");
+        }
+    }
+    {
         eawr::scene::TexturePrefetchOptions options;
         options.fixed_readers = 1;
         eawr::scene::TexturePrefetch prefetch(vfs, options);
@@ -612,6 +642,29 @@ void a_see_through_land_texture_gets_only_its_missing_levels() {
             same = all.value().mips[level].bytes == full.mips[level].bytes;
         expect(same, "a full chain stays as its file has it, every level byte for byte: " + std::string(effect));
     }
+    // A translated material on a land map or in the unit preview: the missing levels are named here and made by a worker.
+    using eawr::presentation::godot_backend::name_missing_levels;
+    using eawr::presentation::godot_backend::reload_land_texture;
+    auto one = eawr::assets::load_texture(vfs, "data/art/textures/one.dds");
+    auto all = eawr::assets::load_texture(vfs, "data/art/textures/all.dds");
+    expect(one && all, "both files load");
+    if (!one || !all) return;
+    const auto as_in_the_file = eawr::assets::compute_texture_digest(one.value());
+    name_missing_levels(one.value());
+    name_missing_levels(all.value());
+    expect(one.value().source.chain_wanted && one.value().source.generated_chain == eawr::assets::ChainKind::colour, "the missing levels are named");
+    expect(one.value().mips.size() == 1, "and none is made on the calling thread");
+    expect(!all.value().source.chain_wanted && all.value().mips.size() == full.mips.size(), "a full chain names nothing");
+    const auto named = eawr::assets::compute_texture_digest(one.value());
+    expect(named.key != as_in_the_file.key, "with its levels to come it is another texture on the card");
+    const auto again = reload_land_texture(vfs, one.value().source);
+    expect(again && eawr::assets::compute_texture_digest(again.value()).key == named.key && again.value().mips.size() == 1,
+           "read again after it left the card, it names them again");
+    auto whole = one.value();
+    expect(eawr::assets::extend_mip_chain(whole, whole.source.generated_chain) && whole.mips.size() == 9, "the worker then makes all of them");
+    const auto authored = reload_land_texture(vfs, whole.source);
+    expect(authored && authored.value().mips.size() == 1 && !authored.value().source.chain_wanted,
+           "levels made while the map loaded do not come back in a frame of the battle");
 }
 
 } // namespace
@@ -753,6 +806,11 @@ void every_live_session_gets_the_read_ahead_on_the_separate_render_thread() {
     expect(!choose_ship_models_ahead(true, false, models_off), "off turns the ship models' read-ahead off");
     expect(choose_ship_models_ahead(true, false, models_on), "on keeps it on");
     expect(!choose_ship_models_ahead(false, false, models_on), "and never beats the Safe render thread");
+    using eawr::presentation::godot_backend::choose_ship_builds;
+    const std::vector<std::string> per_pose{"--eawr-ship-builds", "per-pose"}, shared{"--eawr-ship-builds", "shared"};
+    expect(choose_ship_builds(none).share && !choose_ship_builds(none).digest, "a type is built once, without a digest");
+    expect(!choose_ship_builds(per_pose).share && choose_ship_builds(per_pose).digest, "per-pose is the comparison side");
+    expect(choose_ship_builds(shared).share && choose_ship_builds(shared).digest, "and shared the other");
     expect(population_uses_texture_prefetch(true, true), "a live session's population runs the read-ahead");
     expect(!population_uses_texture_prefetch(false, true), "a static populate map keeps plain textures");
     expect(!population_uses_texture_prefetch(true, false), "and nothing runs when the choice is off");

@@ -91,6 +91,84 @@ void test_buzz_solo_craft() {
     }
 }
 
+// TL-22: a solo craft (its own whole container) flying a script departure releases no buzz droids. A squadron's request
+// sits on its container, which never departs (its craft each fly out), so the squadron still releases them.
+void test_departing_buzz_source() {
+    constexpr tactical::TypeId solo_type = 50, team_type = 40, member_type = 41, droid_type = 42;
+    for (const bool depart : {false, true}) {
+        auto initial = setup();
+        initial.units = {{10, team_type, 1, at(0, 2000), math::identity_quat(), {}},
+            {11, member_type, 1, at(0, 2000), math::identity_quat(), {}},
+            {30, plain_type, 2, at(4000, 4000), math::identity_quat(), {}},
+            {50, solo_type, 1, at(0, 0), math::identity_quat(), {}}};
+        initial.squadrons = {{10, {11}}};
+        auto health = durability();
+        for (const auto type : {team_type, member_type, droid_type, solo_type}) { // ascending
+            tactical::DurabilityProfile profile;
+            profile.type_id = type; profile.max_hull = units(20);
+            health.profiles.push_back(profile);
+        }
+        auto movement = motion();
+        std::vector<tactical::CraftProfile> crafts;
+        for (const auto type : {member_type, solo_type}) {
+            tactical::CraftProfile craft;
+            craft.type_id = type;
+            craft.max_speed = units(3); craft.min_speed = units(2);
+            craft.rate_of_turn = units(6); craft.lift = units(6);
+            craft.thrust = units(1); craft.roll_rate = units(3); craft.bank_angle = units(70);
+            craft.strafe_distance = units(500);
+            crafts.push_back(craft);
+        }
+        movement.squadrons.craft = crafts;
+        movement.squadrons.squadrons = {{team_type, {member_type}, {at(0, 0)}, units(1000), units(200), units(300), units(25)},
+            {solo_type, {solo_type}, {at(0, 0)}, units(1000), units(200), units(300), units(25)}};
+        tactical::AbilityProfile buzz;
+        buzz.kind = tactical::AbilityKind::buzz_droids; buzz.recharge_frames = 60;
+        buzz.buzz = tactical::BuzzDroidsProfile{droid_type, units(5), units(400), units(300), units(50),
+            units(5), units(1), units(20), 1000, 2, 0};
+        auto solo = buzz; solo.solo_only = true;
+        tactical::AbilityTable table; table.profiles = {unit_of(team_type, buzz), unit_of(solo_type, solo)}; // sorted by type
+        auto created = tactical::TacticalSession::create(initial, {}, health, movement, std::nullopt, {}, {}, table);
+        expect(static_cast<bool>(created), "TL-22: the departing buzz fixture creates");
+        if (!created) continue;
+        auto world = std::move(created).value();
+        // The solo craft's point is out of its reach, so its request is still pending when the departure starts (a departing
+        // unit takes no new order), and the departure flies it into reach. The squadron's point is in reach.
+        tactical::AbilityPayload input{tactical::AbilityKind::buzz_droids, tactical::AbilityAction::activate};
+        input.position = at(600, 0);
+        auto team_input = input; team_input.position = at(100, 2000);
+        expect(static_cast<bool>(world.submit(command(0, 1, 0, 50, input))), "TL-22: the solo craft's request submits");
+        expect(static_cast<bool>(world.submit(command(0, 1, 1, 10, team_input))), "TL-22: the squadron's request submits");
+        if (depart) {
+            expect(static_cast<bool>(world.submit(command(1, 1, 2, 11, tactical::ScriptDespawnPayload{true, true}))),
+                "TL-22: the squadron craft's departure submits");
+            expect(static_cast<bool>(world.submit(command(1, 1, 3, 50, tactical::ScriptDespawnPayload{true, true}))),
+                "TL-22: the solo craft's departure submits");
+        }
+        const eawr::platform::ThreadWorkerAdapter executor(1U);
+        std::vector<math::Vec3> released;
+        for (std::uint64_t frame = 0; frame < 120; ++frame) {
+            const auto step = world.step(executor);
+            expect(static_cast<bool>(step), "TL-22: the departing buzz step succeeds");
+            if (!step) break;
+            for (const auto& unit : world.units())
+                if (unit.type_id == droid_type && std::find(released.begin(), released.end(), unit.position) == released.end())
+                    released.push_back(unit.position);
+        }
+        const bool solo_released = std::find(released.begin(), released.end(), *input.position) != released.end();
+        const bool team_released = std::find(released.begin(), released.end(), *team_input.position) != released.end();
+        const auto left = world.units();
+        const bool solo_left = std::none_of(left.begin(), left.end(), [](const tactical::UnitState& unit) { return unit.entity_id == 50; });
+        expect(solo_left == depart, "TL-22: a solo craft a script sends away flies out and leaves; standing it stays");
+        if (depart) {
+            expect(!solo_released, "TL-22: a departing solo craft releases no buzz droids");
+            expect(team_released, "TL-22: a squadron whose craft depart still releases its buzz droids");
+        } else {
+            expect(solo_released && team_released, "TL-22: the solo craft and the squadron standing both release theirs");
+        }
+    }
+}
+
 // FS-23/FC-51/FD-32: one team request approaches and retries independently of the
 // ordinary target scan. Application starts recharge; UFS-21 also resolves ended approaches.
 void test_buzz_team_request() {
@@ -1312,7 +1390,7 @@ void test_beam_autofire() {
             const eawr::platform::ThreadWorkerAdapter executor(workers);
             std::vector<std::string> hashes;
             std::array<std::optional<unsigned>, 2> locked{}; // energy, tractor
-            for (unsigned frame = 0; frame < 8; ++frame) {
+            for (unsigned frame = 0; frame < first_scan_done + 8; ++frame) {
                 const auto stepped = world.step(executor);
                 expect(static_cast<bool>(stepped), "WAB-36: beam autofire tick succeeds");
                 if (!stepped) break;
@@ -1352,6 +1430,56 @@ void test_beam_autofire() {
     }
 }
 
+
+// TL-22: a unit flying a script departure is no tractor beam target; the same order on it standing is accepted.
+void test_departing_tractor_target() {
+    for (const bool depart : {false, true}) {
+        auto initial = setup();
+        initial.units = {{1, corvette_type, 1, at(0, 0), math::identity_quat(), {}},
+            {2, frigate_type, 2, at(100, 0, 100), math::identity_quat(), {}}};
+        auto health = durability();
+        for (auto& row : health.profiles) { row.max_shields = {}; row.shield_refresh = {}; }
+        tactical::AbilityProfile ordinary;
+        ordinary.kind = tactical::AbilityKind::tractor_beam; ordinary.recharge_frames = 20;
+        ordinary.gui_activated_ability_name = "beam";
+        auto holder = unit_of(corvette_type, ordinary);
+        tactical::SpecialAbilityProfile nested;
+        nested.name = "beam"; nested.style = tactical::SpecialActivationStyle::user_input;
+        nested.kind = tactical::SpecialAbilityKind::tractor_beam;
+        // The range outreaches the departure's flight, so only the target's departure can refuse the order.
+        nested.service_interval = 1; nested.beam_min_range = units(5); nested.beam_max_range = units(20000);
+        nested.target_speed_decrease = decimal("0.2"); nested.filter.applicable_categories = 2;
+        holder.special = {nested};
+        tactical::AbilityTable table; table.profiles = {holder}; table.beam_damage_type = 0;
+        tactical::CombatProfile source; source.type_id = corvette_type; source.category_bits = 1;
+        tactical::CombatProfile target; target.type_id = frigate_type; target.category_bits = 2;
+        tactical::CombatTable combat; combat.profiles = {source, target};
+        auto created = tactical::TacticalSession::create(initial, {}, health, motion(), std::nullopt, combat, {}, table);
+        expect(static_cast<bool>(created), "TL-22: the tractor session binds");
+        if (!created) continue;
+        auto world = std::move(created).value();
+        if (depart)
+            expect(static_cast<bool>(world.submit(command(0, 2, 0, 2, tactical::ScriptDespawnPayload{true, true}))),
+                "TL-22: the target's departure submits");
+        expect(static_cast<bool>(world.submit(command(1, 1, 0, 1,
+            tactical::AbilityPayload{tactical::AbilityKind::tractor_beam, tactical::AbilityAction::activate, 2, tactical::no_hardpoint}))),
+            "TL-22: the tractor order submits");
+        const eawr::platform::ThreadWorkerAdapter executor(1U);
+        bool accepted = false, rejected = false;
+        for (unsigned frame = 0; frame < 2; ++frame) {
+            const auto stepped = world.step(executor);
+            expect(static_cast<bool>(stepped), "TL-22: the tractor tick succeeds");
+            if (!stepped) break;
+            for (const auto& event : stepped.value().snapshot->events()) {
+                if (event.unit != 1) continue;
+                accepted = accepted || event.kind == tactical::EventKind::order_accepted;
+                rejected = rejected || event.kind == tactical::EventKind::order_rejected;
+            }
+        }
+        if (depart) expect(rejected && !accepted, "TL-22: a tractor order on a departing unit is refused");
+        else expect(accepted && !rejected, "TL-22: the same tractor order on the standing unit is accepted");
+    }
+}
 
 // PU-39/WAB-36: an arriving beam craft can receive its team's retaliatory target,
 // but the holder pass still waits for the arrival-end tick.

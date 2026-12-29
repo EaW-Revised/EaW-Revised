@@ -239,6 +239,9 @@ platform::LiveStepDriver TcpLanMatch::driver(const tactical::TacticalSetup& setu
                 }
                 if (!result && self->view().phase != LanPhase::ended) self->set_failure(result.error());
                 self->diagnostics_->tick = context.completed_tick();
+                if (const auto& cost = context.check_encoding; cost && self->diagnostics_->sink)
+                    self->diagnostics_->emit("desync-encode", "check", self->diagnostics_->seat,
+                        "state_bytes=" + std::to_string(cost->bytes) + " encode_ms=" + std::to_string(cost->ms));
                 self->diagnostics_->view(self->view());
                 if (self->view().phase == LanPhase::ended) { self->diagnostics_->stall(false, now); self->diagnostics_->ledger.observe(now, false, 0); }
                 // Trace observers only record I/O failure; report it at the driver boundary.

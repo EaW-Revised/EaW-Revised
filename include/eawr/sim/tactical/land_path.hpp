@@ -45,7 +45,8 @@ struct LandFootprint {
 };
 [[nodiscard]] LandFootprint land_footprint(math::Fixed radius, math::Fixed spacing) noexcept;
 
-// WLPA-06: terrain queries use the authored square. Missing styles keep the radius conversion.
+// WLPA-06: terrain queries use the square of the size class. Width zero (aircraft, content built in code) converts the radius. The
+// width of a type without a class (units::land_occupation_none) reaches past every map, so its queries are refused.
 [[nodiscard]] LandFootprint land_terrain_footprint(std::uint32_t width, math::Fixed radius, math::Fixed spacing) noexcept;
 
 // WLPA-36, WLPA-99: the one segment test for land terrain (see land_path.cpp). A step from one point to another is

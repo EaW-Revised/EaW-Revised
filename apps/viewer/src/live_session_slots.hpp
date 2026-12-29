@@ -93,6 +93,8 @@ struct DeathClone final {
     animation::DeathPlayback playback{};
     bool own_type{}; // UA-13: no Death_Clone entry, a copy of the unit itself
     bool infantry_copy{};
+    bool end_effects{}; // UA-17: the type names an end explosion or an end sound
+    std::optional<std::uint32_t> damage_alternate{}; // UA-18: the damage look of a wreck, which has no health left
 };
 
 struct ActiveClone final {
@@ -105,6 +107,8 @@ struct ActiveClone final {
     std::vector<animation::BonePose> last_stance{};
     // The death clip position sound rows were last read at, in land clip subdivisions; -1 before the first.
     std::int64_t sound_position{-1};
+    // WLAN-19: the side that owned the unit when it died; a presence clone counts for it.
+    std::optional<sim::tactical::PlayerId> owner{};
 };
 
 using animation::SFoil;

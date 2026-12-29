@@ -82,7 +82,8 @@ struct Duel {
 } // namespace
 
 // WCC-12 (T-05): a scan skips every player of the owner's team, starts at a drawn player and keeps the
-// best of the last visited player that has one, whatever an earlier player's best scored.
+// best of the last visited player that has one, whatever an earlier player's best scored. The unit's first
+// scan comes one scan period after its creation (FC-06): until then it takes no target.
 void test_scan_across_players() {
     const auto content = table();
     std::set<eawr::sim::EntityId> taken;
@@ -93,9 +94,19 @@ void test_scan_across_players() {
         staged.players = {{1, 1, 1, tactical::player_flag_commandable}, {2, 2, 2, tactical::player_flag_commandable},
             {3, 1, 1, tactical::player_flag_commandable}, {4, 2, 2, tactical::player_flag_commandable}};
         auto value = session(staged, content);
+        // FC-06: created at frame 0, the unit draws the frame of its first scan, 30 + 0..15.
+        tactical::CombatRandom creation(seed, 0, 1, tactical::first_scan_slot);
+        const std::uint64_t scan_frame = 30 + creation.uniform(0, 15);
+        for (std::uint64_t frame = 0; frame < scan_frame; ++frame) {
+            static_cast<void>(run(value, 1));
+            const auto waiting = value.combat_state(1);
+            expect(waiting && waiting->attack_target == 0 && waiting->next_scan_frame == scan_frame,
+                "FC-06: no target is taken before the first scan; seed " + std::to_string(seed) + ", frame "
+                    + std::to_string(frame));
+        }
         static_cast<void>(run(value, 1));
-        // The scan's draws: the next scan's delay, then the first player's index.
-        tactical::CombatRandom random(seed, 0, 1, tactical::ship_slot);
+        // The scan's draws, keyed by its own frame: the next scan's delay, then the first player's index.
+        tactical::CombatRandom random(seed, scan_frame, 1, tactical::ship_slot);
         const auto delay = random.uniform(0, 15);
         const auto first = random.uniform(0, 3);
         // Players 1 to 4 in a cycle: from 1 or 2 the last hostile one is 4, from 3 or 4 it is 2.
@@ -104,7 +115,7 @@ void test_scan_across_players() {
         expect(state && state->attack_target == expected && !state->direct,
             "WCC-12: the last visited hostile player's best is taken; seed " + std::to_string(seed) + " took "
                 + std::to_string(state ? state->attack_target : 0) + ", expected " + std::to_string(expected));
-        expect(state && state->next_scan_frame == 30 + delay, "WCC-12: the scan sets the next one 30 to 45 frames on");
+        expect(state && state->next_scan_frame == scan_frame + 30 + delay, "WCC-12: the scan sets the next one 30 to 45 frames on");
         if (state) taken.insert(state->attack_target);
     }
     expect(taken == std::set<eawr::sim::EntityId>{3, 5}, "WCC-12: the seeds cover both visiting orders, never the ally");

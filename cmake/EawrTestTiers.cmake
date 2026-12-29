@@ -98,6 +98,8 @@ set(EAWR_GPU_TESTS
 
 
     python_presentation_renderer_tactical_hud
+
+    python_presentation_renderer_translated_zero_arithmetic
     python_presentation_renderer_ui_gallery
     python_presentation_renderer_ui_movies
 

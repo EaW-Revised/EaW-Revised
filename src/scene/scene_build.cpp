@@ -284,6 +284,16 @@ void resolve_transform(Placement& placement, const assets::Placement& source) {
     placement.transform = transform;
 }
 
+} // namespace
+
+std::optional<Transform> transform_at(const Placement& placement, const assets::Placement& source) {
+    Placement at;
+    at.scale_raw = placement.scale_raw;
+    resolve_transform(at, source);
+    return at.transform;
+}
+
+namespace {
 // The file a declared model name resolves to (the build and the read-ahead hint ask the same question).
 std::string model_file(const AssetAccess& access, const std::string_view declared) {
     return probe(access, "data/art/models/", declared, model_suffixes);

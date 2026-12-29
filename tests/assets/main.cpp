@@ -340,7 +340,8 @@ int main(){using namespace eawr::assets;
             const auto bytes=flagged_animation_fixture(version_two,flags);const auto flagged=load_animation(bytes,source("flagged.ala",bytes.size()));
             expect(bool(flagged)&&flagged.value().tracks.size()==flags.size(),"an ALA with bone flags loads");if(!flagged)continue;
             for(std::size_t track=0;track<flags.size();++track)
-                expect(flagged.value().tracks[track].rests_in_base_pose==(version_two&&(track==0||track==4)),"only the lowest flag bit of a version 2 clip marks a resting bone");
+                expect(flagged.value().tracks[track].rests_in_base_pose==(track==0||track==4),
+                       "only the lowest flag bit marks a resting bone in either clip version");
         }
     }
     auto ab=animation_fixture();auto animation=load_animation(ab,source("test.ala",ab.size()));expect(bool(animation),"valid minimal ALA loads");if(animation){expect(animation.value().stored_frame_count==1,"ALA preserves stored terminal frame");expect(animation.value().playable_frame_count==0,"ALA exposes duplicate-terminal convention");expect(animation.value().duration_seconds==0.0F,"ALA exposes deterministic playable duration");}

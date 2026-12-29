@@ -987,5 +987,40 @@ core::Result<std::size_t> restore_finished_window_prefix(std::span<const std::ui
     out = std::move(window);
     return core::Result<std::size_t>::success(in.at);
 }
+namespace {
+constexpr std::string_view takeovers_tag = "ai-takeovers-v1"; // the format's version is part of the name
+}
+void GalacticAiTakeovers::encode(std::vector<std::uint8_t>& bytes) const {
+    if (ticks_.empty()) return;
+    put(bytes, takeovers_tag.size()); bytes.insert(bytes.end(), takeovers_tag.begin(), takeovers_tag.end());
+    put(bytes, ticks_.size());
+    for (const auto& [player, tick] : ticks_) { put(bytes, player); put(bytes, tick); }
+}
+core::Result<std::size_t> GalacticAiTakeovers::restore_prefix(std::span<const std::uint8_t> bytes) {
+    std::map<sim::galactic::PlayerId, std::uint64_t> staged;
+    std::size_t used{};
+    if (!bytes.empty()) {
+        Reader in{bytes};
+        const bool ours = in.word() == takeovers_tag.size() && !in.bad && bytes.size() - in.at >= takeovers_tag.size()
+            && std::equal(takeovers_tag.begin(), takeovers_tag.end(), bytes.begin() + static_cast<std::ptrdiff_t>(in.at));
+        if (ours) {
+            in.at += takeovers_tag.size();
+            const auto count = in.count(16);
+            if (count == 0 || count > sim::galactic::galactic_max_players) in.bad = true;
+            for (std::uint64_t i = 0; i < count && !in.bad; ++i) {
+                const auto player = in.narrow<sim::galactic::PlayerId>(in.word()); const auto tick = in.word();
+                if (!player || (!staged.empty() && player <= staged.rbegin()->first)) in.bad = true;
+                staged.emplace(player, tick);
+            }
+            if (in.bad) {
+                core::Diagnostic error; error.code = "EAWR-GCAI-ASYNC-0008"; error.message = "galactic AI takeovers: framing is invalid";
+                return core::Result<std::size_t>::failure(std::move(error));
+            }
+            used = in.at;
+        }
+    }
+    ticks_ = std::move(staged); ++generation_;
+    return core::Result<std::size_t>::success(used);
+}
 } // namespace eawr::campaign
 

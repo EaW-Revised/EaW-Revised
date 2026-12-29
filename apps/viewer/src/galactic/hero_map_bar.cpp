@@ -165,8 +165,7 @@ void GalacticMode::State::update_hero_map_bar() {
         button->set_hit_rect(Rect2(0, 0, diameter, diameter));
         const float inset = 2.0F * scale;
         button->set_cell_portrait_box(Rect2(inset, inset, diameter - 2.0F * inset, diameter - 2.0F * inset));
-        button->set_disabled(!map_input.gates.hud_enabled || map_input.gates.tutorial_locked
-            || map_input.gates.selection_locked);
+        button->set_disabled(!map_input.gates.hud_enabled || map_input.gates.tutorial_locked);
     }
 }
 

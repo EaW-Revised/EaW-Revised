@@ -132,6 +132,7 @@ void EawrFleetDrag::_gui_input(const Ref<InputEvent>& event) {
     if (!button || button->get_button_index() != MOUSE_BUTTON_LEFT || !click_) return;
     if (button->is_pressed()) {
         dragged_ = false; double_release_ = button->is_double_click();
+        if (!double_release_ && press_) press_();
         if (double_release_) click_();
     } else {
         if (!double_release_ && !dragged_ && _has_point(button->get_position())) click_();

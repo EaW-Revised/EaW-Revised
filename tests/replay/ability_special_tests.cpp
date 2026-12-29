@@ -421,7 +421,8 @@ void test_impact_shooter_bonus() {
             else {
                 expect(static_cast<bool>(world.submit(command(0, 1, 0, 1, tactical::AttackPayload{2}))),
                     "EUS-16: ordinary launch submits");
-                expect(static_cast<bool>(world.submit(command(1, 1, 1, 1, tactical::StopPayload{}))),
+                // FC-06: no scan is due yet, so the ordered shot launches in tick 1, once the order has its target.
+                expect(static_cast<bool>(world.submit(command(2, 1, 1, 1, tactical::StopPayload{}))),
                     "EUS-16: fixture stops after one shot");
             }
             const eawr::platform::ThreadWorkerAdapter executor(workers);
@@ -440,7 +441,7 @@ void test_impact_shooter_bonus() {
                 expect(static_cast<bool>(step), "EUS-16: impact bonus step succeeds");
                 if (!step) break;
                 hashes.push_back(step.value().state_sha256);
-                if (frame == 0 && !spawned) {
+                if (frame == 1 && !spawned) {
                     const auto shots = step.value().snapshot->projectiles();
                     expect(shots.size() == 1 && shots.front().damage == units(10),
                         "EUS-16: projectile stores base instance damage without baking shooter bonus");
@@ -2897,6 +2898,127 @@ void test_script_hide_arrival_show() {
     }
 }
 
+void test_script_hyperspace_delay_hold() {
+    // TL-16 (Underworld Bespin piracy's convoys: 90 and 120): the original's arrival counter starts at 25 minus the delay and
+    // the object stays hidden and in place while it is below 25, so every delay is the full wait before the flight. Delays
+    // 10 (no hold), 90, 120 and 200 (past the arrival's 150 frames) sent in one tick leave their start 10, 90, 120 and 200
+    // ticks after it and land as far apart. The hold is hashed and checkpointed (+262144 on the child-state domain only
+    // while an arrival holds); a checkpoint loaded mid-hold steps to the same hashes, the record replays, and every outcome
+    // agrees at 1 and 4 workers.
+    const std::array<std::pair<eawr::sim::EntityId, std::uint32_t>, 4> sent{{{2, 10}, {4, 90}, {5, 120}, {6, 200}}};
+    std::vector<std::string> reference;
+    for (const auto workers : {1U, 4U}) {
+        auto initial = setup();
+        initial.units = {{2, frigate_type, 1, at(2400, 1200), math::identity_quat(), {}},
+            {4, frigate_type, 1, at(-2400, 2400), math::identity_quat(), {}},
+            {5, frigate_type, 1, at(2400, -2400), math::identity_quat(), {}},
+            {6, frigate_type, 1, at(-2400, -2400), math::identity_quat(), {}}};
+        auto created = tactical::TacticalSession::create(initial, {}, durability(), motion());
+        expect(static_cast<bool>(created), "hyperspace hold: fixture creates");
+        if (!created) continue;
+        auto world = std::move(created).value();
+        std::optional<tactical::TacticalSession> loaded;
+        std::uint64_t sequence = 0;
+        for (const auto& [unit, delay] : sent)
+            expect(static_cast<bool>(world.submit(command(2, 1, sequence++, unit, tactical::ScriptHyperspaceInPayload{delay}))),
+                "hyperspace hold: command submits");
+        const auto hidden = [](const tactical::TacticalSession& session, const eawr::sim::EntityId id) {
+            const auto published = session.snapshot();
+            if (published) for (const auto& row : published->instances()) if (row.entity_id == id) return row.arrival_hidden();
+            return false;
+        };
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        std::vector<std::string> hashes;
+        std::map<eawr::sim::EntityId, math::Vec3> start;
+        std::map<eawr::sim::EntityId, std::uint64_t> left, landed;
+        bool domain_seen = false, domain_cleared = false;
+        for (unsigned frame = 0; frame < 340; ++frame) {
+            const auto step = world.step(executor);
+            expect(static_cast<bool>(step), "hyperspace hold: step succeeds");
+            if (!step) break;
+            hashes.push_back(step.value().state_sha256);
+            const auto done = world.completed_tick();
+            if (loaded) {
+                const auto mirrored = loaded->step(executor);
+                expect(mirrored && mirrored.value().state_sha256 == step.value().state_sha256,
+                    "hyperspace hold: the checkpoint loaded mid-hold steps to the same hashes");
+            }
+            for (const auto& [unit, delay] : sent) {
+                const auto state = world.unit_state(unit);
+                const auto arriving = world.arrivals().find(unit);
+                if (!state) continue;
+                if (arriving != world.arrivals().end() && !start.contains(unit)) start.emplace(unit, state->position);
+                if (start.contains(unit) && !left.contains(unit) && state->position != start.at(unit)) left.emplace(unit, done);
+                if (start.contains(unit) && arriving == world.arrivals().end() && !landed.contains(unit)) landed.emplace(unit, done);
+                if (arriving != world.arrivals().end() && arriving->second.hold != 0) {
+                    expect(arriving->second.frame == 0 && hidden(world, unit) && state->position == start.at(unit),
+                        "hyperspace hold: a holding arrival stays hidden at frame 0 on its start");
+                }
+            }
+            const bool holding = std::any_of(world.arrivals().begin(), world.arrivals().end(),
+                [](const auto& entry) { return entry.second.hold != 0; });
+            const auto checkpoint = world.save_checkpoint_state();
+            expect(checkpoint && checkpoint.value().size() >= 4, "hyperspace hold: the checkpoint saves");
+            if (!checkpoint || checkpoint.value().size() < 4) break;
+            const auto domain = std::uint32_t{checkpoint.value()[0]} | std::uint32_t{checkpoint.value()[1]} << 8U
+                | std::uint32_t{checkpoint.value()[2]} << 16U | std::uint32_t{checkpoint.value()[3]} << 24U;
+            expect(((domain - 38U) >= 262144U) == holding, "hyperspace hold: +262144 on the domain exactly while an arrival holds");
+            domain_seen = domain_seen || holding;
+            domain_cleared = domain_cleared || (domain_seen && !holding);
+            if (frame == 60) {
+                expect(holding, "hyperspace hold: the long delays still hold at tick 60");
+                auto fresh = tactical::TacticalSession::from_replay(world.record(), {}, durability(), motion());
+                const bool restored = fresh && fresh.value().load_checkpoint_state(checkpoint.value()).has_value();
+                expect(restored, "hyperspace hold: a checkpoint with holding arrivals loads");
+                if (restored) {
+                    const auto recaptured = fresh.value().save_checkpoint_state();
+                    expect(recaptured && recaptured.value() == checkpoint.value(), "hyperspace hold: the checkpoint round-trips");
+                    loaded.emplace(std::move(fresh).value());
+                }
+                for (const auto absent : {32768U, 131072U}) { // WPJ-08 and FC-78: this battle has neither
+                    auto patched = checkpoint.value();
+                    const auto word = domain + absent;
+                    for (unsigned byte = 0; byte < 4; ++byte) patched[byte] = static_cast<std::uint8_t>((word >> (8U * byte)) & 0xffU);
+                    auto other = tactical::TacticalSession::from_replay(world.record(), {}, durability(), motion());
+                    expect(other && !other.value().load_checkpoint_state(patched).has_value(),
+                        "hyperspace hold: a domain that claims an addition the state does not carry is refused");
+                }
+            }
+        }
+        expect(domain_seen && domain_cleared, "hyperspace hold: the domain addition comes and goes with the holds");
+        for (const auto& [unit, delay] : sent) {
+            expect(left.contains(unit) && landed.contains(unit), "hyperspace hold: every unit leaves its start and lands");
+            if (!left.contains(unit) || !landed.contains(unit) || !left.contains(2) || !landed.contains(2)) continue;
+            expect(left.at(unit) - left.at(2) == delay - 10U, "hyperspace hold: the flight starts the full delay after the call");
+            expect(landed.at(unit) - landed.at(2) == delay - 10U, "hyperspace hold: the arrival lands the full delay after the call");
+            expect(landed.at(unit) - left.at(unit) == landed.at(2) - left.at(2), "hyperspace hold: the flight itself is unchanged");
+        }
+        const auto bytes = tactical::write_replay(world.record());
+        expect(static_cast<bool>(bytes), "hyperspace hold: the replay writes");
+        if (bytes) {
+            const auto parsed = tactical::parse_replay(bytes.value());
+            bool longest = false;
+            if (parsed) for (const auto& recorded : parsed.value().commands)
+                if (const auto* payload = std::get_if<tactical::ScriptHyperspaceInPayload>(&recorded.payload))
+                    longest = longest || payload->frames == 200U;
+            expect(parsed && longest, "hyperspace hold: a delay past 150 frames round-trips through the replay");
+        }
+        auto replayed = tactical::TacticalSession::from_replay(world.record(), {}, durability(), motion());
+        expect(static_cast<bool>(replayed), "hyperspace hold: the record replays");
+        if (replayed) {
+            std::string last;
+            for (std::size_t frame = 0; frame < hashes.size(); ++frame) {
+                const auto step = replayed.value().step(executor);
+                if (!step) break;
+                last = step.value().state_sha256;
+            }
+            expect(!hashes.empty() && last == hashes.back(), "hyperspace hold: the replay reaches the same state");
+        }
+        if (reference.empty()) reference = hashes;
+        else expect(reference == hashes, "hyperspace hold: hashes agree at 1 and 4 workers");
+    }
+}
+
 void test_concentrate_damage() {
     for (const unsigned scenario : {0U, 1U, 2U, 3U, 4U, 5U, 6U, 7U}) {
         const bool speed_case = scenario >= 6;
@@ -4411,12 +4533,20 @@ void test_spawned_hero_abilities() {
             auto world = std::move(created).value();
             tactical::AbilityPayload input{kind, tactical::AbilityAction::activate};
             if (kind == K::weaken_enemy) input.position = zero ? math::Vec3{} : at(100, 0);
-            expect(static_cast<bool>(world.submit(command(0, 1, 0, 1, input))), "spawn input accepted");
-            expect(static_cast<bool>(world.submit(command(1, 1, 1, 1, input))), "cooldown input queues for rejection");
+            // The spawn waits for the frigate's first scan (FC-06), so the frigate fires while the weaken holds it.
+            constexpr unsigned lead = first_scan_done;
+            expect(static_cast<bool>(world.submit(command(lead, 1, 0, 1, input))), "spawn input accepted");
+            expect(static_cast<bool>(world.submit(command(lead + 1, 1, 1, 1, input))), "cooldown input queues for rejection");
             const eawr::platform::ThreadWorkerAdapter executor(workers);
             std::vector<std::string> hashes;
             bool adjusted_shot = false;
             std::uint64_t spawned_projectile = 0;
+            for (unsigned tick = 0; tick < lead; ++tick) {
+                const auto step = world.step(executor);
+                expect(static_cast<bool>(step), "spawned hero lead-in step succeeds");
+                if (!step) break;
+                hashes.push_back(step.value().state_sha256);
+            }
             for (unsigned frame = 0; frame < 7; ++frame) {
                 const auto step = world.step(executor);
                 expect(static_cast<bool>(step), "spawned hero step succeeds");
@@ -4431,12 +4561,12 @@ void test_spawned_hero_abilities() {
                     }), "WHE-62/WAD-07: a stationary ability spawn has only its hero detonation presentation");
                 if (frame == 0) expect(spawns.size() == 1 && spawns.front().type == spawned.type
                     && spawns.front().position == (kind == K::harmonic_bomb || zero ? at(0, 0) : at(100, 0))
-                    && !world.ability_state(1)->slots[0].active && world.ability_state(1)->slots[0].ready_tick == 20,
+                    && !world.ability_state(1)->slots[0].active && world.ability_state(1)->slots[0].ready_tick == lead + 20,
                     "instant spawn retains type, position and cooldown without an active slot");
                 if (frame == 1) expect(std::any_of(step.value().snapshot->events().begin(), step.value().snapshot->events().end(),
                     [](const auto& event) { return event.kind == tactical::EventKind::order_rejected; }), "recharge rejects another spawn");
                 if (kind == K::weaken_enemy && frame == 1) expect(spawns.size() == 1 && spawns.front().detonated
-                    && spawns.front().recipients == std::vector<tactical::WeakenRecipient>{{2, 4}},
+                    && spawns.front().recipients == std::vector<tactical::WeakenRecipient>{{2, lead + 4}},
                     "weaken admits the different-owner collidable combat recipient and keeps its expiry");
                 for (const auto& projectile : step.value().snapshot->projectiles()) if (projectile.shooter == 2
                     && projectile.source_damage_factor == math::Fixed::from_raw(std::max<std::int64_t>(0,
@@ -4542,8 +4672,9 @@ void test_spawned_hero_abilities() {
                     }
                 }
             }
-            constexpr unsigned save_frame = 40;
-            const unsigned frame_count = scenario == 2 ? 240 : 120;
+            // The frigate's opportunity fire starts with its first scan (FC-06).
+            constexpr unsigned save_frame = first_scan_done + 40;
+            const unsigned frame_count = first_scan_done + (scenario == 2 ? 240 : 120);
             for (unsigned frame = 0; frame < frame_count; ++frame) {
                 const auto step = world.step(executor);
                 expect(static_cast<bool>(step), "combat modifier step succeeds");
@@ -4738,6 +4869,8 @@ void test_concentrate_autofire() {
             expect(static_cast<bool>(created), "WAB-36: concentrate autofire fixture binds");
             if (!created) { std::cerr << created.error().message << '\n'; continue; }
             auto world = std::move(created).value();
+            // FC-06: the holder's first target comes with its first scan, which its creation set.
+            const auto first_scan = static_cast<unsigned>(world.combat_state(1)->next_scan_frame);
             if (scenario == 2 || scenario >= 9) {
                 auto enable = command(0, 1, 0, 1, tactical::AbilityPayload{K::concentrate_fire, tactical::AbilityAction::autofire_on});
                 if (scenario >= 9) { enable.origin = tactical::CommandOrigin::seat; enable.issuing_seat = {1}; }
@@ -4748,7 +4881,7 @@ void test_concentrate_autofire() {
                 stop.origin = tactical::CommandOrigin::seat; stop.issuing_seat = {scenario == 9 ? 2U : 1U};
                 expect(static_cast<bool>(world.submit(stop)), "ADR-020: the ally controller installs its own held order");
             }
-            if (scenario == 6) expect(static_cast<bool>(world.submit({{0, 1, 0}, {}, tactical::QuitPayload{}})),
+            if (scenario == 6) expect(static_cast<bool>(world.submit({{first_scan, 1, 0}, {}, tactical::QuitPayload{}})),
                 "WAB-36: the holder's issuer leaves without takeover");
             const eawr::platform::ThreadWorkerAdapter executor(workers);
             std::vector<std::string> hashes;
@@ -4757,7 +4890,7 @@ void test_concentrate_autofire() {
             std::optional<unsigned> first_switch;
             std::optional<unsigned> first_target;
             std::optional<tactical::TacticalSession> restored;
-            for (unsigned frame = 0; frame < (scenario == 6 ? 100U : 8U); ++frame) {
+            for (unsigned frame = 0; frame < first_scan + (scenario == 6 ? 100U : 8U); ++frame) {
                 const auto stepped = world.step(executor);
                 expect(static_cast<bool>(stepped), "WAB-36: concentrate autofire tick succeeds");
                 if (!stepped) break;
@@ -4784,9 +4917,9 @@ void test_concentrate_autofire() {
                     }
                     if (scenario == 5) expect(!focus, "WHE-24: empty same-owner query releases without consuming the pass");
                     if (scenario == 6) {
-                        // WBF-48: quit commits at frame tail; the tick-zero pass may activate CF.
+                        // WBF-48: quit commits at frame tail; the pass of the quit's tick may activate CF.
                         // Thereafter the ready beam and, later, the recharged CF remain refused.
-                        expect(!beam && (!focus || state->slots[0].started_tick == 0),
+                        expect(!beam && (!focus || state->slots[0].started_tick == first_scan),
                             "WAB-36: departed issuer cannot switch another handler on after the admitted quit tick");
                         expect(stepped.value().diagnostics.empty(), "WAB-36: departed holder is not requeued with rejected commands");
                     }
@@ -4795,8 +4928,9 @@ void test_concentrate_autofire() {
                     expect(state && std::none_of(state->slots.begin(), state->slots.end(),
                         [](const auto& slot) { return slot.active; }),
                         "WAB-36: explicitly disabled CF and beam never switch on");
-                    expect(attack_state && attack_state->attack_target == 2,
-                        "WAB-36: disabled handlers still have an eligible attack target");
+                    if (frame >= first_scan)
+                        expect(attack_state && attack_state->attack_target == 2,
+                            "WAB-36: disabled handlers still have an eligible attack target");
                 }
                 if (state && state->slots.front().active && !locked) {
                     locked = frame;

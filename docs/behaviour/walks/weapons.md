@@ -341,6 +341,8 @@ ordinary ions. Their temporary engine disable follows EN-08 and EN-09.
 
 - **WWP-72** (debug build, EWW-16) A unit's height-adjusted position is its position raised by its
   type's `Ranged_Target_Z_Adjust` (M2: the Nebulon-B 35, every other M2 type 0 or unset).
+  Every type starts at 6 before its XML is read, so 6 stays when the tag is absent and an authored 0 is 0.
+  The land loader applies that default. The space loader still reads an absent tag as 0.
 
 - **WWP-73** (debug build; BK-05, W-07) Weapon geometry uses the current world placement of the
   model's fire bones, including the ship's bank. Setting the synchronized facing also sets the
@@ -456,7 +458,7 @@ Ours: `src/sim/tactical/combat_fire.cpp` and `src/sim/tactical/combat_aim.cpp` (
 | WWP-50 | the object weapon: the hardpoint attached to its attack target (ordered, else the unit's best one the targeting attached, capital-combat WCC-18, EWW-09 with G-W3), else a keyed draw over `Target_Bones` at their bind positions, else the height-adjusted position; hardpoint weapons keep the nearest hardpoint (WWP-19, G-04) | **same**; bone positions are bind poses until animated attachment poses exist (legacy EAWR-1759); the attachment is chosen per shot instead of kept until destroyed (G-W3) |
 | WWP-51, WWP-52 | `lead`; no unit weapon scatter | same |
 | WWP-53 | cone as W-09; `Fires_Forward` yes flies at the aim point | same for M2; missing for `Fires_Forward` yes (G-08) |
-| WWP-54, WWP-55 | new shots move from the next frame | same |
+| WWP-54, WWP-55 | new shots move from the next frame; a land object weapon's shot waits for its muzzle's delay | same on land; a space object weapon's delay is not read |
 | WWP-60, WWP-61 | `step_projectile` holds the shot for its muzzle delay, then adds `Projectile_Acceleration_Per_Frame` once per service, never below zero speed | same (WPJ-07, WPJ-08) |
 | WWP-62 to WWP-64 | `step_projectile`; no jamming or missile shield | same for M2 |
 | WWP-65 | no ground in space | same |

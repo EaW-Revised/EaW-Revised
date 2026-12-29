@@ -522,6 +522,7 @@ int generic_body(lua_State* state, bool drop_self, bool bound = false) {
         lua_insert(state, 1);
     }
     const BindingEntry& entry = instance.shared->bindings[index];
+    if (bound && entry.object_only) lua_settop(state, 1);
     // #10939 script profile (off unless EAWR_SCRIPT_PROFILE is set): argument conversion, the binding and result conversion of this call.
     struct ApiProfile final {
         const bool on;

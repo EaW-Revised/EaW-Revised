@@ -5,6 +5,7 @@
 // block completion remains owned by the later execution service (GFD-A08).
 
 #include "ai_engine.hpp"
+#include "game_random.hpp"
 #include "galactic_ai_actions.hpp"
 #include "serial_request.hpp"
 #include "story_plot_bindings.hpp"
@@ -14,6 +15,7 @@
 #include <algorithm>
 #include <limits>
 #include <optional>
+#include <span>
 
 namespace eawr::script::foc::detail {
 namespace {
@@ -207,6 +209,59 @@ Binding taskforce_produce(HostPtr host) {
     };
 }
 
+// WBP-48: the pairs the plan still holds, for every script function that asks. The engine takes the orders after the script service,
+// so those the script has given (`orders`) are taken off here; one that the pad refuses only warns and uses nothing up.
+std::vector<ai::PadPair> left_pad_pairs(const std::span<const authoritative::ScriptCommand> orders, const Host& host, const ai::Plan& plan) {
+    auto pairs = host.engine->pad_pairs(plan);
+    const auto takes_construction = [&](const sim::EntityId id) { return host.engine->pad_takes_construction(plan.player, id); };
+    for (const auto& earlier : orders) {
+        const auto& given = earlier.arguments;
+        if (earlier.verb != ai::verb_ai || given.size() < 2) continue;
+        const auto* operation = as_text(given[0]);
+        const auto* force = as_handle(given[1], ai::handle_taskforce);
+        if (operation == nullptr || force == nullptr) continue;
+        if (*operation == "build_pad" && given.size() == 4) {
+            const auto* site = as_handle(given[2], handle_game_object);
+            const auto* ordered = as_handle(given[3], handle_type);
+            if (site != nullptr && ordered != nullptr && takes_construction(site->id))
+                static_cast<void>(ai::take_pad_pair(pairs, static_cast<sim::tactical::TypeId>(ordered->id), site->id));
+        } else if (*operation == "produce") {
+            const auto* builder = host.engine->taskforce(force->id);
+            if (builder == nullptr) continue;
+            for (const auto& own : std::vector<ai::PadPair>(pairs))
+                if (own.of(*builder) && takes_construction(own.pad)) static_cast<void>(ai::take_pad_pair(pairs, own.type, own.pad));
+        }
+    }
+    return pairs;
+}
+
+// WBP-48: Build_All's block is finished from the start when every pad refused. The engine makes the block after the script service, so
+// the pass that gave the order answers from the order itself. False for every other block.
+bool refused_pad_production(const BindingContext& context, const Host& host, const std::uint64_t block) {
+    if (host.engine == nullptr || host.ai_world == nullptr || !host.ai_world->available()) return false;
+    const auto orders = context.staged_commands();
+    const auto produces = [](const authoritative::ScriptCommand& order) {
+        const auto* operation = order.verb == ai::verb_ai && order.arguments.size() == 2 ? as_text(order.arguments[0]) : nullptr;
+        return operation != nullptr && *operation == "produce" ? as_handle(order.arguments[1], ai::handle_taskforce) : nullptr;
+    };
+    const auto order = std::find_if(orders.begin(), orders.end(), [&](const auto& row) {
+        return produces(row) != nullptr && ai::block_id(row.issuer, row.sequence) == block; });
+    if (order == orders.end()) return false;
+    const auto* taskforce = host.engine->taskforce(produces(*order)->id);
+    const auto* plan = taskforce != nullptr ? host.engine->plan(taskforce->plan) : nullptr;
+    if (plan == nullptr || !host.engine->selected_for_pad(*taskforce)) return false;
+    const auto before = orders.first(static_cast<std::size_t>(order - orders.begin()));
+    // An earlier order of the pass has taken the TaskForce's units; without one they are still to come.
+    if (std::none_of(before.begin(), before.end(), [&](const auto& row) {
+            const auto* force = produces(row);
+            return force != nullptr && force->id == taskforce->id;
+        })) for (const auto type : taskforce->types)
+            if (type != 0 && host.ai_world->economy().pads.child(type) == nullptr) return false;
+    const auto pairs = left_pad_pairs(before, host, *plan);
+    return std::none_of(pairs.begin(), pairs.end(), [&](const ai::PadPair& pair) {
+        return pair.of(*taskforce) && host.engine->pad_takes_construction(plan->player, pair.pad); });
+}
+
 void register_taskforce(ScriptScheduler& scripts, const HostPtr& host, std::vector<core::Diagnostic>& errors) {
     const auto method = [&](std::string_view name, Binding binding) {
         if (name == "Withdraw_Units") binding = [host, call = std::move(binding)](BindingContext& context, const ValueList& arguments) {
@@ -219,11 +274,12 @@ void register_taskforce(ScriptScheduler& scripts, const HostPtr& host, std::vect
     method("Produce_Force", taskforce_produce(host));
     method("Attack_Move", taskforce_move(host, "attack_move", false));
     method("Build_All", taskforce_produce(host));
-    method("Get_Reserved_Build_Pads", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
+    method("Get_Reserved_Build_Pads", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         const auto* taskforce = taskforce_of(*host, arguments[0]);
         const auto* plan = taskforce != nullptr && host->engine != nullptr ? host->engine->plan(taskforce->plan) : nullptr;
         std::vector<Value> pads;
-        if (plan != nullptr) for (const auto pad : plan->reserved_pads) pads.push_back(handle(handle_game_object, pad));
+        if (plan != nullptr) for (const auto& pair : left_pad_pairs(context.staged_commands(), *host, *plan))
+            if (pair.of(*taskforce)) pads.push_back(handle(handle_game_object, pair.pad));
         return one(Value{std::move(pads)});
     });
     method("Build", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
@@ -232,8 +288,22 @@ void register_taskforce(ScriptScheduler& scripts, const HostPtr& host, std::vect
         if (plan == nullptr || arguments.size() != 3 || as_text(arguments[1]) == nullptr) return none();
         const auto type = host->types_by_name.find(upper(*as_text(arguments[1])));
         const auto* pad = as_handle(arguments[2], handle_game_object);
-        if (type == host->types_by_name.end() || pad == nullptr
-            || std::find(plan->reserved_pads.begin(), plan->reserved_pads.end(), pad->id) == plan->reserved_pads.end()) return none();
+        if (pad == nullptr) return none();
+        auto pairs = left_pad_pairs(context.staged_commands(), *host, *plan);
+        // A TaskForce that has no pad build of its own left may order none; nothing is asked about the pad then.
+        if (std::none_of(pairs.begin(), pairs.end(), [&](const ai::PadPair& row) { return row.of(*taskforce); }))
+            return script_error_exit(context, "TaskForce Build: no build pads are available for TaskForce " + taskforce->name);
+        // The plan must still hold this type and this pad, whichever of its TaskForces the type was selected for.
+        const bool pad_open = std::any_of(pairs.begin(), pairs.end(), [&](const ai::PadPair& row) { return row.pad == pad->id; });
+        if (type == host->types_by_name.end() || !ai::take_pad_pair(pairs, type->second->type_id, pad->id)) {
+            // A pad that is no longer friendly, takes no construction or cools down only warns, and an order that is still on its way
+            // blocks the pad like a construction site.
+            if (!host->engine->pad_takes_construction(plan->player, pad->id) || (!pad_open && host->engine->pad_order_waits(*plan, pad->id))) return none();
+            // A mod's plan may reserve one structure and order another; that is a script error, so the plan ends (L-61) and
+            // gives its pad and money back.
+            return script_error_exit(context, "TaskForce Build: the plan holds no build reservation for "
+                + *as_text(arguments[1]) + " on this pad");
+        }
         stage(context, "build_pad", {handle(ai::handle_taskforce, taskforce->id), arguments[2],
             handle(handle_type, type->second->type_id)});
         return none();
@@ -647,7 +717,7 @@ void register_blocks(ScriptScheduler& scripts, const HostPtr& host, std::vector<
     const auto method = [&](std::string_view name, Binding binding) {
         if (auto added = scripts.register_method(ai::handle_block, name, std::move(binding)); !added) errors.push_back(added.error());
     };
-    // EX-20: a block the engine has not taken yet (staged this service) is not finished; a
+    // EX-20: a block the engine has not taken yet (staged this service) is not finished, except a Build_All that every pad refused; a
     // movement block also finishes when its TaskForce has no units left.
     method("IsFinished", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         const Handle* found = as_handle(arguments[0], ai::handle_block);
@@ -664,7 +734,7 @@ void register_blocks(ScriptScheduler& scripts, const HostPtr& host, std::vector<
             if (proposal) stage(context, "galactic_desire_poll", {arguments[0], Value::text(std::to_string(proposal->id))});
             return one(boolean(proposal || host->engine->frame() >= request->expiry));
         }
-        if (block == nullptr) return one(boolean(false));
+        if (block == nullptr) return one(boolean(found != nullptr && refused_pad_production(context, *host, found->id)));
         if (block->kind == ai::Block::Kind::galactic_starbase) {
             const auto level = context.query_immediate("galactic.starbase_level", {handle(handle_game_object, block->destination_object)});
             if (!level) return level;
@@ -1112,9 +1182,10 @@ void register_functions(ScriptScheduler& scripts, const HostPtr& host, std::vect
     });
     // L-54 forms/ranges; GR-01: all GameRandom forms draw on the instance's own
     // seeded stream (fidelity list: the retail synchronized generator is shared by the game).
-    const Binding game_random = [](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+    const Binding random_forms = [](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        if (arguments.empty()) return game_random::no_argument_draw(context);
         const std::size_t count = std::min<std::size_t>(arguments.size(), 2); // RGC-195: later arguments are not read
-        std::int32_t a = 0, b = 65535;
+        std::int32_t a = 0, b = 0;
         bool invalid = false;
         for (std::size_t index = 0; index < count; ++index) {
             const auto* value = std::get_if<LuaNumber>(&arguments[index].data);
@@ -1122,28 +1193,30 @@ void register_functions(ScriptScheduler& scripts, const HostPtr& host, std::vect
                 context.report(authoritative::codes::invalid_request, "GameRandom expects numbers");
                 invalid = true;
             }
-            // Inferred/unverified: a non-number falls back to zero after diagnosing.
+            // RGC-195: a non-number second argument draws over 0 to the first number.
             // Out-of-int32 numeric bounds follow LuaNumber's INT32_MIN conversion;
             // its use for this API is inferred, not an independently observed L-54 rule.
             const auto bound = value == nullptr ? 0 : static_cast<std::int32_t>(*value);
             if (count == 2 && index == 0) a = bound;
             else b = bound;
         }
+        if (!std::holds_alternative<LuaNumber>(arguments[0].data)) return game_random::no_argument_draw(context); // RGC-195
         const std::int64_t lo = std::min(a, b), hi = std::max(a, b);
         if (lo == hi && !invalid) return one(number(LuaNumber(lo)));
-        // L-54: supplied ranges have at most 32766 steps; the default draw is 16-bit.
+        // L-54: supplied ranges have at most 32766 steps.
         std::int64_t steps = hi - lo;
-        if (!arguments.empty() && steps > 32766) {
+        if (steps > 32766) {
             context.report(authoritative::codes::invalid_request, "GameRandom range exceeds 32766 steps; clamped");
             steps = 32766;
         }
         const std::uint64_t span = static_cast<std::uint64_t>(steps) + 1U;
         return one(number(LuaNumber(lo + static_cast<std::int64_t>(context.random().next_below(span)))));
     };
-    add("GameRandom", game_random);
+    add("GameRandom", random_forms);
     // RGC-195/199: a battle script's GameRandom.Free_Random takes GameRandom's forms and draws on the same stream (the
-    // original's free stream leaves the game stream alone; in single player either is safe, RGC-199).
-    if (auto added = scripts.register_free_random(game_random); !added) errors.push_back(added.error());
+    // original's free stream leaves the game stream alone; in single player either is safe, RGC-199). That holds for a first
+    // argument that is no number too: a battle's instance has this one stream only.
+    if (auto added = scripts.register_free_random(random_forms); !added) errors.push_back(added.error());
     // Create_Position(x, y, z): the retail global takes three numbers (fewer is one script error, a non-number among
     // the first three another; extra arguments are ignored) and answers a position wrapper holding them as floats.
     add("Create_Position", [](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
@@ -1164,11 +1237,13 @@ void register_functions(ScriptScheduler& scripts, const HostPtr& host, std::vect
                 context.report(authoritative::codes::invalid_request, "GameRandom.Get_Float expects numbers");
                 invalid = true;
             }
-            // Inferred/unverified: use zero for a non-number after diagnosing.
+            // L-54: a non-number second argument draws over 0 to the first number.
             const LuaNumber bound = value == nullptr ? LuaNumber(0) : *value;
             if (arguments.size() == 2 && index == 0) low = bound;
             else high = bound;
         }
+        // L-54: a non-number first argument draws over 0 to 1, whatever follows.
+        if (!arguments.empty() && !std::holds_alternative<LuaNumber>(arguments[0].data)) { low = LuaNumber(0); high = LuaNumber(1); }
         // Inferred/unverified from the shared range path: floats swap reversed
         // bounds and return a valid equal bound without consuming a draw.
         if (high < low) std::swap(low, high);
@@ -1371,8 +1446,8 @@ void register_functions(ScriptScheduler& scripts, const HostPtr& host, std::vect
             if (upper(player.faction) == key) return one(handle(handle_player, player.player)); // a campaign keeps the authored case
         }
         // SSU-11: a campaign battle also answers the campaign's players that hold no side in it.
-        for (const auto& [faction, player] : host->setup.campaign_players) {
-            if (faction == key) return one(handle(handle_player, player));
+        for (const auto& absent : host->setup.campaign_players) {
+            if (absent.faction == key) return one(handle(handle_player, absent.player));
         }
         const auto& known = host->setup.faction_names;
         if (!known.empty() && !known.contains(key)) return script_error_exit(context, "Find_Player -- unknown faction " + *name + ".");

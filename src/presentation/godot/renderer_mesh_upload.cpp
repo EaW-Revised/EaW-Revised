@@ -126,13 +126,15 @@ namespace {
     // The top mip alone: the chain is regenerated after the resize.
     const assets::MipLevel& top = layer.mips.front();
     PackedByteArray bytes;
-    auto* const target = resize_stream(bytes, top.bytes.size());
+    const auto byte_count = static_cast<std::size_t>(detail::texture_upload_bytes(layer.format, top.bytes.size()));
+    auto* const target = resize_stream(bytes, byte_count);
     if (target == nullptr) {
         result.failure = top.bytes.empty() ? "has an empty layer" : "has no memory";
         return result;
     }
     std::memcpy(target, top.bytes.data(), top.bytes.size());
-    detail::swap_to_red_first(layer.format, {reinterpret_cast<std::byte*>(target), top.bytes.size()});
+    detail::to_upload_texels(layer.format, detail::AlphaOnlyColour::model_black,
+        {reinterpret_cast<std::byte*>(target), byte_count});
     Ref<Image> image = Image::create_from_data(static_cast<int32_t>(layer.width),
         static_cast<int32_t>(layer.height), false, format, bytes);
     if (image.is_null() || image->is_empty()) {
@@ -360,14 +362,10 @@ std::optional<GodotRenderer::Impl::PooledTexture> GodotRenderer::Impl::make_pool
     const assets::Texture& source, const detail::GpuItem& item, const std::uint32_t drop) {
     PooledTexture pooled{.rid = {}, .references = 1, .item = item, .dropped = 0,
                          .mip_edges = detail::TextureBudget::mip_edges(source), .mip_bytes = {}};
-    for (const assets::MipLevel& mip : source.mips) {
-        const std::uint64_t bytes = mip.bytes.size();
-        pooled.mip_bytes.push_back(source.format == assets::PixelFormat::bgr8 ? bytes / 3U * 4U : bytes);
-    }
-    if (!pooled.mip_bytes.empty()) {
-        const auto tail_bytes = detail::texture_mip_tail_bytes(source);
-        pooled.mip_bytes.back() += source.format == assets::PixelFormat::bgr8 ? tail_bytes / 3U * 4U : tail_bytes;
-    }
+    for (const assets::MipLevel& mip : source.mips)
+        pooled.mip_bytes.push_back(detail::texture_device_bytes(source.format, mip.bytes.size()));
+    if (!pooled.mip_bytes.empty())
+        pooled.mip_bytes.back() += detail::texture_device_bytes(source.format, detail::texture_mip_tail_bytes(source));
     pooled.dropped = detail::TextureBudget::usable_drop(pooled.mip_edges, drop);
     pooled.rid = create_texture(rendering, source, pooled.dropped);
     if (!pooled.rid.is_valid()) return std::nullopt;
@@ -469,34 +467,14 @@ bool GodotRenderer::Impl::apply_texture_drop(RenderingServer& rendering, const s
 
 [[nodiscard]] RID GodotRenderer::Impl::create_texture(RenderingServer& rendering, const assets::Texture& source,
     const std::uint32_t drop) {
-    // Bottom-left (TGA) rows are reversed while copying into the upload buffer; the authored chain is not copied (8308).
-    const bool flip = detail::texture_needs_row_flip(source);
     const Image::Format format = image_format(source.format);
     if (format == Image::FORMAT_MAX || source.mips.size() <= drop) return {};
-    std::size_t byte_count{};
-    for (std::size_t level = drop; level < source.mips.size(); ++level) byte_count += source.mips[level].bytes.size();
-    std::vector<std::byte> tail;
-    if (flip) {
-        const assets::MipLevel last = detail::mip_rows_top_first(source.mips.back());
-        tail = detail::texture_mip_tail(source, &last);
-    } else {
-        tail = detail::texture_mip_tail(source);
-    }
-    byte_count += tail.size();
+    const std::vector<std::byte> tail = detail::texture_upload_tail(source);
+    const std::size_t byte_count = detail::upload_chain_bytes(source, drop, tail);
     PackedByteArray bytes;
     auto* const target = resize_stream(bytes, byte_count);
     if (target == nullptr) return {}; // no texels, or no memory for them
-    std::size_t offset{};
-    for (std::size_t level = drop; level < source.mips.size(); ++level) {
-        const assets::MipLevel& mip = source.mips[level];
-        if (!mip.bytes.empty()) {
-            if (flip) detail::copy_mip_rows_top_first(mip, reinterpret_cast<std::byte*>(target) + offset);
-            else std::memcpy(target + offset, mip.bytes.data(), mip.bytes.size());
-        }
-        offset += mip.bytes.size();
-    }
-    if (!tail.empty()) std::memcpy(target + offset, tail.data(), tail.size());
-    detail::swap_to_red_first(source.format, {reinterpret_cast<std::byte*>(target), byte_count});
+    detail::write_upload_chain(source, drop, tail, {reinterpret_cast<std::byte*>(target), byte_count});
     const std::uint32_t width = drop == 0 ? source.width : source.mips[drop].width;
     const std::uint32_t height = drop == 0 ? source.height : source.mips[drop].height;
     const Ref<Image> image = Image::create_from_data(
@@ -531,6 +509,7 @@ bool GodotRenderer::Impl::apply_texture_drop(RenderingServer& rendering, const s
     target.skinned = false;
     target.census_rigid_surfaces = target.census_palette_surfaces = target.census_plain_surfaces = target.census_rigid_bones = 0;
     target.rigid_bone = -1;
+    target.light_axis = false;
     std::vector<std::uint8_t> census_rigid_bone_seen(source.bones.size(), 0);
     target.hidden_geometry_collapses = detail::hidden_skin_geometry_collapses(source);
     target.billboard_modes.clear();
@@ -783,6 +762,7 @@ bool GodotRenderer::Impl::apply_texture_drop(RenderingServer& rendering, const s
             if (census_rigid_bone_seen[bone]) target.rigid_bone = static_cast<std::int32_t>(bone);
         target.rigid_rest = transform_from(animation::Player::asset_to_render_transform(
             rest->bones[static_cast<std::size_t>(target.rigid_bone)].model_asset));
+        target.light_axis = (source.bones[static_cast<std::size_t>(target.rigid_bone)].billboard & 15U) == 4U;
     }
     if (!resident) return has_surface;
     if (!target.mesh.is_valid()) return false;

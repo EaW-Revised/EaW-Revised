@@ -50,10 +50,9 @@ class ConsoleZeroCostContracts(unittest.TestCase):
             if source.name != "viewer_host_console.cpp":
                 self.assertNotIn("open_console(", text, source.name)
                 self.assertNotIn("memnew(EawrConsoleOverlay)", text, source.name)
-        # DC-11: the launcher's off switch and the Tweaks switch decide together, in the one place that caches the answer.
+        # The console is always available; only the command line's off (DC-11) decides, in the one place that caches the answer.
         self.assertEqual(console.count("console_enabled_ ="), 1)
-        self.assertIn("console_enabled_ = viewer::debug_console_available(viewer_profile_options().arguments, "
-                      "settings.gameplay.developer_console);", console)
+        self.assertIn("console_enabled_ = viewer::debug_console_available(viewer_profile_options().arguments);", console)
         toggle = console.split("bool ViewerHost::console_toggle_pressed(", 1)[1].split("\n}\n", 1)[0]
         # A closed console: a non-key event returns first, then one compare against the cached code, before any lookup.
         self.assertLess(toggle.index("key == nullptr"), toggle.index("code != console_key_code_"))
@@ -485,7 +484,7 @@ class ConsoleOverlayGpu(unittest.TestCase):
         return data
 
     def test_options_rows_are_drawn(self):
-        """The Controls page's Console key row and the Tweaks page's Developer console checkbox, captured for the PR."""
+        """The Controls page's Console key row, and the Tweaks page without a console switch, captured for the PR."""
         import sys
         with tempfile.TemporaryDirectory(prefix="console-options-") as temporary:
             directory = pathlib.Path(temporary).resolve()
@@ -512,7 +511,7 @@ class ConsoleOverlayGpu(unittest.TestCase):
                 if page == "keyboard":
                     self.assertEqual(snapshot["IDC_CONSOLE_KEY"]["text"], "QuoteLeft")
                 else:
-                    self.assertEqual(snapshot["IDC_DEVELOPER_CONSOLE"]["value"], 1)
+                    self.assertNotIn("IDC_DEVELOPER_CONSOLE", snapshot)
 
     def test_main_menu(self):
         data = self.check("menu", game=False)

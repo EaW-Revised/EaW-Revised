@@ -52,8 +52,8 @@ class ReleaseBuildsTest(unittest.TestCase):
         self.manifest(builds.MANIFESTS[0], build_id)
         return self.root
 
-    def manifest(self, name: str, build_id: str) -> None:
-        (self.root / name).write_text(json.dumps({"build_id": build_id}), encoding="utf-8")
+    def manifest(self, name: str, build_id: str, version: str = "1.2.3") -> None:
+        (self.root / name).write_text(json.dumps({"tag": "v" + version, "version": version, "build_id": build_id}), encoding="utf-8")
 
     def run_main(self) -> int:
         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
@@ -95,6 +95,29 @@ class ReleaseBuildsTest(unittest.TestCase):
     def test_two_labels_of_one_commit_fail(self):
         _, problems = builds.check(self.release(binary(ONE, "1.2.3-preview.2"), binary(ONE, "1.2.3")))
         self.assertTrue(any("cannot join each other" in problem for problem in problems))
+
+    def test_a_preview_whose_programs_report_the_plain_version_fails(self):
+        preview = "1.2.3-preview.2"
+        self.release(binary(ONE, preview), binary(ONE, preview))
+        self.manifest(builds.MANIFESTS[0], ONE, preview)
+        self.assertEqual(builds.check(self.root, "v" + preview)[1], [])
+        self.assertEqual(builds.check(self.root)[1], [])  # without a tag the update manifest names the version
+        self.assertTrue(builds.check(self.root, "v1.2.3-preview.3")[1])
+        app = self.root / f"eaw-revised-v{preview}-macos-arm64.zip"
+        for label, problems in ((preview, 0), ("1.2.3", 1)):  # the published v0.3.16-preview.2 Mac app was the second case
+            with zipfile.ZipFile(app, "w") as archive:
+                archive.writestr("top/eawr_mods_service", binary(OTHER, label))
+            builds.update_manifest.write_macos(app, self.root, "v" + preview, OTHER)
+            found = builds.check(self.root)[1]
+            self.assertEqual(len(found), problems, found)
+        self.assertIn("calls itself 1.2.3, not 1.2.3-preview.2", found[0])
+        app.unlink()
+        (self.root / builds.MAC_MANIFEST).unlink()
+        self.release(binary(ONE), binary(ONE))
+        self.manifest(builds.MANIFESTS[0], ONE, preview)
+        self.assertEqual(len(builds.check(self.root)[1]), 2)  # both archives
+        self.manifest(builds.MANIFESTS[0], ONE)
+        self.assertEqual(len(builds.check(self.root, "v" + preview)[1]), 3)  # and the update feed
 
     def test_the_mac_app_is_its_own_build(self):
         """The public job builds it from the public tag, another commit than the pool's (it meets only Macs of that zip)."""

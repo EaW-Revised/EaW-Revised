@@ -118,19 +118,19 @@ core::Result<std::int64_t> GalacticSession::Impl::assign_technology(const Techno
             return technology_notice_handler ? technology_notice_handler({TechnologyNotice::Kind::assigned, id, tech, previous})
                 : core::Result<void>::success();
         });
-    if (!assigned) { failed = true; return Result::failure(assigned.error()); }
+    if (!assigned) { stop(assigned.error()); return Result::failure(assigned.error()); }
     if (assigned.value() && write.request_sound && observer && std::binary_search(observer->human_observers.begin(), observer->human_observers.end(), write.player) && technology_notice_handler) {
         auto notified = technology_notice_handler({TechnologyNotice::Kind::new_options, write.player, account->current_tech, previous});
-        if (!notified) { failed = true; return Result::failure(notified.error()); }
+        if (!notified) { stop(notified.error()); return Result::failure(notified.error()); }
     }
     return Result::success(account->current_tech);
 }
 void GalacticSession::set_technology_notice_handler(TechnologyNoticeHandler handler) {
     impl_->technology_notice_handler = std::move(handler);
 }
-core::Result<std::int64_t> GalacticSession::set_technology(const TechnologyWrite& write) {
-    using Result = core::Result<std::int64_t>;
-    auto& impl = *impl_;
+core::Result<void> GalacticSession::check_technology(const TechnologyWrite& write) const {
+    using Result = core::Result<void>;
+    const auto& impl = *impl_;
     if (impl.failed || !impl.economy || !impl.production)
         return Result::failure(detail::diagnostic(diagnostic_codes::invalid_setup, "technology writer requires live owners"));
     const auto account = std::find_if(impl.economy->players.begin(), impl.economy->players.end(),
@@ -139,6 +139,14 @@ core::Result<std::int64_t> GalacticSession::set_technology(const TechnologyWrite
         return Result::failure(detail::diagnostic(diagnostic_codes::invalid_setup, "unbound technology writer"));
     if (write.maximum == TechnologyMaximum::set_only && write.target < account->current_tech)
         return Result::failure(detail::diagnostic(diagnostic_codes::invalid_setup, "a maximum technology level below the current level is refused"));
+    return Result::success();
+}
+core::Result<std::int64_t> GalacticSession::set_technology(const TechnologyWrite& write) {
+    using Result = core::Result<std::int64_t>;
+    auto& impl = *impl_;
+    if (auto checked = check_technology(write); !checked) return Result::failure(checked.error());
+    const auto account = std::find_if(impl.economy->players.begin(), impl.economy->players.end(),
+        [&](const auto& row) { return row.player == write.player; });
     if (impl.journal_reserved && !native_journal_can_take(1)) // WST-57: the entry left belongs to a script's landing
         return Result::failure(detail::diagnostic(diagnostic_codes::resource_limit, "the galactic command journal is full"));
     std::vector<std::uint8_t> bytes;
@@ -169,16 +177,14 @@ core::Result<bool> GalacticSession::set_production_disabled(const PlayerId playe
     impl.refresh_snapshot();
     return core::Result<bool>::success(true);
 }
-core::Result<GalacticSession::ProductionLockReceipt> GalacticSession::apply_production_lock(const ProductionLockWrite& write) {
-    using Result = core::Result<ProductionLockReceipt>;
-    auto& impl = *impl_;
+core::Result<void> GalacticSession::check_production_lock(const ProductionLockWrite& write) const {
+    using Result = core::Result<void>;
+    const auto& impl = *impl_;
     if (impl.failed || !impl.economy || !impl.production)
         return Result::failure(detail::diagnostic(diagnostic_codes::invalid_setup, "production lock writer requires live owners"));
-    auto account = std::find_if(impl.economy->players.begin(), impl.economy->players.end(),
-        [&](const auto& row) { return row.player == write.player; });
-    auto player = std::find_if(impl.production->players.begin(), impl.production->players.end(),
-        [&](const auto& row) { return row.player == write.player; });
-    if (account == impl.economy->players.end() || player == impl.production->players.end())
+    const auto of_player = [&](const auto& row) { return row.player == write.player; };
+    if (std::none_of(impl.economy->players.begin(), impl.economy->players.end(), of_player)
+        || std::none_of(impl.production->players.begin(), impl.production->players.end(), of_player))
         return Result::failure(detail::diagnostic(diagnostic_codes::invalid_setup, "unbound production lock writer"));
     const auto& registry = impl.production->technology_types;
     const auto registered = [&](TypeId type) {
@@ -188,6 +194,17 @@ core::Result<GalacticSession::ProductionLockReceipt> GalacticSession::apply_prod
     };
     if (!registered(write.unlock) || !registered(write.lock))
         return Result::failure(detail::diagnostic(diagnostic_codes::invalid_setup, "production lock names an unregistered type"));
+    return Result::success();
+}
+core::Result<GalacticSession::ProductionLockReceipt> GalacticSession::apply_production_lock(const ProductionLockWrite& write) {
+    using Result = core::Result<ProductionLockReceipt>;
+    auto& impl = *impl_;
+    if (auto checked = check_production_lock(write); !checked) return Result::failure(checked.error());
+    auto account = std::find_if(impl.economy->players.begin(), impl.economy->players.end(),
+        [&](const auto& row) { return row.player == write.player; });
+    auto player = std::find_if(impl.production->players.begin(), impl.production->players.end(),
+        [&](const auto& row) { return row.player == write.player; });
+    const auto& registry = impl.production->technology_types;
     if (impl.journal_reserved && !native_journal_can_take(1)) // WST-57, as for a technology write
         return Result::failure(detail::diagnostic(diagnostic_codes::resource_limit, "the galactic command journal is full"));
     // A technology notice can call back into the world before this write is published. Preserve the
@@ -1680,7 +1697,7 @@ void GalacticSession::Impl::execute_object_sale(const GameCommand& command, std:
     events.push_back(event);
     // GHUD-S84: a zero refund does not call the positive-credit writer or its credit-goal callback.
     if (refund.raw() > 0) {
-        if (auto result = test_credit_condition(issuer->player, tick, events); !result) failed = true;
+        if (auto result = test_credit_condition(issuer->player, tick, events); !result) stop(result.error());
     }
 }
 
@@ -1706,6 +1723,7 @@ void GalacticSession::Impl::execute_production(const GameCommand& command, std::
             sorted_planets(), order.planet, issuer->player, economy_corruption ? &*economy_corruption : nullptr);
         if (!prepared) return reject(ProductionAdmission::resource_limit);
         adjusted = std::move(prepared).value();
+        if (tutorial_player(issuer->player)) adjusted->seconds = tutorial_build_seconds; // WST-146
         type = &*adjusted;
     }
     const auto changed = [&] {
@@ -1729,7 +1747,7 @@ void GalacticSession::Impl::execute_production(const GameCommand& command, std::
         if (!balance) return false;
         account.credits = balance.value();
         // WGEP-16/46/64: refund admission uses the committed recipient balance.
-        if (auto v = test_credit_condition(issuer->player, tick, events); !v) { failed = true; return false; }
+        if (auto v = test_credit_condition(issuer->player, tick, events); !v) { stop(v.error()); return false; }
         return true;
     };
     if (order.action != ProductionAction::buy) {
@@ -1766,7 +1784,7 @@ void GalacticSession::Impl::execute_production(const GameCommand& command, std::
     if (!entry.pay_as_you_go) {
         account.credits = adjusted_credits(account.credits, math::negate(entry.price).value(), one, account.credit_cap).value();
         // WGEP-16: debit admission reads the post-purchase account, not its prior balance.
-        if (auto v = test_credit_condition(issuer->player, tick, events); !v) { failed = true; return; }
+        if (auto v = test_credit_condition(issuer->player, tick, events); !v) return stop(v.error());
     }
     events.push_back(event); queue.push_back(entry); notify(GalacticEventKind::production_started, entry); changed();
 }
@@ -1790,7 +1808,7 @@ void GalacticSession::Impl::settle_human_orders(const PlayerId player, const std
         if (delta.raw() == 0) return;
         const auto balance = adjusted_credits(account.credits, delta, one, account.credit_cap);
         account.credits = balance ? balance.value() : account.credit_cap; // only a refund at the edge of the number range fails
-        if (auto tested = test_credit_condition(player, tick, events); !tested) failed = true;
+        if (auto tested = test_credit_condition(player, tick, events); !tested) stop(tested.error());
     };
     // Ordered by planet, queue and place in the queue: the orders share one account.
     for (std::size_t index = 0; index < production->planets.size(); ++index) {
@@ -1817,11 +1835,15 @@ void GalacticSession::Impl::settle_human_orders(const PlayerId player, const std
     }
 }
 
-void GalacticSession::Impl::follow_faction_control(const PlayerId player, const std::uint64_t tick, std::vector<GalacticEvent>& events) {
+void GalacticSession::Impl::follow_faction_control(const PlayerId player, const bool human_before, const std::uint64_t tick, std::vector<GalacticEvent>& events) {
     if (!seat_control) return;
     const auto& controllers = seat_control->control.controllers;
     const bool human = std::any_of(controllers.begin(), controllers.end(),
         [&](const auto& row) { return row.player == player && row.kind == FactionControl::human; });
+    if (human && !human_before) { // a second human who joins, or one of two who leaves, changes nothing here
+        if (auto dropped = drop_planned_invasions(player, tick, events); !dropped) return stop(dropped.error());
+        if (faction_taken_handler) faction_taken_handler(player);
+    }
     const auto row_of = [&](auto& rows) { return std::find_if(rows.begin(), rows.end(), [&](const auto& row) { return row.player == player; }); };
     if (production && economy) {
         const auto began = row_of(setup.production->players);
@@ -1992,24 +2014,41 @@ core::Result<bool> GalacticSession::finish_native_production_task(EntityId build
 }
 
 // RCC-101: make only each owned planet's current fronts due for normal service.
+void GalacticSession::Impl::complete_production_fronts(const PlayerId player, const bool standing) {
+    const auto owners = sorted_planets();
+    for (auto& producer : production->planets) {
+        if (producer.queues[0].empty() && producer.queues[1].empty()) continue;
+        const auto owner = std::lower_bound(owners.begin(), owners.end(), producer.planet,
+            [](const auto& row, auto id) { return row.id < id; });
+        if (owner == owners.end() || owner->id != producer.planet || owner->owner != player) continue;
+        for (auto& queue : producer.queues) if (!queue.empty()) {
+            auto& front = queue.front();
+            if (standing && front.duration_frames == 0 && front.last_remaining.raw() == 0) continue;
+            front.start_frame = clock.galactic_frame;
+            front.duration_frames = 0;
+            front.last_remaining = Fixed{};
+            dirty[8] = true;
+        }
+    }
+}
+
 core::Result<void> GalacticSession::debug_complete_production(PlayerId player) {
     auto& impl = *impl_;
     if (impl.failed || !impl.production) return invalid("debug complete requires production");
-    const auto planets = impl.sorted_planets();
-    for (auto& producer : impl.production->planets) {
-        const auto owner = std::lower_bound(planets.begin(), planets.end(), producer.planet,
-            [](const auto& row, auto id) { return row.id < id; });
-        if (owner == planets.end() || owner->id != producer.planet || owner->owner != player) continue;
-        for (auto& queue : producer.queues) if (!queue.empty()) {
-            queue.front().start_frame = impl.clock.galactic_frame;
-            queue.front().duration_frames = 0;
-            queue.front().last_remaining = Fixed{};
-        }
-    }
+    impl.complete_production_fronts(player, false);
     impl.dirty[8] = true;
     impl.refresh_snapshot();
     return core::Result<void>::success();
 }
+
+void GalacticSession::set_instant_build(const PlayerId player, const bool on) {
+    auto& holders = impl_->instant_build_players;
+    const auto at = std::lower_bound(holders.begin(), holders.end(), player);
+    const bool held = at != holders.end() && *at == player;
+    if (on && !held) holders.insert(at, player);
+    else if (!on && held) holders.erase(at);
+}
+const std::vector<PlayerId>& GalacticSession::instant_build_players() const noexcept { return impl_->instant_build_players; }
 
 void GalacticSession::set_construct_story_handler(ConstructStoryHandler handler) {
     impl_->construct_story_handler = std::move(handler);
@@ -2019,6 +2058,13 @@ core::Result<void> GalacticSession::Impl::service_production(const PartitionExec
     std::vector<GalacticEvent>& events, bool pending_conflict) {
     production_producers = 0; production_entries = 0;
     if (!production || active_producers.empty()) return core::Result<void>::success();
+    // #13445: the standing `complete`, before the entries are checked and staged. The holders are the few players who typed it; an AI
+    // that runs a faction whose player left gains nothing.
+    for (const auto holder : instant_build_players) {
+        const bool human = seat_control ? human_controls(holder) : std::any_of(seats.begin(), seats.end(),
+            [&](const auto& row) { return row.active && row.player == holder && row.kind == SeatKind::human; });
+        if (human) complete_production_fronts(holder, true);
+    }
     const std::vector<std::size_t> producers(active_producers.begin(), active_producers.end());
     using Queues = std::array<std::vector<ProductionEntry>, 2>;
     std::vector<Queues> staged(producers.size());

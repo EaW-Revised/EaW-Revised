@@ -492,6 +492,26 @@ bool hardpoint_disabled(const DurabilityState& state, const std::size_t index) n
     return index < state.disabled.size() && state.disabled[index];
 }
 
+std::vector<std::uint32_t> restore_full_health(const DurabilityProfile& profile, DurabilityState& state) {
+    std::vector<std::uint32_t> restored;
+    state.hull = profile.max_hull;
+    for (std::size_t index = 0; index < profile.hardpoints.size(); ++index) {
+        const auto maximum = profile.hardpoints[index].max_health;
+        if (!profile.hardpoints[index].destroyable || maximum.raw() <= 0) continue; // HD-06
+        const bool disabled = hardpoint_disabled(state, index);
+        if (disabled || hardpoint_destroyed(profile, state, index)) restored.push_back(static_cast<std::uint32_t>(index));
+        state.hardpoints[index] = maximum;
+        if (!disabled) continue;
+        state.disabled[index] = false;
+        if (index < state.repairing_players.size()) state.repairing_players[index].clear(); // nothing left to pay for
+    }
+    if (shields_online(profile, state)) {
+        state.shields = profile.max_shields;
+        if (profile.max_shields.raw() > 0) state.depleted_frame.reset(); // DG-08: a full shield has no depletion effect
+    }
+    return restored;
+}
+
 void carry_station_hardpoints(const DurabilityProfile& previous_profile, const DurabilityState& previous,
     const DurabilityProfile& replacement_profile, DurabilityState& replacement) {
     replacement.disabled.resize(replacement.hardpoints.size());

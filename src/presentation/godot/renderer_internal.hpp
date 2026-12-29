@@ -177,6 +177,7 @@ public:
         // unskinned), or -1. Such a piece can draw without an engine skeleton.
         std::int32_t rigid_bone{-1};
         Transform3D rigid_rest{}; // that bone in the rest pose, in which the vertices are stored
+        bool light_axis{};        // that bone turns about its own upright axis towards the light (T-10)
         RID texture;
         // Per-binding textures (upload with BindingTexture entries), by name.
         std::vector<std::pair<std::string, RID>> binding_textures;
@@ -282,6 +283,7 @@ public:
         // Shadow policy the RID got when it was created. set_casts_shadows only affects instances
         // created afterwards, so batching keys on this value, never on the asset's current flag.
         bool created_casts{true};
+        bool shadow_only{}; // the asset's flag when the RID was created
         bool reserved_proxy{};
         bool applied_visible{true};
         std::uint64_t category_submit_frame{~std::uint64_t{0}};
@@ -289,6 +291,9 @@ public:
         render_categories::Role category_role{render_categories::Role::unknown};
         mutable bool category_casts{true};
         bool band_hidden{}, group_hidden{}, part_hidden{};
+        bool light_far{}; // a shadow mesh too far towards the light (DEV-64)
+        std::uint32_t caster_slot{}; // see caster_pieces_
+        std::optional<std::array<float, 4>> object_sphere{}; // see set_object_sphere
         mutable RID diagnostic_cast_rid;
         mutable RenderingServer::ShadowCastingSetting diagnostic_cast_setting{RenderingServer::SHADOW_CASTING_SETTING_ON};
         // Instanced hulls (opt-in): while batched the retained instance stays, hidden, and its
@@ -299,6 +304,10 @@ public:
         // that bone's palette matrix; the engine instance carries object_transform x bone_transform.
         std::int32_t rigid_bone{-1};
         Transform3D bone_transform{};
+        // T-10: the turn towards the light, taken before the bone's palette matrix. Worked out when the piece is made or moved
+        // and when the light changes, never per pose. Empty for every other piece.
+        std::optional<Transform3D> light_turn{};
+        bool light_due{}; // its pose had collapsed the bone, so the next submit tries again
         std::array<float, 4> local_sphere{0.0F, 0.0F, 0.0F, -1.0F}; // of its mesh, centre xyz + radius; negative: not known
         space::ParkedPlace parking{};                               // see send_place
         float wind_push{}; // how far the wind can push its grass cards, in the world
@@ -488,6 +497,12 @@ public:
     [[nodiscard]] bool scene_bloom_active() const noexcept { return scene_bloom_active_; }
 
     void set_casts_shadows(const sim::AssetId asset_id, const bool casts);
+    void set_shadow_only(const sim::AssetId asset_id, const bool shadow_only);
+    // A shadow-only piece never gets another setting, which would show it. Where its shadow is left out, shown() hides it.
+    [[nodiscard]] RenderingServer::ShadowCastingSetting shadow_setting(const sim::AssetId asset_id, const bool casts) const {
+        return shadow_only_.contains(asset_id) ? RenderingServer::SHADOW_CASTING_SETTING_SHADOWS_ONLY
+            : casts ? RenderingServer::SHADOW_CASTING_SETTING_ON : RenderingServer::SHADOW_CASTING_SETTING_OFF;
+    }
 
     // Live counts over registered resources: a failed upload is not counted
     // and a released resource is subtracted.
@@ -534,7 +549,7 @@ public:
     [[nodiscard]] core::Result<bool> upload_translation(sim::AssetId asset, const ModelView& model,
         const assets::Texture& texture, ModelUpload retained_model, const MaterialDescription* overrides = nullptr,
         GodotRenderer::ShaderScene scene = GodotRenderer::ShaderScene::world,
-        ComposeTextureCache* compose = nullptr);
+        ComposeTextureCache* compose = nullptr, float depth_scale = 1.0F);
     std::shared_ptr<TranslationState> translation_;
     void reset_translation_material(sim::AssetId asset);
     void share_hull(RenderingServer& rendering, sim::AssetId asset);
@@ -647,6 +662,7 @@ public:
     // OS-R1..OS-R3: the occlusion silhouette overlay (renderer_instances.cpp).
     void set_occlusion_silhouette(sim::EntityId entity_id, const std::array<std::uint8_t, 3>& rgb, std::uint8_t alpha);
     void clear_occlusion_silhouette(sim::EntityId entity_id);
+    void show_occlusion_silhouette(sim::EntityId entity_id, bool shown);
     void apply_occlusion_silhouette(RenderingServer& rendering, sim::EntityId entity_id, const Instance& instance) const;
     void release_silhouette_material(RenderingServer* rendering, std::uint32_t key);
     void copy_instance_pose(sim::EntityId source, sim::EntityId target, float light_factor);
@@ -699,10 +715,11 @@ public:
     [[nodiscard]] static bool shown(const Instance& instance, const bool requested) {
         return render_categories::engine_visible(instance.category_role, requested)
             && !(instance.band_hidden && !render_categories::ablation.starts_with("shadows-band-"))
-            && !instance.group_hidden && !instance.part_hidden && !instance.faded_out && !instance.translation_failed;
+            && !instance.group_hidden && !instance.part_hidden && !instance.faded_out && !instance.translation_failed
+            && !(instance.shadow_only && (instance.band_hidden || !render_categories::engine_casts(true)));
     }
     static void apply_visibility(RenderingServer& rendering, Instance& instance, bool requested) {
-        const bool applied = shown(instance, requested) && !instance.batch_hidden;
+        const bool applied = shown(instance, requested) && !instance.batch_hidden && !instance.light_far;
         if (instance.applied_visible != applied) {
             rendering.instance_set_visible(instance.rid, applied);
             instance.applied_visible = applied;
@@ -801,12 +818,13 @@ private:
         std::array<float, 4> local_sphere{};          // rest-pose centre xyz + radius
         std::vector<float> transforms;                // capacity * 12, row-major 3x4 per slot
         std::vector<std::array<float, 4>> spheres;    // per-slot world bounding sphere
+        std::vector<std::array<float, 4>> casters;    // of shadow meshes: per slot the caster_sphere, by which the limit goes
     };
     struct BatchCounters final { std::uint64_t flushes{}, uploads{}, audits{}, repairs{}, key_builds{}, slots_seen{}, slots_drawn{}; };
     [[nodiscard]] bool batch_active() const noexcept;
     void batch_mark(sim::EntityId entity);
     void batch_mark_asset(sim::AssetId asset);
-    void batch_write_transform(sim::EntityId entity, const Instance& instance);
+    void batch_write_transform(sim::EntityId entity, Instance& instance);
     void batch_update(RenderingServer& rendering, bool advance = true);
     void batch_forget(RenderingServer* rendering, sim::EntityId entity, Instance& instance);
     void batch_shutdown(RenderingServer& rendering);
@@ -828,8 +846,24 @@ private:
     mutable BatchCounters batch_counters_;
     // The camera as set_camera last saw it, for the group upload's view cull; view_serial_ moves whenever it changes.
     std::optional<space::ViewCull> view_cull_;
-    std::array<float, 11> view_numbers_{};
+    std::array<float, 13> view_numbers_{};
     std::uint64_t view_serial_{};
+    // DEV-64: how far towards the light an object may stand and still cast. Empty: anywhere.
+    struct CasterPiece final { Instance* instance{}; std::array<float, 4> sphere{}; bool left_out{}; };
+    std::optional<lighting::caster_reach::View> reach_view_;
+    std::optional<double> caster_limit_;
+    lighting::caster_reach::Point caster_toward_{};
+    std::vector<CasterPiece> caster_pieces_; // every shadow mesh without an engine skeleton; Instance::caster_slot is its index + 1
+    std::uint64_t caster_switches_{};
+    void update_caster_limit(RenderingServer& rendering);
+    void place_caster(RenderingServer& rendering, Instance& instance); // it is new, stands elsewhere or got a skeleton
+    void forget_caster(Instance& instance);
+    void set_object_sphere(sim::EntityId entity_id, const std::array<float, 4>& sphere);
+    [[nodiscard]] static bool always_casts(const Instance& instance) noexcept;
+    [[nodiscard]] std::array<float, 4> caster_sphere(const Instance& instance) const;
+    std::unordered_map<sim::EntityId, std::array<float, 4>> object_spheres_;
+    void leave_out_caster(RenderingServer& rendering, CasterPiece& piece);
+    [[nodiscard]] GodotRenderer::CasterReachStats caster_reach_stats() const;
     // The direction the sun's light travels, long enough to reach the view from anywhere on the map; zero without shadows.
     [[nodiscard]] std::array<float, 3> shadow_sweep() const;
     // The camera or the light changed: the groups upload again, and objects waiting out of view are sent if they are in it now.
@@ -871,6 +905,8 @@ private:
     // battle. Candidates are noted when an instance gets its asset and dropped lazily once gone or not billboarded;
     // an upload that gives a resource billboard bones makes the next set_camera rebuild the set from all instances.
     void note_billboard_candidate(sim::EntityId entity, sim::AssetId asset);
+    bool turn_to_light(sim::EntityId entity, Instance& instance, const Resource& resource);
+    [[nodiscard]] GodotRenderer::LightAxisStats light_axis_stats() const;
     void refresh_billboards(RenderingServer& rendering, const sim::EntityId entity,
                             const Instance& instance, const Resource& resource);
 
@@ -1071,6 +1107,7 @@ private:
     Ref<Image> sky_cube_image_;
     std::optional<std::array<std::array<float, 3>, 6>> sky_cube_means_;
     std::set<sim::AssetId> non_casting_;
+    std::set<sim::AssetId> shadow_only_;
     std::size_t shadow_receiving_{};
     std::size_t shadow_variant_failures_{};
     detail::ResourceLeaseLedger leases_;
@@ -1133,8 +1170,9 @@ private:
     // shared by every entity of that colour and freed with its last user.
     struct SilhouetteMaterial final { RID mark, draw; std::uint32_t users{}; };
     std::unordered_map<sim::EntityId, std::uint32_t> silhouettes_;
+    std::unordered_set<sim::EntityId> silhouettes_held_; // set, but not drawn now (OS-08): the mark pass alone
     std::unordered_map<std::uint32_t, SilhouetteMaterial> silhouette_materials_;
-    RID silhouette_mark_shader_, silhouette_draw_shader_;
+    RID silhouette_mark_shader_, silhouette_draw_shader_, silhouette_held_material_;
     detail::MissingAssetWaits missing_waits_;
     std::vector<GodotRenderer::SubmissionEvidence> submission_evidence_;
     // #888: the submission state kept between frames. The order's resource
@@ -1148,6 +1186,8 @@ private:
     std::uint64_t submit_serial_{};
     std::uint64_t billboard_generation_{};
     std::uint64_t billboard_applied_generation_{};
+    bool light_axis_stale_{};       // the light stands elsewhere: the next submit turns the light-axis pieces
+    std::uint64_t light_turns_{};   // how often one was turned
     detail::DiagnosticBuffer diagnostics_;
     std::map<sim::AssetId, FogConsumer> fog_consumers_;
     std::map<GodotRenderer::ExternalFogHandle, ExternalFogConsumer> external_fog_consumers_;

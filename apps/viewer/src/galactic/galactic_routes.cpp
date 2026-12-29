@@ -127,7 +127,7 @@ void GalacticMode::State::update_fleet_route_preview() {
     // GHUD-S103: a held unit cell draws no hyperspace band.
     if (!dragged_fleet || !dragged_members.empty() || !fleet_drag_receiver || !published_snapshot || !galaxy || tactical || loading
         || !map_input.gates.galactic || !map_input.gates.hud_enabled || !map_input.gates.world_allowed()
-        || map_input.gates.tutorial_locked || map_input.gates.action_menu || map_input.gates.selection_locked
+        || map_input.gates.tutorial_locked || map_input.gates.action_menu
         || retreat_dialog_open || battle_prompt_holds_orders()
         || !pause_allows(presentation::GalacticPausedAction::fleet_move)) { clear(); return; }
     const auto fleets = published_snapshot->fleets();

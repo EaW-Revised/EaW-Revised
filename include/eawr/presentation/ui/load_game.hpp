@@ -85,7 +85,7 @@ struct LoadGameEntry final {
     std::string date_text;
     bool playable{};
     std::string problem;  // why it is not
-    bool cheated{};       // DC-4 #8372 / DC-3 #8377: a saved game that used debug commands (battle or galaxy); the list row shows a marker
+    bool cheated{};       // DC-4 #8372 / DC-3 #8377: a saved game that used debug commands, or whose multiplayer host allowed them (DC-7 #8374); the list row shows a marker
     bool this_pc_only{};  // #8876: a multiplayer save written by one player after the match ended; the list row shows a marker
 };
 
@@ -205,6 +205,10 @@ public:
     // Selects the saved game `name` (its stored save name) and says whether it can be loaded now.
     [[nodiscard]] ResumeStep resume(std::string_view name);
 
+    // A refusal can arrive after the initial selection, during mod review or restore.
+    [[nodiscard]] bool return_to_menu_on_refusal() const noexcept { return resuming_; }
+    void cancel_resume() noexcept { resuming_ = false; }
+
     // The Load button: a selected readable saved game while a launcher exists, or a selected
     // playable recording.
     [[nodiscard]] bool can_load() const noexcept;
@@ -228,6 +232,7 @@ private:
     std::string saved_problem_;
     std::string saved_load_unavailable_{std::string(no_restore_launcher_reason)};
     bool show_recordings_{};
+    bool resuming_{};
     std::optional<std::size_t> selected_;
 };
 

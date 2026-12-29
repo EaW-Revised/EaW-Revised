@@ -12,9 +12,9 @@
 namespace eawr::presentation::ui {
 
 // Project visibility extension; the authored scale remains the input. Owner choice: 3 reads too big in
-// a land battle, which takes 70% of it (2.1).
+// a land battle, which takes 40% of it (1.2).
 inline constexpr sim::math::Fixed beacon_space_model_scale = sim::math::Fixed::from_raw(3 * sim::math::Fixed::scale);
-inline constexpr sim::math::Fixed beacon_land_model_scale = sim::math::Fixed::from_raw(21 * sim::math::Fixed::scale / 10);
+inline constexpr sim::math::Fixed beacon_land_model_scale = sim::math::Fixed::from_raw(12 * sim::math::Fixed::scale / 10);
 [[nodiscard]] inline std::optional<std::int64_t> beacon_cooldown_label(double remaining) noexcept {
     if (!std::isfinite(remaining) || remaining <= 0.0) return std::nullopt;
     const double rounded = std::ceil(remaining);

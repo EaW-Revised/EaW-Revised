@@ -186,8 +186,9 @@ With `idle`:
   (7 frames at 15 fps read 8 of 600 samples one frame early); `sample_tick`
   exists for this and `Player::sample` is unchanged for its other consumers.
   It requires an integral frame rate. EffectMode keeps its binary32
-  `n × (1/30 s)` expression. The advance delta is 0 for `n = 0` and 1/30 s
-  after, as for the static path.
+  `n × (1/30 s)` expression. The advance delta is 0 for `n = 0` and 0.03 s
+  after, as for the static path: particles step by the scene clock, poses do
+  not (PS-42 in [walks/particles.md](walks/particles.md)).
 - **Frame.** The host frame is the placement's Q24 transform composed with
   the proxy bone's sampled Q24 model frame (`fixed_model_frame`, the
   conversion bind-pose admission uses), converted by `source_emitter_frame`.

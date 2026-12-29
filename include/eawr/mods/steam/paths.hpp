@@ -17,7 +17,7 @@ namespace fs = std::filesystem;
 [[nodiscard]] std::string lower_ascii(std::string_view text);
 [[nodiscard]] std::wstring widen_ascii(std::string_view text);
 
-// directory/name, matched ignoring ASCII case; nullopt when nothing matches.
+// directory/name, matched ignoring ASCII case: the exact spelling, else the first in name order; nullopt when nothing matches.
 [[nodiscard]] std::optional<fs::path> find_child_ci(const fs::path& directory, std::string_view name);
 
 // True when both paths name the same place (existing paths by identity, others by normalised text).

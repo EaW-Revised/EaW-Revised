@@ -893,8 +893,7 @@ void GalacticMode::State::update_fleet_projection(const std::shared_ptr<const si
         [&health](const sim::galactic::TypeId type) -> std::optional<std::uint32_t> { return galactic_view::stack_health_rank(health(type)); },
         indices, hero_preference.rank, departing_transports, ground_hero_preference ? 1U : 0U, unknown_unit_lookup()};
     fleet_projection_cache.update(source, inputs);
-    if (fleet_projection_cache.last_full()) fleet_icons_all_dirty = true;
-    for (const auto planet : fleet_projection_cache.last_changed()) fleet_icon_dirty.push_back(planet);
+    fleet_icon_cache.note(fleet_projection_cache);
     if (options.hud_verify) {
         // Developer verify mode (--eawr-galactic-hud-verify yes): the incremental projection equals a full one.
         ++hud_verify_checks;
@@ -904,6 +903,12 @@ void GalacticMode::State::update_fleet_projection(const std::shared_ptr<const si
             if (hud_verify_detail.empty()) hud_verify_detail = "fleet projection planet " + std::to_string(*planet);
         }
     }
+}
+
+void GalacticMode::State::reset_fleet_projection() {
+    shown_fleet_cards.fill(nullptr); // these point into the projection; the next card update fills them again
+    fleet_projection_cache.reset();
+    fleet_icon_cache.reset();
 }
 
 const sim::galactic::FleetIntelligence* GalacticMode::State::project_publication_fleets(
@@ -945,38 +950,23 @@ void GalacticMode::State::rebuild_fleet_projection() {
     split_fleet_planets.clear();
     for (const auto& [planet, cards] : by_planet)
         if (viewer::galactic::foreign_sides_split(cards)) split_fleet_planets.insert(planet);
-    // #8428: a planet's icons read only its own cards and presence, so only the planets a projection update changed
-    // since the last pass are recomputed (every planet after a full projection or another stack texture count).
-    if (stacks.size() != fleet_icon_textures) { fleet_icon_textures = stacks.size(); fleet_icons_all_dirty = true; }
     const auto icons_for = [&](const galactic_view::ObjectId planet, const std::vector<const sim::galactic::ObservedFleet*>& cards) {
         const auto other = aware_other.find(planet);
         const auto aware = other == aware_other.end() ? std::nullopt : std::optional{other->second};
         return viewer::galactic::fleet_stack_icons(cards, health, stacks.size(), aware, hero_preference);
     };
-    if (fleet_icons_all_dirty) {
-        fleet_icon_cache.clear();
-        for (const auto& [planet, cards] : by_planet) fleet_icon_cache.emplace(planet, icons_for(planet, cards));
-    } else {
-        std::sort(fleet_icon_dirty.begin(), fleet_icon_dirty.end());
-        fleet_icon_dirty.erase(std::unique(fleet_icon_dirty.begin(), fleet_icon_dirty.end()), fleet_icon_dirty.end());
-        for (const auto planet : fleet_icon_dirty) {
-            const auto cards = by_planet.find(planet);
-            if (cards == by_planet.end()) fleet_icon_cache.erase(planet);
-            else fleet_icon_cache.insert_or_assign(planet, icons_for(planet, cards->second));
-        }
-    }
-    fleet_icons_all_dirty = false; fleet_icon_dirty.clear();
+    const auto& cached_icons = fleet_icon_cache.update(stacks.size(), by_planet, icons_for);
     if (options.hud_verify) {
         ++hud_verify_checks;
-        std::map<galactic_view::ObjectId, std::vector<viewer::galactic::FleetStackIcon>> full;
+        galactic_view::FleetIconCache::Icons full;
         for (const auto& [planet, cards] : by_planet) full.emplace(planet, icons_for(planet, cards));
-        if (full != fleet_icon_cache) {
+        if (full != cached_icons) {
             ++hud_verify_mismatches;
             if (hud_verify_detail.empty()) hud_verify_detail = "fleet stack icons";
         }
     }
     std::vector<std::pair<galactic_view::ObjectId, const viewer::galactic::FleetStackIcon*>> placed;
-    for (const auto& [planet, icons] : fleet_icon_cache) for (const auto& icon : icons) placed.emplace_back(planet, &icon);
+    for (const auto& [planet, icons] : cached_icons) for (const auto& icon : icons) placed.emplace_back(planet, &icon);
     icons_timer.finish();
     for (auto& [key, badge] : fleet_badges) badge.shown = false;
     { const auto measured = measure_zoom(FramePhase::fleet_ground); rebuild_ground_badges(); }

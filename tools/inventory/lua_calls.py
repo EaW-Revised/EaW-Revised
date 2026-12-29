@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import dataclasses
 import struct
-from collections import deque
+from collections import defaultdict, deque
 from typing import Any, Iterable
 
 PGLUA_HEADER = bytes.fromhex("1b4c757051010404040608090908b6099368e7f57d41")
@@ -39,9 +39,18 @@ KEYWORDS = {"and", "break", "do", "else", "elseif", "end", "false", "for", "func
 MULTI = ("...", "..", "==", "~=", "<=", ">=")
 
 
-def lex_lua(text: str) -> list[Token]:
+def lex_lua(text: str, errors: list[LuaError] | None = None) -> list[Token]:
+    """The tokens of a script. With `errors`, text no token fits is left out and noted there instead of raised."""
     out: list[Token] = []
     i, line, col = 0, 1, 1
+
+    def bad(message: str, start: int, end: int) -> None:
+        nonlocal i
+        error = LuaError(message, line, col)
+        if errors is None: raise error
+        errors.append(error)
+        advance(text[start:end])
+        i = end
 
     def advance(raw: str) -> None:
         nonlocal line, col
@@ -61,7 +70,7 @@ def lex_lua(text: str) -> list[Token]:
             if text.startswith("--[[", i):
                 end = text.find("]]", i + 4)
                 if end < 0:
-                    raise LuaError("unterminated long comment", line, col)
+                    bad("unterminated long comment", start, len(text)); continue
                 i = end + 2
             else:
                 end = text.find("\n", i + 2)
@@ -71,16 +80,16 @@ def lex_lua(text: str) -> list[Token]:
             sl, sc, start = line, col, i
             end = text.find("]]", i + 2)
             if end < 0:
-                raise LuaError("unterminated long string", line, col)
+                bad("unterminated long string", start, len(text)); continue
             i = end + 2; raw = text[start:i]; advance(raw)
             out.append(Token("string", raw, sl, sc)); continue
         if c in "'\"":
-            sl, sc, quote, start = line, col, c, i
+            sl, sc, quote, start, problem = line, col, c, i, None
             i += 1
             while i < len(text):
                 if text[i] == "\\":
                     if i + 1 >= len(text):
-                        raise LuaError("unterminated quoted string", sl, sc)
+                        problem = "unterminated quoted string"; i += 1; break
                     # Lua short strings may continue across a physical line only
                     # when the line ending is escaped.  Treat CRLF as one escaped
                     # newline; an unescaped CR or LF remains a lexical error.
@@ -90,12 +99,14 @@ def lex_lua(text: str) -> list[Token]:
                         i += 2
                     continue
                 if text[i] in "\r\n":
-                    raise LuaError("unescaped newline in quoted string", sl, sc)
+                    problem = "unescaped newline in quoted string"; break
                 if i < len(text) and text[i] == quote:
                     i += 1; break
                 i += 1
             else:
-                raise LuaError("unterminated quoted string", sl, sc)
+                problem = "unterminated quoted string"
+            if problem:
+                bad(problem, start, min(i, len(text))); continue
             raw = text[start:i]; advance(raw); out.append(Token("string", raw, sl, sc)); continue
         if c.isalpha() or c == "_":
             sl, sc, start = line, col, i
@@ -117,7 +128,7 @@ def lex_lua(text: str) -> list[Token]:
             out.append(Token("symbol", matched, line, col)); advance(matched); i += len(matched); continue
         if c in "+-*/^=<>;:,(){}[].%#":
             out.append(Token("symbol", c, line, col)); advance(c); i += 1; continue
-        raise LuaError(f"unexpected character U+{ord(c):04X}", line, col)
+        bad(f"unexpected character U+{ord(c):04X}", i, i + 1)
     out.append(Token("eof", "<eof>", line, col))
     return out
 
@@ -128,6 +139,7 @@ class Expr:
     token: Token
     value: Any = None
     children: list["Expr"] = dataclasses.field(default_factory=list)
+    root: str | None = None  # a name: the variable it means, as a key of LuaParser.variables
 
 
 @dataclasses.dataclass(frozen=True)
@@ -142,6 +154,31 @@ class CallSite:
     reason: str | None
     opcode: str
     function: str | None = None  # outermost named enclosing function; None = file top level (source calls only)
+    member: str | None = None  # the called field or method name, also when the receiver has no static name (source only)
+    callee: str | None = None  # the called variable, then the fields that lead from it: "local#3.Name" (source calls only)
+
+
+@dataclasses.dataclass
+class Variable:
+    """What a script does with one variable, as far as it decides which functions a call of a member can reach. Every use of
+    the variable is either one of the kinds listed here or counted as `loose`."""
+    # What it is given: table (a constructor) | function | alias (and the path it was read from) | unknown. Nothing for nil
+    # and plain values.
+    values: list[tuple[str, str | None]] = dataclasses.field(default_factory=list)
+    # The fields written with a literal key: function | method (`function Table:Name()`) | other.
+    members: dict[str, set[str]] = dataclasses.field(default_factory=dict)
+    read: set[str] = dataclasses.field(default_factory=set)  # the fields read or called with a dot, `?` for a computed key
+    passed: set[str] = dataclasses.field(default_factory=set)  # the names called as `Table:Name()`, which hands the table over
+    loose: int = 0  # all other uses (a second name, an argument, a result, a write with a computed key, ...)
+
+
+class Scope(dict):
+    """The local variables of one block: name -> alias. `roots` gives each its own key in LuaParser.variables, so that two
+    locals of one name stay apart."""
+
+    def __init__(self):
+        super().__init__()
+        self.roots: dict[str, str] = {}
 
 
 class LuaParser:
@@ -152,9 +189,13 @@ class LuaParser:
         self.tokens = lex_lua(text)
         self.pos = 0
         self.calls: list[CallSite] = []
-        self.scopes: list[dict[str, str | None]] = [{}]
+        self.scopes: list[Scope] = [Scope()]
         self.script_globals: set[str] = set()
         self.function_stack: list[str] = []
+        # A global variable by its name, a local one as "name#3" with the number of its declaration, the self of the methods
+        # of a table as "self#" and the table's key.
+        self.variables: defaultdict[str, Variable] = defaultdict(Variable)
+        self._declared = 0
 
     @property
     def tok(self) -> Token: return self.tokens[self.pos]
@@ -185,8 +226,91 @@ class LuaParser:
             self.statement()
             self.accept(";")
 
+    def root_of(self, name: str) -> str:
+        return next((s.roots[name] for s in reversed(self.scopes) if name in s.roots), name)
+
+    def declare(self, name: str, alias: str | None = None, kind: str | None = None) -> str:
+        self._declared += 1
+        root = f"{name}#{self._declared}"
+        self.scopes[-1][name], self.scopes[-1].roots[name] = alias, root
+        if kind: self.variables[root].values.append((kind, None))
+        return root
+
+    def settle(self, expr: Expr) -> bool:
+        """Every use of a variable counts as loose when it is read (prefix_expression). This takes that back for a use that
+        cannot give the table another name or write it. False when the expression is not just a variable."""
+        if expr.kind != "name": return False
+        self.variables[expr.root].loose -= 1
+        return True
+
+    def reach(self, expr: Expr) -> Expr:
+        """Notes that the field or method `expr` of a variable is used, which leaves the variable itself where it is."""
+        key = self.key_of(expr)
+        if self.settle(expr.children[0]) and key:
+            variable = self.variables[expr.children[0].root]
+            (variable.passed if expr.kind == "method" else variable.read).add(key)
+        return expr
+
+    def key_of(self, expr: Expr) -> str | None:
+        """The field an expression names, `?` when it is computed, None when no function can be called by that name."""
+        if expr.kind in ("field", "method"): return expr.value
+        return self.literal_key(expr.children[1]) if expr.kind == "index" else None
+
+    @staticmethod
+    def literal_key(expr: Expr) -> str | None:
+        if expr.kind != "literal" or expr.token.value == "...": return "?"
+        text = expr.token.value
+        if expr.token.kind != "string": return None
+        if "\\" in text or text.startswith("[["): return "?"  # not worth decoding
+        return text[1:-1] if text[1:-1].isidentifier() else None
+
+    def path_of(self, expr: Expr) -> str | None:
+        """The variable and the fields that lead to a value; None for a value they do not name."""
+        if expr.kind == "name": return expr.root
+        key = self.key_of(expr)
+        base = self.path_of(expr.children[0]) if key and key != "?" else None
+        return f"{base}.{key}" if base else None
+
+    def kinds_of(self, expr: Expr) -> list[tuple[str, str | None]]:
+        """What an expression can give, as in Variable.values."""
+        if expr.kind in ("table", "function"): return [(expr.kind, None)]
+        if expr.kind == "literal" and expr.token.value != "..." or expr.kind == "unary" and expr.value == "not": return []
+        if expr.kind == "binary" and expr.value in ("or", "and"):
+            sides = expr.children if expr.value == "or" else expr.children[1:]
+            # The fields of a table in here are not read, so it is not known to be one of the scripts' own.
+            return [("unknown" if kind == "table" else kind, path) for side in sides for kind, path in self.kinds_of(side)]
+        path = self.path_of(expr)
+        return [("alias", path) if path else ("unknown", None)]
+
+    def given(self, values: list[Expr], index: int) -> list[tuple[str, str | None]]:
+        """What the target at `index` of an assignment receives."""
+        if index < len(values): return self.kinds_of(values[index])
+        return [("unknown", None)] if self.spread(values) else []
+
+    def give(self, root: str, values: list[Expr], index: int) -> None:
+        variable, value = self.variables[root], values[index] if index < len(values) else None
+        if value and value.kind == "binary" and value.value == "or" and value.children[0].root == root \
+                and value.children[1].kind == "table":  # `Table = Table or {}`
+            self.settle(value.children[0]); value = value.children[1]
+            variable.values.append(("table", None))
+        else: variable.values += self.given(values, index)
+        if value and value.kind == "table":
+            for key, item in value.value: self.put(root, key, self.kinds_of(item))
+
+    def put(self, root: str, key: str | None, kinds: list[tuple[str, str | None]]) -> None:
+        """A field of a variable is written."""
+        if key == "?": self.variables[root].loose += 1
+        elif key:
+            self.variables[root].members.setdefault(key, set()).update("function" if kind == "function" else "other"
+                                                                       for kind, _ in kinds)
+
+    @staticmethod
+    def spread(values: list[Expr]) -> bool:
+        """Whether the last expression can give values to the names after it."""
+        return bool(values) and (values[-1].kind == "call" or values[-1].token.value == "...")
+
     def scoped_block(self, stop: set[str]) -> None:
-        self.scopes.append({})
+        self.scopes.append(Scope())
         try: self.block(stop)
         finally: self.scopes.pop()
 
@@ -213,7 +337,8 @@ class LuaParser:
             else:
                 while self.accept(","): names.append(self.name().value)
                 self.take("in"); self.exprlist()
-            self.take("do"); self.scopes.append({n: None for n in names})
+            self.take("do"); self.scopes.append(Scope())
+            for name in names: self.declare(name, kind="unknown")
             try: self.block({"end"})
             finally: self.scopes.pop()
             self.take("end"); return
@@ -223,18 +348,24 @@ class LuaParser:
             method = self.accept(":")
             if method: parts.append(self.name().value)
             if len(parts) == 1: self.script_globals.add(parts[0])
-            self.function_body("self" if method else None, ".".join(parts)); return
+            root = self.root_of(base.value); variable = self.variables[root]
+            if len(parts) == 1: variable.values.append(("function", None))
+            elif len(parts) == 2: variable.members.setdefault(parts[1], set()).add("method" if method else "function")
+            if method and root.startswith("self#") and not root[5:].isdigit():
+                variable.loose += 1  # `function self:Name()` in a method: its `self` is one more name for the table
+            self.function_body("/".join([root, *parts[1:-1]]) if method else None, ".".join(parts)); return
         if value == "local":
             self.take()
             if self.accept("function"):
-                token = self.name(); self.scopes[-1][token.value] = "<script>"
+                token = self.name(); self.declare(token.value, "<script>", "function")
                 self.function_body(None, token.value); return
             names = [self.name()]
             while self.accept(","): names.append(self.name())
             values: list[Expr] = []
             if self.accept("="): values = self.exprlist()
+            aliases = [self.alias_of(values[index]) if index < len(values) else None for index in range(len(names))]
             for index, token in enumerate(names):
-                self.scopes[-1][token.value] = self.alias_of(values[index]) if index < len(values) else None
+                self.give(self.declare(token.value, aliases[index]), values, index)
             return
         if value == "return":
             self.take()
@@ -245,7 +376,11 @@ class LuaParser:
         if self.tok.value in ("=", ","):
             while self.accept(","): lhs.append(self.prefix_expression())
             self.take("="); rhs = self.exprlist()
-            for index, target in enumerate(lhs): self.assign(target, rhs[index] if index < len(rhs) else None)
+            for index, target in enumerate(lhs):
+                if self.settle(target): self.give(target.root, rhs, index)
+                elif target.kind in ("field", "index") and target.children[0].kind == "name":
+                    self.put(target.children[0].root, self.key_of(target), self.given(rhs, index))
+                self.assign(target, rhs[index] if index < len(rhs) else None)
         elif lhs[0].kind != "call":
             raise LuaError("statement is neither assignment nor function call", lhs[0].token.line, lhs[0].token.column)
 
@@ -273,24 +408,25 @@ class LuaParser:
             if name in scope: return True, scope[name]
         return False, None
 
-    def function_body(self, implicit: str | None, name: str | None = None) -> Expr:
+    def function_body(self, owner: str | None, name: str | None = None) -> Expr:
+        """`owner`: the variable (and fields) of the table a `Table:Method` belongs to, which gives the method its `self`."""
         self.function_stack.append(name or "<anon>")
-        try: return self._function_body(implicit)
+        try: return self._function_body(owner)
         finally: self.function_stack.pop()
 
-    def _function_body(self, implicit: str | None) -> Expr:
-        token = self.take("("); params: list[str] = []
+    def _function_body(self, owner: str | None) -> Expr:
+        token = self.take("("); params: list[str] = []; rest = None
         if self.tok.value != ")":
-            if self.accept("..."): pass
-            else:
+            rest = self.accept("...")
+            if not rest:
                 params.append(self.name().value)
                 while self.accept(","):
-                    if self.accept("..."): break
+                    if rest := self.accept("..."): break
                     params.append(self.name().value)
         self.take(")")
-        bindings = {p: None for p in params}
-        if implicit: bindings[implicit] = None
-        self.scopes.append(bindings)
+        self.scopes.append(Scope())
+        if owner: self.scopes[-1]["self"], self.scopes[-1].roots["self"] = None, "self#" + owner
+        for param in params + (["arg"] if rest else []): self.declare(param, kind="unknown")
         try: self.block({"end"})
         finally: self.scopes.pop()
         self.take("end")
@@ -304,10 +440,12 @@ class LuaParser:
     def expression(self, minimum: int = 0) -> Expr:
         if self.tok.value in ("not", "-", "#"):
             token = self.take(); left = Expr("unary", token, token.value, [self.expression(7)])
+            if token.value == "not": self.settle(left.children[0])
         else: left = self.atom()
         while self.tok.value in self.PRECEDENCE and self.PRECEDENCE[self.tok.value] >= minimum:
             token = self.take(); prec = self.PRECEDENCE[token.value]
             right = self.expression(prec + (0 if token.value in ("^", "..") else 1))
+            if token.value in ("==", "~="): self.settle(left); self.settle(right)
             left = Expr("binary", token, token.value, [left, right])
         return left
 
@@ -322,32 +460,35 @@ class LuaParser:
         raise LuaError(f"expected expression, got {token.value!r}", token.line, token.column)
 
     def table(self) -> Expr:
-        token = self.take("{"); children: list[Expr] = []
+        token = self.take("{"); children: list[Expr] = []; named: list[tuple[str, Expr]] = []
         while self.tok.value != "}":
             if self.accept("["):
                 children.append(self.expression()); self.take("]"); self.take("="); children.append(self.expression())
+                if key := self.literal_key(children[-2]): named.append((key, children[-1]))
             elif self.tok.kind == "name" and self.tokens[self.pos + 1].value == "=":
-                self.take(); self.take("="); children.append(self.expression())
+                key = self.take().value; self.take("="); children.append(self.expression())
+                named.append((key, children[-1]))
             else: children.append(self.expression())
             if not (self.accept(",") or self.accept(";")): break
-        self.take("}"); return Expr("table", token, children=children)
+        self.take("}"); return Expr("table", token, named, children)
 
     def prefix_expression(self) -> Expr:
         if self.accept("("):
             value = self.expression(); self.take(")")
         else:
-            token = self.name(); value = Expr("name", token, token.value)
+            token = self.name(); value = Expr("name", token, token.value, root=self.root_of(token.value))
+            self.variables[value.root].loose += 1
         while True:
             if self.accept("."):
-                member = self.name(); value = Expr("field", member, member.value, [value]); continue
+                member = self.name(); value = self.reach(Expr("field", member, member.value, [value])); continue
             if self.accept("["):
                 token = self.tokens[self.pos - 1]; key = self.expression(); self.take("]")
-                value = Expr("index", token, children=[value, key]); continue
+                value = self.reach(Expr("index", token, children=[value, key])); continue
             if self.accept(":"):
                 method = self.name(); self.arguments()
-                value = self.record_call(Expr("method", method, method.value, [value]), method); continue
+                value = self.record_call(self.reach(Expr("method", method, method.value, [value])), method); continue
             if self.tok.value in ("(", "{") or self.tok.kind == "string":
-                call_token = value.token; self.arguments(); value = self.record_call(value, call_token); continue
+                call_token = value.token; self.arguments(); self.settle(value); value = self.record_call(value, call_token); continue
             break
         return value
 
@@ -355,6 +496,8 @@ class LuaParser:
         if self.accept("("):
             args = [] if self.tok.value == ")" else self.exprlist(); self.take(")"); return args
         if self.tok.value == "{": return [self.table()]
+        if self.tok.kind != "string":
+            raise LuaError(f"expected arguments, got {self.tok.value!r}", self.tok.line, self.tok.column)
         return [Expr("literal", self.take(), "string")]
 
     def record_call(self, target: Expr, token: Token) -> Expr:
@@ -377,7 +520,9 @@ class LuaParser:
         else: reason = "dynamic call expression"
         named = [n for n in self.function_stack if n != "<anon>"]
         context = named[0] if named else ("<anon>" if self.function_stack else None)
-        self.calls.append(CallSite(symbol, kind, receiver, token.line, token.column, None, None, reason, "source-call", context))
+        member = self.key_of(target)
+        self.calls.append(CallSite(symbol, kind, receiver, token.line, token.column, None, None, reason, "source-call", context,
+                                   None if member == "?" else member, self.path_of(target)))
         return Expr("call", token, children=[target])
 
 

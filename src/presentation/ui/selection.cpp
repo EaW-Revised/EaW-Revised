@@ -384,6 +384,14 @@ void index_pick_mesh(PickMesh& mesh) {
     add_nodes(mesh, mesh.loose, static_cast<std::uint32_t>(mesh.triangles.size()), size * node_margin);
 }
 
+std::optional<double> mesh_contact(const PickRay& ray, const std::array<float, 12>& model_to_world,
+                                   const PickMesh& mesh) noexcept {
+    const auto local = model_ray(ray, model_to_world);
+    if (!local || !box_entry(*local, mesh.low, mesh.high)) return std::nullopt;
+    PickWork unread;
+    return mesh_entry(*local, mesh, unread);
+}
+
 std::optional<Vec3f> ray_box_contact(const PickRay& ray, const UnitBox& box) noexcept {
     const auto local = model_ray(ray, box.model_to_world);
     if (!local) return std::nullopt;
@@ -770,7 +778,17 @@ void Selection::replace_entity(const sim::EntityId previous, const sim::EntityId
     };
     transfer(selected_);
     adopt(std::move(selected_));
-    for (auto& members : groups_) transfer(members);
+
+    const auto group = group_of(previous);
+    if (!group) return;
+    transfer(groups_[*group]);
+    group_numbers_.erase(previous);
+    const auto [number, inserted] = group_numbers_.try_emplace(replacement, *group);
+    if (!inserted && number->second != *group) {
+        // As in restore_groups, the first group in numeric order keeps the unit.
+        std::erase(groups_[std::max(*group, number->second)], replacement);
+        number->second = std::min(*group, number->second);
+    }
 }
 
 void Selection::owner_changed(const sim::EntityId entity, const sim::tactical::PlayerId previous,

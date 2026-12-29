@@ -41,10 +41,13 @@ std::uint8_t context_filter(Calc& calc, Work& work, Boxes& boxes, const Collisio
 // measures from the destination, not from the ring point.
 [[nodiscard]] Vec2 open_position(Calc& calc, Work& work, Boxes& boxes, const AvoidanceRules& rules, const Footprint& footprint,
     const CollisionWorld& world, const EntityId entity, const Fixed now, const Vec2 position, const Vec2 destination,
-    const std::span<const EntityId> ignore_group, const std::uint8_t filter) {
+    const std::span<const EntityId> ignore_group, const std::uint8_t filter,
+    const std::span<const std::pair<math::Vec3, Fixed>> placed) {
     // A point query: a square of the soft radius times OccupationRadiusCoefficientSpace, facing +X.
-    const Fixed occupation = calc.mul(footprint.radius, rules.occupation_radius);
+    const bool parking = footprint.parking_room.raw() > 0;
+    const Fixed occupation = parking ? footprint.parking_room : calc.mul(footprint.radius, rules.occupation_radius);
     LinearQuery query;
+    query.parking = parking;
     query.start_frame = now;
     query.end_frame = forever;
     query.facing = {whole(1), Fixed{}};
@@ -55,6 +58,10 @@ std::uint8_t context_filter(Calc& calc, Work& work, Boxes& boxes, const Collisio
     const auto layer = dynamic_layer_index(footprint.layer);
     const TrackingLayerView* view = layer ? world.layers[*layer] : nullptr;
     const auto open = [&](const Vec2 point) {
+        if (parking) {
+            for (const auto& [other, room] : placed)
+                if (calc.length(calc.sub(point.x, other.x), calc.sub(point.y, other.y)) < calc.add(occupation, room)) return false;
+        }
         query.start = point;
         query.end = point;
         const auto mark = work.now();
@@ -69,11 +76,23 @@ std::uint8_t context_filter(Calc& calc, Work& work, Boxes& boxes, const Collisio
         return (hits & filter) == 0;
     };
     // Angle 0 points from the destination to the unit (a zero vector when it is there).
-    const Vec2 toward = unit(calc, minus(calc, position, destination));
+    Vec2 toward = unit(calc, minus(calc, position, destination));
+    Fixed increment = rules.destination_search_increment;
+    Fixed spacing = occupation;
+    if (parking) {
+        if (toward == Vec2{}) toward.x = whole(1);
+        Fixed largest = occupation;
+        if (view) for (const auto& window : view->windows)
+            for (const auto& leaf : window) largest = std::max(largest, leaf.parking_room);
+        for (const auto& slot : placed) largest = std::max(largest, slot.second);
+        increment = std::max(increment, calc.div(calc.add(occupation, largest), whole(32)));
+        // At most 1 + floor(2*pi*39) samples even for a tiny ship beside a very large one.
+        spacing = std::max(spacing, increment);
+    }
     Fixed radius{};
     for (int ring = 0; ring < motion_detail::destination_search_rings && calc.ok(); ++ring) {
         // The cap is not FoC's: validated footprints never reach it (motion_internal.hpp).
-        const std::int64_t count = std::min(motion_detail::ring_points(calc, radius, occupation), motion_detail::max_ring_points);
+        const std::int64_t count = std::min(motion_detail::ring_points(calc, radius, spacing), motion_detail::max_ring_points);
         for (std::int64_t index = 0; index < count && calc.ok(); ++index) {
             // Counter-clockwise by index / count of a turn, at ((cos + 1) / 4 + 1 / 2) of the radius:
             // the full radius toward the unit, half of it on the far side.
@@ -82,17 +101,19 @@ std::uint8_t context_filter(Calc& calc, Work& work, Boxes& boxes, const Collisio
             const Fixed s = math::sin_turn(turn);
             const Vec2 direction{calc.sub(calc.mul(c, toward.x), calc.mul(s, toward.y)),
                 calc.add(calc.mul(s, toward.x), calc.mul(c, toward.y))};
-            const Fixed reach = calc.mul(calc.add(calc.mul(calc.add(c, whole(1)), quarter), half), radius);
+            const Fixed reach = parking ? radius : calc.mul(calc.add(calc.mul(calc.add(c, whole(1)), quarter), half), radius);
             const Vec2 point{calc.add(destination.x, calc.mul(direction.x, reach)),
                 calc.add(destination.y, calc.mul(direction.y, reach))};
             // AV-23: a point off the map is skipped without a query.
+            if (parking && (calc.abs(point.x).raw() > motion_detail::coordinate_limit_raw
+                || calc.abs(point.y).raw() > motion_detail::coordinate_limit_raw)) continue;
             if (!on_map(point.x, point.y, world.map_bounds)) continue;
             if (open(point) && calc.ok()) return point;
         }
         // With no direction every later point is the destination again: FoC queries it for
         // 40 rings and keeps it, so the search stops after ring 0.
         if (toward.x.raw() == 0 && toward.y.raw() == 0) break;
-        radius = calc.add(radius, rules.destination_search_increment);
+        radius = calc.add(radius, increment);
     }
     return destination;
 }
@@ -151,7 +172,8 @@ core::Result<std::uint8_t> pathfind_detail::find_dual_collision(Boxes& boxes,
 
 core::Result<Vec2> nearest_open_position(const AvoidanceRules& rules, const Footprint& footprint,
     const CollisionWorld& world, const EntityId entity, const std::uint64_t tick, const Vec2 position,
-    const Vec2 destination, const std::span<const EntityId> ignore_group, const std::uint8_t filter) {
+    const Vec2 destination, const std::span<const EntityId> ignore_group, const std::uint8_t filter,
+    const std::span<const std::pair<math::Vec3, Fixed>> placed) {
     Calc calc;
     if (tick > max_ticks) return core::Result<Vec2>::success(destination);
     Work work;
@@ -160,7 +182,7 @@ core::Result<Vec2> nearest_open_position(const AvoidanceRules& rules, const Foot
     const auto began = work.now();
     Boxes boxes;
     const Vec2 open = open_position(calc, work, boxes, rules, footprint, world, entity, whole(static_cast<std::int64_t>(tick)),
-        position, destination, ignore_group, filter);
+        position, destination, ignore_group, filter, placed);
     work.stats.total_ticks = work.now() - began;
     if (work.probe != nullptr) work.probe->searched(work.stats);
     if (!calc.ok()) return core::Result<Vec2>::failure(calc.error("nearest open position"));

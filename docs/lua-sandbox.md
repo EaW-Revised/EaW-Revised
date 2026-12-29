@@ -291,7 +291,14 @@ player's faction and the level, `LOCK_TECH` and `UNLOCK_TECH` as list moves of t
 entries (native effect kinds `technology` and `production_lock`), place in the step and replay behaviour: a session in native replay applies
 nothing from the script, the journal carries it. A level that is not a non-negative whole number, a missing or non-type argument, or a type
 the campaign does not register is a named fault that stages nothing. A reward the provider declines is one note per distinct reason
-(`<REWARD> from a script not applied: <reason>`), not one per call.
+(`<REWARD> from a script not applied: <reason>`), not one per call. Each of the three calls first keeps the command-journal
+entry of its effect in the script batch, as a fleet's `Invade` does (WST-57): a call that finds no free entry is an error of the script, stages
+nothing and leaves the session running, and no call can use the entry another call kept. A
+replay with the scripts counts the room the live game had, so it refuses the calls that the live game refused; at a nearly full journal it can
+differ where the journal does not say who wrote an entry: at a technology call that the provider declined, beside a payment that the AI or a
+later call can have made; at a second such call after a technology entry that a story reward or a later call can have made; or at a technology
+write that neither a script nor a story reward made (the debug console's). A
+scheduler without the ordered world host has no batch to keep an entry in; there a full journal is a declined reward with a note.
 
 **Thread liveness and fleet assembly (legacy EAWR-6825, EAWR-6826).** `Create_Thread.Is_Thread_Active(id)` takes one number and answers false below zero and at or beyond the number of slots ever created, true in between, an ended slot included (L-50: a static reading of the debug build, runtime unverified; the stock Underworld campaign tests it after its attack threads end, so it is on the fidelity list); every host with `Create_Thread` binds it. The galactic story host binds `Assemble_Fleet(list)` (WST-98) over the story batch, so units spawned earlier in the same step take part: a table of live units of one fleet, or the fleet itself, at one planet, answers that fleet; a landed unit is lifted into orbit, into the fleet in play or a new one, through the world's own journaled launch, and the call answers that fleet; a list in which nothing takes part (planets, fleets in transit) answers nothing. Units of a second fleet at the planet merge that fleet into the first (the first keeps its identity and is the answer) through the world's own journaled fleet order; a merge the fleet rules refuse is passed over. Units at different planets, a unit of a fleet in transit, a dead object and a wrong argument are script errors. A fleet's `Move_To(planet)` (WST-131/132) answers a movement block over the same batch: each `IsFinished` (which `BlockOnCommand` calls once per resume) holds while the fleet's hop flies or a battle is pending anywhere, orders the next hop through the world's own journaled fleet order, and finishes at the destination, without a path or when the fleet is gone; `Result()` is the fleet. The block keeps only the fleet and the destination in its value, so a save mid-flight resumes it. `Invade()` on a fleet in orbit of an enemy's planet is the local player's invasion order for all its transports when the batch publishes (journaled as story reward operation 8): the plots hear the landing, that player's own fleet invades at the next step, and any other player's fleet lands nothing; otherwise it warns, and an argument is a script error.
 
@@ -302,22 +309,24 @@ the campaign does not register is a named fault that stages nothing. A reward th
 **Galactic story-script host random calls.** The story scheduler of a scripted campaign
 (`create_galactic_story_scheduler`) binds the following random APIs separately from tactical AI:
 
-- `GameRandom` and `GameRandom.Free_Random` take the same forms (none: a 15-bit draw of the game stream, 0..32767; one
+- `GameRandom` and `GameRandom.Free_Random` take the same forms (none: 0..32766 on the game stream, the default span of 65535 cut without a diagnostic; one
   number n: 0..n; two numbers: a..b, either order, both inclusive; numbers truncate). The integer draw is rejection
   sampling on the smallest covering bit mask over 15-bit steps; equal bounds return the bound without a draw; a span
   above 32766 is cut to 32766 with a diagnostic (RGC-198; the release build's cut is unverified). A non-number
   first argument reports `EAWR-SCRIPT-0210` and still draws over the default range, a non-number second argument one
-  over 0..first (RGC-195). Arguments after the second are not read (RGC-195a). In a single-player game the one- and two-argument `Free_Random` draw from the free
+  over 0..first (RGC-195). Arguments after the second are not read (RGC-195a). In a single-player game `Free_Random` with arguments, a non-number first one included, draws from the free
   stream and the no-argument form from the game stream; in a multiplayer game `Free_Random` raises one
   `EAWR-SCRIPT-0217` warning and is the plain `GameRandom` call on the game stream (RGC-196/199). `GameRandom.Get_Float`
-  stays an unbound named fault (EAWR-SCRIPT-0215) until its contract is sourced for this host.
+  takes one 15-bit draw of the game stream in the forms of L-54 (none: 0 to 1; one number n: 0 to n; two numbers: a to b,
+  either order, ends included; equal bounds return the bound without a draw). A non-number reports `EAWR-SCRIPT-0210` and
+  still draws: a first one over 0 to 1 whatever follows, a second one over 0 to the first. A third argument is a fault.
 - `DiscreteDistribution.Create()` (RGC-190..194) is not a host binding but a pinned prelude module
   (`ScriptScheduler::register_prelude`) that runs in every story instance before its script. The list is a Lua table
   of the script's own state holding the inserted values exactly as passed (identity preserved, no type check) and
   their running 32-bit totals; `Insert(value, weight)` needs exactly two arguments and a number weight (errors store
   nothing), narrows the weight to a 32-bit float and stores nothing for a weight that is zero, negative or NaN, without
   an error. `Sample()` on an empty list returns nothing and draws nothing; otherwise one 15-bit draw of the *game*
-  stream (the same high 15 bits of one word as no-argument `GameRandom`), f = draw / 32767 and u = f x total in 32-bit floats, picks the first entry whose running total reaches u
+  stream (the high 15 bits of one word, the step no-argument `GameRandom` takes too, which draws 32767 again), f = draw / 32767 and u = f x total in 32-bit floats, picks the first entry whose running total reaches u
   (RGC-192, 194). Three natives (`EAWR_Distribution.Weight/Add/Pick`) do the float arithmetic and the draw, so the list's
   save, hash, rollback and 1/2/4/8-worker equality are the Lua graph's own and a large starting roster costs no host
   storage or rebuild. A script can see the natives; nothing relies on them being hidden.
@@ -668,8 +677,9 @@ owner remain composition dependencies.
   command path once) come with the tactical AI host's bindings and the Lua HUD presentation bridge.
 - FoC's per-object service gate (`ServiceRate`, `LastService`, L-29; a first offset drawn from the
   sync random stream) and the tactical `GameRandom` belong to the tactical AI host with the object script bindings.
-  (The galactic story host binds its own `GameRandom` per RGC-195/198; the tactical one still draws a 16-bit
-  no-argument value, a known difference from RGC-198 left to the tactical host's owner.)
+  (The galactic story host binds its own `GameRandom` per RGC-195/198; the tactical and AI hosts keep their own
+  forms with arguments and share its draw for a call without arguments or with a non-number first one, 0 to 32766, in
+  `GameRandom` and `GameRandom.Free_Random`; these hosts have one stream for each instance, so `Free_Random` takes it in every form.)
 - The memory quota is per instance; a session-wide total (many instances each near their
   quota) is not bounded.
 - Mod gap (LuaJIT evaluation scan): Fall of the Republic's EaWX cross-plot serialiser round-trips values

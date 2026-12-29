@@ -152,6 +152,12 @@ void drain_shields(const DurabilityProfile& profile, const DamageRules& rules, D
     set_shields(profile, rules, state, Fixed::from_raw(std::max<std::int64_t>(0, state.shields.raw() - amount.raw())), frame);
 }
 
+void lower_shields(const DurabilityProfile& profile, const DamageRules& rules, DurabilityState& state,
+    const Fixed amount, const std::uint64_t frame) noexcept {
+    if (state.shields.raw() <= 0) return;
+    set_shields(profile, rules, state, Fixed::from_raw(std::max<std::int64_t>(0, state.shields.raw() - amount.raw())), frame);
+}
+
 void empty_shields(const DurabilityProfile& profile, const DamageRules& rules, DurabilityState& state,
     const std::uint64_t frame) noexcept {
     set_shields(profile, rules, state, Fixed{}, frame);
@@ -279,12 +285,14 @@ void normalize_damage(DurabilityTable& table, core::LoadNoteBuffer& notes) {
         const auto shield = context + ": shields must be in [0, " + std::to_string(max_durability_health) + "]";
         clamp_value(profile.max_shields, 0, health_limit_raw, "Shield_Points", shield);
         clamp_value(profile.shield_refresh, 0, health_limit_raw, "Shield_Refresh_Rate", shield);
-        for (auto* armor : {&profile.armor_type, &profile.shield_armor_type})
-            if (*armor != no_type_index && *armor >= rules.armor_types) {
-                record("EAWR-LOAD-0114", "Armor_Type", std::to_string(*armor), "no_type_index",
-                       context + ": armor type index " + std::to_string(*armor) + " is not in the table");
-                *armor = no_type_index;
-        }
+        const auto check_armor = [&](auto& armor, const char* tag) {
+            if (armor == no_type_index || armor < rules.armor_types) return;
+            record("EAWR-LOAD-0114", tag, std::to_string(armor), "no_type_index",
+                   context + ": armor type index " + std::to_string(armor) + " is not in the table");
+            armor = no_type_index;
+        };
+        check_armor(profile.armor_type, "Armor_Type");
+        check_armor(profile.shield_armor_type, "Shield_Armor_Type");
         const auto energy = context + ": energy must be in [0, " + std::to_string(max_durability_health) + "]";
         clamp_value(profile.max_energy, 0, health_limit_raw, "Energy_Capacity", energy);
         clamp_value(profile.energy_refresh, 0, health_limit_raw, "Energy_Refresh_Rate", energy);
@@ -545,7 +553,7 @@ core::Result<HitOutcome> apply_hit(const DurabilityProfile& profile, const Damag
         const bool fits = math::try_multiply(amount, modifier, shield_damage);
         if (!fits) shield_damage = Fixed::from_raw(std::numeric_limits<std::int64_t>::max());
         Fixed absorbed{};
-        if (profile.max_shields.raw() > 0 && (!hit.projectile || hit.shield_damage)) {
+        if (!hit.shield_stowed && profile.max_shields.raw() > 0 && (!hit.projectile || hit.shield_damage)) {
             if (in_ion_storm(rules, state, frame)) {
                 // WHZ-32: the effective shield absorbs zero while its stored pool survives.
                 outcome.storm_shield_branch = true;

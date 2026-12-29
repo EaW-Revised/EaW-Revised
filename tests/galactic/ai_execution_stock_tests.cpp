@@ -78,6 +78,13 @@ struct EngineContractAccess {
         return engine.players_.front();
     }
     static void execution(Engine& engine) { engine.service_galactic_execution(engine.players_.front()); }
+    static void frame(Engine& engine, std::int64_t frame) { engine.frame_ = frame; }
+    static void target_object(Engine& engine, sim::EntityId object) { engine.targets_.at(1).object = object; }
+    // The plan of execution_fixture runs as this script instance; its events wait in the engine.
+    static void plan_script(Engine& engine, authoritative::ScriptScheduler& scripts, std::uint64_t instance) {
+        engine.scripts_ = &scripts; engine.players_.front().running.at(7).instance = instance;
+    }
+    static const std::vector<authoritative::ScriptEvent>& events(const Engine& engine) { return engine.events_; }
     static bool culled(const Engine& engine, const PlayerAi& player, std::size_t function, std::uint64_t target) {
         return engine.galactic_culled(player, function, engine.target(target));
     }
@@ -97,6 +104,8 @@ struct EngineContractAccess {
         return engine.players_.front();
     }
     static void propose(Engine& engine, PlayerAi& player) { engine.propose(player); }
+    static void aim(Engine& engine, std::uint64_t planet) { engine.targets_.at(1).object = planet; }
+    static bool start_unrevealed(const Engine& engine, const PlayerAi& player) { return engine.start_unrevealed(player); }
     static void decision_players(Engine& engine) {
         engine.players_.clear();
         for (const tactical::PlayerId id : {1U, 2U}) {
@@ -202,12 +211,12 @@ void execution_work_contracts() {
         }
         ai::EngineContractAccess::reindex(engine); ai::EngineContractAccess::execution(engine);
         auto work = ai::galactic_execution_work();
-        expect(work.indexed_tasks == 128 && work.reduced_tasks == 128 && work.failure_tasks == 64,
-            "execution block reduction is linear in retained tasks and stops at the first failed assembly row");
+        expect(work.indexed_tasks == 128 && work.reduced_tasks == 128,
+            "execution block reduction is linear in retained tasks");
         for (const auto& [id, block] : player.blocks)
             expect(block.finished && block.result == (id % 2 != 0), "interleaved tasks retain each block's success/failure result");
         ai::EngineContractAccess::execution(engine); work = ai::galactic_execution_work();
-        expect(work.reduced_tasks == 128 && work.failure_tasks == 0, "finished failures never emit another failure callback");
+        expect(work.reduced_tasks == 128, "a repeated reduction reads each retained task once again");
     }
     std::string baseline;
     for (const auto workers : {1U, 2U, 4U, 8U}) {
@@ -243,8 +252,16 @@ void execution_work_contracts() {
         auto& player = ai::EngineContractAccess::execution_fixture(*engine, 3);
         auto funding = std::make_shared<ai::GalacticFunding>();
         auto actions = std::make_shared<ga::NativeActions>(session, funding, ga::NativeActions::Placement{},
-            std::map<gc::PlayerId, Fixed>{{1, whole(1)}}, ga::NativeActions::GoalResolver{}, &executor);
+            std::map<gc::PlayerId, Fixed>{{1, whole(1)}}, ga::NativeActions::GoalResolver{}, &executor,
+            [](auto) { return eawr::core::Result<Fixed>::success(whole(100)); });
         host->galactic_execution = actions;
+        // The third look finds no unit and goes on to buy one: its price comes from the goal, its planet from the queues.
+        ai::EvaluatedFundingTemplate policy; policy.equations = {{1, whole(1)}};
+        expect(static_cast<bool>(funding->initialize(1, std::span(&policy, 1), whole(400))), "execution fixture initializes its ledger");
+        expect(static_cast<bool>(funding->reserve(1, {7, 1, whole(400), {}, {}, {}})), "execution fixture reserves its goal");
+        player.galactic_funding = funding;
+        engine->set_galactic_build_sites([](auto, auto, auto, bool, auto, auto) {
+            return eawr::core::Result<ai::GalacticBuildSites>::success(ai::GalacticBuildSites{}); });
         for (const auto id : {31ULL, 32ULL}) {
             ga::FreestoreFacts actor; actor.object = {id, 100, 1, 10, ga::FreestoreKind::unit, false, false, false, {}};
             actor.current_type = 100; actor.parent = 30; actor.ai_usable = actor.qualified = true;
@@ -293,7 +310,8 @@ void execution_work_contracts() {
         });
         ai::EngineContractAccess::execution(*engine);
         const auto work = ai::galactic_execution_work();
-        expect(calls == 3 && player.tasks[0].object == 31 && player.tasks[1].object == 32 && player.tasks[2].failed,
+        expect(calls == 3 && player.tasks[0].object == 31 && player.tasks[1].object == 32
+            && player.tasks[2].source == 2 && !player.tasks[2].object && !player.tasks[2].finished,
             "selection inputs retain serial first-available assignment and live assigned membership");
         expect(work.stage_preparations == 4 && work.stage_reuses == 7 && work.production_sites == 3,
             "stage preparation scales with distinct immutable publications, not actor reads");
@@ -318,6 +336,226 @@ void execution_work_contracts() {
         const auto trace = session.state_sha256() + std::to_string(work.stage_preparations) + std::to_string(work.stage_reuses);
         if (baseline.empty()) baseline = trace; else expect(trace == baseline, "execution work and ordered assignment agree on 1/2/4/8 workers");
     }
+}
+
+// WGA-521..524: the estimate of a plan may name one planet for all of its purchases. The purchases still spread: a planet queue
+// with work left does not bid for a request its goal can pay, so another planet builds it. Without the site reader the
+// service buys at the estimate's planet (the behaviour before these rules), which is the control of this test. The last arm keeps
+// every built unit waiting for its group (a long departure countdown, which needs no routes or speeds): a planet is free again
+// when its build ends (WGA-350), so the fourth purchase is placed at the same planet as without the wait. In the structures arm every purchase belongs to the goal's
+// target: they wait in that planet's queue and enter production one at a time, also while the other planets are free.
+// In the arms lost, barred and kept that planet can no longer build them. WGA-351: each one fails with its own Production_Failed, at once,
+// and nothing is built elsewhere. The last failure also signals No_Units_Remaining, unless the force got something:
+// lost = the first structure is in production by then, barred = none was started, kept = one was finished before.
+// placeless: a structure of a goal without a planet waits for any planet, so it is built like a unit of the spread arm (WGA-342).
+// refused, dropped: the galaxy refuses an accepted purchase, the first one or every one. It is told at once, while others go on.
+void build_queue_contracts() {
+    ai::AiData data; ai::GoalType goal; goal.name = "GOAL"; goal.reachability = "ANY";
+    data.goals.emplace(goal.name, goal); data.constants.build_reservation_seconds = ai::real(15);
+    ai::PlanDef plan; plan.name = "FIXTURE"; plan.taskforces.resize(1);
+    enum class Arm : std::size_t { control, spread, grouped, structures, placeless, lost, barred, kept, refused, dropped };
+    std::array<std::string, 5> baselines;
+    for (const auto workers : {1U, 2U, 4U, 8U}) for (const auto arm : {Arm::control, Arm::spread, Arm::grouped, Arm::structures, Arm::placeless,
+        Arm::lost, Arm::barred, Arm::kept, Arm::refused, Arm::dropped}) {
+        const bool queues = arm != Arm::control, grouped = arm == Arm::grouped, refusing = arm == Arm::refused || arm == Arm::dropped;
+        const bool failing = arm >= Arm::lost, structures = arm == Arm::structures || (failing && !refusing);
+        eawr::platform::ThreadWorkerAdapter executor(workers);
+        gc::SyntheticGalaxyOptions options; options.players = 1; options.planets = 4;
+        options.fleets_per_player = options.members_per_fleet = 1;
+        auto setup = gc::synthetic_galaxy(options);
+        for (auto& seat : setup.seats) { seat.kind = gc::SeatKind::ai; seat.human_side_id = 0; }
+        setup.seat_control.reset(); setup.rules.fiscal_cycle_frames = 10000;
+        setup.rules.maximum_fleet_movement_distance = Fixed{};
+        setup.fleet_control = gc::FleetControlSetup{{}, {{1000, false, true, false}}, {}};
+        setup.player_economy = gc::PlayerEconomySetup{{{1, whole(400), whole(10000), 2, 5}}};
+        setup.fiscal = gc::FiscalSetup{whole(2500), {{1, true, whole(1)}}, {}};
+        setup.production = gc::ProductionSetup{5, {{1, false, true, true, whole(50), {}, {}, {}, {}, {}}}, {}};
+        // The planets build at different speeds; the last one cannot build the type.
+        const std::array<std::int64_t, 3> seconds{12, 8, 10};
+        std::vector<gc::PlanetId> planets;
+        for (const auto& planet : setup.planets) {
+            setup.fiscal->planets.push_back({planet.id, {}});
+            gc::PlanetProduction producer;
+            producer.planet = planet.id; producer.target_owner = producer.starbase_owner = producer.ground_occupier = 1;
+            producer.space_level = 1; producer.maximum_space_level = 5;
+            producer.ground_slots = producer.space_slots = 3; producer.maximum_ground_forces = 10;
+            producer.enabled = producer.surface_accessible = true;
+            if (planets.size() < seconds.size()) {
+                gc::ProductionOffer type; type.type = 1000; type.price = whole(100); type.seconds = whole(seconds[planets.size()]); type.tech = 2;
+                type.population = whole(1); type.affiliated = type.direct_build_allowed = true;
+                producer.offers.push_back(type); planets.push_back(planet.id);
+            }
+            setup.production->planets.push_back(producer);
+        }
+        auto session = take(gc::GalacticSession::create(setup));
+        auto funding = std::make_shared<ai::GalacticFunding>();
+        ai::EvaluatedFundingTemplate policy; policy.equations = {{1, whole(1)}};
+        expect(static_cast<bool>(funding->initialize(1, std::span(&policy, 1), whole(400))), "build queue fixture initializes its ledger");
+        expect(static_cast<bool>(funding->reserve(1, {7, 1, whole(400), {}, {}, {}})), "build queue fixture reserves its goal");
+        auto host = std::make_shared<foc::detail::Host>();
+        auto actions = std::make_shared<ga::NativeActions>(session, funding, ga::NativeActions::Placement{},
+            std::map<gc::PlayerId, Fixed>{{1, whole(1)}}, [](auto, auto) { return std::optional<std::uint64_t>{7}; }, &executor,
+            [](auto) { return eawr::core::Result<Fixed>::success(whole(100)); });
+        actions->bind_handlers(); host->galactic_execution = actions;
+        auth::ModuleManifest modules;
+        take(modules.add("FIXTURE.LUA", "function Main_Production_Failed(tf, type) end\nfunction Default_No_Units_Remaining(tf) end\n"));
+        auto scripts = take(auth::ScriptScheduler::create({}, std::move(modules)));
+        ai::Engine engine(host, data, {plan});
+        auto& player = ai::EngineContractAccess::execution_fixture(engine, 4);
+        player.galactic_funding = funding;
+        for (auto& task : player.tasks) { task.type = 1000; task.source = 2; task.producer = planets.front(); task.allocated = true; } // the goal holds their price
+        if (structures) ai::EngineContractAccess::target_object(engine, planets.front());
+        if (arm == Arm::placeless) ai::EngineContractAccess::target_object(engine, 0);
+        if (failing) { take(scripts.create_instance(101, "FIXTURE.LUA")); ai::EngineContractAccess::plan_script(engine, scripts, 101); }
+        if (arm == Arm::kept) player.tasks.front().finished = true;
+        // A build takes 360 frames, so at frame 200 the first structure is in production and the other three are held.
+        bool site_lost = arm == Arm::barred || arm == Arm::kept;
+        std::size_t failures_while_building{};
+        engine.set_galactic_build_observer([&](auto owner, auto build) { return actions->build_status(owner, build); });
+        std::size_t reads{};
+        if (queues) engine.set_galactic_build_sites([&](auto, auto, auto, bool, auto, auto asked) {
+            ai::GalacticBuildSites out; out.forced = structures || arm == Arm::placeless;
+            if (!site_lost) for (const auto id : asked) if (!structures || id == planets.front()) for (std::size_t at = 0; at < planets.size(); ++at) if (planets[at] == id) {
+                ai::GalacticBuildSite site; site.planet = id; site.build_seconds = ai::real(seconds[at]);
+                site.level_factor = ai::real(1); site.price = whole(100); out.sites.push_back(site);
+                ++reads;
+            }
+            return eawr::core::Result<ai::GalacticBuildSites>::success(std::move(out));
+        });
+        std::map<std::uint64_t, gc::PlanetId> placed;
+        std::vector<gc::PlanetId> order;
+        std::size_t deepest{}, refusals{};
+        for (std::int64_t frame = 1; frame <= (arm == Arm::structures ? 1800 : 900); ++frame) {
+            if (arm == Arm::lost && frame == 200) site_lost = true;
+            if (frame == 270) failures_while_building = ai::EngineContractAccess::events(engine).size();
+            if (frame % 3 == 0) {
+                ai::EngineContractAccess::frame(engine, frame); ai::EngineContractAccess::execution(engine);
+                if (grouped) {
+                    const bool wait = std::any_of(player.tasks.begin(), player.tasks.end(), [](const auto& task) { return !task.object; });
+                    for (auto& task : player.tasks) if (task.object) {
+                        task.finished = !wait;
+                        task.galactic_assembly = wait ? ai::BuildTask::GalacticAssembly::countdown : ai::BuildTask::GalacticAssembly::none;
+                        task.galactic_stage_remaining = wait ? ai::real(1000) : ai::Real{};
+                    }
+                }
+                for (const auto& task : player.tasks) if (task.completion && placed.emplace(task.completion, task.associated_producer).second)
+                    order.push_back(task.associated_producer);
+                if (refusing) for (const auto& task : player.tasks) if (task.completion && !task.finished && (arm == Arm::dropped || !refusals)) {
+                    const auto told = ai::EngineContractAccess::events(engine).size();
+                    expect(take(actions->refuse_purchase(1, task.completion)), "the galaxy refuses an accepted purchase");
+                    ++refusals;
+                    ai::EngineContractAccess::execution(engine);
+                    expect(task.finished && task.failed && ai::EngineContractAccess::events(engine).size() == told + (refusals == 4 ? 2U : 1U),
+                        "WGA-351: the refused purchase is told in the next service, whatever the others do");
+                }
+            }
+            static_cast<void>(take(session.step(executor)));
+            for (const auto& row : session.snapshot()->production()->planets) deepest = std::max(deepest, row.queues[0].size());
+        }
+        const bool all = std::all_of(player.tasks.begin(), player.tasks.end(), [](const auto& task) { return task.finished && !task.failed && task.object; });
+        if (!queues) {
+            expect(order == std::vector<gc::PlanetId>(4, planets.front()) && deepest == 4,
+                "control: without the planet queues all four purchases wait in the estimate's one planet");
+            continue;
+        }
+        if (failing) {
+            const auto& events = ai::EngineContractAccess::events(engine);
+            const std::size_t failed = arm == Arm::barred || arm == Arm::dropped ? 4 : arm == Arm::refused ? 1 : 3;
+            const bool empty = arm == Arm::barred || arm == Arm::dropped;
+            const auto signalled = static_cast<std::size_t>(std::count_if(events.begin(), events.end(), [](const auto& event) {
+                return event.name == "Main_Production_Failed" && event.target == 101 && event.arguments.size() == 2
+                    && std::get<auth::Handle>(event.arguments[0].data) == auth::Handle{ai::handle_taskforce, 1}
+                    && std::get<auth::Handle>(event.arguments[1].data) == auth::Handle{foc::handle_type, 1000};
+            }));
+            expect(signalled == failed && std::count_if(player.tasks.begin(), player.tasks.end(), [](const auto& task) { return task.failed; })
+                == static_cast<std::ptrdiff_t>(failed), "WGA-351: every failed purchase signals Production_Failed once, with its type");
+            expect(events.size() == failed + (empty ? 1U : 0U) && (!empty || events.back().name == "Default_No_Units_Remaining"),
+                "WGA-351: No_Units_Remaining follows the last failure only when the TaskForce got nothing");
+            if (arm == Arm::lost) expect(failures_while_building == 3, "WGA-351: the failures are signalled while the first structure is still being built");
+            if (refusing) expect(order.size() == 4 && refusals == failed, "every purchase is placed, also after one was refused");
+            else expect(order == std::vector<gc::PlanetId>(arm == Arm::lost ? 1U : 0U, planets.front()), "WGA-521: no other planet builds a structure that lost its own");
+            const auto& block = player.blocks.at(1);
+            expect(block.finished && !block.result, "a production with a failed purchase ends without success");
+            continue;
+        }
+        expect(all && order.size() == 4 && deepest == 1, "WGA-521: the planet queues build every purchase and never hold two of them at once");
+        if (structures) {
+            expect(order == std::vector<gc::PlanetId>(4, planets.front()), "WGA-521: a structure is built at its goal's target, one after another");
+            const auto trace = session.state_sha256() + take(actions->state_hash());
+            auto& baseline = baselines[static_cast<std::size_t>(arm)];
+            if (baseline.empty()) baseline = trace; else expect(trace == baseline, "waiting structures agree on 1/2/4/8 workers");
+            continue;
+        }
+        expect(order.size() == 4 && order[0] == planets[1] && order[1] == planets[2] && order[2] == planets[0],
+            "WGA-523: the fastest free planet builds first, then the next fastest, whatever planet the estimate named");
+        expect(order.size() == 4 && order[3] == planets[1], "WGA-521: the fourth purchase waits for the first queue that is free again");
+        expect(reads > 0 && std::none_of(player.tasks.begin(), player.tasks.end(), [](const auto& task) {
+            return task.request_planet || task.request_until || task.request_order; }), "a placed purchase keeps no request state");
+        const auto trace = session.state_sha256() + take(actions->state_hash()) + std::to_string(order.front()) + std::to_string(reads);
+        auto& baseline = baselines[static_cast<std::size_t>(arm)];
+        if (baseline.empty()) baseline = trace; else expect(trace == baseline, "planet build queues agree on 1/2/4/8 workers");
+    }
+}
+
+// WGA-351: a unit that waits for its group's departure and is destroyed, or a built one whose fleet retreats, is told as a failed
+// production, at once also while another purchase of the TaskForce is still open. A free unit under way is no retreat, and a unit that
+// had joined is no failed production: its TaskForce hears Unit_Destroyed instead.
+void lost_before_joining_contracts() {
+    using Phase = ai::BuildTask::GalacticAssembly;
+    ai::AiData data; ai::GoalType goal; goal.name = "GOAL"; goal.reachability = "ANY"; data.goals.emplace(goal.name, goal);
+    ai::PlanDef plan; plan.name = "FIXTURE"; plan.taskforces.resize(1);
+    enum class Loss : std::uint8_t { destroyed, retreated, free_under_way, joined };
+    for (const auto workers : {1U, 2U, 4U, 8U}) for (const auto loss : {Loss::destroyed, Loss::retreated, Loss::free_under_way, Loss::joined})
+        for (const bool more : {true, false}) {
+            const bool moves = loss == Loss::retreated || loss == Loss::free_under_way;
+            if (loss == Loss::free_under_way && !more) continue; // alone it would start its departure
+            eawr::platform::ThreadWorkerAdapter executor(workers);
+            gc::GalacticSetup setup;
+            setup.players = {{1, 1, 0}}; setup.seats = {{gc::SeatId{1}, 1, gc::SeatKind::ai, 0, true, 0}};
+            setup.planets = {{1, {}, 1}, {2, {whole(12), {}, {}}, 1}};
+            setup.rules.maximum_fleet_movement_distance = whole(12); setup.rules.fiscal_cycle_frames = 100;
+            setup.fleets = {{10, 1, 1, {{20, 100}}}};
+            setup.fleet_control.emplace(); setup.fleet_control->types = {{100, false, true, false}};
+            setup.movement.emplace(); auto& movement = *setup.movement;
+            movement.mode_modifier = whole(1); movement.types = {{100, whole(1), whole(100), 0, true, false, false, false}};
+            movement.players = {{1, whole(1), whole(1), false}}; movement.planets = {{1, whole(1), false}, {2, whole(1), false}};
+            movement.access = {{1, 1, true, false}, {1, 2, true, false}};
+            auto session = take(gc::GalacticSession::create(setup));
+            auto host = std::make_shared<foc::detail::Host>();
+            host->galactic_execution = std::make_shared<ga::NativeActions>(session, std::make_shared<ai::GalacticFunding>(),
+                ga::NativeActions::Placement{}, std::map<gc::PlayerId, Fixed>{{1, whole(1)}}, ga::NativeActions::GoalResolver{}, &executor);
+            auth::ModuleManifest modules;
+            take(modules.add("FIXTURE.LUA", "function Main_Production_Failed(tf, type) end\nfunction Default_No_Units_Remaining(tf) end\n"));
+            auto scripts = take(auth::ScriptScheduler::create({}, std::move(modules)));
+            ai::Engine engine(host, data, {plan});
+            auto& player = ai::EngineContractAccess::execution_fixture(engine, more ? 2 : 1);
+            take(scripts.create_instance(101, "FIXTURE.LUA")); ai::EngineContractAccess::plan_script(engine, scripts, 101);
+            engine.set_galactic_build_observer([](auto, auto) { return eawr::core::Result<ai::GalacticBuildStatus>::success(ai::GalacticBuildStatus{}); });
+            auto& task = player.tasks.front();
+            task.source = loss == Loss::free_under_way ? 0 : 2; task.completion = 900; task.staging = 2;
+            task.object = moves ? 20 : 99; // nothing in the galaxy is 99
+            task.synchronized_staging = true; task.galactic_assembly = Phase::waiting;
+            if (more) { player.tasks.back().source = 2; player.tasks.back().completion = 901; } // still being built
+            if (loss == Loss::joined) {
+                task.galactic_assembly = Phase::assigned; task.joined = true;
+                player.taskforces.at(1).units = {99}; player.assigned[99] = 1;
+            }
+            const auto& events = ai::EngineContractAccess::events(engine);
+            if (moves && more) {
+                ai::EngineContractAccess::frame(engine, 3); ai::EngineContractAccess::execution(engine);
+                expect(events.empty() && !task.finished, "a unit in orbit waits for the rest of its group");
+            }
+            if (moves) expect(take(session.admit_native_fleet(1, gc::MoveFleet{10, {1, 2}, {}})).admitted, "the fleet leaves before its unit joined");
+            ai::EngineContractAccess::frame(engine, 6); ai::EngineContractAccess::execution(engine);
+            const bool told = loss == Loss::destroyed || loss == Loss::retreated;
+            expect(task.finished == (loss != Loss::free_under_way) && task.failed == task.finished, "a unit that is lost ends its task as failed");
+            expect(events.size() == (told ? more ? 1U : 2U : 0U) && (!told || (events.front().name == "Main_Production_Failed"
+                && std::get<auth::Handle>(events.front().arguments.at(1).data) == auth::Handle{foc::handle_type, 100}))
+                && (!told || more || events.back().name == "Default_No_Units_Remaining"),
+                "WGA-351: a unit lost before it joined is told at once, and that nothing is left once nothing else is open");
+            ai::EngineContractAccess::frame(engine, 9); ai::EngineContractAccess::execution(engine);
+            expect(events.size() == (told ? more ? 1U : 2U : 0U), "a failure is told once");
+        }
 }
 
 // WGA-525: an evaluator script remembers something between its calls with GlobalValue.Set (a mod's "when did my planet count
@@ -591,6 +829,26 @@ void planet_filter_contracts() {
     ai::EngineContractAccess::propose(engine, player);
     expect(player.maintenance_due && player.nontrivial == 0 && player.proposed.empty(),
         "WGA-515 pairs the filter drops are free in the proposal pass and propose nothing");
+
+    // DEV-8: the player's only planet (10) is not revealed yet. The first window's pass takes the free pairs, then waits.
+    auto& waiting = ai::EngineContractAccess::propose_fixture(engine, false);
+    waiting.active.clear();
+    ai::EngineContractAccess::aim(engine, 10);
+    const auto unrevealed = [&](std::int64_t frame) {
+        ai::EngineContractAccess::frame(engine, frame);
+        return ai::EngineContractAccess::start_unrevealed(engine, waiting);
+    };
+    usable = {30};
+    expect(unrevealed(1) && unrevealed(15), "the first window waits while the player may use none of its planets");
+    ai::EngineContractAccess::propose(engine, waiting);
+    expect(!waiting.maintenance_due && waiting.nontrivial == 0 && waiting.proposed.empty() && waiting.next_function == 2,
+        "the pass stops before the first pair that costs budget and keeps its place");
+    expect(!unrevealed(16), "a campaign that never reveals them goes on after the first window");
+    usable = {10};
+    expect(!unrevealed(1), "a usable own planet starts the pass");
+    usable = {20};
+    ai::EngineContractAccess::aim(engine, 30);
+    expect(!unrevealed(1), "a player without a planet does not wait");
 }
 
 // L-51: a cash drop plan that asks Is_Campaign_Game() before it pays (a third outside a campaign) pays its full amount in the
@@ -1690,7 +1948,7 @@ void installed() {
 int case_galactic_ai_execution_tests(int argc, char** argv) {
     try {
         if (argc == 2 && std::string_view(argv[1]) == "--installed") installed();
-        else { unnamed_ground_activation(); execution_work_contracts(); evaluator_global_contracts(); goal_cull_contracts(); goal_dump_has_no_wall_clock(); planet_filter_contracts(); campaign_cash_drop_contracts(); immediate_cash_contracts(); native_execution_state(); live_execution_restore(); paid_contracts(); routes(); packed_routes(); admission(); safety(); lua_callbacks(); }
+        else { unnamed_ground_activation(); execution_work_contracts(); build_queue_contracts(); lost_before_joining_contracts(); evaluator_global_contracts(); goal_cull_contracts(); goal_dump_has_no_wall_clock(); planet_filter_contracts(); campaign_cash_drop_contracts(); immediate_cash_contracts(); native_execution_state(); live_execution_restore(); paid_contracts(); routes(); packed_routes(); admission(); safety(); lua_callbacks(); }
     } catch (const std::exception& exception) { std::cerr << exception.what() << '\n'; return 1; }
     return galactic_test::failures ? 1 : 0;
 }

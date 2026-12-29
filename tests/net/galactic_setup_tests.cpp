@@ -576,7 +576,7 @@ void payload_codec() {
         const auto bytes = require(net::encode_galactic_setup(cheats));
         expect(bytes != proposal.setup && require(net::decode_galactic_setup(bytes)).roster.cheats_permitted,
             "the cheats flag round trips through the setup payload and changes the agreed bytes");
-        expect(proposal.setup[4] == 10 && bytes[4] == 10, "the payload with names, the two room-rule flags and the autofire preference is version 10");
+        expect(proposal.setup[4] == 11 && bytes[4] == 11, "the payload with names, the two room-rule flags and the autofire preference is version 11");
         const auto cheats_offset = 8U + 4U + payload.roster.campaign.size() + 4U + payload.roster.difficulty.size() + 1U + 24U + 1U + 4U;
         expect(bytes.at(cheats_offset) == 1U && proposal.setup.at(cheats_offset) == 0U, "the cheats byte sits after the vote timeout");
     }
@@ -590,7 +590,7 @@ void payload_codec() {
     {   // DEV-43: the room's retreat rule is one flag byte of the one version, after the pause-orders flag; a payload with any other byte is refused.
         auto retreat = payload; retreat.roster.pending_retreat = !payload.roster.pending_retreat;
         const auto bytes = require(net::encode_galactic_setup(retreat));
-        expect(bytes.size() == proposal.setup.size() && bytes != proposal.setup && bytes[4] == 10, "the retreat flag changes one byte of the same version");
+        expect(bytes.size() == proposal.setup.size() && bytes != proposal.setup && bytes[4] == 11, "the retreat flag changes one byte of the same version");
         expect(require(net::decode_galactic_setup(bytes)).roster.pending_retreat == retreat.roster.pending_retreat, "the retreat rule round trips");
         const auto retreat_offset = 8U + 4U + payload.roster.campaign.size() + 4U + payload.roster.difficulty.size() + 1U + 24U + 1U + 4U + 2U;
         auto bad = proposal.setup; bad.at(retreat_offset) = 2;
@@ -774,6 +774,36 @@ void offer_refusals() {
         crowded = make_offer(*three[0], roster);
         crowded.seats.push_back({8, sim::SeatId{101}, 2});
         expect(!net::encode_setup_offer(crowded), "a ninth peer is refused");
+    }
+    {   // #12287: a human who joined an earlier load has a seat in the save's own table only, above every seat of the campaign's start.
+        auto loaded = base;
+        auto payload = require(net::decode_galactic_setup(base.setup));
+        payload.start = net::GalacticStart::checkpoint; payload.initial_tick = 1;
+        payload.checkpoint_digest.fill(1); payload.state_digest.fill(2); payload.frontier_digest.fill(3); payload.terms_digest.fill(4);
+        loaded.setup = require(net::encode_galactic_setup(payload));
+        expect(static_cast<bool>(net::encode_setup_offer(loaded)), "the offer of a loaded save with the seats of the start is accepted");
+        const auto last = payload.roster.seats.back().seat_id.value;
+        const auto with = [&](const std::uint32_t seat, const sim::tactical::PlayerId player) {
+            auto offer = loaded; offer.seats.push_back({2, sim::SeatId{seat}, player}); return offer;
+        };
+        for (const sim::tactical::PlayerId player : {1U, 3U}) {
+            const auto joined = with(last + 1, player);
+            const auto bytes = net::encode_setup_offer(joined);
+            expect(static_cast<bool>(bytes), "a seat admitted after the start is accepted, on a shared faction and on a former AI faction");
+            if (bytes) expect(require(net::decode_setup_offer(bytes.value())).seats == joined.seats, "the guest reads the same seats");
+        }
+        expect(!net::encode_setup_offer(with(last + 1, 99)), "an admitted seat on an unlisted faction is refused");
+        expect(!net::encode_setup_offer(with(last - 1, 1)), "a seat no admission can have made is refused");
+        expect(!net::encode_setup_offer(with(last + gc::galactic_max_human_seats + 1, 1)), "a seat beyond the human seats is refused");
+        expect(!net::encode_setup_offer(with(0, 1)), "seat zero is refused");
+        expect(!net::encode_setup_offer(with(last, 3)), "an AI seat of the start is refused in a loaded save");
+        expect(!net::encode_setup_offer(with(2, 2)), "a seat of the start is taken once in a loaded save");
+        auto twice = with(last + 1, 1); twice.seats.push_back({3, sim::SeatId{last + 1}, 1});
+        expect(!net::encode_setup_offer(twice), "an admitted seat is taken once");
+        auto moved = with(last + 1, 1); moved.seats[1].player = 1;
+        expect(!net::encode_setup_offer(moved), "a seat of the start keeps its faction in a loaded save");
+        auto fresh = base; fresh.seats[1].seat = sim::SeatId{last + 1};
+        expect(!net::encode_setup_offer(fresh), "a new campaign has no admitted seats");
     }
     proposal = base; proposal.identity.content.domains.erase(std::remove_if(proposal.identity.content.domains.begin(),
         proposal.identity.content.domains.end(), [](const auto& row) { return row.name == "gc-tick-zero"; }), proposal.identity.content.domains.end());
@@ -1063,7 +1093,10 @@ void checkpoint_transfer_over_gns(bool slow_frame) {
 void checkpoint_transfer_threaded(bool use_gns) {
     using Clock = std::chrono::steady_clock;
     using namespace std::chrono_literals;
-    const auto fixture = pacing_fixture(10 * 1024 * 1024);
+    // TCP is not rate controlled. An online transfer starts at save_send_rate_total: its file is smaller and its wire budget is
+    // 1.5 times what that rate alone needs, so the budget holds without any rate increase (net_gns_wan_save_transfer* guard that one).
+    const auto fixture = pacing_fixture((use_gns ? 3 : 10) * 1024 * 1024);
+    const std::uint64_t wire_budget_ms = use_gns ? fixture.file->size() * 1500 / net::save_send_rate_total : 2000;
     const auto expected_hash = eawr::core::sha256(*fixture.file);
     std::unique_ptr<net::MessageTransport> host, guest;
     if (use_gns) {
@@ -1087,9 +1120,15 @@ void checkpoint_transfer_threaded(bool use_gns) {
     require(sender.select(*host, fixture.manifest, fixture.file,
         [](const auto&, auto) { return eawr::core::Result<void>::success(); }, 0));
     unsigned ui_frames{}, restores{};
-    std::uint64_t previous{}, progress_samples{};
+    std::uint64_t previous{}, progress_samples{}, arrivals{}, seen{};
     while (!sender.view().agreed || !receiver.view().restored) {
-        std::this_thread::sleep_for(250ms); ++ui_frames;
+        // The frame only watches: received data that shows up during it was moved by the workers alone.
+        const auto frame_end = Clock::now() + 250ms;
+        while (Clock::now() < frame_end) {
+            std::this_thread::sleep_for(10ms);
+            if (const auto now_received = receiver.view().received; now_received > seen) { ++arrivals; seen = now_received; }
+        }
+        ++ui_frames;
         const auto progress = receiver.view();
         expect(progress.received >= previous, "threaded byte counters are monotone");
         if (progress.received > previous) ++progress_samples;
@@ -1101,7 +1140,7 @@ void checkpoint_transfer_threaded(bool use_gns) {
         });
         expect(!sender.view().refusal && !receiver.view().refusal && !sender.failure() && !receiver.failure(),
             "threaded checkpoint has no refusal or worker failure");
-        expect(Clock::now() - started < 5s, "threaded checkpoint completes within a bounded deadline");
+        expect(Clock::now() - started < std::chrono::milliseconds(wire_budget_ms) + 3s, "threaded checkpoint completes within a bounded deadline");
     }
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count();
     const auto sent = sender.view(), received = receiver.view();
@@ -1109,12 +1148,16 @@ void checkpoint_transfer_threaded(bool use_gns) {
     std::cout << "checkpoint threaded: transport=" << (use_gns ? "gns" : "tcp")
         << " bytes=" << fixture.file->size() << " frame_ms=250 ui_frames=" << ui_frames
         << " host_wire_ms=" << wire << " guest_wire_ms=" << received.last_chunk_ms - received.first_chunk_ms
-        << " elapsed_ms=" << elapsed << " progress_samples=" << progress_samples << std::endl;
+        << " elapsed_ms=" << elapsed << " progress_samples=" << progress_samples
+        << " arrivals=" << arrivals << " wire_budget_ms=" << wire_budget_ms << std::endl;
     // The wire budget excludes foreground restore publication and its next 250 ms ACK observation.
-    // The outer five-second deadline still bounds the complete UI-mediated handshake.
-    expect(wire < 2000 && received.last_chunk_ms - received.first_chunk_ms < 2000,
-        "10 MiB wire transfer stays under two seconds with 250 ms foreground frames");
-    expect(elapsed < 4000, "foreground restore publication and ACK observation finish within four seconds");
+    // The outer deadline still bounds the complete UI-mediated handshake.
+    expect(wire < wire_budget_ms && received.last_chunk_ms - received.first_chunk_ms < wire_budget_ms,
+        "the wire transfer stays within its budget with 250 ms foreground frames");
+    expect(static_cast<std::uint64_t>(elapsed) < wire_budget_ms + 2000,
+        "foreground restore publication and ACK observation finish within two seconds of the wire budget");
+    // Work done once per foreground frame shows at most one arrival per frame. The unpaced TCP transfer is too short to tell.
+    if (use_gns) expect(arrivals > ui_frames, "the workers keep the data moving while the foreground frame runs");
     expect(restores == 1 && received.restored && received.received == fixture.file->size() && progress_samples > 0,
         "foreground observes progress and publishes one completed restore");
     sender.stop(); receiver.stop();

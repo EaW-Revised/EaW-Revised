@@ -221,6 +221,13 @@ AiControllerChoice ai_controller_choice(const data::galactic::GalacticData& data
     return {assignment->name, {}};
 }
 
+std::string_view campaign_assigned_ai_type(const data::galactic::Campaign& campaign, const std::string_view faction) {
+    std::string_view assigned;
+    for (const auto& row : campaign.ai_player_control)
+        if (!row.name.empty() && upper(row.faction) == upper(faction)) assigned = row.name;
+    return upper(assigned) == "HUMAN" ? std::string_view{} : assigned;
+}
+
 CampaignRulesFlavour campaign_rules_flavour(const data::galactic::Campaign& campaign) noexcept {
     return campaign.is_multiplayer.value_or(false) ? CampaignRulesFlavour::multiplayer : CampaignRulesFlavour::single_player;
 }

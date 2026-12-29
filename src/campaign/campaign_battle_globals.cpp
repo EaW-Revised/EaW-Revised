@@ -85,4 +85,18 @@ core::Result<void> CampaignBattleGlobals::write_back() {
     return core::Result<void>::success();
 }
 
+LateCampaignGlobals::Values LateCampaignGlobals::seed() const { return link_ ? link_->seed() : Values{}; }
+
+void LateCampaignGlobals::publish(Values battle) {
+    if (link_) link_->publish(std::move(battle));
+    else waiting_ = std::move(battle);
+}
+
+void LateCampaignGlobals::bind(std::shared_ptr<script::foc::CampaignGlobals> link) {
+    link_ = std::move(link);
+    if (!link_ || !waiting_) return;
+    link_->publish(std::move(*waiting_));
+    waiting_.reset();
+}
+
 } // namespace eawr::campaign

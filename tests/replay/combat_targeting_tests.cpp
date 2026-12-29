@@ -23,6 +23,9 @@ namespace combat_test_support {
 
 using sim_headless::Json;
 
+// FC-06: a unit's first scan is due 30 + 0..15 frames after its creation, so an opening unit has scanned by tick 46.
+inline constexpr int first_scan_done = 46;
+
 
 // Objects merge key by key; anything else replaces (the fixture's default_resolution).
 [[nodiscard]] Json overlay(const Json& base, const Json& top) {
@@ -508,7 +511,7 @@ void test_ship_level_choice() {
     // candidate that is not better is taken when it is nearer (FoC's better-target rule).
     auto first = session(setup({unit(1, gunship_type, 1, at(0, 0)), unit(2, bomber_type, 2, at(420, 0), true),
         unit(3, fighter_type, 2, at(200, 0), true)}));
-    static_cast<void>(run(first, 1));
+    static_cast<void>(run(first, first_scan_done));
     expect(first.combat_state(1)->attack_target == 2, "ship level: a better priority replaces the best so far");
     auto second = session(setup({unit(1, gunship_type, 1, at(0, 0)), unit(2, fighter_type, 2, at(200, 0), true),
         unit(3, bomber_type, 2, at(420, 0), true)}));
@@ -730,7 +733,10 @@ void test_target_stickiness_session() {
     // 600 hull: after each hit the fighter has at most 500 left at 100 a second, within 5 s.
     std::vector<std::string> reference;
     const auto kept = run_case(600, true, 1, &reference);
-    expect(kept.size() == 80 && std::all_of(kept.begin() + 1, kept.end(), [](const auto id) { return id == 2; }),
+    // The gunship takes the fighter at its first scan (FC-06) and keeps it from then on.
+    const auto taken = std::find_if(kept.begin(), kept.end(), [](const auto id) { return id != 0; });
+    expect(kept.size() == 80 && taken - kept.begin() < first_scan_done
+            && std::all_of(taken, kept.end(), [](const auto id) { return id == 2; }),
         "WCC-15: the dying fighter is kept while the damaged bomber is in range");
     for (const std::size_t workers : {std::size_t{2}, std::size_t{4}, std::size_t{8}}) {
         std::vector<std::string> hashes;
@@ -875,8 +881,9 @@ void test_ship_level_suitability() {
                 expect(static_cast<bool>(stepped), "WCC-25: ship admission step succeeds");
                 if (!stepped) break;
                 hashes.push_back(stepped.value().state_sha256);
-                expect(value.combat_state(1)->attack_target == (admitted ? 2U : 3U),
-                    "WCC-25: ship-level choice rejects invalid types and keeps valid targets/star bases");
+                if (tick >= first_scan_done)
+                    expect(value.combat_state(1)->attack_target == (admitted ? 2U : 3U),
+                        "WCC-25: ship-level choice rejects invalid types and keeps valid targets/star bases");
                 for (const auto& event : stepped.value().snapshot->combat_events()) {
                     if (event.shooter != 1 || event.kind != tactical::CombatEventKind::weapon_fired) continue;
                     fired = true;
@@ -950,12 +957,14 @@ void test_immobile_target_reach() {
             return std::move(created).value();
         };
         auto value = create();
-        expect(static_cast<bool>(value.submit({{0, 2, 0}, {2}, tactical::MovePayload{at(3000, 0)}})), "T-08: the target flies off");
+        // The target flies off once the gunship's first scan has taken it.
+        constexpr int held_by = first_scan_done;
+        expect(static_cast<bool>(value.submit({{held_by, 2, 0}, {2}, tactical::MovePayload{at(3000, 0)}})), "T-08: the target flies off");
         if (kind == Case::ordered)
             expect(static_cast<bool>(value.submit({{0, 1, 0}, {1}, tactical::AttackPayload{2}})), "T-08: the attack is ordered");
         const eawr::platform::ThreadWorkerAdapter executor(workers);
         bool in_reach = true, left = false, shot_other = false;
-        for (int tick = 0; tick < 240; ++tick) {
+        for (int tick = 0; tick < 240 + held_by; ++tick) {
             const auto stepped = value.step(executor);
             expect(static_cast<bool>(stepped), "T-08: the session steps");
             if (!stepped) break;
@@ -964,7 +973,7 @@ void test_immobile_target_reach() {
             const auto target = std::find_if(states.begin(), states.end(), [](const auto& state) { return state.entity_id == 2; });
             const auto held = value.combat_state(1)->attack_target;
             if (target->position.x <= units(1000)) {
-                in_reach = in_reach && held == 2;
+                if (tick >= held_by) in_reach = in_reach && held == 2;
             } else {
                 left = true;
                 const bool drops_to_other = kind == Case::other || kind == Case::speed_only;
@@ -975,7 +984,7 @@ void test_immobile_target_reach() {
             }
             for (const auto& event : stepped.value().snapshot->combat_events())
                 shot_other = shot_other || (event.kind == tactical::CombatEventKind::weapon_fired && event.shooter == 1 && event.target == 3);
-            if (tick == 20 || tick == 200) {
+            if (tick == held_by + 20 || tick == held_by + 200) {
                 const auto saved = value.save_checkpoint_state();
                 expect(static_cast<bool>(saved), "T-08: a checkpoint saves");
                 if (!saved) break;

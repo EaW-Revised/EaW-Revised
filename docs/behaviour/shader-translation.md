@@ -74,6 +74,16 @@ division by W. Negating preserved D3D Z alone would incorrectly map near to
 zero. Numeric CPU boundary controls cover both intervals; GPU qualification
 remains pending.
 
+The producer that lowers Direct3D 9 bytecode and HLSL to SPIR-V is a pinned
+third-party library, vkd3d-shader 2.1 (LGPL-2.1-or-later), recorded with its
+source archive and our changes in `third_party/shader_runtime/lock.json` and
+`third_party/shader_runtime/sources/vkd3d-2.1.patch`. That patch adds input
+validation to the bytecode reader, the intermediate passes, the HLSL compiler
+and the preprocessor, so that crafted or malformed input is refused cleanly
+instead of reading or writing out of bounds. WineHQ report 61133
+(https://bugs.winehq.org/show_bug.cgi?id=61133) describes the faults and includes
+the patch.
+
 S-18's first core supports floating, signed/unsigned integer and boolean scalars
 and vectors, static numeric uniform arrays/blocks, one two-dimensional sampler
 type, explicit constructors and a finite intrinsic set. Only a leading version
@@ -100,7 +110,8 @@ instruction, vertex and pixel) and, for the product, the descriptions of the rul
 | reciprocal root | 0 | highest | reference: `rsq`; its text also says "infinity" | infinity |
 | reciprocal root | negative | reciprocal root of the magnitude | reference: "absolute value is taken" | not a number |
 | product, also inside a multiply-add and a dot product | 0 and an infinity | 0 | not in the reference; [Mesa's `fmulz`](https://docs.mesa3d.org/nir/alu.html), [Wine bug 34266](https://bugs.winehq.org/show_bug.cgi?id=34266), DXVK's `d3d9.floatEmulation` | not a number |
-| normalize | zero vector | zero vector | reference: `nrm`; the backend already guards it (S-39) | not a number |
+| normalize | zero vector, or a squared length below the limit named under this table | zero vector, or that tiny length | reference: `nrm`; the backend already guards it (S-39), the lowering step gives the guard the reciprocal root's limit | not a number |
+| any product with a constant from the effect's constant table | an infinite or invalid table default | the effect is refused | project policy: no value from outside is infinite | not a number |
 
 The reference gives the reciprocal of 0 both as the highest number (its code) and as infinity (its text). With the product rule the
 two differ only in what a later sum or comparison sees; the code's number is used, because it never makes an invalid sum. A magnitude

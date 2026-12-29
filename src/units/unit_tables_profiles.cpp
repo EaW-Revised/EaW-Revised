@@ -125,6 +125,8 @@ void Loader::load_hardpoint(const std::string& id, UnitType& unit, const Frames*
             hardpoint.health = object->fixed("Health", report_, hardpoint.targetable);
         }
         if (!land_host || hardpoint.destroyable) {
+            object->record_sources(unit.economy_sources, {"Health", "Repair_Amount_Per_Frame", "Repair_Cost_Per_Frame"},
+                                   unit.hardpoints.size());
             hardpoint.repair_amount_per_frame = object->fixed("Repair_Amount_Per_Frame", report_, false);
             hardpoint.repair_cost_per_frame = object->fixed("Repair_Cost_Per_Frame", report_, false);
         }
@@ -367,6 +369,7 @@ void Loader::load_production(Object& object, UnitType& unit) {
         production.next_level = trim(object.text("Next_Level_Base"));
         production.upgrade_object = iequals(unit.xml_type, "UpgradeObject") || has_behavior(object, "DUMMY_UPGRADE");
         production.increments_tech = flag(object, "Tactical_Build_Increments_Tech_Level", false).value_or(false);
+        production.loss_lowers_tech = flag(object, "Tactical_Destruction_Decrements_Tech_Level", false).value_or(false);
         const auto previous_upgrade = trim(object.text("Previous_Upgrade_Level_Type"));
         production.next_upgrade = trim(object.text("Next_Upgrade_Level_Type"));
         if (flag(object, "Destroy_Previous_Upgrade_Level", false).value_or(true)) {
@@ -436,6 +439,7 @@ void Loader::read_object_turret(Object& object, UnitType& unit, const Frames* mo
     turret.xy_only = flag(object, "Turret_XY_Only", false).value_or(false);
     const auto authored = object.text("Turret_Rest_Angle");
     if (!authored.empty()) turret.rest = retail_vec3(report_, unit.id, "Turret_Rest_Angle", authored);
+    if (flag(object, "Requires_Base_Power", false).value_or(false)) turret.power_up_frames = turret_power_up_frames(unit, object);
 }
 
 void Loader::read_object_weapon(Object& object, UnitType& unit, const Frames* model, const bool object_damage) {
@@ -468,6 +472,14 @@ void Loader::read_object_weapon(Object& object, UnitType& unit, const Frames* mo
     if (land) {
         weapon.fire_in_rocket_mode = flag(object, "Fire_Weapon_When_In_Rocket_Attack_Mode", false).value_or(true);
         weapon.fire_in_normal_mode = flag(object, "Fire_Weapon_When_In_Normal_Attack_Mode", false).value_or(true);
+        // WWP-54: one delay per muzzle bone. A bone beyond the list has none.
+        for (const auto& row : tokens(object.text("Projectile_Appearance_Delay_Frames"))) {
+            const auto frames = data::retail::integer_value(row);
+            if (!frames) report_.note(unit.id, "Projectile_Appearance_Delay_Frames", row, "not a number; this muzzle has no delay");
+            weapon.muzzle_delay_frames.push_back(static_cast<std::uint32_t>(
+                std::clamp<std::int64_t>(frames ? frames->value : 0, 0, sim::tactical::max_appearance_delay_frames)));
+        }
+        while (!weapon.muzzle_delay_frames.empty() && weapon.muzzle_delay_frames.back() == 0) weapon.muzzle_delay_frames.pop_back();
     }
     // LS shoot PR 1: a land object authors its own Projectile_Damage; a positive value replaces the
     // projectile row's damage in the shot profile (space object weapons take the row's).
@@ -747,6 +759,7 @@ void Loader::load_body(Object& object, UnitType& unit) {
                 }
             }
         }
+        if (fixes_) unit.footprint.route_box = fixes_->resolve(object.effective->chain, unit, input_.domain);
         if (model != nullptr) {
             const auto& bones = model->model->bones;
             for (std::size_t index = 0; index < bones.size() && index < model->frames.size(); ++index)

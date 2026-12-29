@@ -1,5 +1,6 @@
 #pragma once
 
+#include "eawr/core/interned_string.hpp"
 #include "eawr/sim/math/geometry.hpp"
 
 #include <array>
@@ -23,15 +24,16 @@ inline constexpr std::uint32_t no_index = 0xffffffffU;
 // Where a type or a constant was authored (#9052): the file, its load layer (a mod's layer id; empty for none)
 // and the line. Diagnostic provenance for load notes only; excluded from canonical content and replay identity.
 struct AuthoredSource final {
-    std::string file;
-    std::string layer;
+    core::InternedString file;
+    core::InternedString layer;
     std::uint64_t line{};
     bool operator==(const AuthoredSource&) const = default;
 };
 // Where the effective value of one tag was authored; diagnostic provenance as AuthoredSource.
 struct TagSource final {
-    std::string tag;
+    core::InternedString tag;
     AuthoredSource source;
+    std::size_t slot{}; // index in a repeated ability or hardpoint list, zero for scalar tags
     bool operator==(const TagSource&) const = default;
 };
 

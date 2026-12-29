@@ -242,6 +242,10 @@ constexpr std::string_view land_ability_scalars[] = {"Max_Remote_Bombs_Per_Playe
     // LC-110/112: how far ahead a crusher is seen coming, and the speed factor of infantry that runs from it.
     "MinLandPredictionDistance", "Fleeing_Infantry_Speed_Bonus"};
 
+// LBS-01/03: how long a lowered base shield waits before it rises again (seconds); LBS-08: the speed and damage factors of a
+// unit on the edge of an enemy dome. Land tables only; unauthored keeps the engine defaults of 10 seconds and 1.
+constexpr std::string_view land_shield_scalars[] = {"Base_Shield_Delay_Time", "Base_Shield_Speed_Modifier", "Base_Shield_Vulnerability_Modifier"};
+
 // #8608 P3: how FoC's database map reads each GameConstants scalar, by the engine tag table's value type
 // (docs/tag-coverage/engine-tags.json, table kind game-constants). A tag not listed is a float, the common
 // type; tests/ci/test_game_constant_kinds.py checks this table against the engine table.
@@ -417,6 +421,18 @@ std::uint64_t enum_bits(const std::vector<EnumValue>& values, const std::vector<
     return bits;
 }
 
+bool land_structure_class(const std::string_view xml_type) {
+    for (const auto name : {"GroundStructure", "GroundBase", "GroundBuildable", "SpecialStructure",
+                            "SecondaryStructure", "TechBuilding"}) {
+        if (iequals(xml_type, name)) return true;
+    }
+    return false;
+}
+
+bool land_block_class(const std::string_view xml_type) {
+    return iequals(xml_type, "GroundVehicle") || land_structure_class(xml_type);
+}
+
 std::string trim(const std::string_view value) {
     return core::trim(value);
 }
@@ -489,6 +505,15 @@ const data::XmlNode* Object::single(const std::string_view tag) {
     read_single.insert(lower(tag));
     // ML-24: placeholders leave an earlier or inherited value intact, including nested records.
     return data::retail::single(layers, tag);
+}
+
+void Object::record_sources(std::vector<TagSource>& sources, std::initializer_list<std::string_view> tags,
+                            std::size_t slot) const {
+    // Match single(), including placeholder inheritance, without claiming a tag read or reporting duplicates.
+    const data::tag_trace::Unrecorded lookup_only;
+    for (const auto tag : tags)
+        if (const auto* node = data::retail::single(layers, tag))
+            sources.push_back({tag, authored_source(node->source), slot});
 }
 
 std::string Object::text(const std::string_view tag) {
@@ -787,11 +812,13 @@ void include_bounds(std::optional<CollisionBounds>& box, const CollisionBounds& 
     include_point(box, added.max);
 }
 
-void append_collision_meshes(const assets::Model& model, const std::vector<sim::math::Mat3x4>& frames,
-    const sim::math::Mat3x4& base, const std::uint32_t hardpoint, std::vector<CollisionMesh>& out) {
+namespace {
+template <class Admit>
+void append_meshes(const assets::Model& model, const std::vector<sim::math::Mat3x4>& frames,
+    const sim::math::Mat3x4& base, const std::uint32_t hardpoint, std::vector<CollisionMesh>& out, const Admit& admit) {
     const bool rounded = rounded_model(model.source);
     for (const auto& mesh : model.meshes) {
-        if (!mesh.collidable) continue;
+        if (!admit(mesh)) continue;
         CollisionMesh entry;
         entry.name = mesh.name;
         entry.hardpoint = hardpoint;
@@ -877,6 +904,19 @@ void append_collision_meshes(const assets::Model& model, const std::vector<sim::
         entry.triangles = IndexedCollisionTriangles(std::move(vertices), std::move(triangles));
         if (!entry.triangles.empty()) out.push_back(std::move(entry));
     }
+}
+} // namespace
+
+void append_collision_meshes(const assets::Model& model, const std::vector<sim::math::Mat3x4>& frames,
+    const sim::math::Mat3x4& base, const std::uint32_t hardpoint, std::vector<CollisionMesh>& out) {
+    append_meshes(model, frames, base, hardpoint, out, [](const assets::Mesh& mesh) { return mesh.collidable; });
+}
+
+CollisionMesh dome_mesh(const assets::Model& model, const std::vector<sim::math::Mat3x4>& frames) {
+    std::vector<CollisionMesh> found;
+    append_meshes(model, frames, sim::math::identity_matrix(), no_index, found,
+        [](const assets::Mesh& mesh) { return !mesh.collidable && core::iequals(mesh.name, "shield"); });
+    return found.empty() ? CollisionMesh{} : std::move(found.front());
 }
 
 Vec3 translation(const sim::math::Mat3x4& frame) noexcept {
@@ -1185,6 +1225,9 @@ void load_constants(const vfs::Vfs& filesystem, const std::set<std::string>& dam
             if (auto constant = optional_constant(root, tag, report)) tables.constants.scalars.push_back(std::move(*constant));
         }
         for (const auto tag : land_ability_scalars) {
+            if (auto constant = optional_constant(root, tag, report)) tables.constants.scalars.push_back(std::move(*constant));
+        }
+        for (const auto tag : land_shield_scalars) {
             if (auto constant = optional_constant(root, tag, report)) tables.constants.scalars.push_back(std::move(*constant));
         }
     }

@@ -66,6 +66,101 @@ std::optional<Fixed> distance_of(const Vec2 a, const Vec2 b) {
     return length;
 }
 
+// WLPA-99 can put a short leg to the start cell's centre before the actual route.
+// Skip legs shorter than the formation. If only the final leg remains, keep the plan.
+std::optional<Vec2> departure_direction(const LandPath& centre, const std::vector<LandFormationSlot>& slots,
+    const LandMovingMember& vehicle) {
+    auto low = slots.front().offset, high = low;
+    for (const auto& slot : slots) {
+        low.x = std::min(low.x, slot.offset.x); high.x = std::max(high.x, slot.offset.x);
+        low.y = std::min(low.y, slot.offset.y); high.y = std::max(high.y, slot.offset.y);
+    }
+    const auto span = [&](Fixed lo, Fixed hi, Fixed hard, Fixed& result) {
+        const auto half = hard > Fixed{} ? hard : vehicle.profile.radius;
+        Fixed extent;
+        return math::try_add(half, half, extent) && math::try_subtract(hi, lo, result) && math::try_add(result, extent, result);
+    };
+    Fixed depth, width;
+    if (!span(low.x, high.x, vehicle.hard_x, depth) || !span(low.y, high.y, vehicle.hard_y, width)) return std::nullopt;
+    for (std::size_t i = 1; i + 1 < centre.nodes.size(); ++i) {
+        Vec2 leg;
+        Fixed length;
+        if (!math::try_subtract(centre.nodes[i].x, centre.nodes[i - 1].x, leg.x)
+            || !math::try_subtract(centre.nodes[i].y, centre.nodes[i - 1].y, leg.y)
+            || !math::try_length(leg, length)) return std::nullopt;
+        if (length >= std::max(depth, width)) return leg;
+    }
+    return std::nullopt;
+}
+
+// LMF-06/07: the click can be across a ridge while the departure runs along it. The
+// row order is capture-derived. Rank interchangeable vehicles along that stretch.
+// The planned rows, final heading and lead stay fixed. Keep the existing assignment
+// unless the new one strictly reduces the sum of squared travel to the starting slots.
+void match_departure_slots(const LandMovement& movement, const LandPath& centre, std::vector<LandFormationSlot>& slots) {
+    if (slots.size() < 2 || centre.nodes.size() < 3) return;
+    Vec2 forward{}, side{};
+    struct Entry { EntityId id; Vec2 projection; };
+    std::vector<Entry> rows;
+    rows.reserve(slots.size());
+    const auto squads = movement.squads();
+    const auto members = movement.members();
+    const LandMovingMember* first = nullptr;
+    for (const auto& slot : slots) {
+        const auto squad = std::find_if(squads.begin(), squads.end(), [&](const auto& s) { return s.object == slot.id; });
+        if (squad == squads.end() || squad->generic_team) return;
+        const auto index = static_cast<std::size_t>(squad - squads.begin());
+        const LandMovingMember* vehicle = nullptr;
+        for (const auto& member : members) if (member.squad == index) {
+            if (vehicle) return;
+            vehicle = &member;
+        }
+        if (!vehicle || vehicle->source.type.empty() || vehicle->source.named_hero || vehicle->source.generic_hero) return;
+        const auto group = vehicle->profile.collision_class;
+        if (group != units::LandCollisionGroup::vehicle && group != units::LandCollisionGroup::large_vehicle) return;
+        if (!first) {
+            first = vehicle;
+            const auto leg = departure_direction(centre, slots, *first);
+            if (!leg || !math::try_subtract(Fixed{}, leg->y, side.x)) return;
+            forward = *leg;
+            side.y = forward.x;
+        }
+        if (vehicle->source.type != first->source.type || group != first->profile.collision_class
+            || vehicle->hard_x != first->hard_x || vehicle->hard_y != first->hard_y || vehicle->profile.radius != first->profile.radius) return;
+        Vec2 delta, projection;
+        if (!math::try_subtract(squad->position.x, centre.nodes.front().x, delta.x)
+            || !math::try_subtract(squad->position.y, centre.nodes.front().y, delta.y)
+            || !math::try_dot(delta, forward, projection.x) || !math::try_dot(delta, side, projection.y)) return;
+        rows.push_back({slot.id, projection});
+    }
+    // Both assignments have the same sums of squared lengths. Only the cross term
+    // changes, and both projections use the same positive scale (the departure leg length).
+    const auto score = [&]() -> std::optional<Fixed> {
+        Fixed total{};
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            Fixed term;
+            if (!math::try_dot(rows[i].projection, slots[i].offset, term) || !math::try_add(total, term, total)) return std::nullopt;
+        }
+        return total;
+    };
+    const auto before = score();
+    std::sort(rows.begin(), rows.end(), [](const Entry& a, const Entry& b) {
+        return a.projection.x != b.projection.x ? a.projection.x > b.projection.x : a.id < b.id;
+    });
+    for (std::size_t i = 0; i < slots.size();) {
+        auto end = i + 1;
+        while (end < slots.size() && slots[end].offset.x == slots[i].offset.x) ++end;
+        std::sort(rows.begin() + static_cast<std::ptrdiff_t>(i), rows.begin() + static_cast<std::ptrdiff_t>(end),
+            [](const Entry& a, const Entry& b) {
+                return a.projection.y != b.projection.y ? a.projection.y < b.projection.y : a.id < b.id;
+            });
+        i = end;
+    }
+    const auto after = score();
+    if (before && after && *after > *before)
+        for (std::size_t i = 0; i < slots.size(); ++i) slots[i].id = rows[i].id;
+}
+
 // Where a member of a formation ends: its slot, the disc round its box and the end of its route.
 struct MemberEnd {
     Vec2 slot{}, at{};
@@ -114,8 +209,8 @@ void separate_end(const LandOccupancy& occupancy, const LandPathRequest& request
     if (std::none_of(taken.begin(), taken.end(), [&](const auto& other) { return too_close(self, other); })) return;
     const FreeEnd filter(occupancy, request, taken, self, nodes[nodes.size() - 2]);
     LandPlacementQuery query;
-    query.mask = request.mask; query.from = click; query.desired = self.at; query.radius = request.radius;
-    query.filter = &filter;
+    query.mask = request.mask; query.from = click; query.desired = self.at; query.radius = self.radius;
+    query.occupation_width = request.occupation_width; query.footprint = request.radius; query.filter = &filter;
     const auto place = land_find_open_position(occupancy, query);
     if (place.status != LandPlacementStatus::adjusted) return;
     if (filter.steps_from(filter.before, place.position)) nodes.back() = place.position;
@@ -205,7 +300,9 @@ void begin_land_member_search(LandSession& land, const EntityId squad, const Lan
     auto request = base->second;
     request.start = at->position;
     LandPlacementQuery query;
-    query.mask = request.mask; query.from = request.start; query.radius = request.radius;
+    query.mask = request.mask; query.from = request.start;
+    query.radius = land.movement.hard_radius(static_cast<std::size_t>(at - all.begin())).value_or(request.radius);
+    query.occupation_width = request.occupation_width; query.footprint = request.radius; query.facing = at->facing;
     query.desired = land_formation_slot_position(order.request.end, order.heading, slot).value_or(order.request.end);
     const auto placement = land_find_open_position(land.occupancy, query);
     request.end = placement.status == LandPlacementStatus::none ? order.request.end : placement.position;
@@ -267,7 +364,9 @@ std::vector<std::pair<EntityId, Vec2>> install_land_formation(LandSession& land,
     LandWalkingFormation walking;
     walking.centre = centre;
     std::vector<MemberEnd> ends;
-    for (const auto& slot : order.slots) {
+    auto slots = order.slots;
+    match_departure_slots(land.movement, centre, slots);
+    for (const auto& slot : slots) {
         const auto all = land.movement.squads();
         const auto at = std::find_if(all.begin(), all.end(), [&](const auto& row) { return row.object == slot.id; });
         const auto request = land.requests.find(slot.id);
@@ -312,7 +411,7 @@ std::vector<std::pair<EntityId, Vec2>> install_land_formation(LandSession& land,
         const auto lead_kept = std::any_of(walking.slots.begin(), walking.slots.end(),
             [&](const auto& entry) { return entry.slot.id == order.lead; });
         const auto retained_lead = lead_kept ? order.lead : walking.slots.front().slot.id;
-        if (!lead_kept) for (const auto& entry : walking.slots) {
+        if (!lead_kept || slots != order.slots) for (const auto& entry : walking.slots) {
             const auto squads = land.movement.squads();
             const auto member = std::find_if(squads.begin(), squads.end(), [&](const auto& row) { return row.object == entry.slot.id; });
             if (member != squads.end()) static_cast<void>(land.movement.set_formation(

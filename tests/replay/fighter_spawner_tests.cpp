@@ -1645,8 +1645,9 @@ void test_launch_idle() {
             + (idle_breaks.empty() ? std::string{} : idle_breaks.front()));
     expect(fired.has_value(), "C-08: an engaged craft fires at the frigate");
     if (!launched || !engaged) return;
-    expect(*engaged >= *launched + 29 && *engaged <= *launched + 31,
-        "C-08: the squadron's first target comes one second after the launch, got " + std::to_string(*engaged - *launched));
+    // FC-06: each craft's first scan is 30 + 0..15 frames after its creation at the launch.
+    expect(*engaged >= *launched + 29 && *engaged <= *launched + 46,
+        "C-08: the squadron's first target comes 30 to 45 frames after the launch, got " + std::to_string(*engaged - *launched));
 }
 
 // C-06: launch, attack, losses and a replacement hash the same with 1, 2, 4 and 8 workers.

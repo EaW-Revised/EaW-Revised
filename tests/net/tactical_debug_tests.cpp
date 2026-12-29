@@ -180,6 +180,14 @@ int main() {
 
     // Every console command that can name another player's side, one per kind.
     using Kind = tactical::BattleCheatKind;
+    const tactical::BattleCheatPayload movement{Kind::movement, static_cast<std::uint32_t>(tactical::MovementPart::parking), 1};
+    cross_player(bindings, "movement", {}, movement, 1);
+    const sim::SeatCommandKey guest_key{0, {2}, 0};
+    const auto guest = net::encode_tactical_input(guest_key, bindings[1], {{}, movement, true});
+    auto host = adapter(true, bindings);
+    expect(guest && host && !host->validate({guest_key, guest.value()})
+        && !host->install(std::vector<net::SeatInput>{{guest_key, guest.value()}}),
+        "movement from the guest is refused at both admission and installation");
     const auto cheat = [](const Kind kind, const std::uint32_t value, const std::int64_t whole_credits = 0) {
         return tactical::BattleCheatPayload{kind, value, static_cast<tactical::TypeId>(whole_credits * sim::math::Fixed::scale)};
     };

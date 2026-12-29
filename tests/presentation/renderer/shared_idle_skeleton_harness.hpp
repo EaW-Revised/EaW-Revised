@@ -9,6 +9,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -77,6 +78,7 @@ inline void record(int, Event) {}
 namespace render_categories {
 struct Owner { int categories{}; }; inline bool fighter_experiment() { return false; }
 inline std::string ablation{"off"}; inline bool enabled = true; inline bool engine_visible(int, bool requested) { return requested; }
+inline bool engine_casts(bool requested) { return requested; }
 inline bool authored_fighter(int) { return false; } inline void begin_fighter_frame(std::uint64_t) {}
 struct Work { double binding_cpu_ms{}; int bindings{}; }; inline Work fighter_work;
 }
@@ -89,8 +91,8 @@ struct GodotRenderer { struct Impl {
     struct SharedIdlePlan { std::size_t surfaces{}; std::vector<std::uint8_t> used; };
     struct TranslatedValues { Transform3D bone; };
     struct Instance { sim::AssetId asset_id{}; RID rid, skeleton; std::shared_ptr<SharedIdleSkeleton> shared_idle_skeleton; bool reserved_proxy{}, visible{true};
-        bool applied_visible{true}, band_hidden{}, group_hidden{}, part_hidden{}, batch_hidden{}, faded_out{}; int category_role{}; std::uint64_t idle_group{};
-        Transform3D object_transform; std::uint32_t batch_group{}; std::int32_t rigid_bone{-1}; Transform3D bone_transform; int placement{};
+        bool applied_visible{true}, band_hidden{}, group_hidden{}, part_hidden{}, batch_hidden{}, faded_out{}, shadow_only{}; int category_role{}; std::uint64_t idle_group{};
+        Transform3D object_transform; std::uint32_t batch_group{}; std::int32_t rigid_bone{-1}; Transform3D bone_transform; std::optional<Transform3D> light_turn; bool light_far{}; int placement{};
         RID second_material; float opacity{1.0F}; std::shared_ptr<TranslatedValues> translated_values; bool translated_groupable{}, translation_failed{}; };
     struct { void activate(int) {} void erase(int) {} } presence_; // No submissions in this lifetime fixture.
     static Transform3D world_transform(const Instance& instance) noexcept {
@@ -162,6 +164,7 @@ struct GodotRenderer { struct Impl {
     void note_bounds(Instance&, const Resource&) {}
     void note_sort_place(RenderingServer&, sim::EntityId, Instance&, const Resource&) const {}
     void apply_unit_opacity(RenderingServer&, sim::EntityId, Instance&) {}
+    void apply_occlusion_silhouette(RenderingServer&, sim::EntityId, const Instance&) const {} // no unit has one here
     bool skeleton_free_piece(sim::AssetId, const Resource& resource) const { return resource.skinned && resource.rigid_bone >= 0; }
     struct Source { sim::EntityId entity_id{}; sim::AssetId asset_id{}; };
     // The submission's branch for an entity whose asset changed, taken from the renderer source.
@@ -179,6 +182,7 @@ __VISIBILITY__
     void batch_mark(sim::EntityId entity) { ++marks[entity]; }
     // Parking out of view is covered by population_index_contracts; here every place is sent.
     struct { void forget(Instance&) {} } parked_;
+    void forget_caster(Instance&) {} // no shadow mesh here is left out for its distance
     void send_place(RenderingServer& rendering, Instance& instance) { rendering.instance_set_transform(instance.rid, world_transform(instance)); }
     std::map<int, int> slot_writes;
     void batch_write_transform(sim::EntityId, const Instance& instance) { ++slot_writes[instance.rid.id]; }
@@ -510,6 +514,17 @@ int main() {
         r.clear_skin_pose(140);
         assert(piece.bone_transform == Transform3D() && writes() == 3);
         assert(s.transforms.at(140) == GodotRenderer::Impl::world_transform(piece) && s.skeletons.size() == skeletons_before);
+        // T-10: a piece turned towards the light keeps that turn in every pose and without one; a new instance starts without it.
+        Transform3D turn; turn.value[12] = 50;
+        piece.light_turn = turn;
+        assert(r.bind_skin_pose(140, 40, r.resources_.at(40), moved, 0));
+        assert(piece.bone_transform == transform_from(moved->palette[1]) * turn && !(piece.bone_transform == moved->palette[1]) && writes() == 4);
+        assert(s.transforms.at(140) == GodotRenderer::Impl::world_transform(piece));
+        r.clear_skin_pose(140);
+        assert(piece.bone_transform == turn && writes() == 5);
+        r.bind_instance_skin(s, piece, r.resources_.at(40), nullptr, nullptr, true);
+        assert(!piece.light_turn && piece.bone_transform == Transform3D());
+        s.transform_writes[140] = 3;
         // A retained pose is applied when the instance is built (replacement funnel).
         assert(r.bind_skin_pose(140, 40, r.resources_.at(40), moved, 0));
         piece.rigid_bone = -1; piece.bone_transform = Transform3D();

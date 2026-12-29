@@ -9,6 +9,7 @@
 #include "eawr/units/note_source.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <limits>
 #include <span>
 #include <string>
@@ -27,6 +28,29 @@ namespace tactical = sim::tactical;
     diagnostic.code = std::string(diagnostic_codes::durability);
     diagnostic.message = std::move(message);
     return diagnostic;
+}
+
+// The normalizers identify a profile by "type#<CRC>" and a part by its zero-based slot, including holes.
+void stamp_profile_note(core::LoadNote& note, const ContentTypeSelection& selection) {
+    constexpr std::string_view prefix = "type#";
+    constexpr std::string_view part = " hardpoint ";
+    std::string_view object = note.object;
+    if (!object.starts_with(prefix)) return;
+    object.remove_prefix(prefix.size());
+    const auto end = object.data() + object.size();
+    std::uint32_t id{};
+    const auto [suffix, error] = std::from_chars(object.data(), end, id);
+    if (error != std::errc{}) return;
+    const auto* unit = selection.find_by_id(id);
+    if (!unit) return;
+    std::size_t slot{};
+    if (suffix != end) {
+        if (!std::string_view(suffix, end).starts_with(part)) return;
+        const auto parsed = std::from_chars(suffix + part.size(), end, slot);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || slot >= unit->hardpoints.size()) return;
+    }
+    note.object.replace(0, static_cast<std::size_t>(suffix - note.object.data()), unit->id);
+    stamp_field(note, *unit, note.tag, slot);
 }
 
 [[nodiscard]] tactical::HardpointRole role(const HardpointType type) noexcept {
@@ -258,7 +282,7 @@ core::Result<tactical::DurabilityTable> durability_table(const UnitTables& table
     const auto engines = fallback("Engines_Disabled_Speed_Modifier", raw(2,5), durability_message);
     const auto damaged = fallback("Health_Low_Percent_Threshold", raw(33,100), durability_message);
     const auto scaled = [&](const Fixed value, const std::string& what, const std::string& tag,
-                            const AuthoredSource& source) -> core::Result<Fixed> {
+                            const UnitType& unit, std::size_t slot = 0) -> core::Result<Fixed> {
         auto product = sim::math::multiply(value, multiplier);
         if (product) return product;
         const auto saturated = (value.raw() < 0) != (multiplier.raw() < 0) ? std::numeric_limits<std::int64_t>::min()
@@ -272,7 +296,7 @@ core::Result<tactical::DurabilityTable> durability_table(const UnitTables& table
         note.effective_value = fixed_decimal(Fixed::from_raw(saturated));
         note.diagnostic_code = "EAWR-UNITS-0003";
         note.message = what + ": " + product.error().message;
-        stamp_note(note, source);
+        stamp_field(note, unit, tag, slot);
         load.append(std::move(note));
         return core::Result<Fixed>::success(Fixed::from_raw(saturated));
     };
@@ -390,7 +414,7 @@ core::Result<tactical::DurabilityTable> durability_table(const UnitTables& table
         if (unit.hull->raw() <= 0) continue;
         tactical::DurabilityProfile profile;
         profile.type_id = assets::object_type_crc(unit.id);
-        auto hull = scaled(*unit.hull, unit.id + " hull", "Tactical_Health", unit.source);
+        auto hull = scaled(*unit.hull, unit.id + " hull", "Tactical_Health", unit);
         if (!hull) return Result::failure(hull.error());
         profile.max_hull = hull.value();
         // SKI-64: FoC has no health cap; hold a hull above the simulation bound at the bound.
@@ -431,7 +455,8 @@ core::Result<tactical::DurabilityTable> durability_table(const UnitTables& table
         const bool has_parts = tables.domain != tactical::BattleDomain::land
             || std::any_of(unit.hardpoints.begin(), unit.hardpoints.end(), [](const auto& part) { return part.destroyable; });
         const auto parts = has_parts ? std::span<const Hardpoint>{unit.hardpoints} : std::span<const Hardpoint>{};
-        for (const auto& hardpoint : parts) {
+        for (std::size_t slot = 0; slot < parts.size(); ++slot) {
+            const auto& hardpoint = parts[slot];
             tactical::HardpointProfile entry;
             entry.role = role(hardpoint.type);
             entry.destroyable = hardpoint.destroyable;
@@ -443,7 +468,7 @@ core::Result<tactical::DurabilityTable> durability_table(const UnitTables& table
                 }
                 const auto authored = *hardpoint.health;
                 zero_health_hardpoint = zero_health_hardpoint || authored.raw() == 0;
-                auto health = scaled(authored, unit.id + " hardpoint " + hardpoint.id, "Health", unit.source);
+                auto health = scaled(authored, unit.id + " hardpoint " + hardpoint.id, "Health", unit, slot);
                 if (!health) return Result::failure(health.error());
                 entry.max_health = health.value();
             }
@@ -492,16 +517,7 @@ core::Result<tactical::DurabilityTable> durability_table(const UnitTables& table
                                                 [&](const auto& constant) { return constant.tag == note.tag; });
         if (scalar_source != tables.constants.scalars.end())
             note.authored_value = scalar_source->text;
-        for (const auto& unit : tables.units) {
-            if (!type_selection.keeps(unit)) continue;
-            const auto key = "type#" + std::to_string(assets::object_type_crc(unit.id));
-            const auto position = note.object.find(key);
-            if (position != std::string::npos) {
-                note.object.replace(position, key.size(), unit.id);
-                stamp_note(note, unit.source);
-                break;
-            }
-        }
+        stamp_profile_note(note, type_selection);
         // A rule or damage-table note: the GameConstants node, or the file that holds the rules.
         stamp_note(note, constant_source(tables, note.tag));
         load.append(std::move(note));

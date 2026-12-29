@@ -2,6 +2,7 @@
 
 #include "combat_algorithms.hpp"
 #include "combat_internal.hpp"
+#include "eawr/sim/math/trig.hpp"
 #include "eawr/sim/tactical/space.hpp"
 #include "orders_internal.hpp"
 #include "session_land_combat_internal.hpp"
@@ -10,6 +11,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
 #include <optional>
 #include <vector>
 
@@ -17,13 +19,28 @@ namespace eawr::sim::tactical::session_detail {
 
 // One squad's decision for the frame, for a squad whose attack order names a target it may not yet fire on.
 struct LandChaseAction {
-    enum class Kind : std::uint8_t { stop, walk, deploy, turn, leave, crush, plant, clip, restart };
+    enum class Kind : std::uint8_t { stop, walk, deploy, turn, leave, crush, plant, clip, restart, aim, lay };
     std::size_t squad{};
     Kind kind{Kind::stop};
     math::Vec2 goal{}; // walk: the slot to path to; turn: the point to face; leave: the target to get away from
     math::Fixed minimum{}, distance{}; // leave: first and last ring. clip: distance trimmed from the path end
     math::Fixed turret_yaw{}; // plant: the stationary gun's arc
+    LandSession::BodyAim body_aim{}; // aim: what the body itself turns to
+    EntityId holder{}; // lay: the unit whose slot keeps the point of its mine order
 };
+
+// WLAB-70: the slot that keeps the point of a mine order while the squad walks into range.
+inline AbilitySlot* land_mine_order(const AbilityTable& abilities, LiveUnit& unit) {
+    const auto* profile = unit.abilities ? abilities.find(unit.state.type_id) : nullptr;
+    const auto index = profile ? ability_slot(*profile, AbilityKind::proximity_mines) : std::nullopt;
+    if (!index || !profile->abilities[*index].land_payload || !unit.abilities->slots[*index].position) return nullptr;
+    return &unit.abilities->slots[*index];
+}
+
+// Another order takes the place of a mine order that still waits for its range.
+inline void land_forget_mines(const AbilityTable& abilities, LiveUnit& unit) {
+    if (auto* slot = land_mine_order(abilities, unit)) slot->position.reset();
+}
 
 // LC-31: a turret with a limited arc that cannot be brought to bear from where the body faces: the body has to turn. A target
 // whose type says no (Should_Cause_Limited_Turrets_To_Turn) never makes it turn, and a turret that can point needs no turn.
@@ -66,7 +83,7 @@ inline bool land_turning_on_spot(const LandSession& land, const std::size_t inde
 // That timestamp survives expiry. A later Stop supersedes it.
 inline bool land_turn_order(const Order& order, const LandMovingSquad& squad, const LandMovingMember& body,
     const TypeId type, const AbilityTable& abilities, const std::vector<LiveUnit>& live) {
-    if (order.kind == OrderKind::attack || order.kind == OrderKind::move) return true;
+    if (order.kind == OrderKind::attack || order.kind == OrderKind::move || order.kind == OrderKind::face) return true;
     if (order.kind != OrderKind::stop) return body.progress != 0 || squad.progress != 0;
     const auto* profile = abilities.find(type);
     const auto barrage = profile ? ability_slot(*profile, AbilityKind::barrage) : std::nullopt;
@@ -77,26 +94,66 @@ inline bool land_turn_order(const Order& order, const LandMovingSquad& squad, co
     return slot.started_tick >= order.issued_tick && (slot.started_tick || slot.active || slot.ready_tick);
 }
 
-// LC-31: the scan and the chase use the same permission. A body that walks, waits for a path or is
-// held by a clip, a host or a duel cannot turn to a target it found itself.
-inline bool land_body_turns(const LandSession& land, const std::size_t index, const LandMovingMember& body, const TypeId type,
-    const Order& order, const AbilityTable& abilities, const std::vector<LiveUnit>& live) {
+// A lone body without speed that can turn. LR6-18: a flying craft brings its guns to bear with its flight.
+inline bool land_body_free(const LandSession& land, const std::size_t index, const LandMovingMember& body, const TypeId type) {
     const auto& squad = land.movement.squads()[index];
     if (!land.movement.single_body(index) || squad.generic_team || squad.has_formation || squad.speed_limit() <= math::Fixed{}
         || body.profile.turn_rate <= math::Fixed{}
         || squad.speed != math::Fixed{} || body.speed != math::Fixed{}) return false;
-    if (!land_turn_order(order, squad, body, type, abilities, live)) return false;
-    // LR6-18: a flying craft brings its guns to bear with its flight.
-    if (const auto flight = land.member_clearance.find(type); flight != land.member_clearance.end() && flight->second.flying) return false;
-    if (land_turning_on_spot(land, index)) return true;
+    const auto flight = land.member_clearance.find(type);
+    return flight == land.member_clearance.end() || !flight->second.flying;
+}
+
+// It does not walk, wait for a path or stand held by a clip, a host or a duel.
+inline bool land_body_rests(const LandSession& land, const std::size_t index, const LandMovingMember& body) {
+    const auto& squad = land.movement.squads()[index];
     // LC-83: the final stop signal can be absent after braking.
-    const bool at_rest = body.state == LandWalkState::stopped || body.state == LandWalkState::turning
+    const bool at_rest = body.state == LandWalkState::stopped || body.state == LandWalkState::turning || body.state == LandWalkState::deployed
         || (body.profile.walk_transition && body.state == LandWalkState::stopping && !body.gates.stop_point && !body.gates.stop_almost_finished);
     return at_rest && squad.order != LandMoveOrder::following && squad.order != LandMoveOrder::recovering
         && squad.order != LandMoveOrder::yielded && !body.gates.animation_prevents_movement
         && !land.movement.builder_locked(index) && !land.searches.contains(squad.object)
         && !land.formations.contains(squad.formation) && !land.garrison_entries.contains(squad.object)
         && !land.duel(squad.object) && !land_squad_jumping(land, index);
+}
+
+// LC-31: the scan and the chase use the same permission for a target the body found itself.
+inline bool land_body_turns(const LandSession& land, const std::size_t index, const LandMovingMember& body, const TypeId type,
+    const Order& order, const AbilityTable& abilities, const std::vector<LiveUnit>& live) {
+    return land_body_free(land, index, body, type)
+        && land_turn_order(order, land.movement.squads()[index], body, type, abilities, live)
+        && (land_turning_on_spot(land, index) || land_body_rests(land, index, body));
+}
+
+inline bool land_fixed_gun(const CombatProfile* const profile) {
+    return profile != nullptr && std::any_of(profile->weapons.begin(), profile->weapons.end(),
+        [](const WeaponProfile& weapon) { return weapon.fixed_to_body(); });
+}
+
+// LC-31 (debug build): a standing body whose gun has no turret turns itself to any target it holds. That needs no order, not
+// even a first move, and a Stop does not end it. Should_Cause_Limited_Turrets_To_Turn is only read for a turret.
+inline bool land_body_aims(const LandSession& land, const std::size_t index, const LandMovingMember& body, const TypeId type,
+    const CombatProfile* const profile) {
+    return land_fixed_gun(profile) && land_body_free(land, index, body, type) && land_body_rests(land, index, body)
+        && !land.held_by_attack(body.object);
+}
+
+// The turn is at most one frame's step at Max_Rate_Of_Turn. The gun may fire once at most half a step is left of it. The step is
+// then finished, so the body faces the target exactly. With UseSecondaryFacing the visible hull follows at its own rate (WLPA-102):
+// the gun neither turns with it nor waits for it.
+inline LandSession::BodyAim land_body_aim(const LandMovingMember& body, const math::Vec3& at, const EntityId target, const math::Vec3& point) {
+    using math::Fixed;
+    LandSession::BodyAim aim{body.object, target, body.facing, true};
+    Fixed dx, dy, error, step, reach;
+    if (!math::try_subtract(point.x, at.x, dx) || !math::try_subtract(point.y, at.y, dy)
+        || (dx == Fixed{} && dy == Fixed{})) return aim;
+    const auto heading = math::atan2_turn(dy, dx);
+    if (!heading || !math::try_subtract(heading.value(), body.facing, error)
+        || !math::try_divide(body.profile.turn_rate, Fixed::from_raw(logical_frames_per_second * Fixed::scale), step)) return aim;
+    if (!math::try_add(step, Fixed::from_raw(step.raw() / 2), reach)) return aim;
+    aim.heading = heading.value();
+    aim.ready = std::llabs(math::wrap_turn(error).raw()) <= reach.raw();
+    return aim;
 }
 
 // How often a standing squad re-reads its target (and a walking one re-plans), counted from the order: one second.
@@ -124,6 +181,49 @@ inline core::Result<std::vector<LandChaseAction>> land_chase_plan(const auto& se
     }
     const auto instances = session.current_snapshot->instances();
     const auto& players = session.setup.players;
+    // WLAB-70: a mine order beyond its reach. The squad walks towards the point and lays on the first frame in reach, tested
+    // every frame (FC-51). A team's order lies with its container, any other with the member that holds the ability.
+    const auto mine_order = [&](const std::size_t i, const LandMovingMember& leader, const LiveUnit& root) {
+        const auto pending = [&](const LiveUnit* unit) -> const AbilityProfile* {
+            const auto* profile = unit && unit->abilities ? session.abilities.find(unit->state.type_id) : nullptr;
+            const auto index = profile ? ability_slot(*profile, AbilityKind::proximity_mines) : std::nullopt;
+            return index && profile->abilities[*index].land_payload && unit->abilities->slots[*index].position
+                ? &profile->abilities[*index] : nullptr;
+        };
+        const LiveUnit* holder = &root;
+        const auto* ability = pending(holder);
+        for (auto member = members.begin(); !ability && member != members.end(); ++member) {
+            if (member->squad != i) continue;
+            holder = land_live_unit(live, member->object);
+            ability = pending(holder);
+        }
+        if (!ability) return false;
+        const auto& squad = squads[i];
+        const auto& data = *ability->land_payload;
+        const auto index = static_cast<std::size_t>(ability - session.abilities.find(holder->state.type_id)->abilities.data());
+        const auto& point = *holder->abilities->slots[index].position;
+        Fixed dx, dy, distance;
+        if (!math::try_subtract(point.x, holder->state.position.x, dx) || !math::try_subtract(point.y, holder->state.position.y, dy)
+            || !math::try_length(math::Vec2{dx, dy}, distance)) return true;
+        if (land_ability_range({data.min_range, data.max_range}, true, distance, Fixed{}, land_mark_reach(data, dx, distance))
+            != AbilityRange::too_far) {
+            LandChaseAction lay{i, LandChaseAction::Kind::lay, {point.x, point.y}};
+            lay.holder = holder->state.entity_id;
+            actions.push_back(lay);
+            return true;
+        }
+        const bool walking = squad.order == LandMoveOrder::following || squad.order == LandMoveOrder::recovering
+            || squad.order == LandMoveOrder::yielded || land.searches.contains(squad.object);
+        const auto issued = root.state.order.issued_tick;
+        const auto* body = land_live_unit(live, leader.object);
+        const auto* profile = body && body->abilities ? session.abilities.find(body->state.type_id) : nullptr;
+        if (!walking && tick >= issued && (tick - issued) % land_chase_cadence_frames == 0 && squad.speed_limit() > Fixed{}
+            && !land.duel(squad.object) && !land.garrison_entries.contains(squad.object) && !land_squad_jumping(land, i)
+            && !land.movement.builder_locked(i) && !leader.gates.animation_prevents_movement
+            && !(profile && ability_movement_disabled(*profile, *body->abilities)))
+            actions.push_back({i, LandChaseAction::Kind::walk, {point.x, point.y}});
+        return true;
+    };
     // LC-31: a target the body found itself, without an order or with one whose target is gone or fogged. The scan holds one
     // outside the turret's arc only while the body can turn to it. Asked every frame, as in the original; the walk and the
     // retreat stay with an order.
@@ -163,8 +263,23 @@ inline core::Result<std::vector<LandChaseAction>> land_chase_plan(const auto& se
         const auto* leader = leaders[i];
         const auto* root = leader ? land_live_unit(live, squad.object) : nullptr;
         if (root == nullptr) continue;
+        if (root->state.order.kind == OrderKind::stop && mine_order(i, *leader, *root)) continue;
         const auto* body = land_live_unit(live, leader->object);
         const bool attacks = root->state.order.kind == OrderKind::attack;
+        // Asked every frame, as in the original. A row without a target holds the gun until there is one to turn to.
+        const auto* body_abilities = body ? session.abilities.find(body->state.type_id) : nullptr;
+        const bool aims = body && land_body_aims(land, i, *leader, body->state.type_id, session.combat.find(body->state.type_id))
+            && !(body_abilities && body->abilities && ability_movement_disabled(*body_abilities, *body->abilities));
+        const auto aim_row = actions.size();
+        if (aims) actions.push_back({i, LandChaseAction::Kind::aim, {}, {}, {}, {}, {leader->object, {}, leader->facing, false}});
+        const auto aim_at = [&](const EntityId target, const math::Vec3& point) {
+            if (aims) actions[aim_row].body_aim = land_body_aim(*leader, body->state.position, target, point);
+        };
+        const auto aim_held = [&] { // the scan holds only a target in reach
+            const auto held = land.combat_state.targets.find(squad.object);
+            const auto* found = held == land.combat_state.targets.end() ? nullptr : land_live_unit(live, held->second.first);
+            if (found != nullptr) aim_at(found->state.entity_id, found->state.position);
+        };
         const bool point_order = root->state.order.kind == OrderKind::stop && body && body->abilities
             && leader->source.kind == units::LandObjectKind::vehicle && land.movement.single_body(i);
         const bool walking = (attacks || point_order) && land_squad_under_way(land, squad);
@@ -226,6 +341,7 @@ inline core::Result<std::vector<LandChaseAction>> land_chase_plan(const auto& se
             }
         }
         if (!attacks || land_live_unit(live, root->state.order.target) == nullptr) {
+            aim_held();
             if (const auto turned = found_turn(i, *leader, body, root->state.order); !turned) return Result::failure(turned.error());
             continue;
         }
@@ -247,11 +363,12 @@ inline core::Result<std::vector<LandChaseAction>> land_chase_plan(const auto& se
                 [](const auto& row, const EntityId key) { return row.entity_id < key; });
             if (published == instances.end() || published->entity_id != target->state.entity_id
                 || !(published->visible_to & (std::uint64_t{1} << seat))) {
+                aim_held();
                 if (const auto turned = found_turn(i, *leader, body, root->state.order); !turned) return Result::failure(turned.error());
                 continue;
             }
         }
-        if (!walking && !due) continue;
+        if (!walking && !due && !aims) continue;
         // WLAB-55: a caster stands where its drain started. That can be farther out than its guns reach.
         if (land.movement.single_body(i) && std::any_of(land.ongoing_effects.begin(), land.ongoing_effects.end(), [leader](const auto& effect) {
                 const auto* drain = std::get_if<LandDrain>(&effect);
@@ -286,6 +403,7 @@ inline core::Result<std::vector<LandChaseAction>> land_chase_plan(const auto& se
         shape.position = target->state.position;
         shape.profile = session.combat.find_target_type(target->state.type_id);
         shape.footprint = session.combat.footprint(target->state.type_id);
+        shape.deployed_extents = session.deployed_extents(target->state.entity_id, shape.footprint);
         shape.durability = target->durability ? &*target->durability : nullptr;
         shape.durability_profile = session.health_profile(*target);
         shape.squad_position = team;
@@ -325,6 +443,7 @@ inline core::Result<std::vector<LandChaseAction>> land_chase_plan(const auto& se
             }
         }
         const bool close = holds && minimum > Fixed{} && within_range(planar(here), aim, closest, RangeMetric::planar);
+        if (holds && !close) aim_at(shape.id, shape.position);
         // LC-23, LC-31: a single crusher aims at the victim itself. Permission belongs to the later damage test.
         const bool crush = close && !squad.has_formation && guns && shape.profile && guns->can_crush(*shape.profile);
         // A turn on the spot walks a route that ends where the squad stands.
@@ -367,7 +486,7 @@ inline core::Result<std::vector<LandChaseAction>> land_chase_plan(const auto& se
             // A packed artillery piece that reached its range deploys to fire (WLAB-17). The session asks the order's own
             // deploy test first; a refusal retries on the cadence.
             if (!walking && due && leader->state == LandWalkState::stopped && !land.movement.builder_locked(i)
-                && land.order_artillery(squad, body->state.type_id, session.combat, session.abilities))
+                && land.order_artillery(squad, body->state.type_id, session.combat))
                 actions.push_back({i, LandChaseAction::Kind::deploy, {}});
             continue;
         }
@@ -377,7 +496,7 @@ inline core::Result<std::vector<LandChaseAction>> land_chase_plan(const auto& se
             // Starting from rest needs the stop to have finished (LC-83: the final stop signal can be absent after braking).
             const bool at_rest = leader->profile.walk_transition && leader->state == LandWalkState::stopping
                 && leader->speed == Fixed{} && !leader->gates.stop_point && !leader->gates.stop_almost_finished;
-            if (leader->state != LandWalkState::stopped && !at_rest) continue;
+            if (leader->state != LandWalkState::stopped && leader->state != LandWalkState::deployed && !at_rest) continue;
         }
         const auto* profile = session.abilities.find(body->state.type_id);
         if (profile && body->abilities && ability_movement_disabled(*profile, *body->abilities)) continue;

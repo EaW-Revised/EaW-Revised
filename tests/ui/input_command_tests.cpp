@@ -659,6 +659,11 @@ void land_garrison_click_contracts() {
     };
     ui::CommandScheduler sink(local_player);
     sink.present_snapshot(0);
+    auto unloading = hit;
+    unloading.selectable = false;
+    expect(!click(unloading, entrants), "a host a script made unselectable takes no boarding click");
+    unloading.unloading = true;
+    expect(click(unloading, entrants).has_value(), "LR5-14: squads can board a host whose own company is still unloading");
     const auto board = click(hit, entrants);
     const auto unload = click(hit, selected);
     expect(board && sink.issue(*board) && unload && sink.issue(*unload),

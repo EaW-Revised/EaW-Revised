@@ -199,6 +199,22 @@ void insertions() {
     expect(both.text(path) == with, "two submods with one insertion put it in once:\n" + both.text(path));
     expect(both.feature(0).notes.empty() && noted(both.feature(1)), "and a note says that the second found it there");
     gives("an insertion before a line", {path, with, "<edit><find>\"Two\",</find><put>\"New\", \"Two\",</put></edit>"}, with);
+    // SMP-01: places that overlap count too, but only where one match is wanted: they cannot all be replaced.
+    const auto pairs = [](const std::string& more, const std::string& put) { return "<edit" + more + "><find>Go() Go()</find><put>" + put + "</put></edit>"; };
+    for (const auto& [run, found] : {std::pair{"Go()\nGo()\nGo()\n", "2"}, std::pair{"Go()\n Go()\n\n\tGo()\nGo()\nGo()\nGo()\n", "3"}, std::pair{"x = 1\nGo() Go() Go()\nx = 1\n", "2"}})
+        refuses("two equal lines in a longer run", {path, run, pairs("", "Stop()")}, std::string("expected 1, found ") + found);
+    refuses("the same with matches=1", {path, "Go()\nGo()\nGo()\n", pairs(" matches=\"1\"", "Stop()")}, "expected 1, found 2");
+    refuses("places that share more than one line", {path, "Go()\nGo()\nGo()\nGo()\nGo()\n", "<edit><find>Go() Go() Go()</find><put>Stop()</put></edit>"}, "expected 1, found 3");
+    refuses("places that share a part of the text", {path, "a b a b a\n", "<edit><find>a b a</find><put>c</put></edit>"}, "expected 1, found 2");
+    refuses("places inside one word", {path, "x = 111\n", "<edit><find>11</find><put>2</put></edit>"}, "expected 1, found 2");
+    gives("a run of just that length", {path, "x = 1\nGo()\nGo()\nx = 1\n", pairs("", "Stop()")}, "x = 1\nStop()\nx = 1\n");
+    gives("a longer run with its neighbour", {path, "x = 1\nGo()\nGo()\nGo()\n", "<edit><find>x = 1 Go() Go()</find><put>Stop()</put></edit>"}, "Stop()\nGo()\n");
+    gives("all places that do not overlap", {path, "Go()\nGo()\nGo()\nGo()\nGo()\n", pairs(" matches=\"all\"", "Stop()")}, "Stop()\nStop()\nGo()\n");
+    gives("all, with one place that does not overlap", {path, "Go()\nGo()\nGo()\n", pairs(" matches=\"all\"", "Stop()")}, "Stop()\nGo()\n");
+    gives("a number of places that do not overlap", {path, "Go()\nGo()\nGo()\nGo()\nGo()\n", pairs(" matches=\"2\"", "Stop()")}, "Stop()\nStop()\nGo()\n");
+    // SMP-03: every place lies in the wanted text.
+    gives("one more equal line that is there already", {path, "x = 1\nGo()\nGo()\nGo()\n", pairs("", "Go() Go() Go()")}, "x = 1\nGo()\nGo()\nGo()\n");
+    refuses("a place beside the wanted text", {path, "a b a b a\n", "<edit><find>a b a</find><put>a b a b</put></edit>"}, "expected 1, found 2");
     gives("an insertion that one of two places has", {path, "a = { 1, 2, 9 }\nb = { 1, 3 }\n", "<edit matches=\"2\"><find>{ 1,</find><put>{ 1, 2,</put></edit>"},
         "a = { 1, 2, 9 }\nb = { 1, 2, 3 }\n");
     refuses("an insertion beside a line that stands twice", {path, with + with, insert}, "expected 1, found 2");
@@ -531,6 +547,38 @@ std::string squeezed(const std::string& text) {
 }
 
 void drafts() {
+    // A line inside a run of equal lines, at every place of it, alone and with a second one.
+    for (std::size_t length = 3; length <= 6; ++length) for (std::size_t first = 0; first <= length; ++first) for (std::size_t second = first; second <= length; ++second) {
+        const auto script = [&](const bool edited) {
+            std::string out = "function F1()\n";
+            for (std::size_t at = 0; at <= length; ++at) {
+                if (edited && at == first) out += " y = 6\n";
+                if (edited && at == second && second != first) out += " z = 7\n";
+                if (at < length) out += " Sleep(1)\n";
+            }
+            return out + "end\nfunction F2()\n Go()\nend\n";
+        };
+        const auto made = drafted("Scripts/Run.lua", script(false), script(true));
+        expect(made.draft.problem.empty() && squeezed(made.merged) == squeezed(script(true)), "new lines at " + std::to_string(first) + " and " + std::to_string(second) + " of "
+            + std::to_string(length) + " equal lines: " + made.draft.problem + "\n" + made.merged);
+    }
+    { // a line less, another line, and a run that is the whole file
+        const std::string run = " Sleep(1)\n Sleep(1)\n Sleep(1)\n Sleep(1)\n";
+        const auto base = "function F1()\n" + run + "end\n";
+        for (const std::string edited : {"function F1()\n Sleep(1)\n Sleep(1)\n Sleep(1)\nend\n", "function F1()\n Sleep(1)\n Sleep(1)\n Sleep(2)\n Sleep(1)\nend\n"}) {
+            const auto made = drafted("Scripts/Run.lua", base, edited);
+            expect(made.draft.problem.empty() && squeezed(made.merged) == squeezed(edited), "a run with a line changed: " + made.draft.problem + "\n" + made.merged);
+        }
+        const auto whole = drafted("Resources/Run.rc", run, " Sleep(1)\n Sleep(1)\n y = 6\n Sleep(1)\n Sleep(1)\n");
+        expect(whole.draft.problem.empty() && squeezed(whole.merged) == "Sleep(1)Sleep(1)y=6Sleep(1)Sleep(1)", "a run that is the whole file: " + whole.draft.problem + "\n" + whole.merged);
+    }
+    { // a long run
+        std::string half;
+        for (int at = 0; at < 1000; ++at) half += " Sleep(1)\n";
+        const auto script = [&](const std::string& middle) { return "function F1()\n" + half + middle + half + "end\n"; };
+        const auto made = drafted("Scripts/Long.lua", script(""), script(" y = 6\n"));
+        expect(made.draft.problem.empty() && squeezed(made.merged) == squeezed(script(" y = 6\n")), "a line inside 2000 equal lines: " + made.draft.problem);
+    }
     { // Nearby insertions leave only a repeated end below the last change.
         const std::string head = "function Alpha()\n Sleep(1)\n Go()\nend\nfunction Beta()\n";
         const auto base = head + " Sleep(1)\n Attack(target)\nend\n";

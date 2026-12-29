@@ -463,7 +463,8 @@ walks; “satellite” does not imply a new environmental damage algorithm.
   positive `Trigger_Radius` scans object-manager order for a live, non-clone,
   nondeleting **enemy**, with locomotor and model, excluding projectiles.
   Use 3D distance: strictly inside the target's `Stealth_Detection_Distance`
-  refreshes mine detection, distance **<= trigger radius** triggers. Stop on
+  refreshes mine detection (a stamp that is stored and saved, and that nothing
+  reads), distance **<= trigger radius** triggers. Stop on
   the first qualifying trigger. Add death behavior, or destroy immediately
   if that cannot be made; `Death_Explosions` hands off blast damage to combat.
   These land findings are not evidence that ship hull contact triggers a

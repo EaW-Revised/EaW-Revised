@@ -93,25 +93,18 @@ WorldAbilityRect world_ability_rect(const std::array<float, 2> centre,
             centre[1] - effect_offset[1] * ui_scale - height * 0.5F, width, height};
 }
 
-std::size_t draped_circle_segments(const float side, const float spacing) noexcept {
-    if (!(side > 0.0F) || !(spacing > 0.0F) || !std::isfinite(side) || !std::isfinite(spacing)) return 4;
-    const float wanted = std::ceil(side / (spacing * 0.5F));
-    return static_cast<std::size_t>(std::clamp(wanted, 4.0F, 64.0F));
-}
-
-std::array<float, 2> draped_sample_anchor(const float x, const float y, const float spacing) noexcept {
-    if (!(spacing > 0.0F) || !std::isfinite(spacing)) return {x, y};
-    const float step = spacing * 0.5F;
-    return {std::floor(x / step) * step, std::floor(y / step) * step};
-}
-
-bool DrapedSampleCache::update(const float x, const float y, const float new_side, const float spacing) noexcept {
-    const auto next = draped_sample_anchor(x, y, spacing);
-    if (valid && anchor == next && side == new_side) return false;
-    anchor = next;
-    side = new_side;
-    valid = true;
-    return true;
+std::optional<GroundCells> ground_overlay_cells(const std::array<float, 2> centre, const float side, const GroundGrid& grid) noexcept {
+    if (grid.width < 2 || grid.height < 2 || !(grid.spacing > 0.0F) || !std::isfinite(grid.spacing) || !(side > 0.0F)
+        || !std::isfinite(side) || !std::isfinite(centre[0]) || !std::isfinite(centre[1])) return std::nullopt;
+    const auto range = [&](const float at, const std::uint32_t count) {
+        const float last = static_cast<float>(count - 1);
+        const float first = std::clamp(std::floor((at - side * 0.5F) / grid.spacing), 0.0F, last);
+        const float end = std::clamp(std::floor((at + side * 0.5F) / grid.spacing) + 1.0F, 0.0F, last);
+        return std::array<std::uint32_t, 2>{static_cast<std::uint32_t>(first), static_cast<std::uint32_t>(end)};
+    };
+    const GroundCells cells{range(centre[0], grid.width), range(centre[1], grid.height)};
+    if (cells.columns[0] >= cells.columns[1] || cells.rows[0] >= cells.rows[1]) return std::nullopt; // off the map
+    return cells;
 }
 
 std::optional<std::string> selection_blob_texture(const vfs::Vfs& filesystem, const std::string_view material,
@@ -362,7 +355,8 @@ float display_health(const sim::tactical::InstanceDurability& durability,
     std::int64_t current = 0;
     for (std::size_t index = 0; index < profile->hardpoints.size() && index < durability.hardpoints.size(); ++index) {
         if (!profile->hardpoints[index].destroyable) continue;
-        maximum += profile->hardpoints[index].max_health.raw();
+        // The instance's own maximum: an AI's difficulty and health bonuses change it, the type's profile does not (#13622).
+        maximum += durability.hardpoints[index].max_health.raw();
         current += std::max<std::int64_t>(durability.hardpoints[index].health.raw(), 0);
     }
     if (maximum > 0) health = std::min(health, std::clamp(static_cast<double>(current) / static_cast<double>(maximum), 0.0, 1.0));

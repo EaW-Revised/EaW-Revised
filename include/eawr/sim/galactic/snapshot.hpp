@@ -138,6 +138,7 @@ struct NativeSnapshotChanges {
     std::shared_ptr<const std::vector<AbilityActorState>> ability_services{};
     // Derived cache: the income projection state of exactly this view's columns (null: not computed for this view).
     std::shared_ptr<const IncomeProjectionBasis> income_basis{};
+    std::optional<std::vector<Planet>> planets{}; // ascending ID, as the completed snapshot's
 };
 
 // Lazily built derived cache of one snapshot. Copying a snapshot never copies it: a copy starts empty.
@@ -527,7 +528,7 @@ private:
     std::shared_ptr<const NativeSnapshotChanges> native_changes_{};
     IncomeBasisCell income_basis_cell_{};
     // Flattened immutable column owners: no predecessor snapshot recursion.
-    enum class NativeColumn : std::size_t { fleets, events, fleet_control, movement, economy, production, control, population, observer, income, victory, production_offers, observations, economy_forecast, originals, actors, observer_generation, economy_generation, ability_services, count };
+    enum class NativeColumn : std::size_t { fleets, events, fleet_control, movement, economy, production, control, population, observer, income, victory, production_offers, observations, economy_forecast, originals, actors, observer_generation, economy_generation, ability_services, planets, count };
     std::array<std::shared_ptr<const NativeSnapshotChanges>, static_cast<std::size_t>(NativeColumn::count)> native_columns_{};
     [[nodiscard]] const NativeSnapshotChanges* native_column(NativeColumn column) const noexcept {
         return native_columns_[static_cast<std::size_t>(column)].get();

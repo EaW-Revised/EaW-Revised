@@ -244,6 +244,30 @@ void projection_keeps_only_what_tables_read() {
         "collision submeshes keep geometry and the skin palette, not materials");
 }
 
+// LBS-05: a noncollidable mesh named "shield" (any case) keeps its geometry through the projection and the record; any other
+// noncollidable mesh still carries none, and a record that gives one parts is refused.
+void projection_keeps_the_dome() {
+    assets::Model model;
+    model.meshes.push_back(mesh("Shield", false, 0, false));
+    model.meshes.push_back(mesh("shield_cone", false, 0, false));
+    const auto kept = assets::simulation_projection(model);
+    expect(kept.meshes.size() == 2 && kept.meshes[0].submeshes.size() == 1 && kept.meshes[0].submeshes[0].vertices.size() == 4
+            && kept.meshes[0].submeshes[0].indices.size() == 9 && kept.meshes[1].submeshes.empty(),
+        "LBS-05: the dome keeps its triangles; another hidden mesh does not");
+    const auto body = assets::encode_model_facts(kept, {});
+    const auto decoded = body ? assets::decode_model_facts(*body, {}) : std::nullopt;
+    expect(decoded && decoded->model.meshes.size() == 2 && !decoded->model.meshes[0].collidable
+            && decoded->model.meshes[0].submeshes.size() == 1 && decoded->model.meshes[0].submeshes[0].vertices.size() == 4
+            && decoded->model.meshes[1].submeshes.empty(),
+        "LBS-05: the record carries the dome's geometry and decodes it");
+    if (body) {
+        auto renamed = *body;
+        constexpr std::size_t name = 1 + 32 + 4 + 4 + 2;
+        renamed[name] = 'X'; // "Xhield": an ordinary noncollidable mesh that now has parts
+        expect(!assets::decode_model_facts(renamed, {}), "LBS-05: only the dome may carry parts while noncollidable");
+    }
+}
+
 // ---- store -----------------------------------------------------------------------------------------------------------
 
 platform::DerivedKey key_of(const std::string_view name) {
@@ -650,11 +674,29 @@ void store_lookups_run_during_flush_and_compaction() {
     expect(segments_in(folder.path).size() == 4, "four segments to compact");
     auto options = store_options(folder.path);
     options.compact_after_segments = 2;
-    platform::DerivedStore store(options);
+    constexpr int reader_count = 4;
     std::atomic<bool> stop{false};
     std::atomic<std::uint64_t> wrong{0}, looked{0}, during_merge{0};
+    // The merge itself takes a few milliseconds, and on a busy machine no reader may get a core in that time. So the merge is
+    // held open until lookups have run inside it. Each reader can have one lookup under way when the hold starts; one more than
+    // that began and ended inside the merge. A store that kept its lock during the merge would let none through: the deadline
+    // only ends that case, and the check below then fails.
+    struct HoldMerge final : platform::DerivedMergeObserver {
+        std::atomic<std::uint64_t>& looked;
+        std::atomic<std::uint64_t>& during;
+        HoldMerge(std::atomic<std::uint64_t>& looked_count, std::atomic<std::uint64_t>& during_count)
+            : looked(looked_count), during(during_count) {}
+        void merge_copied() override {
+            const auto before = looked.load();
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+            while (looked.load() - before <= reader_count && std::chrono::steady_clock::now() < deadline) pause_ms(1);
+            during.store(looked.load() - before);
+        }
+    } hold(looked, during_merge);
+    options.merge_observer = &hold;
+    platform::DerivedStore store(options);
     std::vector<std::thread> readers;
-    for (int t = 0; t < 4; ++t)
+    for (int t = 0; t < reader_count; ++t)
         readers.emplace_back([&, t] {
             int i = t;
             while (!stop.load()) {
@@ -668,9 +710,7 @@ void store_lookups_run_during_flush_and_compaction() {
     std::thread writing([&] {
         for (int round = 0; round < 6; ++round) {
             for (int i = 0; i < 40; ++i) store.put(2, key_of("w" + std::to_string(round * 40 + i)), stamp, body(round * 40 + i));
-            const auto before = looked.load();
             store.flush(); // the first flush merges the four segments (compact_after_segments is 2)
-            if (round == 0) during_merge.store(looked.load() - before);
         }
     });
     writing.join();
@@ -679,7 +719,7 @@ void store_lookups_run_during_flush_and_compaction() {
     for (auto& reader : readers) reader.join();
     expect(wrong.load() == 0 && looked.load() >= 2000, "lookups during flush and compaction never returned wrong bytes");
     expect(store.stats().compactions == 1, "a compaction ran during the lookups");
-    expect(during_merge.load() > 0 && during_merge.load() < looked.load(), "lookups really ran while the first flush merged the segments");
+    expect(during_merge.load() > reader_count && during_merge.load() < looked.load(), "lookups really ran while the first flush merged the segments");
     bool all = true;
     for (int i = 0; i < preloaded; ++i) all = all && store.lookup(1, key_of("p" + std::to_string(i)), stamp) == body(i);
     for (int i = 0; i < 240; ++i) all = all && store.lookup(2, key_of("w" + std::to_string(i)), stamp) == body(i);
@@ -1774,6 +1814,7 @@ int main(const int argc, char** argv) {
     }
     codec_round_trip();
     projection_keeps_only_what_tables_read();
+    projection_keeps_the_dome();
     store_round_trip_and_stamps();
     store_ignores_other_epoch_and_format();
     store_damage_never_returns_wrong_bytes();

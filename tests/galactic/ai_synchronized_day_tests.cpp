@@ -265,12 +265,17 @@ DayResult run_day(std::size_t workers, eawr::script::foc::galactic_ai::AsyncSche
     must(configuration.configure(*root_owner.game()));
     must(configuration.configure_native_ai(*root_owner.game()));
 
-    struct Counts { std::uint64_t started{}, released{}, expired{}, hostile{}, first{}; };
+    struct Counts {
+        std::uint64_t started{}, released{}, expired{}, hostile{}, first{};
+        std::set<gc::FleetId> trips; // the fleets with a hostile step
+    };
     std::map<gc::PlayerId, Counts> counts;
+    std::map<gc::PlayerId, std::string> steps; // the 4-worker day: every fleet step up to tick 6000 as "tick:planet[*](members)", * = counted as hostile
     std::set<std::tuple<std::uint64_t, gc::PlayerId, std::string, std::string>> logged;
     std::set<std::tuple<std::uint64_t, std::uint64_t, std::uint64_t>> moves;
     std::map<gc::FleetId, gc::PlayerId> fleet_owners;
-    std::map<eawr::sim::EntityId, std::uint64_t> missing_actors; // actor the AI holds that the world never got -> first tick seen
+    std::map<eawr::sim::EntityId, std::uint64_t> missing_actors; // actor the AI holds that the world has not -> tick of the check
+    std::set<eawr::sim::EntityId> missing_before; // the same at the look one apply_lag before the check
     std::map<eawr::sim::EntityId, std::uint64_t> unmapped_builds; // paid queue entry of an AI builder with no purchase row in the AI state -> first tick seen
     // build -> the tick its AI purchase row was first seen completed or failed. The AI closes a row when its (staged) decision is made; the
     // world applies that decision from the apply delay on, so for up to that long a closed row and its still-queued entry are the design.
@@ -449,19 +454,41 @@ DayResult run_day(std::size_t workers, eawr::script::foc::galactic_ai::AsyncSche
                 [&](const auto& row) { return row.id == event.value; });
             const auto player = fleet_owners.find(event.subject);
             if (player == fleet_owners.end() || planet == state.galaxy->planets().end()) throw std::runtime_error("day-run movement attribution missing");
+            if (workers == 4) {
+                std::string place = std::to_string(event.value), members;
+                for (const auto& row : plan.locations()) if (row.planet && row.planet->id == event.value) place = row.original_type;
+                for (const auto& fleet : state.galaxy->fleets()) if (fleet.id == event.subject) for (const auto& member : fleet.members)
+                    members += (members.empty() ? "" : ",") + (member.type && member.type <= originals.size() ? originals[member.type - 1] : std::to_string(member.type));
+                steps[player->second] += " " + std::to_string(event.tick) + ":" + place + (planet->owner != player->second ? "*" : "") + "(" + members + ")";
+            }
             if (planet->owner != player->second) {
-                auto& count = counts[player->second]; ++count.hostile;
+                auto& count = counts[player->second]; ++count.hostile; count.trips.insert(event.subject);
                 if (!count.first) count.first = event.tick;
             }
         }
-        if (tick % 300 == 0) {
-            // Every actor the AI freestore holds must be in the galaxy once the lane has applied it; the lane's own pending identities (at or
-            // above the lane floor) are not applied yet. A leak here later fails a garrison read and retires the AI player for good.
+        // Actors the AI freestore holds that are not in the galaxy; the lane's own pending identities (at or above the lane floor) are not
+        // applied yet.
+        const auto missing_now = [&] {
             const auto actions = observed->runtimes.front().actions.lock();
             const auto store = actions ? actions->freestore_owner().lock() : nullptr;
             if (!store) throw std::runtime_error("day-run freestore owner expired");
             const auto lane_begin = actions->lane_floor();
             const auto rows = state.galaxy->actor_records();
+            std::set<eawr::sim::EntityId> out;
+            for (const auto& [id, facts] : store->inventory()) {
+                if ((lane_begin && id >= lane_begin) || facts.dead || facts.deleting) continue;
+                const auto at = std::lower_bound(rows.begin(), rows.end(), id, [](const auto& row, auto key) { return row.id < key; });
+                if (at == rows.end() || at->id != id) out.insert(id);
+            }
+            return out;
+        };
+        if ((tick + apply_lag) % 300 == 0) missing_before = missing_now();
+        if (tick % 300 == 0) {
+            // Every actor the AI freestore holds must be in the galaxy. The AI hears of a loss at its next window (a unit lost at tick
+            // 3898 left the freestore at 3910), so only an actor that is also missing one apply_lag earlier counts. A leak here later
+            // fails a garrison read and retires the AI player for good.
+            const auto actions = observed->runtimes.front().actions.lock();
+            if (!actions) throw std::runtime_error("day-run action owner expired");
             if (state.galaxy->production()) for (const auto& planet : state.galaxy->production()->planets)
                 for (const auto& queue : planet.queues) for (const auto& entry : queue) {
                     const auto& owners = state.galaxy->production()->players;
@@ -481,11 +508,7 @@ DayResult run_day(std::size_t workers, eawr::script::foc::galactic_ai::AsyncSche
                         }
                     }
                 }
-            for (const auto& [id, facts] : store->inventory()) {
-                if ((lane_begin && id >= lane_begin) || facts.dead || facts.deleting) continue;
-                const auto at = std::lower_bound(rows.begin(), rows.end(), id, [](const auto& row, auto key) { return row.id < key; });
-                if (at == rows.end() || at->id != id) missing_actors.emplace(id, tick);
-            }
+            for (const auto id : missing_now()) if (missing_before.contains(id)) missing_actors.emplace(id, tick);
         }
         // W1 S4 visibility: on the async schedule the per-tick native digest composes the window's published AI digests (visible
         // from its apply tick), so it differs from the live composition while the AI has changed since; on the reference it never does.
@@ -641,42 +664,54 @@ DayResult run_day(std::size_t workers, eawr::script::foc::galactic_ai::AsyncSche
     for (const auto& [id, tick] : missing_actors) std::cout << "MISSING_ACTOR id=" << id << " first_seen_tick=" << tick << std::endl;
     galactic_campaign_gate::check(unmapped_builds.empty(), "every paid queue entry of an AI builder has its purchase row (checked every 300 ticks)");
     galactic_campaign_gate::check(missing_actors.empty(), "every actor in an AI freestore exists in the galaxy (checked every 300 ticks)");
-    std::map<std::string, std::array<std::uint64_t, 3>> observed_floors; // hostile moves, first hostile tick, conflicts
+    std::map<std::string, std::array<std::uint64_t, 4>> observed_floors; // hostile moves, first hostile tick, conflicts, hostile trips
     for (const auto& [player, progress] : observed->players) {
         const auto& count = counts[player];
         galactic_campaign_gate::check(count.expired <= count.released && (count.started || (!count.released && !count.expired)),
             "a countdown expiry always has a release and every release has a started group");
         std::cout << "SYNC_DAY player=" << names[player] << " seed=1 workers=" << workers << " ticks=6000 started=" << count.started
             << " released=" << count.released << " expired=" << count.expired << " hostile_moves=" << count.hostile
-            << " first_hostile_tick=" << count.first << " conflicts=" << progress.attacks << std::endl;
-        if (async) observed_floors.emplace(names[player], std::array<std::uint64_t, 3>{count.hostile, count.first, progress.attacks});
+            << " first_hostile_tick=" << count.first << " conflicts=" << progress.attacks << " hostile_trips=" << count.trips.size() << std::endl;
+        if (const auto found = steps.find(player); found != steps.end())
+            std::cout << "SYNC_DAY_STEPS player=" << names[player] << found->second << std::endl; // which moves the count holds
+        if (async) observed_floors.emplace(names[player], std::array<std::uint64_t, 4>{count.hostile, count.first, progress.attacks, count.trips.size()});
     }
     // Floors from the ORIGINAL game (stock Equal Footing, Underworld human seat idle, Rebel and Empire AI at Medium, debug build with its
     // AI log on, normal speed), game clock 0..6000 ticks (200 s). Two full runs on two different retail hosts (gc-8549 runs A2 and A3b,
-    // 2026-11-26) agree to the frame, so the tolerances are the test's own windows: hostile moves (the AI keeps sending forces out) and
-    // conflicts (what those moves lead to) within 2, the first hostile tick (how soon it starts) within 300 ticks. A hostile move is one
-    // issued fleet move step (the original's AI moves one adjacent hop at a time, as ours does) to a planet owned by someone else.
-    // The original has Rebel moving first: 10 hostile steps by tick 6000, the first at tick 428, no conflict yet; Empire and Pirates do
-    // not issue one before tick 6000 (the Empire's first is at tick 11072, after the Conquer goal at 10554). Per-run values and the
-    // earlier floors (Rebel 12 at 571, measured on one of our own builds): out/gc/ai-floors-original-1125/table.md.
+    // 2026-11-26) agree to the frame, so the tolerances are the test's own windows: conflicts (what the moves lead to) within 2, the first
+    // hostile tick (how soon it starts) within 300 ticks. A hostile move is one issued fleet move step (the original's AI moves one
+    // adjacent hop at a time, as ours does) to a planet owned by someone else.
+    // The original has Rebel moving first: 10 hostile steps by tick 6000 in 4 trips (starts at 266, 2737, 3495, 4260), the first at tick
+    // 428, no conflict yet. That is one recorded seed. The steps are those of the technology plan's transport, whose target the plan draws
+    // among all enemy planets, which all score the same. Our plans draw from their own streams, not from the original's shared one
+    // (GR-01, a decided deviation), so another planet comes up and the trip has another length: the count cannot match one recorded day.
+    // The check is a band, 7 to 16 hostile steps in at least 2 trips (a trip is a fleet with a hostile step). Our own days gave 8 to 13
+    // steps; a goal that starts a few ticks earlier is enough for another target.
+    // Empire and Pirates do not issue one before tick 6000 (the Empire's first is at tick 11072, after the Conquer goal at 10554); up to
+    // 2 are allowed. Per-run values and the earlier floors (Rebel 12 at 571, measured on one of our own builds):
+    // out/gc/ai-floors-original-1125/table.md.
     // Both opponents must still move and fight in the continued day below.
     if (async) {
-        struct FloorBase { const char* name; std::uint64_t hostile, first, conflicts; };
-        constexpr std::array<FloorBase, 3> floor_base{{{"Rebel", 10, 428, 0}, {"Empire", 0, 0, 0}, {"Pirates", 0, 0, 0}}};
+        struct FloorBase { const char* name; std::uint64_t least, most, trips, first, conflicts; };
+        constexpr std::array<FloorBase, 3> floor_base{{{"Rebel", 7, 16, 2, 428, 0}, {"Empire", 0, 2, 0, 0, 0}, {"Pirates", 0, 2, 0, 0, 0}}};
         const auto within = [](std::uint64_t value, std::uint64_t base, std::uint64_t floor_value) {
             return (value > base ? value - base : base - value) <= floor_value;
         };
-        const auto holds = [&](const std::array<std::uint64_t, 3>& sample, const FloorBase& base) {
-            return within(sample[0], base.hostile, 2) && within(sample[2], base.conflicts, 2)
+        const auto holds = [&](const std::array<std::uint64_t, 4>& sample, const FloorBase& base) {
+            return sample[0] >= base.least && sample[0] <= base.most && sample[3] >= base.trips && within(sample[2], base.conflicts, 2)
                 && (base.first ? within(sample[1], base.first, 300) : sample[1] == 0);
         };
         // Negative control: suppress all hostile movement in an otherwise matching Rebel observation. It must go red under
         // the very same predicate used for the live day, even with the original first-move timestamp and conflict count retained.
         const auto& rebel_base = floor_base.front();
-        const bool no_moves_held = holds({0, rebel_base.first, rebel_base.conflicts}, rebel_base);
+        const bool no_moves_held = holds({0, rebel_base.first, rebel_base.conflicts, 0}, rebel_base);
         std::cout << "GCAI-ASYNC-FLOORS workers=" << workers << " negative_control=zero_hostile_moves pass="
             << (no_moves_held ? "true" : "false") << std::endl;
         galactic_campaign_gate::check(!no_moves_held, "W1 strategic floor rejects a deliberately broken zero-hostile-movement observation");
+        // The original's own day passes; one trip alone, or a step beyond either end of the band, does not.
+        galactic_campaign_gate::check(holds({10, 428, 0, 4}, rebel_base) && !holds({10, 428, 0, 1}, rebel_base)
+            && !holds({6, 428, 0, 4}, rebel_base) && !holds({17, 428, 0, 4}, rebel_base),
+            "W1 strategic floor holds the original's day and rejects a single trip and a count outside the band");
         bool floors = true;
         for (const auto& base : floor_base) {
             const auto at = observed_floors.find(base.name);

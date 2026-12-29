@@ -290,7 +290,200 @@ void game_mode_binding() {
     }
 }
 
+// #13455 (RGC-195/198): GameRandom() and Free_Random() without arguments answer 0 to 32766 in every script of a battle. Each script counts its draws
+// outside that range; 400 draws of a wider range cannot all fall inside it.
+const std::string no_argument_probe =
+    "Outside = 0; High = 0\n"
+    "function Probe()\n"
+    "  for draw = 1, 400 do\n"
+    "    local value = GameRandom()\n"
+    "    if value < 0 or value > 32766 then Outside = Outside + 1 end\n"
+    "    if value > High then High = value end\n"
+    "  end\n"
+    "  Next = GameRandom(1, 10)\n"
+    "  for draw = 1, 400 do\n"
+    "    local value = GameRandom.Free_Random()\n"
+    "    if value < 0 or value > 32766 then Outside = Outside + 1 end\n"
+    "  end\n"
+    "end\n";
+
+// The reference of a draw without arguments: the high 15 bits of a word, and the next word for a 32767.
+std::int64_t default_draw(auth::RandomStream& stream) {
+    while (true) {
+        const auto value = static_cast<std::int64_t>(stream.next_word() >> 49U);
+        if (value <= 32766) return value;
+    }
+}
+
+// The first word of the stream is 32767 for a seed searched here (about one in 32768): the answer comes from the second word,
+// in both calls and for a first argument that is no number, and the saved draw count holds the extra word.
+void no_argument_draw_repeats() {
+    const auto top = [](std::uint64_t seed, std::uint64_t index) { return auth::random_word(seed, 1, 1, index) >> 49U; };
+    std::uint64_t seed = 1;
+    while (seed < 10'000'000 && !(top(seed, 0) == 32767 && top(seed, 1) != 32767)) ++seed;
+    expect(top(seed, 0) == 32767 && top(seed, 1) != 32767, "RGC-198: a stream that starts with 32767 is found");
+    for (const char* call : {"GameRandom()", "GameRandom.Free_Random()", "GameRandom('x', 9)", "GameRandom.Free_Random(nil)"}) {
+        std::string baseline;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            World world;
+            const auto scheduler = [&](bool instance) -> std::optional<auth::ScriptScheduler> {
+                auth::ModuleManifest manifest;
+                expect(manifest.add("REPEAT.LUA", std::string("function Run() First = ") + call
+                    + "; Draws = Count(); Next = GameRandom(1, 10) end\n").has_value(), "RGC-198: repeat module loads");
+                auth::SessionConfig config;
+                config.seed = seed;
+                auto made = auth::ScriptScheduler::create(config, std::move(manifest));
+                if (!made) { expect(false, "RGC-198: repeat scheduler starts"); return std::nullopt; }
+                std::vector<eawr::core::Diagnostic> errors;
+                foc::tactical_ai_detail::register_globals(made.value(), world.host, errors);
+                expect(errors.empty() && made.value().register_binding("Count", [](auth::BindingContext& context, const auth::ValueList&) {
+                    return eawr::core::Result<auth::ValueList>::success(
+                        {auth::Value::number(ai::real(static_cast<std::int64_t>(context.random().draws())))});
+                }), "RGC-198: repeat bindings register");
+                if (instance) expect(made.value().create_instance(1, "REPEAT.LUA").has_value(), "RGC-198: repeat instance starts");
+                return std::move(made).value();
+            };
+            auto scripts = scheduler(true);
+            if (!scripts) return;
+            auth::ScriptEvent event;
+            event.key = {1, auth::first_simulation_producer, 1, 0};
+            event.target = 1; event.kind = auth::ScriptEvent::Kind::call; event.name = "Run";
+            expect(scripts->submit_event(std::move(event)).has_value(), "RGC-198: repeat call queues");
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            const auto report = scripts->service(executor);
+            const bool bad_argument = std::string_view(call).find("()") == std::string_view::npos;
+            expect(report && report.value().diagnostics.size() == (bad_argument ? 1U : 0U),
+                std::string("RGC-195/198: only the bad argument is reported, no cut span: ") + call);
+            const auto read = [&](const char* name) {
+                const auto value = scripts->read_global(1, name);
+                const auto* number = value && value.value() ? std::get_if<ai::Real>(&value.value()->data) : nullptr;
+                return number ? *number : ai::real(-1);
+            };
+            auth::RandomStream reference(seed, 1, 1);
+            const auto first = ai::real(default_draw(reference));
+            const auto draws = ai::real(static_cast<std::int64_t>(reference.draws()));
+            const auto next = ai::real(1 + static_cast<std::int64_t>(reference.next_below(10)));
+            expect(first == ai::real(static_cast<std::int64_t>(top(seed, 1))) && read("First") == first && draws == ai::real(2)
+                && read("Draws") == draws && read("Next") == next,
+                std::string("RGC-198: a word of 32767 is drawn again and counted: ") + call);
+            const auto saved = scripts->save();
+            auto restored = scheduler(false);
+            if (!saved || !restored) { expect(false, "RGC-198: the repeated draw saves"); return; }
+            expect(restored->load(saved.value()).has_value(), "RGC-198: the repeated draw loads");
+            const auto hash = scripts->state_hash(), again = restored->state_hash();
+            expect(hash && again && hash.value() == again.value(), "RGC-198: the draw count survives a save");
+            if (!hash) return;
+            if (baseline.empty()) baseline = hash.value();
+            else expect(hash.value() == baseline, "RGC-198: equal state with a repeated draw on 1/2/4/8 workers");
+        }
+    }
+}
+
+// A freestore, a plan and an object instance on the bindings of a battle's scheduler: the exact words, and the draw after them.
+void no_argument_draw_words() {
+    const std::array<std::uint64_t, 3> ids{foc::freestore_instance(1), ai::first_plan_instance, foc::first_object_instance + 10};
+    std::vector<ai::Real> baseline;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        World world;
+        auth::ModuleManifest manifest;
+        expect(manifest.add("PROBE.LUA", no_argument_probe).has_value(), "RGC-198: probe loads");
+        auth::SessionConfig config;
+        config.seed = 13439;
+        auto scripts = auth::ScriptScheduler::create(config, std::move(manifest));
+        if (!scripts) { expect(false, "RGC-198: scheduler starts"); return; }
+        std::vector<eawr::core::Diagnostic> errors;
+        foc::tactical_ai_detail::register_globals(scripts.value(), world.host, errors);
+        expect(errors.empty(), "RGC-198: battle bindings register");
+        for (const auto id : ids) {
+            expect(scripts.value().create_instance(id, "PROBE.LUA").has_value(), "RGC-198: probe instance starts");
+            auth::ScriptEvent event;
+            event.key = {1, auth::first_simulation_producer, id, 0};
+            event.target = id; event.kind = auth::ScriptEvent::Kind::call; event.name = "Probe";
+            expect(scripts.value().submit_event(std::move(event)).has_value(), "RGC-198: probe queues");
+        }
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        const auto report = scripts.value().service(executor);
+        expect(report && report.value().diagnostics.empty(), "RGC-198: the probes run without a report");
+        std::vector<ai::Real> results;
+        for (const auto id : ids) {
+            for (const char* name : {"Outside", "High", "Next"}) {
+                const auto value = scripts.value().read_global(id, name);
+                const auto* number = value && value.value() ? std::get_if<ai::Real>(&value.value()->data) : nullptr;
+                results.push_back(number ? *number : ai::real(-1));
+            }
+            auth::RandomStream reference(config.seed, 1, id);
+            std::int64_t high = 0;
+            for (int draw = 0; draw < 400; ++draw) high = std::max(high, default_draw(reference));
+            const auto next = ai::real(1 + static_cast<std::int64_t>(reference.next_below(10)));
+            const auto* row = &results[results.size() - 3];
+            expect(row[0] == ai::real(0) && row[1] == ai::real(high) && row[2] == next,
+                "RGC-198: GameRandom() is 0 to 32766 on the high 15 bits of a word, and the next draw follows it");
+        }
+        if (baseline.empty()) baseline = results;
+        else expect(results == baseline, "RGC-198: equal draws on 1/2/4/8 workers");
+    }
+}
+
+// The same in a running battle: its freestore script and an object script.
+void no_argument_draw_battle() {
+    std::vector<std::string> golden;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        foc::AiSetup config;
+        config.seed = 13439;
+        config.players = {{1, "SYNTHETIC", false, true, ""}};
+        config.freestore_module = "Data/Scripts/FreeStore/ProbeFree.lua";
+        foc::AiType type; type.type_id = 100; type.lua_script = "PROBE_OBJECT";
+        config.content.types = {type};
+        const std::string main = "function Base_Definitions() ServiceRate = 0; UnitServiceRate = 0 end\n"
+            "function main() Probe(); while true do coroutine.yield(true) end end\n";
+        std::map<std::string, std::string> modules{
+            {"Data/Scripts/FreeStore/ProbeFree.lua", no_argument_probe + main},
+            {"Data/Scripts/GameObject/PROBE_OBJECT.lua", no_argument_probe + main},
+            {"Data/Scripts/Library/PGAICommands.lua", "function Base_Definitions() EnemyContrastTypes={}; FriendlyContrastTypes={} end"}};
+        for (const auto name : {"PGBaseDefinitions", "PGCommands", "PGBase", "PGDebug", "PGEvents", "PGTaskForce"})
+            modules.emplace(std::string("Data/Scripts/Library/") + name + ".lua", "");
+        tactical::TacticalSetup setup;
+        setup.seed = config.seed;
+        setup.players = {{1, 1, 1, tactical::player_flag_commandable}};
+        setup.units = {{10, 100, 1}};
+        auto world = tactical::TacticalSession::create(setup);
+        expect(world.has_value(), "RGC-198: probe battle creates");
+        if (!world) return;
+        auto session = foc::create_session(std::move(world).value(), config, modules);
+        expect(session.has_value(), "RGC-198: probe battle starts its scripts");
+        if (!session) return;
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        std::vector<std::string> hashes;
+        for (int frame = 0; frame < 6; ++frame) {
+            auto tick = session.value().step(executor);
+            expect(tick.has_value(), "RGC-198: probe battle steps");
+            if (!tick) return;
+            hashes.push_back(tick.value().state_sha256);
+        }
+        const auto saved = session.value().save_scripts();
+        auto inspector = foc::prepare_session(config, modules);
+        expect(saved && inspector && inspector.value().scripts.load(saved.value().scheduler), "RGC-198: probe battle saves");
+        if (!saved || !inspector) return;
+        for (const auto id : {foc::freestore_instance(1), foc::first_object_instance + 10}) {
+            const auto read = [&](const char* name) -> std::optional<ai::Real> {
+                const auto value = inspector.value().scripts.read_global(id, name);
+                const auto* number = value && value.value() ? std::get_if<ai::Real>(&value.value()->data) : nullptr;
+                return number ? std::optional(*number) : std::nullopt;
+            };
+            const auto next = read("Next"), high = read("High");
+            expect(next && *next >= ai::real(1) && *next <= ai::real(10) && high && *high > ai::real(255),
+                "RGC-198: the freestore and the object script made their draws");
+            expect(read("Outside") == ai::real(0), "RGC-198: the draws without arguments stay from 0 to 32766 in a running battle");
+        }
+        if (golden.empty()) golden = hashes;
+        else expect(golden == hashes, "RGC-198: equal battle hashes on 1/2/4/8 workers");
+    }
+}
+
 void game_random_forms() {
+    no_argument_draw_words();
+    no_argument_draw_battle();
+    no_argument_draw_repeats();
     const std::string source = R"(
 function Run()
     Record(GameRandom())
@@ -310,6 +503,8 @@ function Run()
     Record(GameRandom(-2147483648, 2147483647))
     Record(GameRandom("bad", 5))
     Record(GameRandom.Get_Float(false, 2))
+    Record(GameRandom.Get_Float(nil))
+    Record(GameRandom.Get_Float(4, "x"))
     local cycle = {}; cycle.self = cycle
     Record(GameRandom(cycle, 2))
     Record(GameRandom(function() end, 2))
@@ -356,7 +551,7 @@ end
             expect(scripts.value().submit_event(std::move(event)).has_value(), "GR-01: random calls queue");
             eawr::platform::ThreadWorkerAdapter executor(workers);
             const auto report = scripts.value().service(executor);
-            expect(report && report.value().diagnostics.size() == 10,
+            expect(report && report.value().diagnostics.size() == 12,
                 "L-54: capped ranges and non-numbers diagnose without suppressing the returned draw");
             auth::RandomStream reference(config.seed, 1, 1);
             std::vector<ai::Real> expected;
@@ -368,7 +563,10 @@ end
                 expected.push_back(low + (high - low) *
                     ai::Real(reference.next_below(32768)) / ai::real(32767));
             };
-            integer(0, 65535); integer(0, 9); integer(-3, 7); integer(-3, 7);
+            // RGC-195/198: no argument, or a first one that is no number, draws 0 to 32766.
+            const auto unranged = [&] { expected.push_back(ai::real(default_draw(reference))); };
+            unranged();
+            integer(0, 9); integer(-3, 7); integer(-3, 7);
             expected.push_back(ai::real(6));
             expected.push_back(ai::real(0));
             floating(ai::real(0), ai::real(1)); floating(ai::real(0), ai::real(4));
@@ -376,8 +574,10 @@ end
             expected.push_back(ai::real(13) / ai::real(4));
             floating(ai::real(2), ai::real(3)); integer(0, 32766); integer(0, 32766);
             integer(-2147483648LL, -2147450882LL);
-            integer(0, 5); floating(ai::real(0), ai::real(2));
-            integer(0, 2); integer(0, 2); integer(0, 0); integer(0, 2);
+            unranged();
+            // L-54: a first argument that is no number draws 0 to 1 whatever follows, a second one 0 to the first.
+            floating(ai::real(0), ai::real(1)); floating(ai::real(0), ai::real(1)); floating(ai::real(0), ai::real(4));
+            unranged(); unranged(); unranged(); unranged();
             integer(1, 2); integer(3, 5);
             integer(-2147483648LL, -2147450882LL);
             integer(-2147483648LL, -2147450882LL);
@@ -867,6 +1067,103 @@ void time_till_dead_bindings() {
 }
 
 
+// FH-23, DT-04: a team object answers for its live members. Get_Hull is their average health share,
+// Get_Rate_Of_Damage_Taken the summed rate of its DAMAGE_TRACKING members and Get_Time_Till_Dead
+// their summed hull over that rate, so Default_Unit_Damaged's 20 s test can fire for a fighter team.
+// A lone flyer is not a team: it answers from its own durability.
+void team_health_bindings() {
+    namespace math = eawr::sim::math;
+    const auto units = [](std::int64_t n) { return math::Fixed::from_integer(n).value(); };
+    World world;
+    const auto base = world.view->units.front();
+    auto team = base;
+    team.id = 20;
+    team.container = true;
+    team.members = {21, 22, 23};
+    world.view->units.push_back(team);
+    const auto craft = [&](eawr::sim::EntityId id, std::int64_t hull, bool tracked, std::int64_t rate) {
+        auto member = base;
+        member.id = id;
+        member.craft = true;
+        member.squadron = 20;
+        member.hull = units(hull);
+        member.max_hull = units(100);
+        member.health = ai::real(hull) / ai::real(100);
+        member.damage_tracking = tracked;
+        member.damage_rate = units(rate);
+        world.view->units.push_back(member);
+    };
+    craft(21, 50, true, 4);
+    craft(22, 100, true, 6);
+    craft(23, 75, false, 0);
+    auto calm = team;
+    calm.id = 24;
+    calm.members = {25};
+    world.view->units.push_back(calm);
+    auto calm_member = base;
+    calm_member.id = 25;
+    calm_member.craft = true;
+    calm_member.squadron = 24;
+    calm_member.damage_tracking = true;
+    world.view->units.push_back(calm_member);
+    auto lone = base;
+    lone.id = 30;
+    lone.container = true;
+    lone.members = {30};
+    lone.hull = units(40);
+    lone.max_hull = units(100);
+    lone.health = ai::real(2) / ai::real(5);
+    lone.damage_tracking = true;
+    lone.damage_rate = units(2);
+    lone.time_till_dead = units(20);
+    world.view->units.push_back(lone);
+    auth::ModuleManifest manifest;
+    expect(manifest.add("TEAM.LUA", "function Check(team, calm, lone)\n"
+        "  team_hull = team.Get_Hull(); team_health = team.Get_Health()\n"
+        "  team_rate = team.Get_Rate_Of_Damage_Taken(); team_time = team.Get_Time_Till_Dead()\n"
+        "  flees = team_time < 20\n"
+        "  calm_time = calm.Get_Time_Till_Dead(); calm_rate = calm.Get_Rate_Of_Damage_Taken()\n"
+        "  lone_hull = lone.Get_Hull(); lone_time = lone.Get_Time_Till_Dead(); lone_rate = lone.Get_Rate_Of_Damage_Taken()\n"
+        "end\n").has_value(), "FH-23: team fixture loads");
+    auth::SessionConfig config;
+    config.tick_duration = {1, 30};
+    auto scripts = auth::ScriptScheduler::create(config, std::move(manifest));
+    if (!scripts) { expect(false, "FH-23: scheduler starts"); return; }
+    std::vector<eawr::core::Diagnostic> errors;
+    foc::tactical_ai_detail::register_methods(scripts.value(), world.host, errors);
+    foc::tactical_ai_detail::register_battle_object_bindings(scripts.value(), world.host, errors);
+    expect(errors.empty() && scripts.value().create_instance(1, "TEAM.LUA").has_value(), "FH-23: bindings register");
+    auth::ScriptEvent event;
+    event.key = {1, auth::first_simulation_producer, 1, 0};
+    event.target = 1;
+    event.kind = auth::ScriptEvent::Kind::call;
+    event.name = "Check";
+    event.arguments = {auth::Value{auth::Handle{foc::handle_game_object, 20}}, auth::Value{auth::Handle{foc::handle_game_object, 24}},
+        auth::Value{auth::Handle{foc::handle_game_object, 30}}};
+    expect(scripts.value().submit_event(std::move(event)).has_value(), "FH-23: call queues");
+    const eawr::platform::ThreadWorkerAdapter executor(1);
+    auto report = scripts.value().service(executor);
+    expect(report && report.value().diagnostics.empty(), "FH-23: the queries run");
+    const auto number = [&](std::string_view name) -> std::optional<double> {
+        const auto value = scripts.value().read_global(1, name);
+        if (!value || !value.value()) return std::nullopt;
+        const auto* found = std::get_if<Real>(&value.value()->data);
+        if (found == nullptr) return std::nullopt;
+        return std::bit_cast<double>(found->repr);
+    };
+    const auto near = [](std::optional<double> value, double want) { return value && *value > want - 1e-6 && *value < want + 1e-6; };
+    expect(near(number("team_hull"), 0.75) && number("team_health") == number("team_hull"),
+        "FH-23: a team's Get_Hull (and Get_Health) is its members' average health share, untracked members included");
+    expect(near(number("team_rate"), 10.0), "DT-04: a team's rate of damage taken is its tracked members' sum");
+    expect(near(number("team_time"), 15.0), "DT-04: a team's time till dead is its tracked members' summed hull over their summed rate");
+    const auto flees = scripts.value().read_global(1, "flees");
+    expect(flees && flees.value() && std::get_if<bool>(&flees.value()->data) != nullptr && std::get<bool>(flees.value()->data),
+        "WTA-36: the time test of Default_Unit_Damaged fires for a fighter team");
+    expect(number("calm_time") == 1e18 && number("calm_rate") == 0.0, "DT-04: an undamaged team answers 10^18 and 0");
+    expect(near(number("lone_hull"), 0.4) && near(number("lone_time"), 20.0) && near(number("lone_rate"), 2.0),
+        "FH-23: a lone flyer answers from its own durability, not as a team");
+}
+
 // Take_Damage(amount, hardpoint) resolves the mesh from the type with the LOWEST TypeId that names the hardpoint
 // (the order an ordered type table gave); Host::types is a hash table, so the choice must not follow its iteration.
 void hardpoint_mesh_lowest_type() {
@@ -895,7 +1192,8 @@ void hardpoint_mesh_lowest_type() {
 
 // FH-23: Get_Hull answers the lower of the health share and the destroyable hardpoints' share for a type that dies with its
 // hardpoints, the health share for any other. TL-09: the calling script reads its own Take_Damage at once, and each read is
-// what the session leaves once it applies the queued commands.
+// what the session leaves once it applies the queued commands. A team reads its members the same way: its answer is their
+// damaged health shares averaged, whether the team or one member took the hit.
 void hull_read_bindings() {
     namespace tactical = eawr::sim::tactical;
     namespace math = eawr::sim::math;
@@ -912,10 +1210,13 @@ void hull_read_bindings() {
     auto plain = ship;
     plain.type_id = 2;
     plain.destroyed_with_hardpoints = false;
-    table.profiles = {ship, plain};
+    tactical::DurabilityProfile fighter; // unshielded 100 of 100, no hardpoints
+    fighter.type_id = 3;
+    fighter.max_hull = units(100);
+    table.profiles = {ship, plain, fighter};
     tactical::TacticalSetup setup;
     setup.players = {{1, 1, 1, tactical::player_flag_commandable}, {2, 2, 2, tactical::player_flag_commandable}};
-    setup.units = {{10, 1, 2}, {11, 2, 2}};
+    setup.units = {{10, 1, 2}, {11, 2, 2}, {12, 3, 2}, {13, 3, 2}, {14, 3, 2}};
     auto created = tactical::TacticalSession::create(setup, {}, table);
     expect(static_cast<bool>(created), "FH-23: the session builds" + (created ? std::string{} : ": " + created.error().message));
     if (!created) return;
@@ -929,7 +1230,11 @@ void hull_read_bindings() {
     auto second = first; // dies with its hardpoints or not by its durability profile
     second.type_id = 2;
     second.name = "PLAIN";
-    world.host->setup.content.types = {first, second};
+    auto third = world.host->setup.content.types.front();
+    third.type_id = 3;
+    third.name = "FIGHTER";
+    third.craft = true;
+    world.host->setup.content.types = {first, second, third};
     world.host->types.clear();
     world.host->types_by_name.clear();
     for (const auto& entry : world.host->setup.content.types) {
@@ -939,7 +1244,22 @@ void hull_read_bindings() {
     const auto bind = [&] {
         world.host->world = &session;
         world.host->snapshot = session.snapshot();
-        world.host->view = foc::detail::build_view(session, *world.host->snapshot);
+        // Team 40 holds fighters 12 and 13, team 41 fighter 14: view-only containers over the session's objects.
+        auto view = std::make_shared<ai::WorldView>(*foc::detail::build_view(session, *world.host->snapshot));
+        for (const auto& [id, members] : {std::pair<eawr::sim::EntityId, std::vector<eawr::sim::EntityId>>{40, {12, 13}},
+                 std::pair<eawr::sim::EntityId, std::vector<eawr::sim::EntityId>>{41, {14}}}) {
+            auto team = *view->find(members.front());
+            team.id = id;
+            team.container = true;
+            team.craft = false;
+            team.members = members;
+            view->units.push_back(team);
+            if (!view->capture_candidates.empty()) view->capture_candidates.push_back(view->capture_candidates.back());
+        }
+        for (const eawr::sim::EntityId id : {12, 13, 14})
+            for (auto& unit : view->units)
+                if (unit.id == id) unit.squadron = id == 14 ? 41 : 40;
+        world.host->view = view;
     };
     bind();
 
@@ -951,7 +1271,17 @@ void hull_read_bindings() {
         "  a.Set_Cannot_Be_Killed(true); a.Take_Damage(100000); rescued = a.Get_Hull()\n"
         "  b.Take_Damage(100000, 'HP_A'); plain_part = b.Get_Hull()\n"
         "end\n"
-        "function Read(a, b) later = a.Get_Hull(); plain_later = b.Get_Hull() end\n").has_value(), "FH-23: fixture loads");
+        "function Read(a, b) later = a.Get_Hull(); plain_later = b.Get_Hull() end\n"
+        "function Team(team, solo, first, second, single)\n"
+        "  team_full = team.Get_Hull()\n"
+        "  team.Take_Damage(25); team_hull = team.Get_Hull(); team_health = team.Get_Health()\n"
+        "  first_hull = first.Get_Hull(); second_health = second.Get_Health()\n"
+        "  first.Take_Damage(50); member_hit = team.Get_Hull(); member_health = team.Get_Health()\n"
+        "  solo.Take_Damage(40); solo_hull = solo.Get_Hull(); solo_health = solo.Get_Health(); single_hull = single.Get_Hull()\n"
+        "  single.Take_Damage(20); solo_member = solo.Get_Hull(); solo_member_health = solo.Get_Health()\n"
+        "end\n"
+        "function Team_Read(team, solo) team_later = team.Get_Hull(); solo_later = solo.Get_Health() end\n").has_value(),
+        "FH-23: fixture loads");
     auth::SessionConfig config;
     config.tick_duration = {1, 30};
     auto scripts = auth::ScriptScheduler::create(config, std::move(manifest));
@@ -960,13 +1290,13 @@ void hull_read_bindings() {
     foc::tactical_ai_detail::register_methods(scripts.value(), world.host, errors);
     foc::tactical_ai_detail::register_battle_object_bindings(scripts.value(), world.host, errors);
     expect(errors.empty() && scripts.value().create_instance(1, "HULL.LUA").has_value(), "FH-23: bindings register");
-    const auto call = [&](const char* name) {
+    const auto call = [&](const char* name, std::vector<eawr::sim::EntityId> objects = {10, 11}, std::uint64_t order = 0) {
         auth::ScriptEvent event;
-        event.key = {scripts.value().completed_tick() + 1, auth::first_simulation_producer, 1, 0};
+        event.key = {scripts.value().completed_tick() + 1, auth::first_simulation_producer, 1, order};
         event.target = 1;
         event.kind = auth::ScriptEvent::Kind::call;
         event.name = name;
-        event.arguments = {auth::Value{auth::Handle{foc::handle_game_object, 10}}, auth::Value{auth::Handle{foc::handle_game_object, 11}}};
+        for (const auto id : objects) event.arguments.push_back(auth::Value{auth::Handle{foc::handle_game_object, id}});
         expect(scripts.value().submit_event(std::move(event)).has_value(), std::string("FH-23: ") + name + " queues");
     };
     const eawr::platform::ThreadWorkerAdapter executor(1);
@@ -979,16 +1309,28 @@ void hull_read_bindings() {
     };
 
     call("Hit");
+    call("Team", {40, 41, 12, 13, 14}, 1);
     const auto report = scripts.value().service(executor);
     if (report) for (const auto& note : report.value().diagnostics) std::cerr << "FH-23 diagnostic: " << note.code << ": " << note.message << "\n";
-    expect(report && report.value().diagnostics.empty() && report.value().commands.size() == 5,
-        "TL-09: four damage calls and one cannot-be-killed call queue five commands");
+    expect(report && report.value().diagnostics.empty() && report.value().commands.size() == 10,
+        "TL-09: Hit queues five commands, the team calls one hit per craft (two), one member hit and two single-craft hits");
     expect(number("full") == 1.0, "FH-23: an undamaged ship reads 1");
     expect(number("hull_hit") == 0.75, "TL-09: the hull damage reads at once (750 of 1000)");
     expect(number("part_hit") == 0.5 && number("part_health") == 0.5,
         "FH-23: a destroyed hardpoint leaves the hardpoint share (100 of 200) below the health share; Get_Health is the same read");
     expect(number("rescued") == 0.5, "TL-09: the staged Set_Cannot_Be_Killed rescues the lethal hit as the command does");
     expect(number("plain_part") == 1.0, "FH-23: a type that does not die with its hardpoints reads its hull alone");
+    expect(number("team_full") == 1.0, "FH-23: an undamaged team reads 1");
+    expect(number("team_hull") == 0.75 && number("team_health") == 0.75,
+        "TL-09: a team's Get_Hull and Get_Health read its own Take_Damage at once (each craft 75 of 100)");
+    expect(number("first_hull") == 0.75 && number("second_health") == 0.75, "TL-09: each craft reads the team's hit at once");
+    expect(number("member_hit") == 0.5 && number("member_health") == 0.5,
+        "TL-09: a hit on one member reads at once in its team's Get_Hull and Get_Health (25 and 75 of 100, averaged)");
+    const auto near = [](std::optional<double> value, double want) { return value && *value > want - 1e-6 && *value < want + 1e-6; };
+    expect(near(number("solo_hull"), 0.6) && number("solo_health") == number("solo_hull") && near(number("single_hull"), 0.6),
+        "TL-09: a one-craft team's Get_Hull and Get_Health read its hit at once, as its craft does");
+    expect(near(number("solo_member"), 0.4) && number("solo_member_health") == number("solo_member"),
+        "TL-09: a hit on a one-craft team's member reads at once in the team's Get_Hull and Get_Health");
     if (!report) return;
 
     std::uint64_t sequence = 0;
@@ -1005,12 +1347,18 @@ void hull_read_bindings() {
     const auto applied = session.durability_state(10);
     expect(applied && applied->hull == units(750) && applied->hardpoints.size() == 3 && applied->hardpoints[0].raw() == 0
         && applied->hardpoints[1] == units(100), "TL-09: the session leaves what the reads answered (hull 750, HP_A destroyed)");
+    const auto craft_hull = [&](eawr::sim::EntityId id) { const auto state = session.durability_state(id); return state ? state->hull : units(-1); };
+    expect(craft_hull(12) == units(25) && craft_hull(13) == units(75) && craft_hull(14) == units(40),
+        "TL-09: the session leaves the craft what the team reads answered (25, 75 and 40)");
     bind();
     call("Read");
+    call("Team_Read", {40, 41}, 1);
     const auto later = scripts.value().service(executor);
     expect(later && later.value().diagnostics.empty() && later.value().commands.empty(), "FH-23: the later reads queue nothing");
     expect(number("later") == number("rescued") && number("plain_later") == number("plain_part"),
         "TL-09: the next service reads the same values from the session");
+    expect(number("team_later") == number("member_hit") && near(number("solo_later"), 0.4),
+        "TL-09: the next service reads the same team values from the session");
 }
 
 // WTA-36: the damage response's type queries answer the type's authored minimum and maximum
@@ -1604,6 +1952,41 @@ void hero_candidates() {
     world.host->setup.perception.campaign_game = true;
     expect(!choose(false), "HA-03: in a campaign battle a hero in the free store is still a candidate");
     world.host->setup.perception.campaign_game = false;
+    // HA-03 (#12781): a type without a script of its own is a candidate only while its live object runs its object script.
+    type.hero_candidate = false; type.hero_object_script = true; type.lua_script = "HERO";
+    const auto untagged = foc::tactical_ai_detail::native_configuration(world.host->setup);
+    expect(untagged && after && untagged.value() != after.value(), "HA-03: the type script binds the AI configuration identity");
+    for (const bool campaign : {false, true}) {
+        world.host->setup.perception.campaign_game = campaign;
+        world.host->ended_object_scripts.clear();
+        expect(!choose(false), "HA-03: a live hero whose object script runs is a candidate");
+        expect(choose(true) == std::vector<eawr::sim::EntityId>{10}, "HA-01: a plan that denies heroes takes that hero too");
+        world.host->ended_object_scripts = {10};
+        expect(choose(false) == std::vector<eawr::sim::EntityId>{10}, "HA-03: a hero whose object script ended is an ordinary unit");
+        type.hero_candidate = true;
+        expect(!choose(false), "HA-03: the type's own script answers when the object's has ended");
+        type.hero_candidate = false;
+        world.host->ended_object_scripts.clear();
+        world.host->omitted_object_scripts = {"Data/Scripts/GameObject/HERO.lua"};
+        expect(choose(false) == std::vector<eawr::sim::EntityId>{10}, "SOS-46: a script that never loaded is no object script");
+        world.host->omitted_object_scripts.clear();
+    }
+    {
+        // A squadron answers through its first craft's script, not through its container's identity.
+        auto& unit = world.view->units.front();
+        auto craft = unit; craft.id = 12; craft.craft = true; craft.squadron = 10;
+        unit.container = true; unit.members = {12};
+        world.view->units.push_back(craft);
+        world.host->ended_object_scripts = {10};
+        expect(!choose(false), "HA-03: a squadron is a candidate while its first craft's script runs");
+        world.host->ended_object_scripts = {12};
+        expect(choose(false) == std::vector<eawr::sim::EntityId>{10}, "HA-03: a squadron whose craft's script ended is ordinary");
+        world.view->units.pop_back();
+        world.view->units.front().container = false; world.view->units.front().members.clear();
+    }
+    world.host->ended_object_scripts.clear();
+    world.host->setup.perception.campaign_game = false;
+    type.hero_candidate = true; type.hero_object_script = false; type.lua_script.clear();
     {
         // An ordinary unit of another type in the same team is chosen instead.
         foc::AiType ship = world.host->setup.content.types.front();
@@ -3679,6 +4062,7 @@ function Poll_First() a.IsFinished() end
 function Poll_Between() Poll_All() d = Reinforce_Unit(Find_Object_Type('SHIPX'), {9, 9, 0}, Find_Player('REBEL')) Poll_All() end
 function Poll_Often() for i = 1, 1030 do a.IsFinished() end end
 function Read_Block() finished = a.IsFinished() result = a.Result() listed = type(result) == 'table' and table.getn(result) == 1 end
+function Read_Team() result = a.Result() team = type(result) == 'table' and table.getn(result) == 1 and result[1].Get_Type().Get_Name() == 'SQUADX' end
 function Poll_Failing() c.IsFinished() b.IsFinished() error('a failed poll') end
 )lua").has_value(), "TL-20 poll: script loads");
     auto scripts = auth::ScriptScheduler::create({}, modules);
@@ -3779,6 +4163,30 @@ function Poll_Failing() c.IsFinished() b.IsFinished() error('a failed poll') end
     host->view = landed;
     expect(service({"Read_Block"}).empty() && flag("finished") && flag("listed"),
         "TL-20: the block finishes with the arrival flight and answers the ship");
+    // A squadron's block made its team and the team's craft (references base + 1 and + 2): the result is the team alone.
+    {
+        foc::AiType squadron; squadron.type_id = ship_type + 1; squadron.name = "SQUADX"; squadron.selectable = true;
+        host->setup.content.types.push_back(squadron);
+        host->types.clear(); host->types_by_name.clear();
+        for (const auto& row : host->setup.content.types) { host->types.emplace(row.type_id, &row); host->types_by_name.emplace(row.name, &row); }
+        auto view = std::make_shared<foc::detail::WorldView>(*landed);
+        const auto* base = landed->find(made[0]);
+        expect(base != nullptr, "TL-20 squadron: the block's object stands"); if (base == nullptr) return;
+        const eawr::sim::EntityId team_id = base->id, first_craft = view->units.back().id + 1;
+        for (eawr::sim::EntityId k = 0; k < 2; ++k) {
+            foc::detail::ViewUnit craft = *base;
+            craft.id = first_craft + k; craft.craft = true; craft.squadron = team_id; craft.arrival_exit.reset();
+            view->units.push_back(craft);
+            view->script_references.emplace_back(made[0] + 1 + k, craft.id);
+        }
+        std::sort(view->script_references.begin(), view->script_references.end());
+        const auto team = std::find_if(view->units.begin(), view->units.end(), [&](const auto& unit) { return unit.id == team_id; });
+        team->type = ship_type + 1; team->container = true; team->craft = false; team->members = {first_craft, first_craft + 1};
+        host->view = view;
+        expect(service({"Read_Team"}).empty() && flag("team"),
+            "TL-20: a squadron's finished block answers its team object, not its craft");
+        host->view = landed;
+    }
 
     // Through the bridge: a tick's repeats of one list are one order's rounds, and a list of every creation its issuer has
     // waiting is an empty list. Any other command of the issuer ends the order, and so does the round bound.
@@ -6332,6 +6740,69 @@ void retail_soft_error_contract() {
 }
 
 
+// FH-41, L-61: an object's Move_To, Attack_Move or Guard_Target without a usable destination is the original's script
+// error: the call reports its text, answers nil and gives no order; the function runs on (a later order still goes out),
+// and the script ends with the service. The stock kite's Move_To(Project_By_Unit_Range(...)) that answered nil is the first.
+void unit_order_no_destination_contract() {
+    for (const std::size_t workers : {1U, 4U}) {
+        World world;
+        auth::ModuleManifest modules;
+        expect(modules.add("ORDER.LUA",
+            "function Check(object, gone)\n"
+            " kite = object.Move_To(nil)\n"
+            " none = object.Move_To()\n"
+            " dead = object.Move_To(gone)\n"
+            " attack = object.Attack_Move(7)\n"
+            " guard = object.Guard_Target(nil)\n"
+            " object.Move_To({5, 0, 0})\n"
+            " Probe(kite == nil and none == nil and dead == nil and attack == nil and guard == nil)\n"
+            "end\n").has_value(), "FH-41: module loads");
+        auth::SessionConfig config;
+        config.tick_duration = {1, 30};
+        auto scripts = auth::ScriptScheduler::create(config, std::move(modules));
+        if (!scripts) { expect(false, "FH-41: scheduler starts"); return; }
+        std::vector<eawr::core::Diagnostic> errors;
+        foc::detail::register_plan_bindings(scripts.value(), world.host, errors);
+        foc::tactical_ai_detail::register_methods(scripts.value(), world.host, errors);
+        expect(scripts.value().register_binding("Probe", [](auth::BindingContext& context, const auth::ValueList& args) {
+            context.issue_command("probe", args);
+            return eawr::core::Result<auth::ValueList>::success({});
+        }).has_value(), "FH-41: observer registers");
+        expect(errors.empty() && scripts.value().create_instance(1, "ORDER.LUA").has_value(), "FH-41: bindings register");
+        auth::ScriptEvent event;
+        event.key = {1, auth::first_simulation_producer, 1, 0};
+        event.target = 1; event.kind = auth::ScriptEvent::Kind::call; event.name = "Check";
+        event.arguments = {auth::Value{auth::Handle{foc::handle_game_object, 10}}, auth::Value{auth::Handle{foc::handle_game_object, 99}}};
+        expect(scripts.value().submit_event(std::move(event)).has_value(), "FH-41: call queues");
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        const auto report = scripts.value().service(executor);
+        expect(static_cast<bool>(report), "FH-41: the service completes");
+        if (!report) return;
+        const auto& answered = report.value();
+        std::vector<std::string> texts;
+        for (const auto& diagnostic : answered.diagnostics)
+            if (diagnostic.code == auth::codes::invalid_request) texts.push_back(diagnostic.message);
+        expect(texts == std::vector<std::string>{
+                "Move_To -- Parameter 1 is not a valid destination for unit SHIP",
+                "Move_To -- invalid number of parameters.  Expected 1 or 2, got 0.",
+                "Move_To -- Target is already dead.",
+                "Attack_Move -- Parameter 1 is not a valid destination for unit SHIP",
+                "Guard_Target -- Parameter 1 is not a valid destination for unit SHIP"}
+            && answered.diagnostics.size() == texts.size(),
+            "FH-41: nil, no argument, a dead object and another kind each report the original's script error and nothing else");
+        expect(answered.removed_instances == std::vector<std::uint64_t>{1}, "L-61: the script ends with the service of its errors");
+        const auto staged = without_new_orders(answered.commands);
+        const auto moves = std::count_if(staged.begin(), staged.end(), [](const auto& command) { return command.verb == foc::verb_move; });
+        const auto others = std::count_if(staged.begin(), staged.end(), [](const auto& command) {
+            return command.verb == foc::verb_attack_move || command.verb == foc::verb_guard;
+        });
+        expect(moves == 1 && others == 0, "FH-41: the failed calls give no order; the valid Move_To after them still does");
+        const auto probe = std::find_if(staged.begin(), staged.end(), [](const auto& command) { return command.verb == "probe"; });
+        const auto* all_nil = probe == staged.end() || probe->arguments.size() != 1 ? nullptr : std::get_if<bool>(&probe->arguments[0].data);
+        expect(all_nil != nullptr && *all_nil, "FH-41: every failed call answers nil and the function runs on to its end");
+    }
+}
+
 // L-61: a script error lets the calling thread run on to its yield, pumps no other thread of the script after it and ends
 // the script. A report of something the project does not host (EAWR-SCRIPT-0216: Lock_Current_Orders where no AI player
 // runs) and a Lua runtime error (only the failing thread ends) leave the script running. Set_Importance's count and type
@@ -7148,6 +7619,17 @@ void layering_object_bindings() {
             "layering: Cancel_Hyperspace queues the cancel command");
         const auto* hyperspace = std::get_if<t::ScriptHyperspaceInPayload>(&decoded[4].payload);
         expect(hyperspace != nullptr && hyperspace->frames == 1U, "layering: Cinematic_Hyperspace_In carries its delay frames");
+        // TL-16: the delay is rounded and carried whole past the arrival's 150 frames (Rebel M07 waits up to 210); a negative
+        // delay is none and the longest is 2^31 - 1.
+        using Real = eawr::script::numeric::LuaNumber;
+        for (const auto& [delay, frames] : std::array<std::pair<Real, std::uint32_t>, 5>{{{Real(210), 210U},
+                 {Real(1795) / Real(10), 180U}, {Real(-3), 0U}, {Real(2147483647), 2147483647U}, {Real(std::int64_t{1} << 40), 2147483647U}}}) {
+            auto request = layer.commands[4];
+            request.arguments[2] = auth::Value::number(delay);
+            const auto translated = foc::tactical_ai_detail::translate_order(request);
+            const auto* carried = translated ? std::get_if<t::ScriptHyperspaceInPayload>(&translated.value().payload) : nullptr;
+            expect(carried != nullptr && carried->frames == frames, "TL-16: Cinematic_Hyperspace_In carries a long delay whole");
+        }
         const auto* selectable = std::get_if<t::ScriptSelectablePayload>(&decoded[5].payload);
         expect(selectable != nullptr && selectable->selectable, "layering: Set_Selectable carries its flag");
         t::TacticalSetup layered;

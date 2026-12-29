@@ -140,7 +140,7 @@ struct PlanetThumbnails::Impl final {
         std::string model;
         std::array<float, 3> offset{}; // source map units from the listed planet
         float scale{1.0F};
-        bool world{};
+        bool turned{};
         int alternate{};  // the surface alternate the map draws for this object now (WGUI-05)
         std::string key;  // resident identity: model plus alternate
     };
@@ -467,8 +467,9 @@ struct PlanetThumbnails::Impl final {
         return pictures[*cell];
     }
 
-    [[nodiscard]] bool world_planet(const std::uint64_t id) const {
-        return state.planet_layer(id) == 0 && !state.fixture_enabled(GalacticHudFixture::Feature::unaligned_planets);
+    // WGP-02c: the map turns every planet object, whatever layer it is on.
+    [[nodiscard]] bool turned_planets() const {
+        return !state.fixture_enabled(GalacticHudFixture::Feature::unaligned_planets);
     }
 
     // PS-08 / WGUI-05: preview this system as the close-up camera target, retaining hidden shells and the
@@ -480,7 +481,7 @@ struct PlanetThumbnails::Impl final {
             art.scene_art = std::find(state.scene_objects.begin(), state.scene_objects.end(), id) != state.scene_objects.end();
             art.discovered = art.scene_art || state.planet_discovered(id);
             art.has_shell = state.shell_planets.contains(id);
-            art.world_layer = world_planet(id);
+            art.world_layer = state.planet_layer(id) == 0;
             art.camera_target = target;
             art.camera_alternate = 1;
         }
@@ -493,11 +494,11 @@ struct PlanetThumbnails::Impl final {
         auto [entry, inserted] = composites.try_emplace(view.id);
         auto& group = entry->second;
         if (inserted) {
-            group.members.push_back({view.id, {}, {}, view.scale, world_planet(view.id), 0, {}});
+            group.members.push_back({view.id, {}, {}, view.scale, turned_planets(), 0, {}});
             for (const auto& other : state.galaxy->planets) {
                 const float dx = other.position.x - view.position.x, dy = other.position.y - view.position.y;
                 if (other.id == view.id || dx * dx + dy * dy > colocated * colocated) continue;
-                group.members.push_back({other.id, {}, {dx, dy, other.position.z - view.position.z}, other.scale, world_planet(other.id), 0, {}});
+                group.members.push_back({other.id, {}, {dx, dy, other.position.z - view.position.z}, other.scale, turned_planets(), 0, {}});
             }
         }
         // Members follow the map's current model choice (for example a destroyed-state model) and the surface
@@ -522,10 +523,10 @@ struct PlanetThumbnails::Impl final {
         return group;
     }
 
-    // A member's map linear part (R-ROT-01: world-layer objects take the quarter turn) at its map scale.
+    // A member's map linear part (R-ROT-01: planet objects take the quarter turn) at its map scale.
     [[nodiscard]] static std::array<float, 3> place(const Member& member, const std::array<float, 3>& point) {
         const float s = member.scale;
-        return member.world ? std::array<float, 3>{-s * point[1] + member.offset[0], s * point[0] + member.offset[1], s * point[2] + member.offset[2]}
+        return member.turned ? std::array<float, 3>{-s * point[1] + member.offset[0], s * point[0] + member.offset[1], s * point[2] + member.offset[2]}
                             : std::array<float, 3>{s * point[0] + member.offset[0], s * point[1] + member.offset[1], s * point[2] + member.offset[2]};
     }
 
@@ -561,7 +562,7 @@ struct PlanetThumbnails::Impl final {
         const float s = framing.k * member.scale;
         const std::array<float, 3> moved{framing.k * (member.offset[0] - framing.centre[0]), framing.k * (member.offset[1] - framing.centre[1]),
             framing.k * (member.offset[2] - framing.centre[2])};
-        const space::Affine source = member.world
+        const space::Affine source = member.turned
             ? space::Affine{0.0F, -s, 0.0F, moved[0], s, 0.0F, 0.0F, moved[1], 0.0F, 0.0F, s, moved[2]}
             : space::Affine{s, 0.0F, 0.0F, moved[0], 0.0F, s, 0.0F, moved[1], 0.0F, 0.0F, s, moved[2]};
         space::Affine render = space::render_affine(source);

@@ -57,11 +57,14 @@ void apply_seed_identity(scene::Placement& local, const SpacePopulation::LiveShi
     return result;
 }
 
-[[nodiscard]] const char* clone_proxy_skip(const assets::Proxy& proxy, const assets::Model& model) {
+// `alternate` is the damage look a land wreck shows (UA-18): the effects of that look run too.
+[[nodiscard]] const char* clone_proxy_skip(const assets::Proxy& proxy, const assets::Model& model,
+                                           const std::optional<std::uint32_t> alternate = std::nullopt) {
     if (!proxy.visible) return "hidden by its proxy flag";
     std::string upper = proxy.name;
     for (char& character : upper) character = static_cast<char>(std::toupper(static_cast<unsigned char>(character)));
-    if (upper.find("_ALT") != std::string::npos || upper.find("_LOD") != std::string::npos) {
+    const bool shown_look = alternate && scene::mesh_alternate(proxy.name) == alternate;
+    if ((upper.find("_ALT") != std::string::npos && !shown_look) || upper.find("_LOD") != std::string::npos) {
         return "alternate or LOD proxy (not modelled on a death clone)";
     }
     if (proxy.bone >= model.bones.size()) return "bone out of range";
@@ -716,7 +719,7 @@ void UnitEmitters::plan_clone(Ship& ship, const SpacePopulation::LiveShipEmitter
         const assets::Proxy& proxy = model->proxies[ordinal];
         const auto skip = [&](const std::string& cause) { ++clone_not_run_[proxy.name + ": " + cause]; };
         // FoC hides a proxy with its hidden flag set for good (BP-46, the debug build).
-        if (const char* cause = clone_proxy_skip(proxy, *model)) {
+        if (const char* cause = clone_proxy_skip(proxy, *model, view.wreck_alternate)) {
             skip(cause);
             continue;
         }

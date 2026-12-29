@@ -60,8 +60,40 @@ bool capture_time_improves(const CaptureProfile& point, const FactionId faction,
 }
 
 const ConstructionProfile* PadRules::child(const TypeId type) const noexcept { return find_type(construction, type); }
+const ConstructionProfile* PadRules::product(const TypeId constructed) const noexcept {
+    const auto found = std::find_if(construction.begin(), construction.end(),
+        [&](const ConstructionProfile& entry) { return entry.constructed == constructed; });
+    return found != construction.end() ? &*found : nullptr;
+}
 const CaptureInfluence* PadRules::candidate(const TypeId type) const noexcept { return find_type(influence, type); }
 const PadRules::RespawnProfile* PadRules::replacement(const TypeId type) const noexcept { return find_type(respawn, type); }
+
+core::Result<math::Vec3> pad_attachment_position(const CaptureProfile& profile, const math::Vec3& position,
+    const math::Quat& rotation) {
+    const auto transform = math::to_matrix(rotation, position);
+    if (!transform) return core::Result<math::Vec3>::failure(transform.error());
+    return math::transform_point(transform.value(), profile.attachment);
+}
+
+std::vector<PadChild> standing_pad_children(const PadRules& rules, const std::span<const UnitState> units) {
+    std::vector<PadChild> links;
+    std::vector<const UnitState*> products;
+    for (const auto& unit : units) if (rules.product(unit.type_id) != nullptr) products.push_back(&unit);
+    if (products.empty()) return links;
+    for (const auto& pad : units) {
+        const auto* profile = rules.point(pad.type_id);
+        if (profile == nullptr || !profile->build_pad) continue;
+        const auto socket = pad_attachment_position(*profile, pad.position, pad.rotation);
+        if (!socket) continue;
+        const auto child = std::find_if(products.begin(), products.end(), [&](const UnitState* unit) {
+            return unit->entity_id != pad.entity_id && unit->position == socket.value() && unit->rotation == pad.rotation
+                && std::none_of(links.begin(), links.end(), [&](const PadChild& link) { return link.child == unit->entity_id; });
+        });
+        if (child != products.end()) links.push_back({pad.entity_id, (*child)->entity_id});
+    }
+    std::sort(links.begin(), links.end(), [](const PadChild& a, const PadChild& b) { return a.pad < b.pad; });
+    return links;
+}
 
 std::optional<RespawnState> respawn_after_death(const UnitState& unit, const PadRules& rules,
     const bool death_clone) noexcept {

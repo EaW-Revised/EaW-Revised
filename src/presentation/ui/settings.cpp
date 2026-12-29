@@ -72,6 +72,9 @@ constexpr std::string_view selection_stamp_key = "migrate.selection_hotkeys_defa
 constexpr std::string_view chosen_tweaks_key = "tweaks.chosen"; // RF-05
 // GBT-13: the stamp of a file whose build tray value is one of the three choices of the row that replaced the check box.
 constexpr std::string_view build_tray_stamp_key = "migrate.build_tray_choices";
+// Owner 12-28: the console is always there. The old switch's lines are read past, whatever they say, and not written again.
+constexpr std::string_view retired_console_key = "gameplay.developer_console";
+constexpr std::string_view retired_console_tweak = "developer_console";
 constexpr int scroll_last = scroll_stop_count - 1;
 
 const IntField fields[] = {
@@ -113,9 +116,9 @@ const IntField fields[] = {
     IntField{"gameplay.battle_audio_voices", [](const PlayerSettings& s) { return s.gameplay.battle_audio_voices; },
              [](PlayerSettings& s, const int v) { s.gameplay.battle_audio_voices = battle_audio_normalize_choice(v); }, 0, 4},
     EAWR_SETTINGS_FIELD("gameplay.developer_console_height_permille", gameplay.developer_console_height_permille, 250, 800),
-    EAWR_SETTINGS_FIELD("gameplay.developer_console", gameplay.developer_console, 0, 1),
     EAWR_SETTINGS_FIELD("gameplay.galactic_build_tray", gameplay.galactic_build_tray, -1, 2),
     EAWR_SETTINGS_FIELD("gameplay.animated_loading_background", gameplay.animated_loading_background, 0, 1),
+    EAWR_SETTINGS_FIELD("gameplay.space_fleet_grouping", gameplay.space_fleet_grouping, 0, 1),
     EAWR_SETTINGS_FIELD("gameplay.hover_owner_names", gameplay.hover_owner_names, -1, 1),
     EAWR_SETTINGS_FIELD("gameplay.show_energy_bars", gameplay.show_energy_bars, 0, 1),
     EAWR_SETTINGS_FIELD("gameplay.pending_retreat_button", gameplay.pending_retreat_button, 0, 1),
@@ -598,6 +601,7 @@ SettingsLoad parse_settings(const std::string_view text) {
         const std::string key(trim(line.substr(0, equals)));
         const std::string_view value = trim(line.substr(equals + 1));
         if (key == fit_radar_stamp_key) { fit_radar_stamped = true; continue; }
+        if (key == retired_console_key) continue;
         if (key == build_tray_stamp_key) { build_tray_stamped = true; continue; }
         if (key == selection_stamp_key) {
             load.settings.selection_hotkeys_migration_pending = value != "1";
@@ -607,7 +611,7 @@ SettingsLoad parse_settings(const std::string_view text) {
             for (std::size_t from = 0; from < value.size();) {
                 const std::size_t comma = std::min(value.find(',', from), value.size());
                 const std::string id(value.substr(from, comma - from));
-                if (valid_command_name(id)) load.settings.chosen_tweaks.insert(id);
+                if (valid_command_name(id) && id != retired_console_tweak) load.settings.chosen_tweaks.insert(id);
                 from = comma + 1;
             }
             continue;

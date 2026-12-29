@@ -56,8 +56,8 @@ FontCache load_font_cache(const vfs::Vfs& filesystem, std::string directory) {
         }
         auto bytes = filesystem.open(path);
         if (!bytes) {
-            cache.diagnostics.push_back(cache_warning(path, std::string(face) + " cache file could not be read: "
-                                                                + bytes.error().message));
+            // The underlying read error can include the player's full cache path.
+            cache.diagnostics.push_back(cache_warning(path, "Could not read " + path));
             continue;
         }
         CachedFace cached;
@@ -240,6 +240,7 @@ std::optional<DeviceSize> device_size(const std::span<const std::byte> font_file
             if (row + 1U == rows && cell.ascent + cell.descent < cell_height) { out = {}; break; }
             out.pixels = static_cast<std::int32_t>(big_endian(table, at, 2U));
             out.cell = cell;
+            if (cell.ascent + cell.descent == cell_height) break; // several sizes can share this cell: the first one counts
         }
         break;
     }

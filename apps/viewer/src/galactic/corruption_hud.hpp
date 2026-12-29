@@ -33,6 +33,7 @@ struct CorruptionHudState {
     std::optional<sim::galactic::CorruptionMenu> facts;
     std::uint32_t width{}, height{};
     bool closed{}, enabled{}, notified{};
+    std::optional<sim::galactic::PlanetId> pending_notice;
     std::uint64_t rebuilds{}, choices_accepted{}, closes{}, open_notices_submitted{};
     std::optional<std::uint64_t> dismissed_preparation;
     std::optional<unsigned> accepted_slot;

@@ -44,6 +44,7 @@ endif()
 enable_language(RC)
 set(EAWR_LAUNCHER_CORE_SOURCES
     ${EAWR_LAUNCHER_PORTABLE_SOURCES}
+    src/helper_role.cpp
     src/win_process.cpp
     src/win_watchdog.cpp
     src/win_registry.cpp
@@ -63,7 +64,8 @@ set_target_properties(eawr_launcher_core PROPERTIES MSVC_RUNTIME_LIBRARY "${EAWR
 eawr_target_project_warnings(eawr_launcher_core)
 
 # The version resources are generated from the release version (config/release-version.json, through PROJECT_VERSION),
-# so a launcher exe never reports another version than the build it ships in. The rc files include the generated
+# so a launcher exe never reports another version than the build it ships in; the product version carries the kit or preview
+# suffix (EAWR_LAUNCHER_VERSION), which finish_kit.py checks. The rc files include the generated
 # manifest by name from their own (generated) directory.
 # The fourth Windows field is the hotfix number (0.3.14.1), 0 for a three-part version.
 set(EAWR_VERSION_HOTFIX "${PROJECT_VERSION_TWEAK}")
@@ -80,14 +82,44 @@ configure_file(src/eawr_launcher.manifest.in "${EAWR_LAUNCHER_RESOURCE_DIR}/eawr
 configure_file(src/eawr_launcher.rc.in "${EAWR_LAUNCHER_RESOURCE_DIR}/eawr_launcher.rc" @ONLY)
 configure_file(src/mods_start.rc.in "${EAWR_LAUNCHER_RESOURCE_DIR}/mods_start.rc" @ONLY)
 
+# The helper role of EAWR.exe for shaders and films (docs/behaviour/shader-helper.md, SHP-10). Compiled here once more for the same
+# reason as the Steam sources: the launcher has the static C runtime. Its record names the identity that the game has too.
+include("${PROJECT_SOURCE_DIR}/cmake/EawrBuildIdentity.cmake")
+set_source_files_properties(src/helper_role_run.cpp PROPERTIES COMPILE_DEFINITIONS "EAWR_LAUNCHER_BUILD=\"${EAWR_BUILD_VALUE}\"")
+add_library(eawr_launcher_helper_role STATIC
+    src/helper_role_run.cpp
+    "${PROJECT_SOURCE_DIR}/apps/viewer/bink_helper/serve.cpp"
+    "${PROJECT_SOURCE_DIR}/apps/viewer/shader_helper/serve.cpp"
+    "${PROJECT_SOURCE_DIR}/src/presentation/godot/ui/bink_movie.cpp"
+    "${PROJECT_SOURCE_DIR}/src/presentation/shader_runtime.cpp"
+    "${PROJECT_SOURCE_DIR}/src/presentation/shader_stage/session.cpp"
+    "${PROJECT_SOURCE_DIR}/src/presentation/shader_stage/registers.cpp"
+    "${PROJECT_SOURCE_DIR}/src/presentation/shader_stage/scan.cpp"
+    "${PROJECT_SOURCE_DIR}/src/presentation/shader_stage/translate.cpp"
+    "${PROJECT_SOURCE_DIR}/src/presentation/shader_stage/reflection.cpp"
+    "${PROJECT_SOURCE_DIR}/src/presentation/shader_stage/wire.cpp"
+    "${PROJECT_SOURCE_DIR}/src/presentation/shader_stage/helper_protocol.cpp"
+    "${PROJECT_SOURCE_DIR}/src/assets/effect_program.cpp"
+    "${PROJECT_SOURCE_DIR}/src/core/json_text.cpp"
+)
+target_link_libraries(eawr_launcher_helper_role PRIVATE eawr_launcher_core)
+set_target_properties(eawr_launcher_helper_role PROPERTIES MSVC_RUNTIME_LIBRARY "${EAWR_LAUNCHER_RUNTIME}")
+eawr_target_project_warnings(eawr_launcher_helper_role)
+
 add_executable(eawr_launcher WIN32 src/win_main.cpp "${EAWR_LAUNCHER_RESOURCE_DIR}/eawr_launcher.rc")
-target_link_libraries(eawr_launcher PRIVATE eawr_launcher_core)
+target_link_libraries(eawr_launcher PRIVATE eawr_launcher_helper_role eawr_launcher_core)
 set_target_properties(eawr_launcher PROPERTIES OUTPUT_NAME EAWR MSVC_RUNTIME_LIBRARY "${EAWR_LAUNCHER_RUNTIME}")
 set_source_files_properties("${EAWR_LAUNCHER_RESOURCE_DIR}/eawr_launcher.rc" PROPERTIES OBJECT_DEPENDS
     "${EAWR_LAUNCHER_RESOURCE_DIR}/eawr_launcher.manifest;${EAWR_REVISED_ICON}")
 if(MSVC)
     # The manifest (asInvoker, common controls 6, per-monitor DPI) is a resource of eawr_launcher.rc.
     target_link_options(eawr_launcher PRIVATE /MANIFEST:NO)
+    # The helper role needs kernel32 only. What the launcher needs besides is loaded at its first use, so the role never has it.
+    # All of them are system libraries that Windows takes from its own folder whatever lies beside the program (KnownDLLs).
+    foreach(library IN ITEMS advapi32 ole32 shell32 user32)
+        target_link_options(eawr_launcher PRIVATE "/DELAYLOAD:${library}.dll")
+    endforeach()
+    target_link_libraries(eawr_launcher PRIVATE delayimp)
 endif()
 eawr_target_project_warnings(eawr_launcher)
 

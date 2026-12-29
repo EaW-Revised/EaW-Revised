@@ -12,6 +12,7 @@
 #include "eawr/presentation/live/live_units.hpp"
 #include "family_textures.hpp"
 #include "missing_texture.hpp"
+#include "model_pick_mesh.hpp"
 #include "galactic/galactic_texture_chain.hpp"
 #include "legacy/registry.hpp"
 #include "eawr/scene/merge_order.hpp"
@@ -100,7 +101,34 @@ struct SurfaceUpload final {
     float tree_sway{};
     float grass_sway{};
     bool cards{}; // of grass, which turn to the picture: the bounds hold every turn (G-10)
+    bool shadow_only{}; // the shadow mesh of the model
 };
+
+// Only its depth is ever drawn. The far side of the closed mesh casts, so that a trunk does not darken its own lit side.
+inline constexpr std::string_view shadow_mesh_shader =
+    "shader_type spatial;\nrender_mode unshaded, cull_front;\nvoid fragment() {\n    ALBEDO = vec3(0.0);\n}\n";
+
+// The model with this one surface.
+[[nodiscard]] assets::Model single_surface(const assets::Model& model, const scene::Surface& surface) {
+    const assets::Mesh& source = model.meshes[surface.mesh_index];
+    assets::Model single;
+    single.source = model.source;
+    single.bones = model.bones;
+    assets::Mesh mesh = source;
+    mesh.submeshes = {source.submeshes[surface.submesh_index]};
+    single.meshes.push_back(std::move(mesh));
+    return single;
+}
+
+// Without an idle clip each rigid mesh draws at its bone's bind-pose attachment. Empty for a surface that follows no bone.
+[[nodiscard]] std::optional<std::vector<animation::BonePose>> bind_pose_of(const assets::Model& single) {
+    if (single.bones.empty() || (single.meshes.front().bone < 0 && single.meshes.front().submeshes.front().skin_bones.empty())) return {};
+    auto player = animation::Player::create(single);
+    if (!player) return {};
+    auto pose = player.value().sample({});
+    if (!pose) return {};
+    return std::move(pose.value().bones);
+}
 
 // #147: the model's bone matrices under its reference (bind) pose, source
 // basis. Empty for a model without bones or one whose pose does not sample,
@@ -235,6 +263,7 @@ struct MapMode::State::PlacementComposition final {
     std::map<std::tuple<sim::AssetId, std::size_t, Colour, bool>, SurfaceUpload>* uploads{};
     std::map<sim::AssetId, lighting::wind::Box>* bend_boxes{};
     std::set<sim::AssetId> non_casting;  // models without a shadow mesh
+    std::map<sim::AssetId, std::shared_ptr<const presentation::ui::PickMesh>> blockers; // OS-08: those with collidable meshes
     Colour (*surface_colour)(const scene::Placement&, const scene::Surface&){};
     // BML-01: the models the original merges when a decoration uses them, and which kinds of placement use each model.
     std::set<sim::AssetId> mergeable;
@@ -350,10 +379,49 @@ void MapMode::State::upload_placement_surfaces(scene::VfsAssetCache& cache, Plac
         std::optional<std::vector<lighting::wind::Matrix>> wind_bones;
         const bool casts_shadow = scene::model_casts_shadow(*model);
         if (!casts_shadow) work.non_casting.insert(asset.asset_id);
+        if (live_session && live_session->land_terrain()
+            && std::any_of(model->meshes.begin(), model->meshes.end(), [](const assets::Mesh& mesh) { return mesh.collidable; })) {
+            if (!wind_bones) wind_bones = reference_bones(*model);
+            auto mesh = viewer::model_pick_mesh(*model, *wind_bones);
+            presentation::ui::index_pick_mesh(mesh);
+            work.blockers.emplace(asset.asset_id, std::make_shared<const presentation::ui::PickMesh>(std::move(mesh)));
+        }
         const std::size_t uploaded_before = surfaces_uploaded;
+        bool shadow_mesh_uploaded = false;
+        std::vector<sim::AssetId> drawn_assets;
         for (std::size_t index = 0; index < surfaces.size(); ++index) {
             const scene::Surface& surface = surfaces[index];
             const scene::LegacySelector* selector = scene::material_selector(surface);
+            if (scene::is_shadow_volume_shader(surface.shader)) { // as in the original, the shadow mesh casts, whatever is seen of the model
+                const assets::Model single = single_surface(*model, surface);
+                const MaterialDescription material{
+                    .schema_version = MaterialDescription::current_schema_version,
+                    .route = MaterialRoute::modern_spatial,
+                    .pass = RenderPass::opaque,
+                    .program = std::string(shadow_mesh_shader),
+                    .technique = {},
+                    .pass_name = {},
+                    .bindings = {},
+                    .own_program_only = true,
+                };
+                if (const auto uploaded = renderer->upload(next_asset, single, untextured_texel(), material); !uploaded) {
+                    // What is seen of the model then casts.
+                    ++surfaces_failed;
+                    if (first_surface_failure.empty()) first_surface_failure = core::format_diagnostic(uploaded.error());
+                    continue;
+                }
+                SurfaceUpload upload;
+                upload.renderer_asset = next_asset++;
+                upload.shadow_only = true;
+                upload.pose = bind_pose_of(single);
+                posed_bounds(single.meshes.front().submeshes.front(), single.meshes.front().bone, upload.pose ? &*upload.pose : nullptr, false,
+                    upload.minimum, upload.maximum);
+                renderer->set_shadow_only(upload.renderer_asset, true);
+                ++renderer_assets;
+                (*work.uploads).emplace(std::make_tuple(asset.asset_id, index, PlacementComposition::Colour{}, false), std::move(upload));
+                shadow_mesh_uploaded = true;
+                continue;
+            }
             if (!surface.supported || selector == nullptr) {
                 ++surfaces_unsupported;
                 // Never uploaded or drawn, so it cannot show unattenuated
@@ -364,12 +432,7 @@ void MapMode::State::upload_placement_surfaces(scene::VfsAssetCache& cache, Plac
                 continue;
             }
             const assets::Mesh& source_mesh = model->meshes[surface.mesh_index];
-            assets::Model single;
-            single.source = model->source;
-            single.bones = model->bones;
-            assets::Mesh mesh = source_mesh;
-            mesh.submeshes = {source_mesh.submeshes[surface.submesh_index]};
-            single.meshes.push_back(std::move(mesh));
+            const assets::Model single = single_surface(*model, surface);
             const assets::Submesh& submesh = single.meshes.front().submeshes.front();
 
             assets::Texture texture = untextured_texel();
@@ -426,17 +489,7 @@ void MapMode::State::upload_placement_surfaces(scene::VfsAssetCache& cache, Plac
                     tree_sway = bend_scale * height * height * wind_speed;
                 }
             }
-            const bool skinned = !single.bones.empty()
-                && (single.meshes.front().bone >= 0 || !submesh.skin_bones.empty());
-            std::optional<std::vector<animation::BonePose>> bind_pose;
-            if (skinned) {
-                // Without an idle clip each rigid mesh draws at its bone's
-                // bind-pose attachment.
-                auto player = animation::Player::create(single);
-                if (player) {
-                    if (auto pose = player.value().sample({})) bind_pose = std::move(pose.value().bones);
-                }
-            }
+            const std::optional<std::vector<animation::BonePose>> bind_pose = bind_pose_of(single);
             // The chain of each further texture the family samples, by its declared name, as in the space compose.
             std::vector<std::pair<std::string, scene::TextureProcessing>> binding_chains;
             if (!surface.effect_missing) {
@@ -492,6 +545,7 @@ void MapMode::State::upload_placement_surfaces(scene::VfsAssetCache& cache, Plac
                 }
                 SurfaceUpload upload;
                 upload.renderer_asset = next_asset++;
+                drawn_assets.push_back(upload.renderer_asset);
                 // Every static prop darkens, also one whose effect does not read the fog of war. A tree takes the value at its
                 // own place as a whole (FOW-06).
                 if ((fog || land_fog) && !surface.effect_missing) {
@@ -521,6 +575,10 @@ void MapMode::State::upload_placement_surfaces(scene::VfsAssetCache& cache, Plac
                 if (legacy::reads_effect_time(material) && !renderer->translated_asset(upload.renderer_asset)) effect_clock_assets.push_back(upload.renderer_asset);
                 (*work.uploads).emplace(std::make_tuple(asset.asset_id, index, colour, merged), std::move(upload));
             }
+        }
+        if (shadow_mesh_uploaded) {
+            for (const sim::AssetId drawn : drawn_assets) renderer->set_casts_shadows(drawn, false);
+            models_casting_from_shadow_mesh.push_back(asset.logical_path);
         }
         // A model without a drawn surface (a marker) is no scenery and stays out of the report.
         if (!casts_shadow && surfaces_uploaded != uploaded_before) models_without_shadow_mesh.push_back(asset.logical_path);
@@ -588,11 +646,12 @@ void MapMode::State::compose_placement_instances(scene::VfsAssetCache& cache, Pl
 
     terrain_snapshot = std::make_shared<const sim::RenderSnapshot>(0, instances);
     const SortPlaces sort_places = work.merged_sort_places(scene->placements, *renderer);
+    std::vector<presentation::ui::OcclusionGate::Blocker> silhouette_scenery;
     for (const scene::Placement& placement : scene->placements) {
         if (!placement.drawable()) continue;
         const int selected_lod = scene::placement_mesh_lod(placement, mesh_detail);
         const sim::math::Mat3x4 matrix = source_to_render(placement.transform->matrix);
-        Bounds bounds{{1e30F, 1e30F, 1e30F}, {-1e30F, -1e30F, -1e30F}};
+        Bounds bounds{.minimum = {1e30F, 1e30F, 1e30F}, .maximum = {-1e30F, -1e30F, -1e30F}, .shadow_pieces = {}};
         bool drawn = false;
         bool animated = false;
         bool any_skinned = false;
@@ -620,17 +679,45 @@ void MapMode::State::compose_placement_instances(scene::VfsAssetCache& cache, Pl
         const assets::Model* capture_model = placement.capture_point
             && placement.capture_state == scene::Placement::CaptureState::uncaptured
             && variants != (*work.capture_variants).end() ? cache.model(placement.model_path) : nullptr;
-        for (std::size_t index = 0; index < placement.surfaces.size(); ++index) {
-            if (!scene::mesh_lod_selected(scene::mesh_levels(placement.surfaces[index].mesh_name), selected_lod)) continue;
+        const auto selected_upload = [&](const std::size_t index) -> const SurfaceUpload* {
+            if (!scene::mesh_lod_selected(scene::mesh_levels(placement.surfaces[index].mesh_name), selected_lod)) return nullptr;
             if (capture_model != nullptr) {
                 const auto& surface = placement.surfaces[index];
                 const auto& mesh = capture_model->meshes[surface.mesh_index];
-                if (!scene::uncaptured_mesh_visible(*capture_model, mesh, variants->second)) continue;
+                if (!scene::uncaptured_mesh_visible(*capture_model, mesh, variants->second)) return nullptr;
             }
-            const SurfaceUpload* upload = work.upload_of(placement, index);
+            return work.upload_of(placement, index);
+        };
+        bool any_seen = false; // a model that cannot be drawn leaves no shadow either
+        std::array<float, 3> whole_low{1e30F, 1e30F, 1e30F}, whole_high{-1e30F, -1e30F, -1e30F}; // the model with its shadow mesh
+        for (std::size_t index = 0; index < placement.surfaces.size(); ++index) {
+            const SurfaceUpload* upload = selected_upload(index);
             if (upload == nullptr) continue;
+            any_seen = any_seen || !upload->shadow_only;
+            for (std::size_t axis = 0; axis < 3; ++axis) {
+                whole_low[axis] = std::min(whole_low[axis], upload->minimum[axis]);
+                whole_high[axis] = std::max(whole_high[axis], upload->maximum[axis]);
+            }
+        }
+        for (std::size_t index = 0; index < placement.surfaces.size(); ++index) {
+            const SurfaceUpload* upload = selected_upload(index);
+            if (upload == nullptr || (upload->shadow_only && !any_seen)) continue;
             const sim::EntityId entity = next_entity++;
             instances.push_back({entity, upload->renderer_asset, matrix});
+            if (upload->shadow_only) { // in no count and no bounds of what is drawn
+                bounds.shadow_pieces.push_back(entity);
+                if (whole_low[0] <= whole_high[0]) { // from the axes of the file to those of the renderer
+                    const auto middle = [&](const std::size_t axis) { return (whole_low[axis] + whole_high[axis]) * 0.5F; };
+                    const float radius = std::hypot(whole_high[0] - whole_low[0], whole_high[1] - whole_low[1], whole_high[2] - whole_low[2]) * 0.5F;
+                    renderer->set_object_sphere(entity, {middle(0), middle(2), -middle(1), radius});
+                }
+                if (upload->pose) {
+                    if (const auto posed = renderer->set_skin_pose(entity, upload->renderer_asset, *upload->pose); !posed && first_surface_failure.empty())
+                        first_surface_failure = core::format_diagnostic(posed.error());
+                    if (idle) animated_instances.push_back({entity, upload->renderer_asset, *idle});
+                }
+                continue;
+            }
             if (const auto sorted = sort_places.find({static_cast<std::size_t>(&placement - scene->placements.data()), index}); sorted != sort_places.end()) {
                 const auto& middle = sorted->second.middle;
                 renderer->set_sort_place(entity, {middle[0], middle[2], -middle[1]}, sorted->second.number);
@@ -697,7 +784,13 @@ void MapMode::State::compose_placement_instances(scene::VfsAssetCache& cache, Pl
         }
         bounds.casts_shadow = !work.non_casting.contains(placement.asset_id);
         if (drawn && bounds.minimum[0] <= bounds.maximum[0]) unit_bounds.push_back(bounds);
+        if (const auto blocker = work.blockers.find(placement.asset_id); drawn && blocker != work.blockers.end()) {
+            silhouette_scenery.push_back({blocker->second, {}});
+            for (std::size_t row = 0; row < 3; ++row) for (std::size_t column = 0; column < 4; ++column)
+                silhouette_scenery.back().model_to_world[row * 4 + column] = to_float(placement.transform->matrix.rows[row][column]);
+        }
     }
+    if (live_session) live_session->set_silhouette_scenery(std::move(silhouette_scenery));
 }
 
 bool MapMode::State::compose_placements(const assets::Map& map,

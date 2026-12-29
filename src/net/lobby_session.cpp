@@ -1639,6 +1639,8 @@ core::Result<void> LobbySession::pump(std::uint64_t now) {
         value.notice = LobbyNotice{value.state.room, value.state.revision, LobbyReason::host_closed, "host connection lost"};
         value.reset_setup(); value.state.phase = LobbyPhase::closed; value.state.frozen_revision = 0; value.state.start_attempt = {}; value.clear_ready(); return core::Result<void>::success();
     }
+    // A failed broadcast has already removed whoever it could not reach and published the roster without them: the room goes on.
+    const auto recovered = [&](std::size_t before) { return value.state.phase == LobbyPhase::staging && value.state.seats.size() < before; };
     if (value.is_host && value.state.phase != LobbyPhase::committed) {
         std::vector<PeerIndex> lost;
         for (const auto& seat : value.state.seats) if (seat.peer != value.state.host && value.transport->link(seat.peer) == LinkState::closed) lost.push_back(seat.peer);
@@ -1648,10 +1650,12 @@ core::Result<void> LobbySession::pump(std::uint64_t now) {
         for (const auto peer : lost) if (auto removed = value.drop(peer, LobbyReason::link_closed, false); !removed) return removed;
         if (!lost.empty()) {
             if (value.state.phase == LobbyPhase::starting) {
-                if (auto aborted = value.abort(LobbyReason::link_closed, "seat removed during Start"); !aborted) return aborted;
+                const auto before = value.state.seats.size();
+                if (auto aborted = value.abort(LobbyReason::link_closed, "seat removed during Start"); !aborted && !recovered(before)) return aborted;
             } else {
                 if (auto advanced = value.advance(false, true); !advanced) return advanced; // lost players only
-                if (auto sent = value.broadcast(value.state); !sent) return sent;
+                const auto before = value.state.seats.size();
+                if (auto sent = value.broadcast(value.state); !sent && !recovered(before)) return sent;
             }
         }
     }
@@ -1684,7 +1688,9 @@ core::Result<void> LobbySession::pump(std::uint64_t now) {
                 return received;
             }
             if (value.seat(sender) && sender != value.transport->self()) {
-                if (auto rejected = value.reject(sender, received.error(), LobbyReason::malformed); !rejected) return rejected;
+                // A failed send may already have removed the guest and published the new roster.
+                if (auto rejected = value.reject(sender, received.error(), LobbyReason::malformed); !rejected && value.seat(sender))
+                    return rejected;
             }
         }
         if (value.state.phase == LobbyPhase::closed) return core::Result<void>::success();

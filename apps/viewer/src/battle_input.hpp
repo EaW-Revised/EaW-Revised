@@ -343,6 +343,8 @@ private:
     void note(std::string text);
     // #424: the unit or craft under the pointer, unless the pointer is over a squadron icon.
     void update_hover();
+    // A click on an enabled repair reticle: orders the repair and asks for its cue.
+    bool repair_click(std::array<float, 2> at, LiveSessionView& live);
     void acknowledge(Acknowledgement::Kind kind, sim::EntityId target = sim::invalid_entity_id,
                      std::uint32_t hardpoint = sim::tactical::attack_hull,
                      std::optional<sim::math::Vec3> destination = std::nullopt);

@@ -25,7 +25,7 @@ namespace eawr::presentation::ui {
     // LR8-20: an ally's community-property host (`allied`) takes entrants although the player does not control it.
     if (gesture != RightRelease::click || mode != OrderMode::none || modifiers.ctrl || modifiers.alt || modifiers.shift
         || selected.empty() || hit.entity == sim::invalid_entity_id || !hit.own || (!hit.controlled && !allied) || hit.hostile
-        || hit.neutral || !hit.mouse_sensitive || !hit.selectable || hit.selection_denied || hit.decoration) return {};
+        || hit.neutral || !hit.mouse_sensitive || (!hit.selectable && !hit.unloading) || hit.selection_denied || hit.decoration) return {};
     const bool member = hit.part != sim::invalid_entity_id;
     const auto hosts = [&](const sim::tactical::TypeId type) {
         const auto& bindings = content.garrisons;

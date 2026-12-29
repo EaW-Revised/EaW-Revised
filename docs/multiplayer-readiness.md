@@ -430,8 +430,13 @@ before the staged adapter is published.
 
 The session core has an opt-in held-seat protocol. It reuses the departure
 frontier agreement, advances the surviving peers through the recovered complete
-prefix, and pauses at its first missing tick. Grace duration, log budget, canonical
-setup, match identity and distinct seat credentials are agreed before play; the
+prefix, and pauses at its first missing tick. That catch-up may pass a pending
+hash exchange, but it runs a tick only when the caller allows one: a survivor whose
+loading barrier or between-tick service call refuses a tick holds the seat and
+waits (`SessionMonitor::may_advance`; a Mac host whose Windows guest was killed
+ended with a loading-barrier error before this, LAN test 2026-12-28; regression
+case `net_reconnect_contracts`, held catch-up waits for advance). Grace duration,
+log budget, canonical setup, match identity and distinct seat credentials are agreed before play; the
 grace clock remains outside simulation state. A verified early rejoin request
 can itself start the frontier vote if the replacement stream opened before the
 old closure was observed. Delayed gameplay from a held seat is ignored, and

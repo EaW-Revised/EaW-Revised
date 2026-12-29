@@ -139,8 +139,8 @@ using assets::ContentDigest; // the pair keying a texture lives in eawr/assets/t
     }
 }
 
-// The bytes uploaded for a texture: its stored mip chain. Three-channel
-// sources are padded to four channels on the GPU.
+// The bytes a texture takes on the GPU: its stored mip chain and the generated tail, in the device's texel size
+// (texture_device_bytes). The keys are of the stored bytes.
 [[nodiscard]] inline GpuItem texture_item(const assets::Texture& texture) {
     // A reader thread may already have taken the digest (Texture::content_digest); the result is the same either way.
     assets::TextureDigest digest;
@@ -153,7 +153,7 @@ using assets::ContentDigest; // the pair keying a texture lives in eawr/assets/t
     std::uint64_t bytes{};
     for (const assets::MipLevel& mip : texture.mips) bytes += mip.bytes.size();
     bytes += texture_mip_tail_bytes(texture);
-    if (texture.format == assets::PixelFormat::bgr8) bytes = bytes / 3U * 4U;
+    bytes = texture_device_bytes(texture.format, bytes);
     return {GpuCategory::texture, digest.key, digest.check, bytes, block_compressed(texture.format),
             texture.format, texture.width, texture.height, static_cast<std::uint32_t>(texture.mips.size())};
 }

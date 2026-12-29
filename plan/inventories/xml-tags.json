@@ -912118,6 +912118,91 @@
       "tag_name": "End",
       "tag_path": "Revised_Build_Tray/Queue_Panels/Panel/@End",
       "usage_count": 1
+    },
+    {
+      "example": {
+        "column": 1,
+        "line": 1,
+        "logical_path": "data/xml/revisedfixes.xml",
+        "source_id": "synthetic:tools/revised_fixes/RevisedFixes.xml"
+      },
+      "file_count": 1,
+      "node_kind": "element",
+      "object_type": "Revised_Fixes",
+      "profile": "foc",
+      "schema_ref": null,
+      "status": "unknown",
+      "tag_name": "Space_Route_Box",
+      "tag_path": "Revised_Fixes/Space_Route_Box",
+      "usage_count": 1
+    },
+    {
+      "example": {
+        "column": 1,
+        "line": 1,
+        "logical_path": "data/xml/revisedfixes.xml",
+        "source_id": "synthetic:tools/revised_fixes/RevisedFixes.xml"
+      },
+      "file_count": 1,
+      "node_kind": "attribute",
+      "object_type": "Revised_Fixes",
+      "profile": "foc",
+      "schema_ref": null,
+      "status": "unknown",
+      "tag_name": "Mode",
+      "tag_path": "Revised_Fixes/Space_Route_Box/@Mode",
+      "usage_count": 1
+    },
+    {
+      "example": {
+        "column": 1,
+        "line": 1,
+        "logical_path": "data/xml/revisedfixes.xml",
+        "source_id": "synthetic:tools/revised_fixes/RevisedFixes.xml"
+      },
+      "file_count": 1,
+      "node_kind": "element",
+      "object_type": "Revised_Fixes",
+      "profile": "foc",
+      "schema_ref": null,
+      "status": "unknown",
+      "tag_name": "Object",
+      "tag_path": "Revised_Fixes/Space_Route_Box/Object",
+      "usage_count": 1
+    },
+    {
+      "example": {
+        "column": 1,
+        "line": 1,
+        "logical_path": "data/xml/revisedfixes.xml",
+        "source_id": "synthetic:tools/revised_fixes/RevisedFixes.xml"
+      },
+      "file_count": 1,
+      "node_kind": "attribute",
+      "object_type": "Revised_Fixes",
+      "profile": "foc",
+      "schema_ref": null,
+      "status": "unknown",
+      "tag_name": "Name",
+      "tag_path": "Revised_Fixes/Space_Route_Box/Object/@Name",
+      "usage_count": 1
+    },
+    {
+      "example": {
+        "column": 1,
+        "line": 1,
+        "logical_path": "data/xml/revisedfixes.xml",
+        "source_id": "synthetic:tools/revised_fixes/RevisedFixes.xml"
+      },
+      "file_count": 1,
+      "node_kind": "attribute",
+      "object_type": "Revised_Fixes",
+      "profile": "foc",
+      "schema_ref": null,
+      "status": "unknown",
+      "tag_name": "Mode",
+      "tag_path": "Revised_Fixes/Space_Route_Box/Object/@Mode",
+      "usage_count": 1
     }
   ],
   "schema_revision": "3e1b825a124fbc13b2293665f34a36dd4d4be80f",

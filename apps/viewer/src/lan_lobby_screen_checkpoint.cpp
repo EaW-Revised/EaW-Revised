@@ -121,11 +121,11 @@ void EawrLanLobby::open_checkpoint_list() {
             // Fixture fault: the worker never returns, as a save folder that blocks forever would (the lobby gives up on it).
             while (hang) std::this_thread::sleep_for(std::chrono::hours(1));
             std::map<std::string, std::optional<mods::ModDescription>> details;
-            auto listing = viewer::checked_saved_game_listing(*source, [backend](std::span<const std::uint8_t> bytes) {
-                const auto inspected = backend->inspect_checkpoint(bytes);
+            auto listing = viewer::checked_saved_game_listing(*source, [backend](const checkpoint::Checkpoint& saved) {
+                const auto inspected = backend->inspect_checkpoint(saved);
                 return inspected ? std::string{} : inspected.error().message;
-            }, [&details](std::string_view name, std::span<const std::uint8_t> bytes) {
-                details.emplace(name, viewer::saved_game_mod_description(bytes));
+            }, [&details](std::string_view name, const checkpoint::Checkpoint& saved) {
+                details.emplace(name, viewer::saved_game_mod_description(saved));
             });
             return std::make_shared<viewer::SnapshotSavedGameStore>(source, std::move(listing), std::move(details));
         });
@@ -357,7 +357,9 @@ void EawrLanLobby::new_campaign() {
     if (impl.galactic_options) {
         auto edited = *impl.galactic_options;
         edited.untagged_story_events = ActiveSettings::features().session_value(model::RevisedFeature::untagged_story_events_mp) != 0;
-        if (edited.untagged_story_events != impl.galactic_options->untagged_story_events && !match_->lobby_galactic_game(edited))
+        edited.space_fleet_grouping = local_fleet_grouping();
+        if ((edited.untagged_story_events != impl.galactic_options->untagged_story_events
+            || edited.space_fleet_grouping != impl.galactic_options->space_fleet_grouping) && !match_->lobby_galactic_game(edited))
             if (const auto lobby = match_->lobby_state(); lobby && lobby->notice) note_chat(model::ChatKind::error, lobby->notice->message);
     }
 }

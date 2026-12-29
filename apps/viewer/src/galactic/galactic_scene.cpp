@@ -337,11 +337,11 @@ private:
     return result;
 }
 
-// R-ROT-01 / GHUD-S78: world planets and their authored attachments share
-// the fixed model-space quarter turn before uniform scale and translation.
+// R-ROT-01 / WGP-02c / GHUD-S78: every planet object, on the world layer or behind it (the galaxy backdrop), and its
+// authored attachments share the fixed model-space quarter turn before uniform scale and translation.
 [[nodiscard]] std::optional<sim::math::Mat3x4> planet_matrix(const galactic_view::Vec3& position,
-    const float scale, const bool world_planet) {
-    if (world_planet) return instance_matrix({0.0F, -scale, 0.0F, position.x, scale, 0.0F, 0.0F, position.y,
+    const float scale, const bool turned) {
+    if (turned) return instance_matrix({0.0F, -scale, 0.0F, position.x, scale, 0.0F, 0.0F, position.y,
         0.0F, 0.0F, scale, position.z});
     return instance_matrix({scale, 0.0F, 0.0F, position.x, 0.0F, scale, 0.0F, position.y,
                             0.0F, 0.0F, scale, position.z});
@@ -1046,13 +1046,8 @@ bool GalacticMode::State::refresh_model_instances() {
     const auto objects = render_objects();
     // Explicit before/after GPU control: reproduce the former planet matrix
     // in a synthetic overview only, never in an authored campaign.
-    const bool align_world_planets = !fixture_enabled(GalacticHudFixture::Feature::unaligned_planets);
-    std::unordered_set<galactic_view::ObjectId> world_planets;
-    if (align_world_planets) {
-        world_planets.reserve(galaxy->planets.size());
-        for (const auto& planet : galaxy->planets)
-            if (planet_layer(planet.id) == 0) world_planets.insert(planet.id);
-    }
+    // WGP-02c: the layer an object is drawn on does not change its transform, so the backdrop turns too.
+    const bool turn_planets = !fixture_enabled(GalacticHudFixture::Feature::unaligned_planets);
     // Keep each object surface identity across topology changes. Inserting the
     // focused station must not inherit the selection cursor's faction light scale.
     for (const galactic_view::PlanetView& planet : objects) {
@@ -1080,7 +1075,7 @@ bool GalacticMode::State::refresh_model_instances() {
         const auto matrix = cursor ? std::optional(selection_cursor.matrix)
             : fleet ? instance_matrix(galactic_view::fleet_model_transform(planet.position, marker->facing, planet.scale))
             : planet.id == orbit_station_id ? station_matrix(planet.position, orbit_hud.rotation)
-            : planet_matrix(planet.position, planet.scale, world_planets.contains(planet.id));
+            : planet_matrix(planet.position, planet.scale, turn_planets && galaxy_planet_ids.contains(planet.id));
         if (!matrix) {
             failure = "planet " + std::to_string(planet.id) + " has a transform outside Q24";
             return false;
@@ -1265,7 +1260,7 @@ bool GalacticMode::State::service_corruption(const double elapsed) {
             script_particle_backlog.push_back({cursor | (std::uint64_t{1} << 63), attach.object,
                 galactic_view::GalacticEffectKind::script_particle, attach.type, planet->position,
                 static_cast<std::size_t>(art->second.layer), art->second.lifetime_seconds, attach.galactic_frame,
-                1.0F, !fixture_enabled(GalacticHudFixture::Feature::unaligned_planets) && planet_layer(attach.object) == 0});
+                1.0F, !fixture_enabled(GalacticHudFixture::Feature::unaligned_planets)});
         }
     }
     for (auto& fact : publication.planets) galactic_view::configure_corruption(fact, content->corruption_parameters);

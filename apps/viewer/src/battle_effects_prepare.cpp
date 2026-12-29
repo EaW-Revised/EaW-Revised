@@ -337,13 +337,6 @@ void BattleEffectsData::prepare_unit_looks(const units::UnitTables& tables, cons
             }
         }
         if (type.ranged_target_z_adjust) looks.target_height = to_float(*type.ranged_target_z_adjust);
-        for (const auto& attack : type.land_attacks) {
-            if (attack.kind != tactical::AbilityKind::drain_life || attack.beam_effect.empty()) continue;
-            auto& beam = looks.land_beams[attack.charge_frames != 0 ? 1U : 0U];
-            if (!beam.effect.empty()) continue; // the session uses a type's first handler of each form
-            beam = {attack.beam_effect, lower(attack.source_bone), lower(attack.target_bone)};
-            load_lightning(attack.beam_effect, land_beams_[attack.beam_effect]);
-        }
         for (const auto& special : type.special_abilities) {
             if (special.kind != tactical::SpecialAbilityKind::corrupt_systems) continue;
             looks.corrupt_target_particle = special.corrupt_target_particle;
@@ -439,10 +432,23 @@ void BattleEffectsData::prepare_unit_looks(const units::UnitTables& tables, cons
             // first is shown (fidelity list).
             const std::string explosions = tag(object.value(), "Death_Explosions");
             looks.death_explosion = trim(std::string_view(explosions).substr(0, explosions.find(',')));
+            // WLAB-70: a mine's entry is a projectile. The session creates it, and its own detonation is what shows.
+            if (std::any_of(type.death_projectiles.begin(), type.death_projectiles.end(),
+                    [&](const auto& name) { return lower(name) == lower(looks.death_explosion); })) looks.death_explosion.clear();
             // #447 SP-03: the explosion a craft that spins away shows when it is killed; the
             // first of a list, as for Death_Explosions.
             const std::string spin = tag(object.value(), "Spin_Away_On_Death_Explosion");
             looks.spin_explosion = trim(std::string_view(spin).substr(0, spin.find(',')));
+            if (land_) {
+                looks.own_wreck = lower(type.id);
+                add_wreck_look(type.id);
+                for (const data::EffectiveValue& entry : object.value().values) {
+                    if (lower(entry.value.name) != "death_clone") continue;
+                    looks.death_clones.push_back(entry.value.raw_text);
+                    const auto comma = entry.value.raw_text.find(',');
+                    if (comma != std::string::npos) add_wreck_look(trim(std::string_view(entry.value.raw_text).substr(comma + 1)));
+                }
+            }
             looks.damage_hits = type_list(object.value(), "Damage_Hit_Particles");
             looks.shield_hits = type_list(object.value(), "Shield_Hit_Particles");
             looks.asteroid_hits = type_list(object.value(), "Asteroid_Damage_Hit_Particles");
@@ -577,12 +583,42 @@ void BattleEffectsData::prepare_unit_looks(const units::UnitTables& tables, cons
     }
 }
 
+void BattleEffectsData::add_wreck_look(const std::string& type) {
+    const auto [entry, added] = wrecks_.try_emplace(lower(type));
+    if (!added) return;
+    const auto object = catalog_->resolve_shared(type, data::Category::game_object);
+    if (!object) return;
+    const auto number = [&](const std::string_view name, const double fallback) {
+        const auto values = numbers(tag(*object.value(), name));
+        return values.empty() ? fallback : static_cast<double>(values.front());
+    };
+    WreckLook& look = entry->second;
+    // The first of a list, as for the unit's own Death_Explosions.
+    if (const auto names = type_list(*object.value(), "Death_Explosions"); !names.empty()) look.start_explosion = names.front();
+    if (const auto names = type_list(*object.value(), "Death_Explosions_End"); !names.empty()) look.end_explosion = names.front();
+    look.height = number("Ranged_Target_Z_Adjust", 0.0);
+    const double scale = number("Scale_Factor", 1.0);
+    look.extent = {std::max(0.0, number("Custom_Hard_XExtent", 0.0)) * scale,
+        std::max(0.0, number("Custom_Hard_YExtent", 0.0)) * scale};
+}
+
 std::vector<const std::string*> BattleEffectsData::prewarm_references() const {
     std::vector<const std::string*> result;
     const auto warm = [&result](const std::string& name) { result.push_back(&name); };
     for (const auto& name : move_particles_) warm(name);
     for (const auto& entry : status_particles_) { warm(entry.second.weaken); warm(entry.second.attached); }
     for (const auto& entry : combat_mod_particles_) warm(entry.second);
+    for (const auto& entry : land_casts_) { warm(entry.second.target_particle); warm(entry.second.owner_particle); }
+    for (const auto& entry : land_ability_looks_) {
+        warm(entry.second.owner_particle);
+        // The model's particle children are loaded with it, under names of their own.
+        const auto type = particle_types_.find(entry.second.owner_particle);
+        if (type == particle_types_.end() || !type->second.model) continue;
+        const std::string prefix = type->first + '/';
+        for (auto child = particle_types_.lower_bound(prefix); child != particle_types_.end() && child->first.starts_with(prefix); ++child)
+            warm(child->first);
+    }
+    for (const auto& entry : wrecks_) { warm(entry.second.start_explosion); warm(entry.second.end_explosion); }
     for (const auto& entry : types_) {
         const auto& looks = entry.second;
         std::vector<const std::map<std::uint32_t, ProjectileLook>*> modes{&looks.weapons, &looks.ability_weapons,
@@ -626,14 +662,14 @@ void BattleEffectsData::decode_prewarm_textures(const viewer::AheadControl* cont
         if (programs.full()) break;
         const bool cached = particle_types_.contains(name);
         const auto* type = particle_type(name);
+        const auto ahead = [this, control](const std::string& authored) {
+            if (control && control->stopped()) return;
+            const std::size_t slash = authored.find_last_of("/\\");
+            const std::string key = lower(slash == std::string::npos ? authored : authored.substr(slash + 1));
+            if (textures_.find(key) != textures_.end() || ahead_textures_.find(key) != ahead_textures_.end()) return;
+            ahead_textures_.emplace(key, decode_particle_texture(key));
+        };
         if (type != nullptr && type->system) {
-            const auto ahead = [this, control](const std::string& authored) {
-                if (control && control->stopped()) return;
-                const std::size_t slash = authored.find_last_of("/\\");
-                const std::string key = lower(slash == std::string::npos ? authored : authored.substr(slash + 1));
-                if (textures_.find(key) != textures_.end() || ahead_textures_.find(key) != ahead_textures_.end()) return;
-                ahead_textures_.emplace(key, decode_particle_texture(key));
-            };
             for (const auto& plan : particles::plan_system(*type->system)) {
                 if (!plan.drawable) continue;
                 const auto material = GodotParticleBackend::material_for(plan, false);
@@ -642,6 +678,7 @@ void BattleEffectsData::decode_prewarm_textures(const viewer::AheadControl* cont
                 if (plan.blend == particles::Blend::bump_alpha && !plan.normal_texture.empty()) ahead(plan.normal_texture);
             }
         }
+        if (type != nullptr && type->model) for (const auto& mesh : type->model->meshes) ahead(mesh.texture);
         if (!cached) particle_types_.erase(name);
     }
 }
@@ -670,6 +707,10 @@ void BattleEffects::prewarm_effect_programs() {
                 if (plan.blend == particles::Blend::bump_alpha && !plan.normal_texture.empty())
                     static_cast<void>(resolve_texture(plan.normal_texture));
             }
+        }
+        if (type != nullptr && type->model) for (const auto& mesh : type->model->meshes) {
+            static_cast<void>(backend_->prewarm_program(effect_mesh_plan(mesh.texture)));
+            static_cast<void>(resolve_texture(mesh.texture));
         }
         if (!cached) particle_types_.erase(name);
     };
@@ -784,6 +825,19 @@ void BattleEffectsData::prepare_data(const units::UnitTables& tables, const tact
     }
     const auto looks_began = std::chrono::steady_clock::now();
     prepare_unit_looks(tables, combat, look_of, store, control, model_readers);
+    for (const auto& [key, authored] : live::land_cast_looks(tables)) {
+        auto& look = land_casts_.insert_or_assign(key, *authored).first->second;
+        look.source_bone = lower(look.source_bone);
+        look.target_bone = lower(look.target_bone);
+        for (auto* bones : {&look.owner_bones, &look.target_bones}) for (auto& bone : *bones) bone = lower(bone);
+        if (!look.lightning.empty()) load_lightning(look.lightning, land_beams_[look.lightning]);
+    }
+    if (land_) for (const auto& type : tables.units) for (const auto& row : type.land_ability_sounds) {
+        if (row.look.owner_particle.empty()) continue;
+        auto& look = land_ability_looks_.insert_or_assign({battle::type_id(type.id), row.kind}, row.look).first->second;
+        for (auto& bone : look.owner_bones) bone = lower(bone);
+        static_cast<void>(particle_type(look.owner_particle)); // kept: the first cast must not read a model
+    }
     model_looks_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - looks_began).count();
     model_looks_digest_ = model_looks_digest();
     if (control) control->inputs_read();
@@ -903,6 +957,17 @@ const BattleEffectsData::ParticleType* BattleEffectsData::particle_type(const st
     auto found = particle_types_.find(name);
     if (found != particle_types_.end()) return &found->second;
     ParticleType type;
+    const auto load_system = [this](ParticleType& into) {
+        if (auto bytes = filesystem_->open(into.model_path); !bytes) {
+            into.cause = core::format_diagnostic(bytes.error());
+        } else if (auto system = particles::load_alo(bytes.value(), into.model_path); !system) {
+            into.cause = core::format_diagnostic(system.error());
+        } else if (system.value().emitters.empty()) {
+            into.cause = "particle system declares no emitters";
+        } else {
+            into.system = std::make_shared<const particles::SystemDefinition>(std::move(system).value());
+        }
+    };
     auto object = catalog_->resolve(name, data::Category::game_object);
     if (!object) {
         type.cause = "not in the XML catalog";
@@ -920,14 +985,26 @@ const BattleEffectsData::ParticleType* BattleEffectsData::particle_type(const st
             type.model_path = assets::resolve_model(*filesystem_, model, "battle effect particle");
             if (type.model_path.empty()) {
                 type.cause = "model file not found";
-            } else if (auto bytes = filesystem_->open(type.model_path); !bytes) {
-                type.cause = core::format_diagnostic(bytes.error());
-            } else if (auto system = particles::load_alo(bytes.value(), type.model_path); !system) {
-                type.cause = core::format_diagnostic(system.error());
-            } else if (system.value().emitters.empty()) {
-                type.cause = "particle system declares no emitters";
             } else {
-                type.system = std::make_shared<const particles::SystemDefinition>(std::move(system).value());
+                load_system(type);
+                if (!type.system) if (const auto mesh = assets::load_named_model(*filesystem_, model, "battle effect model"); mesh)
+                    if (auto built = live::effect_model(mesh.value()); built && !(built->meshes.empty() && built->children.empty())) {
+                        type.steps = std::make_shared<const std::vector<live::EffectStep>>(live::effect_steps(
+                            dynamic_transform(object.value(), land_), scale_factor(object.value()), type.lifetime_frames));
+                        for (const auto& child : built->children) {
+                            ParticleType part;
+                            part.lifetime_frames = type.lifetime_frames; // the children go when the object does
+                            part.minimum_detail = type.minimum_detail;
+                            part.surface_offset = child.surface_offset;
+                            part.model_path = assets::resolve_model(*filesystem_, child.name, "battle effect model child");
+                            if (part.model_path.empty()) part.cause = "model file not found";
+                            else load_system(part);
+                            part.surface = live::child_surface(child, part.system.get());
+                            particle_types_.insert_or_assign(name + '/' + child.name, std::move(part));
+                        }
+                        type.model = std::make_shared<const live::EffectModel>(std::move(*built));
+                        type.cause = "a mesh model: drawn as an ability's owner effect only";
+                    }
             }
         }
     }

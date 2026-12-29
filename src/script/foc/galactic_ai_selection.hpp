@@ -41,6 +41,8 @@ struct SelectionScores {
 // WGA-508: the total-force validity test of one attempted domain. The plan is refused when the force of the target
 // still unmatched, over the target's total force, is above the contrast threshold. A target with no force is never unmet.
 [[nodiscard]] bool total_force_unmet(Real target_total, Real unmatched_total, Real threshold);
+// WGA-508/252: whether one domain refuses the plan. A domain that no proposal attempted never does; an attempted one does when its
+// classified breakdown or its total force is unmet.
 [[nodiscard]] bool contrast_domain_unmet(bool classified_met, bool attempted, Real target_total, Real unmatched_total, Real threshold);
 
 } // namespace eawr::script::foc::ai::galactic_goals

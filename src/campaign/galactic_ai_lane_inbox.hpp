@@ -174,6 +174,36 @@ private:
     std::uint64_t generation_{};
 };
 
+// WGS-P10 (#13153): when a human last took each AI faction, in AI service ticks. Whatever a window decided for the player before that tick
+// is void, also when the AI controls the faction again by the time it falls due, and wherever it waits (in the body, finished, in the
+// outbox). Written by the seat command itself. Sim-owned, saved behind the finished window and hashed; empty (no bytes) once nothing
+// decided before the last takeover can still be pending.
+class GalacticAiTakeovers {
+public:
+    void note(sim::galactic::PlayerId player, std::uint64_t ai_tick) { ticks_.insert_or_assign(player, ai_tick); ++generation_; }
+    // Whether a slice of the window cut at AI tick `snapshot` was decided before the player's last takeover.
+    [[nodiscard]] bool voids(sim::galactic::PlayerId player, std::uint64_t snapshot) const noexcept {
+        const auto at = ticks_.find(player);
+        return at != ticks_.end() && snapshot < at->second;
+    }
+    // Whether the last takeover came after the window cut before the one at AI tick `cut`.
+    [[nodiscard]] bool since_previous_cut(sim::galactic::PlayerId player, std::uint64_t cut, std::uint32_t batch_ticks) const noexcept {
+        const auto at = ticks_.find(player);
+        return at != ticks_.end() && at->second <= cut && at->second + batch_ticks > cut;
+    }
+    // Forgets what no pending slice and no later cut can ask for at `ai_tick`.
+    void prune(std::uint64_t ai_tick, const script::foc::galactic_ai::AsyncSchedule& schedule) {
+        if (std::erase_if(ticks_, [&](const auto& row) { return ai_tick >= row.second + schedule.apply_delay + schedule.batch_ticks; })) ++generation_;
+    }
+    [[nodiscard]] bool empty() const noexcept { return ticks_.empty(); }
+    [[nodiscard]] std::uint64_t generation() const noexcept { return generation_; }
+    void encode(std::vector<std::uint8_t>& bytes) const;
+    [[nodiscard]] core::Result<std::size_t> restore_prefix(std::span<const std::uint8_t> bytes);
+private:
+    std::map<sim::galactic::PlayerId, std::uint64_t> ticks_;
+    std::uint64_t generation_{};
+};
+
 // W1 S3: the AI budget as the world sees it between AI windows (async schedule). It is the AI's ledgers and the billing columns of
 // its purchase rows as published by an earlier window (visible from that window's apply tick V = s + D), with every credit and bill
 // the world logged since that window's drain replayed through the same pure funding functions. Bills outside the window are decided

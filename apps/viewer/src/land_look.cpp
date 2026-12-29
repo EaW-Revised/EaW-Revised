@@ -244,7 +244,9 @@ std::string terrain_shader(const bool lit, const bool relief) {
     std::string shader;
     if (lit && relief) {
         shader = "shader_type spatial;\nrender_mode ambient_light_disabled, cull_disabled;\n";
-        shader += blend_declarations;
+        shader += blend_inputs;
+        shader += relief_layer_table;
+        shader += blend_functions;
         shader += relief_functions;
         shader += R"GODOT(uniform vec3 eawr_shadow_floor = vec3(0.5);
 void vertex() {
@@ -266,7 +268,9 @@ void light() {
 )GODOT";
     } else if (lit) {
         shader = "shader_type spatial;\nrender_mode ambient_light_disabled, cull_disabled;\n";
-        shader += blend_declarations;
+        shader += blend_inputs;
+        shader += layer_table;
+        shader += blend_functions;
         shader += R"GODOT(uniform mat4 eawr_sph_r;
 uniform mat4 eawr_sph_g;
 uniform mat4 eawr_sph_b;
@@ -291,7 +295,9 @@ void light() {
 )GODOT";
     } else {
         shader = "shader_type spatial;\nrender_mode unshaded, cull_disabled;\n";
-        shader += blend_declarations;
+        shader += blend_inputs;
+        shader += layer_table;
+        shader += blend_functions;
         shader += R"GODOT(void vertex() {
     vec3 world_position = (MODEL_MATRIX * vec4(VERTEX, 1.0)).xyz;
     eawr_source_position = vec3(world_position.x, -world_position.z, world_position.y);
@@ -434,21 +440,30 @@ std::vector<std::uint8_t> prepare_reliefs(PreparedTerrainBlend& prepared, const 
 }
 
 // One texel per grid sample for eawr_corner_normal: x and y of the normal over the sum of its parts, -1..1 as 16 bits each.
-assets::Texture corner_normal_texture(const std::vector<assets::Vec3f>& normals, const std::uint32_t width, const std::uint32_t height) {
+// Below the grid's rows stand those of `layers`, one texel per layer (relief_layer_table).
+assets::Texture corner_normal_texture(const std::vector<assets::Vec3f>& normals, const std::uint32_t grid_width,
+    const std::uint32_t grid_height, const assets::Texture& layers) {
     assets::Texture texture;
+    const std::uint32_t width = std::max(grid_width, layers.width);
     texture.width = width;
-    texture.height = height;
+    texture.height = grid_height + layers.height;
     texture.format = assets::PixelFormat::rgba8;
     assets::MipLevel mip;
     mip.width = width;
-    mip.height = height;
+    mip.height = texture.height;
     mip.row_pitch = width * 4;
-    mip.bytes.assign(normals.size() * 4, std::byte{0});
+    mip.bytes.assign(static_cast<std::size_t>(width) * texture.height * 4, std::byte{0});
     for (std::size_t index = 0; index < normals.size(); ++index) {
         const assets::Vec3f& normal = normals[index];
         const double sum = std::abs(static_cast<double>(normal.x)) + std::abs(static_cast<double>(normal.y)) + normal.z;
-        put_u16(mip.bytes, index * 4, normal.x / sum * 32767.0 + 32768.0);
-        put_u16(mip.bytes, index * 4 + 2, normal.y / sum * 32767.0 + 32768.0);
+        const std::size_t texel = (index / grid_width * width + index % grid_width) * 4;
+        put_u16(mip.bytes, texel, normal.x / sum * 32767.0 + 32768.0);
+        put_u16(mip.bytes, texel + 2, normal.y / sum * 32767.0 + 32768.0);
+    }
+    const std::vector<std::byte>& rows = layers.mips.front().bytes;
+    for (std::size_t row = 0; row < layers.height; ++row) {
+        std::copy_n(rows.begin() + static_cast<std::ptrdiff_t>(row * layers.width * 4), static_cast<std::ptrdiff_t>(layers.width) * 4,
+            mip.bytes.begin() + static_cast<std::ptrdiff_t>((grid_height + row) * width * 4));
     }
     texture.mips.push_back(std::move(mip));
     return texture;
@@ -520,7 +535,6 @@ core::Result<PreparedTerrainBlend> prepare_terrain_blend(
 
     const std::vector<std::uint8_t> relief_of = relief
         ? prepare_reliefs(prepared, blend, materials, lookup, image_threads, relief_storage) : std::vector<std::uint8_t>{};
-    if (relief) prepared.corner_normals = corner_normal_texture(corner_normals, blend.width, blend.height);
     // Row 0: tile size x16 and rotation as two 16-bit values; row 1: tilt as
     // a 16-bit value; row 2: tint. Both angles are wrapped into [0, 2pi). The
     // adapter decodes them with texelFetch (eawr_u16) and rebuilds
@@ -567,6 +581,11 @@ core::Result<PreparedTerrainBlend> prepare_terrain_blend(
         params_mip.bytes[row4 + 2] = channel(highlight.z);
     }
     params.mips.push_back(std::move(params_mip));
+    if (relief) {
+        prepared.corner_normals = corner_normal_texture(corner_normals, blend.width, blend.height, params);
+        params.height = params.mips.front().height = 3; // all the ground needs when the card refuses the relief
+        params.mips.front().bytes.resize(static_cast<std::size_t>(params.width) * params.height * 4);
+    }
     return Result::success(std::move(prepared));
 }
 
@@ -601,6 +620,8 @@ core::Result<std::vector<MaterialBinding>> register_prepared_terrain_blend(
             report.relief_refused = registered.error().message;
             return Result::success(std::move(bindings));
         }
+        // The relief ground reads the layers' values from the table of normals (relief_layer_table).
+        std::erase_if(bindings, [](const MaterialBinding& binding) { return binding.name == "eawr_layer_params"; });
         bindings.push_back({"eawr_reliefs", std::string{"shared:terrain-reliefs"}});
         bindings.push_back({"eawr_corner_normals", std::string{"shared:terrain-corner-normals"}});
         report.reliefs = prepared.reliefs;
@@ -1110,7 +1131,7 @@ struct WaterMaterial final {
 core::Result<WaterComposition> compose_water(
     GodotRenderer& renderer, const assets::Map& map, const terrain::Mesh& mesh,
     const TextureLookup& lookup, sim::AssetId& next_asset, sim::EntityId& next_entity,
-    std::vector<sim::RenderInstance>& instances, const bool lit, const float flow_time, const bool flow_animate,
+    std::vector<sim::RenderInstance>& instances, const bool lit, const float time,
     const bool diagnostic_fog, const std::optional<assets::Vec3f> live_fog, const lighting::EffectCloudReaders* clouds,
     const WaterLook wanted, const assets::Vec3f sky_colour) {
     using Result = core::Result<WaterComposition>;
@@ -1153,7 +1174,7 @@ core::Result<WaterComposition> compose_water(
         // In the blended pass like the stand-in, ice and lava too (opacity 1): the order with silhouettes, tracks and units stays.
         const assets::Model model = terrain::water_model(*result.plane, map);
         if (!model.meshes.empty()) {
-            WaterMaterial water = water_material(*result.plane, lookup, flow_time, look, sky_colour);
+            WaterMaterial water = water_material(*result.plane, lookup, time, look, sky_colour);
             shaded_by_clouds(water.program);
             const sim::AssetId asset = next_asset;
             if (auto uploaded = upload(model, water.texture, std::move(water.program), water_effect(result.plane->family),
@@ -1229,18 +1250,20 @@ core::Result<WaterComposition> compose_water(
                 ++result.rivers_skipped;
                 continue;
             }
+            const sim::AssetId asset = next_asset;
             std::optional<assets::Texture> texture;
             if (!river.texture.empty()) texture = lookup(river.texture);
             if (auto uploaded = upload(model, texture ? std::move(*texture) : flat_texture(70, 90, 100), track_program, {},
                     {{"eawr_track_flow", assets::Vec4f{river.flow, river.cross_flow,
                          river.clamp_along ? 1.0F : 0.0F, river.clamp_across ? 1.0F : 0.0F}},
-                     {"eawr_flow_time", flow_time}, {"eawr_flow_animate", flow_animate ? 1.0F : 0.0F},
+                     {"eawr_track_time", time},
                      // TT-08: only the track pass moves its near plane.
                      {"eawr_track_near_shift", pass == terrain::TrackPass::track ? 0.3F : 0.0F},
                      {"eawr_track_cover_scale", terrain::track_cover_scale}},
                     pass == terrain::TrackPass::track ? ground_track_priority : water_track_priority); !uploaded) {
                 return Result::failure(uploaded.error());
             }
+            if (river.flow != 0.0F || river.cross_flow != 0.0F) result.track_clock_assets.push_back(asset);
             ++result.rivers_drawn;
             if (pass == terrain::TrackPass::water_decoration) ++result.water_decoration_tracks_drawn;
             else ++result.terrain_tracks_drawn;

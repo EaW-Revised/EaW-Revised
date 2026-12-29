@@ -119,7 +119,7 @@ The root C++ build never touches Godot. Anything that runs the game viewer does,
 patched Godot**, not on the official download: the fork [Thom-Ernst/godot](https://github.com/Thom-Ernst/godot), branch
 `eawr/4.7.2-stable` (4.7.2-stable plus our patches: Separate-render-thread fixes, a memory fix, an AMD Vulkan driver workaround and a fix for resizing the window on Vulkan; patch list and licence notes in
 [third_party/godot/README.md](../third_party/godot/README.md)). The Windows x64 exe is on the fork's releases
-(`eawr-4.7.2-b6a872469`, with `SHA256SUMS.txt`); its SHA-256 is pinned in `tools/engine_pins.json` and
+(`eawr-4.7.2-b6a872469`, with `SHA256-SUMS.txt`); its SHA-256 is pinned in `tools/engine_pins.json` and
 `tools/release/package_release.py` (`fetch_pinned_godot.ps1` pins the SHA-512 of the release zip). The builds for the other platforms are of the older commit `5b733a90f` (the AMD workaround and the resize fix were not rebuilt for them) and are on the fork release `eawr-4.7.2-5b733a90f`, together with `SHA256SUMS.txt` and `SHA512SUMS.txt` covering every asset. They are
 the editor binary (what the player folder ships on Windows), built with `production=yes` and `BUILD_NAME=eawr`.
 `--version` reports `4.7.2.stable.eawr.b6a872469` on Windows and `4.7.2.stable.eawr.5b733a90f` elsewhere. To build one yourself, use the fork branch with the same options

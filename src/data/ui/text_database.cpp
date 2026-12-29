@@ -228,6 +228,9 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     {"TEXT_EAWR_CONSOLE_MONEY", u"money <amount> [faction]: add credits to any player in this battle, an opponent or AI included (a negative amount takes them away)."},
     {"TEXT_EAWR_CONSOLE_SPAWN", u"spawn <type> [count] [faction] [x y | cursor | camera]: create units at a point (up to 50)."},
     {"TEXT_EAWR_CONSOLE_KILL", u"kill [sel | id] [-silent]: destroy the selected or named unit; -silent removes it with no death."},
+    {"TEXT_EAWR_CONSOLE_MOVEMENT", u"movement [part value] or movement reset. Run movement to list parts and values. * marks changes."},
+    {"TEXT_EAWR_CONSOLE_MOVEMENT_HOST", u"Only the host can use movement in multiplayer."},
+    {"TEXT_EAWR_CONSOLE_HEAL", u"heal [sel | id]: restore the selected or named unit to full hull and shields, with every destroyed hardpoint."},
     {"TEXT_EAWR_CONSOLE_REVEAL", u"reveal [on | off] [faction]: reveal the whole map to a faction; off puts its own fog back. In multiplayer: your screen only."},
     {"TEXT_EAWR_CONSOLE_DAMAGE", u"damage [on | off]: switch damage to every object on or off (no word: flip it)."},
     {"TEXT_EAWR_CONSOLE_CEASEFIRE", u"ceasefire [on | off]: hold every weapon of every unit (no word: flip it)."},
@@ -235,6 +238,8 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     {"TEXT_EAWR_CONSOLE_ENDBATTLE", u"endbattle [faction]: end the battle at once in favour of a faction (default: you); nothing is removed."},
     {"TEXT_EAWR_CONSOLE_REMOVE", u"remove <type>: remove the first object of that type, whoever owns it, with no death."},
     {"TEXT_EAWR_CONSOLE_COMPLETE", u"complete [player]: finish the first build in each of that player's queues and each structure it is building (default: you)."},
+    {"TEXT_EAWR_CONSOLE_RECHARGE", u"recharge [on | off]: abilities of your own units recharge at once for as long as this is on (no word: flip it)."},
+    {"TEXT_EAWR_CONSOLE_INSTANTBUILD", u"instantbuild [on | off]: your own units, upgrades and structures finish at once for as long as this is on (no word: flip it)."},
     {"TEXT_EAWR_CONSOLE_SPEED", u"speed <factor>: set the battle speed (0.33, 0.67, 1, 1.5, 2 or 4 times)."},
     {"TEXT_EAWR_CONSOLE_QUEUED", u"Sent to the battle:"},
     {"TEXT_EAWR_CONSOLE_NOT_APPLIED", u"Not applied by the battle:"},
@@ -255,7 +260,7 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     {"TEXT_EAWR_CONSOLE_COLLISION", u"collision [hull | route | parking] [on | off]: draw what shots hit, what route planning avoids and (space) the parking circle."},
     {"TEXT_EAWR_CONSOLE_COLLISION_ON", u"Collision shapes drawn (hull green, route blue, parking violet; structures orange):"},
     {"TEXT_EAWR_CONSOLE_COLLISION_OFF", u"Collision shapes off."},
-    {"TEXT_EAWR_CONSOLE_NAVMESH", u"navmesh: switch the drawing of where the last selected unit can walk on or off; it follows your selection. navmesh on | off; navmesh sel: keep the unit selected now; navmesh <class> [radius]: one movement class (a wrong name lists them)."},
+    {"TEXT_EAWR_CONSOLE_NAVMESH", u"navmesh: switch the drawing of where the last selected unit can walk on or off; it follows your selection. navmesh on | off; navmesh sel: keep the last selected unit even when the selection changes; navmesh <class> [radius]: one movement class (a wrong name lists them)."},
     {"TEXT_EAWR_CONSOLE_NAVMESH_ON", u"Navmesh drawn (green open, yellow too tight, orange an object, red the map) for:"},
     {"TEXT_EAWR_CONSOLE_NAVMESH_FOLLOW", u"Navmesh on for the last selected unit (green open, yellow too tight, orange an object, red the map), movement class:"},
     {"TEXT_EAWR_CONSOLE_NAVMESH_SELECT", u"Navmesh on, but no unit has been selected yet: select a unit to see where it can walk."},
@@ -271,6 +276,7 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     {"TEXT_EAWR_CONSOLE_GC_TECH", u"tech [level] [faction]: set a faction's tech level (no level: one level up)."},
     {"TEXT_EAWR_CONSOLE_GC_TECH_LIMIT", u"That tech level is not supported. Highest supported level"},
     {"TEXT_EAWR_CONSOLE_GC_COMPLETE", u"complete <player>: finish the first build in each queue on that player's planets."},
+    {"TEXT_EAWR_CONSOLE_GC_INSTANTBUILD", u"instantbuild [on | off]: everything you build or research on your planets finishes at once for as long as this is on (no word: flip it)."},
     {"TEXT_EAWR_CONSOLE_GC_VICTORY", u"victory <faction>: force a galactic victory for the faction."},
     {"TEXT_EAWR_CONSOLE_GC_VICTORY_PENDING", u"Victory is already pending."},
     {"TEXT_EAWR_CONSOLE_GC_BALANCE", u"balance [faction]: list every player's credits (slot, name, human or AI); with a faction, only that one."},
@@ -287,6 +293,7 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     {"TEXT_EAWR_CHEATS_MARKER", u"CHEATS"},
     {"TEXT_EAWR_THIS_PC_ONLY_MARKER", u"THIS PC ONLY"},
     {"TEXT_EAWR_CHEATS_RESULTS", u"Cheats were used in this battle."},
+    {"TEXT_EAWR_CHEATS_RESULTS_ALLOWED", u"Cheats were allowed in this battle."}, // DC-7 #8374
     {"TEXT_EAWR_CONSOLE_NO_ACTIVE_GAME", u"No active game."},
     {"TEXT_EAWR_CONSOLE_ERROR_SYNTAX", u"Invalid console syntax."},
     {"TEXT_EAWR_CONSOLE_ERROR_ARGUMENT", u"Invalid console argument."},
@@ -295,6 +302,7 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     {"TEXT_EAWR_CONSOLE_ERROR_CONTEXT", u"That command is not available here."},
     {"TEXT_EAWR_CONSOLE_ERROR_UNKNOWN", u"Unknown console command."},
     {"TEXT_EAWR_CHEATS_VICTORY", u"Cheats were used in this game."},
+    {"TEXT_EAWR_CHEATS_VICTORY_ALLOWED", u"Cheats were allowed in this game."}, // DC-7 #8374
     {"TEXT_EAWR_CONSOLE_HELP", u"List commands or show help for one command."},
     {"TEXT_EAWR_CONSOLE_LIST", u"List known names."},
     {"TEXT_EAWR_CONSOLE_CLEAR", u"Clear console output."},
@@ -319,8 +327,8 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     {"TEXT_EAWR_CONSOLE_FPS_NONE", u"There is no performance overlay on this screen."},
     {"TEXT_EAWR_CONSOLE_CHEATS_OFF", u"Cheats are not permitted in this game."},
     {"TEXT_EAWR_CONSOLE_CHEATS_PERMITTED", u"Cheats are permitted in this game. It is not marked as cheated."},
+    {"TEXT_EAWR_CONSOLE_CHEATS_HOST_ALLOWED", u"The host allowed cheats: this game is marked as cheated."}, // DC-7 #8374
     {"TEXT_EAWR_CONSOLE_CHEATS_USED", u"Cheats were used: this game is marked as cheated."},
-    {"TEXT_EAWR_DEVELOPER_CONSOLE", u"Developer console"},
     {"TEXT_EAWR_CONSOLE_KEY", u"Console key"},
     {"TEXT_EAWR_IMPORT_FROM_GAME", u"Import from game"},
     {"TEXT_EAWR_HIDDEN_PLANET", u"Hidden planet"},
@@ -401,6 +409,8 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     {"TEXT_EAWR_INCOME_SIPHON", u"Siphoned by you"},
     {"TEXT_EAWR_INCOME_CORRUPTION", u"Corruption"},
     {"TEXT_EAWR_INCOME_ADJUSTMENT", u"Credit multiplier and cap"},
+    {"TEXT_EAWR_SPACE_FLEET_GROUPING", u"Keep fleets together"},
+    {"TEXT_EAWR_SPACE_FLEET_GROUPING_TIP", u"Ships in space battles park closer together. In multiplayer the host's setting applies."},
     {"TEXT_EAWR_ANIMATED_LOADING_BACKGROUND", u"Animated loading screen background"},
     {"TEXT_EAWR_HOVER_OWNER_NAMES", u"Show player names when hovering units"},
     {"TEXT_EAWR_REINFORCEMENT_AREAS", u"Reinforcement areas only while placing"},
@@ -410,7 +420,7 @@ constexpr auto builtin_texts = std::to_array<BuiltinText>({
     {"TEXT_EAWR_CHAT_SPECTATOR", u"[Spec]"},
     {"TEXT_EAWR_CHEAT_USED", u"used"}, // DC-7 #8374: "<player> used <cheat>" in the match chat
     {"TEXT_EAWR_ALLOW_CHEATS", u"Allow cheats"}, // DC-7 #8374: the skirmish lobby switch
-    {"TEXT_EAWR_CHEATS_ALLOWED", u"Cheats allowed"}, // DC-7 #8374: the in-battle line
+    {"TEXT_EAWR_CHEATS_ALLOWED", u"Cheats allowed"}, // DC-7 #8374: the label in a battle and on the galaxy map
     {"TEXT_EAWR_CHAT_RATE_LIMITED", u"You are sending messages too quickly."},
     {"TEXT_EAWR_CHAT_TOO_LONG", u"That message is too long."},
     {"TEXT_EAWR_CHAT_NOT_SENT", u"The message could not be sent."},

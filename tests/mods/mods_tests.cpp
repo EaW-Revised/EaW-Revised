@@ -157,6 +157,11 @@ void test_paths() {
     const auto child = find_child_ci(scratch.path(), "corruption");
     CHECK(child && fs::is_directory(*child));
     CHECK(!find_child_ci(scratch.path(), "gamedata"));
+#ifndef _WIN32
+    for (const auto* spelling : {"data", "dAta", "DATA", "daTA"}) fs::create_directories(scratch.path() / "several" / spelling);
+    CHECK(find_child_ci(scratch.path() / "several", "Data") == scratch.path() / "several" / "DATA"); // the first in name order
+    CHECK(find_child_ci(scratch.path() / "several", "dAta") == scratch.path() / "several" / "dAta"); // the exact spelling
+#endif
     CHECK(same_location(scratch.path() / "Corruption", scratch.path() / "Corruption" / ".." / "Corruption"));
 #ifdef _WIN32
     // Case-insensitive identity, as the launcher's own test had it.

@@ -21,6 +21,8 @@ namespace eawr::presentation::live {
 // FW-24: only HIDE_WHEN_FOGGED or TEAM makes a map prop fog-bound.
 [[nodiscard]] bool map_prop_fog_bound(std::string_view behavior,
                                     std::string_view space_behavior) noexcept;
+// WLEN-44: whether an effective Behavior or LandBehavior list attaches WIND_DISTURBANCE (case-insensitive).
+[[nodiscard]] bool wind_disturbance_behavior(std::string_view behavior, std::string_view land_behavior) noexcept;
 // Ascending, unique IDs for drawing: sensor-visible units plus living map
 // props that cannot be fogged. The sensor list and snapshots remain immutable.
 void map_prop_draw_visibility(std::span<const sim::EntityId> visible,

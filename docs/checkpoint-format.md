@@ -158,18 +158,18 @@ skipped. IDs from 0x8000 are never part of a state hash.
 | 8 | victory | conditions, pending result, waits | galaxy sections |
 | 9 | scripts | one scheduler save per Lua host ([Lua persistence](lua-persistence.md)) | galaxy sections |
 | 10 | child-log | a battle as its entry and commands | v1, below |
-| 11 | child-state | a battle's full state | v12, below |
+| 11 | child-state | a battle's full state | v13, below |
 | 12 | mod-list | ordered mounted mod descriptions | v1 |
 | 13 | tactical-return | persistent hero returns, upgrades and structure markers; latest tactical result and its conflict context | v1 |
 | 14 | galactic-ai | completed boundary and versioned native AI components, including retained funding and the async lane's pending slices plus, when it is not empty, the queue of world events the AI has not received yet (`galactic-async`; optional trailing block tagged `eawr-gcai-lane-inbox` v4: v2 (legacy EAWR-6378) actor notifications carry the world scripts' AI-usage writes; v3 (legacy EAWR-6917) the story's AI control switches are queued until the next window start; v4 (async step 2b) refusal entries carry the consequence of a hop or purchase the world refused while a slice applied (kind 8: consequence kind, player, fleet or purchase identity, the movement requests the hop leaves open). A refusal raised inside a window stands behind the queue and is in the per-tick hash only from the window's last tick on (legacy EAWR-12990); a load inside a window keeps it waiting. The block is absent only when the queue is empty and no applied control switch is recorded), followed on the async schedule by the billing view (`eawr-gcai-billing-view` v4: the visible and pending window publications, each with the AI funding ledgers, the purchase billing rows, the AI-owned native sync digests, the AI scheduler sync hash, the plan scripts' story-plot edits, the window's load diagnostics, its runtime load notes and the AI's GlobalValue writes, plus the credit and bill log since the visible one; absent while no publication exists) and the story-owned GlobalValue store (`eawr-gcai-story-globals` v1; async schedule only), followed by the actors the async stage lost that the world has not yet applied or has refused (`eawr-gcai-stage-losses` v1: per actor the window's snapshot tick and the virtual tick of the slice that holds the loss; optional trailing block, zero bytes when the set is empty, so a save without a pending stage loss is unchanged) (legacy EAWR-6337), followed by a window the AI finished that the world has not adopted yet (`eawr-gcai-finished-window` v1, async step 3b: the AI tick that adopts it, the window's batch (snapshot tick, identity frontier, lane floor, slices) and its billing publication; optional trailing block, written only while such a window waits, which happens only on a test schedule that adopts a window's output after the window, so production saves are unchanged) | v2 (native state v2, lifecycle v3, outbox v2, lane inbox v4, billing view v4, story globals v1, stage losses v1, finished window v1; an older lane inbox or billing view block no longer loads, no back-compat before 1.0) |
 | 15 | galactic-abilities | live ability preparations and lifecycle | galaxy sections |
 | 16 | campaign-scoring | ordered build, death and ownership counters | galaxy sections |
 | 17 | galactic-owner | full world/session barrier, consumed and future command/native cursors, admission queues, child owners and the story plot state, including pending actor changes and their AI-usage writes; each planet's production offer table is a pool index | galaxy v56 |
-| 18 | land-state | terrain identity, Domination hold, start light, occupancy, squad paths, movement, weather, and retained contacts | optional v44, absent for space |
+| 18 | land-state | terrain identity, Domination hold, start light, occupancy, squad paths, movement, base shields, bombardments, weather, and retained contacts | optional v57, absent for space |
 | 20 | tactical-host | a standalone battle's script host: Lua scheduler, routed script commands, routing cursors, native AI | skirmish saves, v2, below |
 | 21 | offer-pool | the one copy of every planet's production offer table and, since v88, of the income offer basis | required, galaxy v56, [Offer pool](#offer-pool) |
 | 22 | battle-debug | a battle used debug commands: first tick, count, last inner opcode (marker for the Load list); written only when used | optional, standalone battle saves, v1 |
-| 23 | debug-console | the GC debug-used latch: first tick u64, count u32, last verb u16 (version 1) | optional, galaxy saves; ABSENT unless a debug command was applied, so a clean save's bytes are unchanged; inside the multiplayer-resume capture commitment when present (legacy EAWR-8377) |
+| 23 | debug-console | the GC debug-used latch: first tick u64, count u32, last verb u16 (version 1); while a faction holds the instant build switch, version 2 appends a u32 count and that many u32 player ids, ascending | optional, galaxy saves; ABSENT unless a debug command was applied, so a clean save's bytes are unchanged; inside the multiplayer-resume capture commitment when present (legacy EAWR-8377) |
 | 0x8000 | presentation-hints | the saving player's screen: camera, control groups, map selection and summaries; never hashed | player saves |
 | 0x8001 | live-input | deferred local orders and future command envelopes outside the completed simulation frontier | live player saves, v3; v4 when its two recordings reference the offer pool (every live save of a galaxy checkpoint) |
 | 0x8002 | campaign-identity | authored campaign/set/difficulty, saving seat/faction and optional custom startup economy/hero/auto-resolve values (WGP-190), and the player names | player saves of authored campaigns, v3; v4 only when the campaign always auto-resolves; v5 for a save of one PC after its match ended |
@@ -192,12 +192,12 @@ fingerprints and writes this table. A change that writes the same bytes is store
 | container | 1 | the header and the section framing |
 | seats | 1 | section 2 |
 | child-log | 1 | section 10 |
-| child-state | 12 | section 11 |
+| child-state | 13 | section 11 |
 | child-state-layout | 38 | the base layout number at the head of section 11; optional layouts add their bits |
-| land-state | 44 | section 18 |
+| land-state | 57 | section 18 |
 | tactical-host | 2 | section 20 |
 | battle-debug | 1 | section 22 |
-| galaxy | 89 | sections 1 to 9, 15 to 17 and 21 |
+| galaxy | 92 | sections 1 to 9, 15 to 17 and 21 |
 | galaxy-state-encoding | 27 | the galaxy's canonical state bytes |
 | mod-list | 1 | section 12 |
 | mod-description | 3 | the mod descriptions inside section 12 |
@@ -207,24 +207,24 @@ fingerprints and writes this table. A change that writes the same bytes is store
 | hero-returns | 2 | the hero return rows |
 | multiplayer-resume | 1 | section 19 |
 | galactic-ai-section | 2 | section 14 |
-| debug-console | 1 | a debug verb, also the content of section 23 |
+| debug-console | 1 | a debug verb, also the content of section 23 (section version 2 with the instant build switch on) |
 | victory | 2 | the victory section's payload |
 | income | 3 | the income state |
 | population-census | 2 | the population census |
 | economy-corruption | 3 | the corruption economy |
 | observer-setup | 3 | the observer setup |
-| ability-setup | 14 | the galactic ability setup |
+| ability-setup | 15 | the galactic ability setup |
 | ability-state | 11 | the galactic ability state |
 | retreat | 3 | the battle's retreat state |
 | lua-battle | v5 | a battle's Lua scheduler |
 | lua-campaign | v5 | the campaign's Lua schedulers |
 | lua-query | v2 | a query scheduler |
-| battle-ai | v14 | the AI players of a battle |
+| battle-ai | v16 | the AI players of a battle |
 | battle-ai-host | v4 | the native part of a battle's script host |
 | battle-scoring | v3 | the scoring script inside battle-ai-host |
 | story-battle | v2 | a story battle's plots around its script host |
 | campaign-goals-domain | v4 | the campaign AI goals |
-| campaign-goals | 22 | the campaign AI goals' payload |
+| campaign-goals | 23 | the campaign AI goals' payload |
 | campaign-ai-lifecycle | 3 | the campaign AI players |
 | campaign-ai-lifecycle-domain | v2 | the campaign AI players' domain |
 | campaign-ai-envelope | 2 | the component list of section 14 |
@@ -241,6 +241,7 @@ fingerprints and writes this table. A change that writes the same bytes is store
 | campaign-ai-globals | 1 | the story globals of the asynchronous campaign AI |
 | campaign-ai-stage-losses | 1 | the actors lost by the asynchronous stage |
 | campaign-ai-stage-losses-window | 2 | the same with a finished window |
+| campaign-ai-takeovers | 1 | optional last block of galactic-async: when a human last took each AI faction |
 | campaign-ai-finished-window | 1 | a finished window that is not adopted yet |
 | live-input | 3 | section 0x8001 with its own offer tables |
 | live-input-pooled | 4 | section 0x8001 with pooled offer tables |
@@ -326,10 +327,31 @@ tick of the battle; `RestoreWork` counts the ticks re-simulated and the bytes re
 child-state section replaces this once a battle's full state can be restored; a reader then
 accepts both.
 
-### Land state (ID 18, version 44)
+### Land state (ID 18, version 57)
 
+Version 57 appends the attack leg to each flying member after its secondary facing (LR6-18).
+One byte identifies no leg (0), approach (1) or extension (2). An active leg adds two fixed-point
+values, the goal height and the original horizontal distance to the waypoint. The latter preserves
+the speed limit across a reload. The terrain target holds the waypoint XY. An approach refreshes
+its height from the target each tick. An extension retains its assigned height.
+Version 56 adds three ongoing land effects after the Force lightning: an indigenous spawner (effect tag 23), a spawned
+unit's home (tag 24) and a wandering unit (tag 25) (WGT-104..107, WLEN-46).
+Version 55 adds the restart tick of each land contact row (one u64, zero for none), after its retry count (WLPA-105). A tick
+more than two ticks after the saved movement tick is refused.
+Version 54 adds the running Force lightning casts (WLAB-42, effect tag 22): the caster, the start tick, the tick its clip ends and the
+victims in the order they were struck.
+Version 53 adds the hover state (LR13-26) at the end of each walker record: the member's height off the ground (fixed) and one
+byte that is set while it comes down. A height above the type's `Hover_Height` is refused.
+Version 52 appends the optional script view after the invulnerability flag of each hidden garrison unit.
+When present, the view includes both the capture and reveal disable counters. These fields enter the land
+state hash while the squad is inside or waiting to exit, even if no live unit has script flags.
+Version 51 ends each land conversion record with a one-byte conversion-blast mark: a unit a conversion blast turned keeps it, also after a
+later owner change (WLAB-83). 42, 43 and 48 to 50 are unused.
+Version 47 adds the orbital bombardment records, one per bombardment row, after the units crossing a base shield dome (LC-64..68).
+Version 46 adds the units crossing a base shield dome after the shield states: unit, shield and meeting point (LBS-07).
+Version 45 adds the base shield states after the ability motion records (LBS-02/03).
 Version 44 adds to each drain effect (WLAB-55) the tick its caster may drain again (u64, 0 while the drain runs). A resting record
-keeps no victim. 42 and 43 are reserved for other changes.
+keeps no victim.
 Version 41 adds the running weather (WLEN-04 to WLEN-14) at the end of the section of a map with environment records: the
 weather's random stream (u64), then the loaded flag, pattern, easing flag, timer, frames served, type, strength and number of
 changes. The record it runs in is version 40's start light. Other maps write nothing extra.
@@ -347,7 +369,7 @@ Version 25 adds the LC-71 Domination hold immediately after the Clear bit. A pre
 byte of 1 precedes the recipient (u32) and remaining service count (i64). A zero
 byte means no hold. These fields and the version enter the canonical land hash.
 Restore checks the objective roster against live owners and resumes the saved count.
-It never starts a hold from the roster. Both land version words must match version 44.
+It never starts a hold from the roster. Both land version words must match version 57.
 
 Version 24 changes how a transport's deployed group count identifies the consumed prefix of
 `Company_Units` (LR5-11). For each successful call, start at the next authored entry. Consume one
@@ -437,7 +459,7 @@ Version 5 adds each member's own terrain detour (WLPA-69): a short temporary pat
 owned by the member's locomotor while a terrain contact is installed. The squad route is unchanged.
 Versions 1 to 5 are refused.
 
-### Child state (ID 11, version 12)
+### Child state (ID 11, version 13)
 
 New tactical saves include both the child log and the required child-state section. The log
 retains the setup, input frontier and replay history; the state restores the completed tick
@@ -457,7 +479,11 @@ battle team belongs to (FL-23, with galaxy section 69). Version 12 adds the dama
 ([tactical AI](behaviour/walks/tactical-ai.md) WTA-30), and the point a diverted attack-move would
 have reached on its route, whether a squadron is on its way back from a diversion, its wait before
 that (last frame, circling point) and the formation it diverts in (frame, founder, place), after the squadron's attack
-hardpoint ([fighters](behaviour/space-fighters.md) FT-08, FT-09). Versions 1 to 11 are refused.
+hardpoint ([fighters](behaviour/space-fighters.md) FT-08, FT-09). Version 13 starts each saved space path search
+with its search layout, a u32 ([space movement](behaviour/space-movement.md) PC-06): 2 counts the expansion
+cursor over FoC's first two tries as they are; under version 12 the same count ran over a first try cut at
+500 expansions, so it names another try and another frontier. A search of another layout is refused with
+its layout number. Versions 1 to 12 are refused.
 The current field list includes
 `AbilityState::stealth_end`, the independent cloak deadline sampled from
 Stealth_Duration_Multiplier (WST-03/04). It also retains damage-tracking
@@ -570,7 +596,10 @@ Version **86** adds the space conflicts an orbit recheck outside the step left f
 Version **87** adds the ticks at which each planet's last space and ground battle ended and its owner last changed, and at which each player's last conflict as defender or attacker began (GOL-17).
 Version **88** stores every player's collected salvage in the latest battle result, in place of one amount (GHUD-S88), and adds the black-market restriction to each planet's corruption row (WGEP-139 `RESTRICT_BLACK_MARKET`). It also stores the income offer basis once, in the [offer pool](#offer-pool).
 Version **89** adds the story rewards and script calls that wait for the next story service to the end of the campaign owner blob, only when any wait (WST-20, WST-31).
-The current galaxy section version is **89** (`galaxy_section_version` in `include/eawr/checkpoint/game.hpp`),
+Version **90** adds to each galaxy player whether a story's `TUTORIAL_PLAYER` made it the tutorial player (WST-146).
+Version **91** adds to each planet's credit siphon its source's type and the type of the transport it came in (WGCH-105), so that a siphon whose source left can still be neutralized.
+Version **92** adds to the ability set-up the ascending list of the types with the authored generic-hero mark (WGCH-52); its own version is 15.
+The current galaxy section version is **92** (`galaxy_section_version` in `include/eawr/checkpoint/game.hpp`),
 with galactic rules **7**, GC state encoding **27** (domain `eawr-galactic-state-v16`) and galactic replay
 format **16**; the per-version notes below say what each version added. Since galaxy section
 version **7** the planets DTO ends with always-framed
@@ -772,9 +801,9 @@ MP and freestore-only sessions. Goal-free sessions without these providers retai
 The tactical-host-v4 envelope retains the gate, scoring-provider continuation, freestore hold clock and the blocks of the
 scripts' object orders (foc-tactical-ai.md TL-28: block ID, object and its owner, target and its owner, the tick of the
 order, the order stamps before and after it, and the tick it ended), so a session with such a block publishes it too.
-When a goals owner is present, its `eawr-tactical-ai-v14` inventory additionally retains the goal engine's enabled service clock
+When a goals owner is present, its `eawr-tactical-ai-v16` inventory additionally retains the goal engine's enabled service clock
 and whether its first staggered deadlines have been seeded, plus the proposal-block holders
-owned by each goal. It also retains each AI player's synchronized stream (GFS-A24). The threat grid also retains each session player's per-cell last fully-fogged frames and the setup station limit (PE-25, PG-03); its previous fog rows are derived and are re-recorded from the restored tick. The immutable
+owned by each goal. It also retains each AI player's synchronized stream (GFS-A24). Only in a battle with a human player whom the campaign assigns an AI player type, the enemy chosen for each such player follows the order locks (PE-06: a row count, then player, whether there is an enemy, and the enemy); a save made when the campaign assigned the types to other human players is refused, and every other battle has no such rows. The threat grid also retains each session player's per-cell last fully-fogged frames and the setup station limit (PE-25, PG-03); its previous fog rows are derived and are re-recorded from the restored tick. The immutable
 controller configuration includes its authored goal-set extension. Pending holds survive restore.
 Older native envelopes are rejected; pre-release saves have no compatibility guarantee.
 The child's script digest composes the Lua digest and SHA-256 of these native bytes with
@@ -782,7 +811,7 @@ The child's script digest composes the Lua digest and SHA-256 of these native by
 serialization remains a full prepared-barrier inventory, with no incremental performance
 claim. Parent galactic goal components use `eawr-galactic-goals-v4` to include explicit selected
 template identity, complete immutable template/constants configuration and all eight learning
-tables. The shared tactical engine inventory uses `eawr-tactical-ai-v14` (v14 adds, only for a side the mission plot can switch to an AI player, whether its goal budget is still to be computed at its first turn, WGS-136; v13 adds the rotation at which each object's threat zones were last built, PG-03; it was first written under the v11 tag, and v12 belongs to another change; v11 adds each player's locked units, WTA-24: unit, commit frame, whether the locked order is bound and its issue tick); restore retains
+tables. The shared tactical engine inventory uses `eawr-tactical-ai-v16` (v16 adds, only in a battle with a human player whom the campaign assigns an AI player type, that player's chosen enemy, PE-06; v15 adds each tactical player's chosen enemy, PE-06: whether the choice is made and the player chosen, if any; v14 adds, only for a side the mission plot can switch to an AI player, whether its goal budget is still to be computed at its first turn, WGS-136; v13 adds the rotation at which each object's threat zones were last built, PG-03; it was first written under the v11 tag, and v12 belongs to another change; v11 adds each player's locked units, WTA-24: unit, commit frame, whether the locked order is bound and its issue tick); restore retains
 outcomes, expiries, cumulative counters and synchronized RNG without reevaluating them.
 
 Exact runtime/resync restoration preserves nested pause counts and emits no load prologue.
@@ -1132,6 +1161,9 @@ T-10 adds 16384 (up to 32805 with the other adds) when any live unit's combat st
 WPJ-08 adds 32768 (up to 65573 with the other adds) when any live projectile has a nonzero acceleration per frame: each projectile then archives that int64 Q24 raw. The addition is absent when none has one, so other checkpoints keep their bytes, and a +32768 domain with none is noncanonical and refused.
 TL-29 adds 65536 (up to 131109 with the other adds) when a script switched any live unit's reveal service: each unit's archived script flags then end with its int32 disable counter (-1 or more). The addition is absent when every counter is zero, and a +65536 domain with none is noncanonical and refused.
 FC-78 adds 131072 (up to 262181 with the other adds) while a unit holds a jamming stamp a later frame can still read: after the departing units, when any, the checkpoint then carries the stamped units in ascending ID, each the uint64 unit and the uint64 tick of its last stamp. The addition is absent when no unit holds one, which is always so when the content's stamps last one frame, and a +131072 domain with no stamp, or with a stamp that is not before the saved tick or has aged out, is refused.
+TL-16 adds 262144 (up to 524325 with the other adds) while a scripted arrival still holds at its start (a `Cinematic_Hyperspace_In` delay past 25 frames): each arrival then archives, after its scripted flag, its uint32 hold (the frames it still waits at frame 0). The addition is absent when no arrival holds, and a +262144 domain with none is noncanonical and refused, as is a hold on an arrival that is not scripted, is past frame 0, or is longer than 2^31 - 26. The arrival's canonical state bytes carry the hold in the word after its frame (zero without one).
+Space-weapon-fire A-02 adds 524288 (up to 1048613 with the other adds) when any live unit's combat state holds an attack order's hardpoint handoff: each combat state then archives, after the T-10 values when present, the boolean split flag, the uint64 ordered target and the uint32 ordered hardpoint. The addition is absent when no unit holds one, a +524288 domain with none is noncanonical and refused, and so is a combat state that holds an ordered target or hardpoint without the split flag. A combat state's canonical bytes carry the same three values after the T-10 values, behind an all-ones word, only when one of them is set.
+FC-61 adds 2097152 (up to 3145765 with the other adds) while an ordinary turret whose type has power clips stands without base power or still plays its power-up clip: every ordinary turret then ends with its uint32 count of turret turns left to wait. The addition is absent when every count is zero, and a +2097152 domain with none, or with a count above the length of the type's clip, is refused. The +1048576 bit is reserved and refused. The turret's canonical bytes carry the count after the return-to-rest byte, which then has bit 2 set, only when it is not zero.
 When the content has a reversed battlefield modifier, the state also carries the lasting player modifiers after the command
 bonuses (WBR-04), sorted, each the source ID, the declared profile and the owner. Such content has its own identity, so no
 other battle's bytes change.
@@ -1452,7 +1484,8 @@ the verification of that boundary.
 
 ## Proposal desire request blocks
 
-The galactic goal payload requires version **22**; version 19 added this block (WGA-497..502). The
+The galactic goal payload requires version **23**; version 19 added this block (WGA-497..502), and version 23
+adds the purchases that wait for a planet (WGA-521..523) and each goal's proposal frame and production estimate (WGA-524). The
 TaskForce-free proposal-search block saves its calling plan instance plus a typed
 request: selected player, canonical goal-type name, AI target, single-precision
 amount and absolute synchronization-frame deadline. The selected player can
@@ -1474,12 +1507,16 @@ that writes a file (the requester, and every peer for a prebattle autosave) wait
 
 | Code | Meaning |
 |---|---|
-| `EAWR-SAVE-0201` | an agreed save: every voter proved the same capture and the leader released it |
-| `EAWR-SAVE-0202` | a barrier that ended without a save; `refusal="..."` names why, and `attempt` counts the refused barriers up to it |
+| `EAWR-SAVE-0201` | an agreed save. Every voter proved the same capture and the leader released it. The line names the requesting seat and local file. |
+| `EAWR-SAVE-0202` | a refused save. The line names the requesting seat and intended local file. `refusal="..."` gives the reason and `attempt` counts refused barriers through this one. |
 | `EAWR-SAVE-0203` | a battle prompt that opened inside the autosave window: no pre-battle autosave was requested (`tick`, `last_save_tick`, `since_ticks`, `window_ticks`, all agreed ticks) |
 
 Fields, in order: `seat`, `tick`, `epoch` (the trigger tick), `cutoff_tick`, `attempt`, `leader`, `voters`, `role` (`writer` or
-`peer`), `bytes`; then milliseconds for `begin_to_cutoff` (drain frames until the leader's cutoff is known), `cutoff_to_limit`
+`peer`), `bytes`, `requester` (the producing game seat, while `seat` identifies the logging peer), and `file` (the quoted
+filename including the extension, without a directory). Every prebattle copy logs `file="Auto Save.eawrsave"`. A manual
+save name stays on the requesting peer, so other peers log `file=none`. A refusal adds `refusal` after `file`.
+
+The timing fields follow in milliseconds for `begin_to_cutoff` (drain frames until the leader's cutoff is known), `cutoff_to_limit`
 (this peer's own ticks to the cutoff), `capture` (the whole own capture) split into `recording`, `replay`, `sections`, `frontier`
 (the sealed history boundary), `hash` (the full state hash including script and AI state), `scripts`, `ai`, `owner`, `resume`,
 `other` and `serialise` (the container write); `proof_wait` (own capture end until the last proof arrived: the wait for the slowest
@@ -1525,7 +1562,7 @@ docs/multiplayer-readiness.md for the gate.
 Each planet access row (state section 19) ends with one more byte: whether the story disabled invasion of the planet (`ENABLE_INVASION`;
 0 enabled, 1 disabled, anything else refused). A row is planet `u64`, restricted `u8`, local reveal `u8` (0 none, 1 hidden, 2 revealed),
 invasion disabled `u8`: 11 bytes instead of 10. The access generation does not change with this flag, because the AI does not read it.
-This flag came with section version 66. Galaxy sections require version 89 and GC state encoding 27. Older project checkpoints
+This flag came with section version 66. Galaxy sections require version 92 and GC state encoding 27. Older project checkpoints
 are refused by their section version (no back-compat before 1.0).
 
 ## Galaxy section 73 (WGA-517/518)
@@ -1552,3 +1589,9 @@ save on every peer, so nothing diverges. A return does not depend on these saves
 Limit: only the pre-battle autosave leaves a copy on every peer (see "Multiplayer player-save barrier"). A manual save restarts the
 window too, but only the player who asked keeps its file. While players save by hand at least every 20 minutes, the `Auto Save` of
 the other players is not renewed and can be older than the window.
+
+### Fleet grouping
+
+Tactical domain increment 4194304 matches replay tag 27. In that domain a sliced search footprint appends the Q24 hull sweep and room, and each tracked leaf appends its Q24 resting room. The old domain omits all three fields.
+
+The live space movement overrides use child domain increment 8388608 and the ordered SpaceMovementRules fields only when changed. A reset with retained formation data uses 16777216 when the start rule was off. The grouping layout adds a fleet key, local XY offset, heading and pacing flag to a participating waypoint route and the bounded list of ignored members and transit flag to sliced searches. In that layout each saved motion profile includes the Q24 minimum turning speed share after the bank angle. Zero selects AV-17. Restoring a sliced search repeats its speed choice from those frozen limits before replaying the recorded expansions. Canonical waypoint version 3 records participating routes. MRUL records changed movement rules. Without changes or fleet state an off battle retains its previous bytes.

@@ -81,7 +81,7 @@ core::Result<Bytes> encode_galactic_setup(const GalacticSetupPayload& payload) {
         if (payload.extra_seats[i].player == 0 || (i > 0 && payload.extra_seats[i].peer <= payload.extra_seats[i - 1].peer))
             return refuse<Bytes>(SetupReason::options, "extra seats are one per peer, ascending, on a listed faction");
     Bytes bytes(magic.begin(), magic.end());
-    word(bytes, 10, 4); // v10: AB-45 autofire preference per player (v9 added the WST-D1 story-event flag, v8 the DEV-43 retreat rule)
+    word(bytes, 11, 4); // v10: AB-45 autofire preference per player (v9 added the WST-D1 story-event flag, v8 the DEV-43 retreat rule)
     text(bytes, roster.campaign); text(bytes, roster.difficulty);
     word(bytes, roster.custom ? 1U : 0U, 1);
     word(bytes, static_cast<std::uint64_t>(roster.credits), 8);
@@ -93,6 +93,7 @@ core::Result<Bytes> encode_galactic_setup(const GalacticSetupPayload& payload) {
     word(bytes, roster.pause_orders ? 1U : 0U, 1);
     word(bytes, roster.pending_retreat ? 1U : 0U, 1);
     word(bytes, roster.untagged_story_events ? 1U : 0U, 1);
+    word(bytes, roster.space_fleet_grouping ? 1U : 0U, 1);
     word(bytes, payload.command_quota, 4); word(bytes, payload.byte_quota, 4);
     word(bytes, roster.players.size(), 4);
     for (const auto& player : roster.players) {
@@ -133,7 +134,7 @@ core::Result<GalacticSetupPayload> decode_galactic_setup(std::span<const std::ui
     GalacticSetupPayload payload;
     auto& roster = payload.roster;
     std::uint64_t version{}, credits{}, start{}, maximum{}, quota_commands{}, quota_bytes{}, count{}, vote_timeout{};
-    if (!reader.word(version, 4) || version != 10 || !reader.text(roster.campaign, gc::mp_roster_max_text)
+    if (!reader.word(version, 4) || version != 11 || !reader.text(roster.campaign, gc::mp_roster_max_text)
         || !reader.text(roster.difficulty, gc::mp_roster_max_text) || !reader.flag(roster.custom)
         || !reader.word(credits, 8) || !reader.word(start, 8) || !reader.word(maximum, 8)
         || !reader.flag(roster.allow_heroes) || !reader.word(vote_timeout, 4)
@@ -141,6 +142,7 @@ core::Result<GalacticSetupPayload> decode_galactic_setup(std::span<const std::ui
         || !reader.flag(roster.pause_orders)
         || !reader.flag(roster.pending_retreat)
         || !reader.flag(roster.untagged_story_events)
+        || !reader.flag(roster.space_fleet_grouping)
         || !reader.word(quota_commands, 4) || !reader.word(quota_bytes, 4)
         || !reader.word(count, 4) || count > gc::galactic_max_players) return malformed();
     roster.credits = static_cast<std::int64_t>(credits);
@@ -250,6 +252,16 @@ core::Result<void> validate_galactic_offer(const SetupOffer& offer) {
         }
         const auto found = std::find_if(roster.seats.begin(), roster.seats.end(), [&](const auto& row) {
             return row.seat_id == seat.seat; });
+        // #12287: the roster holds the seats of the campaign's start. A human who joined an earlier load has a seat only in the save's
+        // own seat table, which is not part of the offer: the host before it makes the offer and every guest at its restore check the
+        // seat and its faction against that table. Here it has to be a seat an admission can have made (above every seat of the
+        // start, no further than the human seats go), on a listed faction.
+        if (found == roster.seats.end() && payload.value().start == GalacticStart::checkpoint && !roster.seats.empty()) {
+            const auto last = roster.seats.back().seat_id.value; // the roster's seats ascend
+            const bool listed = std::any_of(roster.players.begin(), roster.players.end(), [&](const auto& row) { return row.player == seat.player; });
+            if (seat.seat.value > last && seat.seat.value - last <= gc::galactic_max_human_seats && listed && offered.insert(seat.seat).second)
+                continue;
+        }
         if (found == roster.seats.end() || found->kind != sim::SeatKind::human || !found->active
             || found->player != seat.player || !offered.insert(seat.seat).second)
             return refuse<void>(SetupReason::options, "peer seat is not an active human seat of the campaign roster");

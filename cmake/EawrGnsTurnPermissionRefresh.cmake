@@ -15,7 +15,7 @@ include_guard(GLOBAL)
 #
 # Applied after FetchContent_Populate. Every anchor must match exactly the expected number of times, so a changed pin
 # fails the configure loudly instead of silently running unpatched.
-set(EAWR_GNS_TURN_PERMISSION_PATCH_ID "tpr7")
+set(EAWR_GNS_TURN_PERMISSION_PATCH_ID "tpr8")
 
 function(_eawr_gns_count_occurrences text needle out_var)
     string(LENGTH "${needle}" _needle_length)
@@ -456,4 +456,49 @@ function(eawr_gns_patch_turn_allocate_diagnostics source_dir)
 
     file(WRITE "${_cpp_path}" "${_cpp}")
     message(STATUS "GameNetworkingSockets: carried TURN allocate diagnostics patch applied")
+endfunction()
+
+# #12881: a relay that answers no CreatePermission for a few seconds left a relay-only pair dead for good. The server drops
+# every connectivity check while the permission is missing; upstream sends a check five times in about 5.3 s, marks the
+# candidate pair Failed and never checks it again. The permission that the retry above obtains later then had no user, and
+# the link ended at its deadline. While no pair is selected, a granted permission now repeats the checks that needed it:
+# a failed relayed pair to that IP waits for a check again, and a check still in flight starts its send schedule anew (its
+# last sends may all have been dropped). One round per grant, so the refresh interval bounds the traffic. Own marker, so a
+# warm tree that holds tpr7 sources picks it up. Apply after the permission isolation patch.
+function(eawr_gns_patch_turn_permission_recheck source_dir)
+    set(_cpp_path "${source_dir}/src/steamnetworkingsockets/clientlib/steamnetworkingsockets_ice_client.cpp")
+    if(NOT EXISTS "${_cpp_path}")
+        message(FATAL_ERROR "GNS TURN permission recheck patch: ${_cpp_path} is missing from the pinned GameNetworkingSockets")
+    endif()
+    file(READ "${_cpp_path}" _cpp)
+    set(_marker "EAWR-PATCH turn-permission-recheck")
+    string(FIND "${_cpp}" "${_marker}" _marked)
+    if(NOT _marked EQUAL -1)
+        return()
+    endif()
+
+    string(CONCAT _recheck
+        "const bool bTimeout = info.m_pHeader == nullptr;\n"
+        "    // ${_marker}: checks sent before this permission existed were dropped by the server.\n"
+        "    if ( nReply == 0 && m_pSelectedCandidatePair == nullptr )\n"
+        "    {\n"
+        "        const CIPAddress &addrPermitted =\n"
+        "            ( pIntf->m_boundAddr.GetType() == k_EIPTypeV4 ? m_vecTURNPermittedIPv4 : m_vecTURNPermittedIPv6 )[nPeerIndex];\n"
+        "        for ( ICECandidatePair *pPair : m_vecCandidatePairs )\n"
+        "        {\n"
+        "            if ( !pPair->m_localCandidate.IsRelay() || pPair->m_localCandidate.m_pInterface != pIntf\n"
+        "                || !( pPair->m_localCandidate.m_addrTURNServer == pIntf->m_addrTURNServer )\n"
+        "                || !( static_cast<const CIPAddress &>( pPair->m_remoteCandidate.m_addr ) == addrPermitted ) )\n"
+        "                continue;\n"
+        "            if ( pPair->m_pPeerRequest != nullptr )\n"
+        "                pPair->m_pPeerRequest->RetriggerNow();\n"
+        "            else if ( pPair->m_nState == kICECandidatePairState_Failed )\n"
+        "                pPair->m_nState = kICECandidatePairState_Waiting;\n"
+        "        }\n"
+        "    }")
+    _eawr_gns_replace_anchor(_cpp "ice_client.cpp"
+        "const bool bTimeout = info.m_pHeader == nullptr;" "${_recheck}" 1)
+
+    file(WRITE "${_cpp_path}" "${_cpp}")
+    message(STATUS "GameNetworkingSockets: carried TURN permission recheck patch applied")
 endfunction()

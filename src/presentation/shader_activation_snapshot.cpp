@@ -131,9 +131,7 @@ core::Result<Snapshot> capture(const vfs::Vfs& mounted, std::string chain_identi
                     if (guard.failed_before && guard.failed_before(input))
                         failure(input, {report::FailureStage::selection, report::Reason::failed_before, report::Severity::error});
                     else if (input.form == report::SelectedForm::source) {
-                        auto running = guard.running ? guard.running(input) : nullptr;
                         auto frozen = freeze_source(record, cancellation);
-                        running.reset();
                         snapshot.source_opens += frozen.opened;
                         if (cancellation.cancelled() || (frozen.diagnostic && frozen.diagnostic->reason == shader_runtime::SourceFailure::cancelled))
                             return fail("activation snapshot cancelled");
@@ -218,14 +216,33 @@ std::vector<std::string> technique_notes(const Generation& generation) {
 Operations guarded_operations(Operations operations, const Guard& guard) {
     if (!guard.running) return operations;
     Operations result;
-    if (operations.prepare) result.prepare = [running = guard.running, inner = std::move(operations.prepare)](const Input& input, const Cancellation& cancellation) {
-        const auto marker = running(input);
-        return inner(input, cancellation);
-    };
-    if (operations.admit) result.admit = [running = guard.running, inner = std::move(operations.admit)](const Input& input,
+    // The marker stays from the admission to its confirmation; the job confirms in the order it admits. Preparation has none: the
+    // translator works in a process of its own and cannot end this one (SAC-26).
+    struct Held { std::deque<std::shared_ptr<void>> markers; std::weak_ptr<void> common; };
+    const auto held = std::make_shared<Held>();
+    result.prepare = std::move(operations.prepare);
+    result.together = operations.together;
+    if (!operations.confirm) {
+        if (operations.admit) result.admit = [running = guard.running, inner = std::move(operations.admit)](const Input& input,
+            const Prepared& prepared, const Variant variant, const Cancellation& cancellation) {
+            const auto marker = running(input);
+            return inner(input, prepared, variant, cancellation);
+        };
+        return result;
+    }
+    const bool common = operations.together > 1U && guard.together;
+    if (operations.admit) result.admit = [held, common, guard, inner = std::move(operations.admit)](const Input& input,
         const Prepared& prepared, const Variant variant, const Cancellation& cancellation) {
-        const auto marker = running(input);
-        return inner(input, prepared, variant, cancellation);
+        auto marker = common ? held->common.lock() : guard.running(input);
+        if (common && !marker) held->common = marker = guard.together();
+        auto admitted = inner(input, prepared, variant, cancellation);
+        if (admitted.artifact) held->markers.push_back(std::move(marker));
+        return admitted;
+    };
+    result.confirm = [held, inner = std::move(operations.confirm)](const Input& input, const Artifact& artifact, const Cancellation& cancellation) {
+        auto diagnostics = inner(input, artifact, cancellation);
+        if (!held->markers.empty()) held->markers.pop_front();
+        return diagnostics;
     };
     return result;
 }
@@ -262,6 +279,7 @@ std::optional<shader_cache::Key> activation_key(const Input& input, shader_cache
 }
 Operations cached_operations(Operations uncached, std::shared_ptr<const shader_cache::Cache> cache, CacheCodec codec) {
     Operations result; result.admit = std::move(uncached.admit);
+    result.confirm = std::move(uncached.confirm); result.together = uncached.together;
     result.prepare = [fresh = std::move(uncached.prepare), cache = std::move(cache), codec = std::move(codec)]
         (const Input& input, const Cancellation& cancellation) {
         Prepared prepared;

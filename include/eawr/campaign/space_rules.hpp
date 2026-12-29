@@ -3,6 +3,11 @@
 #include "eawr/campaign/space_rule_inputs.hpp" // include-guard: keep
 #include "eawr/campaign/space_replay_rules.hpp"
 #include "eawr/script/foc/tactical_ai.hpp"
+#include "eawr/sim/tactical/session.hpp"
+
+#include <span>
+#include <utility>
+#include <vector>
 
 namespace eawr::campaign {
 
@@ -12,6 +17,12 @@ struct SpaceRuleReturn {
 };
 [[nodiscard]] core::Result<SpaceRuleReturn> space_rule_return(const sim::tactical::TacticalSetup& setup,
     const units::UnitTables& tables, std::span<const sim::tactical::EconomyView> accounts);
+// WGT-84: `before` holds the pads' children before the step that led to `fight`; `gone` names every unit that left in it with
+// its killer or its leave marker (a sale has no row).
+[[nodiscard]] TacticalBuiltChanges tactical_built_changes(const units::UnitTables& tables,
+    std::span<const battle::MapPlacement> placements, const sim::tactical::TacticalSession& fight,
+    std::span<const sim::tactical::StandingPadChild> before,
+    std::span<const std::pair<sim::EntityId, sim::tactical::PlayerId>> gone);
 // GHUD-S88: every player's collected salvage as the battle result keeps it, ascending player ID, zero tallies included.
 [[nodiscard]] std::vector<ReturnedCredits> collected_salvage(std::span<const sim::tactical::PlayerEconomy> ledgers);
 // WGT-33/WGA-52: scene/provider supplies the ordinary template/XML; this binds GC context.

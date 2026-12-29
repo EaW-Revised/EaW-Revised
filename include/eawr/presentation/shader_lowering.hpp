@@ -13,7 +13,7 @@
 // reflection reconciliation, sampler policy, renderer wrappers and admission.
 namespace eawr::presentation::shader_lowering {
 
-inline constexpr std::uint32_t policy_version = 4U;
+inline constexpr std::uint32_t policy_version = 5U;
 enum class Stage { vertex, fragment };
 enum class Scalar { floating, signed_integer, unsigned_integer, boolean, sampler_2d };
 struct Type final {
@@ -58,7 +58,8 @@ struct Statistics final {
 };
 // S-40: the operations whose result for zero, a negative or an infinite operand the original's shader model defines and
 // GLSL does not. A lowered function calls them by name; arithmetic_source() supplies the definitions.
-enum class Arithmetic : std::uint32_t { logarithm, reciprocal, reciprocal_root, product, dot, power };
+// float_bits is the guard of a vector normalize: it takes a magnitude for zero at the same limit as the reciprocal root.
+enum class Arithmetic : std::uint32_t { logarithm, reciprocal, reciprocal_root, product, dot, power, float_bits };
 struct LoweredStage final {
     std::uint32_t version{policy_version};
     Stage stage{};

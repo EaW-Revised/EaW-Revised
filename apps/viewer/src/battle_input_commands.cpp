@@ -518,6 +518,10 @@ void BattleInput::left_release(const std::array<float, 2> at, const ui::Modifier
             const auto point = ability_point(at, live);
             if (!point) {
                 negative_feedback();
+                if (name == "PROXIMITY_MINES") {
+                    note("ability point out of reach"); // WLAB-70: the aiming stays on
+                    return;
+                }
                 cancel_ability_target("invalid ability point");
                 return;
             }
@@ -577,13 +581,7 @@ void BattleInput::left_release(const std::array<float, 2> at, const ui::Modifier
         if (!picked) return;
     }
     if (!modifiers.ctrl && !modifiers.alt && !armed) {
-        if (const auto reticle = world_ui_->reticle_at(at);
-            reticle && live.repair_hardpoint(reticle->entity, reticle->hardpoint)) {
-            ++orders_;
-            world_ui_->flash_reticle(reticle->entity, reticle->hardpoint);
-            note("repair " + std::to_string(reticle->entity) + " hardpoint " + std::to_string(reticle->hardpoint));
-            return;
-        }
+        if (repair_click(at, live)) return;
     }
     // WLAB-17: the first click selects a deployed builder (its ability buttons stay
     // reachable); a click on the selected one opens what it builds.
@@ -661,13 +659,7 @@ void BattleInput::right_release(const std::array<float, 2> at, const ui::Modifie
     // O-2: the release point still decides what the order is; a drag only changes a plain move.
     ui::OrderInput* input = live.order_input();
     if (input != nullptr && input->mode() == ui::OrderMode::none && !modifiers.ctrl && !modifiers.alt) {
-        if (const auto reticle = world_ui_->reticle_at(at);
-            reticle && live.repair_hardpoint(reticle->entity, reticle->hardpoint)) {
-            ++orders_;
-            world_ui_->flash_reticle(reticle->entity, reticle->hardpoint);
-            note("repair " + std::to_string(reticle->entity) + " hardpoint " + std::to_string(reticle->hardpoint));
-            return;
-        }
+        if (repair_click(at, live)) return;
     }
     if (input == nullptr || selection_.empty()) return;
     const auto pick_ray = ray(at[0], at[1]);
@@ -1171,6 +1163,18 @@ void BattleInput::negative_feedback() {
     Acknowledgement feedback;
     feedback.cue = audio::CommandCue::negative;
     acknowledgements_.push_back(std::move(feedback));
+}
+
+bool BattleInput::repair_click(const std::array<float, 2> at, LiveSessionView& live) {
+    const auto reticle = world_ui_->reticle_at(at);
+    if (!reticle || !live.repair_hardpoint(reticle->entity, reticle->hardpoint)) return false;
+    ++orders_;
+    world_ui_->flash_reticle(reticle->entity, reticle->hardpoint);
+    note("repair " + std::to_string(reticle->entity) + " hardpoint " + std::to_string(reticle->hardpoint));
+    Acknowledgement feedback; // BA-27: only an issued repair is confirmed
+    feedback.cue = audio::CommandCue::repair;
+    acknowledgements_.push_back(std::move(feedback));
+    return true;
 }
 
 std::vector<BattleInput::Acknowledgement> BattleInput::take_acknowledgements() {

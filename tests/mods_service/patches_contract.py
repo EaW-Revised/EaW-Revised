@@ -1,6 +1,7 @@
 """Protocol 1.20 and 1.21 over the real helper and a synthetic installation: patches.list, patches.draft, patches.save and the load check."""
 import base64
 from pathlib import Path
+import shutil
 import sys
 import tempfile
 import unittest
@@ -110,13 +111,54 @@ class PatchContracts(unittest.TestCase):
         states = {row["name"]: row["state"] for row in self.ok("patches.list", profile="p")["features"]}
         self.assertEqual(states["range"], "fits")
 
-        # Again: the first kept copy stays.
+        # Again: the first kept copy stays. (Where case counts, the mod now has the folders XML, empty, and Xml.)
         Path(saved["file"]).unlink()
         write(self.submod / "Data/Xml/GameConstants.xml", CONSTANTS.replace(b"2000", b"900"))
         again = self.ok("patches.draft", profile="p", layer="mods:Submod", path="data/xml/gameconstants.xml")
         second = self.ok("patches.save", **dict(save, text=again["text"]))
         self.assertNotEqual(second["kept_copy"], saved["kept_copy"])
         self.assertTrue(Path(saved["kept_copy"]).is_file())
+
+    def data_folders(self, mod):
+        return sorted(path.name for path in mod.iterdir() if path.name.lower() == "data")
+
+    def test_a_patch_goes_into_the_data_folder_the_mod_has(self):
+        """#12748: on a case-sensitive disk a second folder Data would hide the mod's own files."""
+        for spelling in ("data", "DATA"):
+            with self.subTest(spelling=spelling):
+                shutil.rmtree(self.submod)
+                write(self.submod / spelling / "xml/gameconstants.xml", CONSTANTS.replace(b"2000", b"750"))
+                write(self.submod / spelling / "Scripts/A.lua", SCRIPT + b"-- own\n")
+                write(self.submod / spelling / "eawr/patches/old.eawpatch", patch("Scripts/A.lua", "<append>y = 1</append>"))
+                draft = self.ok("patches.draft", profile="p", layer="mods:Submod", path="data/xml/gameconstants.xml")
+                save = dict(profile="p", layer="mods:Submod", path="data/xml/gameconstants.xml", name="range", text=draft["text"])
+                self.refused("patches.save", "already has a patch", **dict(save, name="old"))
+                saved = self.ok("patches.save", **save)
+                self.assertEqual(self.data_folders(self.submod), [spelling])
+                self.assertEqual(Path(saved["file"]), self.submod / spelling / "eawr/patches/range.eawpatch")
+                self.assertEqual(Path(saved["file"]).read_text(encoding="utf-8"), draft["text"])
+                self.assertFalse((self.submod / spelling / "xml/gameconstants.xml").exists())
+                states = {row["name"]: row["state"] for row in self.ok("patches.list", profile="p")["features"]}
+                self.assertEqual(states.get("range"), "fits")
+                # The mod's own files are still in the merged view.
+                self.ok("loadcheck.start", profile="p")
+                copies = self.ok("copy.list", profile="p", path="data/scripts/a.lua")["copies"]
+                self.assertIn("mods:Submod", [copy["layer"] for copy in copies])
+
+    def test_a_copy_goes_into_the_data_folder_the_patch_mod_has(self):
+        self.save(["mods:Mod"])
+        self.ok("loadcheck.start", profile="p")
+        own = lambda path: self.ok("copy.list", profile="p", path=path)["copies"][0]["copy_id"]
+        done = self.ok("patch.copy", profile="p", copy_ids=[own("data/scripts/a.lua")])
+        folder = Path(done["folder"])
+        self.assertEqual(self.data_folders(folder), ["Data"]) # a new mod keeps the usual name
+        (folder / "Data").rename(folder / "other")
+        (folder / "other").rename(folder / "data")
+        (folder / "data/Scripts/A.lua").rename(folder / "data/Scripts/a.LUA")
+        again = self.ok("patch.copy", profile="p", copy_ids=[own("data/scripts/a.lua"), own("data/xml/gameconstants.xml")])
+        self.assertEqual((again["files"], again["already_there"]), (1, 1))
+        self.assertEqual(self.data_folders(folder), ["data"])
+        self.assertEqual((folder / "data/Xml/GameConstants.xml").read_bytes(), CONSTANTS)
 
     def test_patched_files_in_the_conflict_view(self):
         path, merged = "data/xml/gameconstants.xml", CONSTANTS.replace(b">5<", b">15<")

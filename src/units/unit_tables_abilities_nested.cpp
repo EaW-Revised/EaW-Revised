@@ -1,11 +1,21 @@
 #include "unit_tables_decode.hpp"
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <optional>
 #include <utility>
 
 namespace eawr::units::unit_tables_detail {
+
+void AbilityFields::record_source(UnitType& unit, std::string_view tag, std::size_t slot) const {
+    // AbilityFields reads the first matching child, unlike a top-level scalar.
+    for (const auto& child : node.children) {
+        if (!iequals(child.name, tag)) continue;
+        unit.economy_sources.push_back({tag, authored_source(child.source), slot});
+        return;
+    }
+}
 
 std::string AbilityFields::operator()(const std::string_view tag) const {
     for (const auto& child : node.children) {
@@ -40,10 +50,10 @@ void Loader::bind_land_payload(Object& object, UnitType& unit, Ability& ability,
         return static_cast<std::uint32_t>(std::clamp<std::int64_t>(value.raw() / Fixed::scale, 0,
             std::numeric_limits<std::uint32_t>::max()));
     };
-    const auto ticks = [](Fixed seconds) {
+    const auto ticks = [](Fixed seconds, std::int64_t rounding = 0) {
         constexpr auto rate = sim::tactical::logical_frames_per_second;
-        return static_cast<std::uint32_t>(std::clamp<std::int64_t>(seconds.raw(), 0,
-            Fixed::scale * sim::tactical::max_ability_frames / rate) * rate / Fixed::scale);
+        return static_cast<std::uint32_t>((std::clamp<std::int64_t>(seconds.raw(), 0,
+            Fixed::scale * sim::tactical::max_ability_frames / rate) * rate + rounding) / Fixed::scale);
     };
     std::string name;
     std::optional<Vec3> thrown_from;
@@ -57,7 +67,8 @@ void Loader::bind_land_payload(Object& object, UnitType& unit, Ability& ability,
         if (!payload.interval || payload.trigger_radius.raw() <= 0) return;
     } else if (deploy || drop || self) {
         name = row("Spawned_Object_Type");
-        if (drop) payload.fuse = ticks(number(row, "Bomb_Countdown_Seconds"));
+        // WLAB-26: the countdown rounds to the nearest frame.
+        if (drop) payload.fuse = ticks(number(row, "Bomb_Countdown_Seconds"), Fixed::scale / 2);
         if (deploy) {
             payload.count = positive(number(row, "Max_Num_Spawned_Objects"));
             ability.drop_attachments = tokens(row("Owner_Attachment_Bone"));
@@ -78,6 +89,7 @@ void Loader::bind_land_payload(Object& object, UnitType& unit, Ability& ability,
             if (mine) {
                 payload.trigger_radius = number(fields, "Trigger_Radius");
                 payload.count = positive(number(fields, "Number_Of_Mines"));
+                ability.mine_activate_sfx = fields("Activate_SFX");
                 payload.delay = ticks(number(fields, "Activation_Time_In_Seconds"));
             } else if (grenade || remote) {
                 payload.delay = positive(number(fields, grenade ? "Grenade_Spawn_Frame" : "Spawn_Frame"));
@@ -101,7 +113,31 @@ void Loader::bind_land_payload(Object& object, UnitType& unit, Ability& ability,
         if (!lower(source->effective->type_name).ends_with("company") && !land_release_roots_.contains(lower(name)))
             load_land_company(*source, true);
     }
-    if (mine && payload.count > sim::tactical::max_units_per_command) return;
+    if (mine) {
+        // WLAB-70: a mine is a body of its own, and its death makes the blast. A type without the behaviour places nothing.
+        if (payload.count > sim::tactical::max_units_per_command || !land_behavior(*source, "PROXIMITY_MINE")) return;
+        payload.scatter = number(row, "Area_Effect_Decal_Distance");
+        // WLAB-70: the order aims at this marker object, whose own size widens the range. A model without a collidable mesh
+        // has a box of one unit either side (AV-05), which Scale_Factor makes large. The single-axis form: a missing custom
+        // extent takes the box's other axis.
+        if (auto marker = resolve(*input_.catalog, "Dummy_Barrage_Target", data::Category::game_object, unit.id, "Type", probe)) {
+            auto model_name = trim(marker->text("Land_Model_Name"));
+            if (model_name.empty()) model_name = trim(marker->text("Model_Name"));
+            const auto* model = model_name.empty() ? nullptr : frames(model_path(model_name), marker->effective->object_id);
+            const auto box = model ? collision_half_extents(*model->model, model->frames) : std::nullopt;
+            const auto scale = marker->fixed("Scale_Factor", report_, false).value_or(Fixed::from_raw(Fixed::scale));
+            const auto half = [&](const std::string_view tag, const Fixed other_axis) {
+                const auto custom = marker->fixed(tag, report_, false);
+                Fixed size;
+                return sim::math::try_multiply(custom && custom->raw() > 0 ? *custom : other_axis, scale, size) ? size : Fixed{};
+            };
+            payload.mark_front = half("Custom_Hard_XExtent", box ? box->second : Fixed{});
+            payload.mark_side = half("Custom_Hard_YExtent", box ? box->first : Fixed{});
+        }
+        enqueue(name, UnitKind::ship);
+        ability.land_payload = payload;
+        return;
+    }
     if (spray) {
         // WLAB-64: the sprayer's animation and the released object's lifetime are independent.
         for (const auto* list : source->ability_lists("Unit_Abilities_Data")) for (const auto& node : list->children) {
@@ -124,7 +160,7 @@ void Loader::bind_land_payload(Object& object, UnitType& unit, Ability& ability,
         if (!payload.interval || !payload.fuse) return;
     } else if (!deploy && !summon) {
         const auto blast = attack ? row("Explosion_Type") : source->text("Death_Explosions");
-        if ((attack || mine || remote) && !blast.empty())
+        if ((attack || remote) && !blast.empty())
             source = resolve(*input_.catalog, blast, data::Category::game_object, unit.id, "Death_Explosions", probe);
         if (!source) return;
         payload.radius = source->fixed("Projectile_Blast_Area_Range", report_, false).value_or(Fixed{});
@@ -137,6 +173,10 @@ void Loader::bind_land_payload(Object& object, UnitType& unit, Ability& ability,
         // WLAB-40/41: the bomb is a projectile the unit throws.
         ability.spawned_object = name;
         ability.throw_point = thrown_from;
+        want_projectile(name);
+    } else if (drop && iequals(source->effective->type_name, "Projectile")) {
+        // WLAB-25: the unit leaves the object itself where it stands.
+        ability.spawned_object = name;
         want_projectile(name);
     }
 }
@@ -360,6 +400,19 @@ void Loader::load_unit_abilities(Object& object, UnitType& unit) {
                 }
             }
             if (!land && iequals(ability.type, "BARRAGE")) enqueue("Dummy_Barrage_Target", UnitKind::ship);
+            if (land && iequals(ability.type, "BARRAGE")) {
+                // WLAB-35: the guns aim above the mark by its type's Ranged_Target_Z_Adjust, 6 when it authors none. The
+                // land mark is no loaded unit, so its height joins the ability's own offset here.
+                std::optional<Fixed> height;
+                if (input_.catalog != nullptr) {
+                    Report discard;
+                    if (auto mark = resolve(*input_.catalog, "Dummy_Barrage_Target", data::Category::game_object, unit.id,
+                            "Unit_Ability", discard)) height = mark->fixed("Ranged_Target_Z_Adjust", report_, false);
+                }
+                const auto aim = sim::math::add(ability.target_z_offset.value_or(Fixed{}),
+                    height.value_or(Fixed::from_raw(6 * Fixed::scale)));
+                if (aim) ability.target_z_offset = aim.value();
+            }
             unit.abilities.push_back(std::move(ability));
         }
     }
@@ -399,6 +452,7 @@ void Loader::load_bounty_ability(UnitType& unit, const AbilityFields& child_text
             bounty.category = *category;
         bounty.factions = tokens(child_text("Target_Faction_Names"));
         bounty.all_allies = boolean(child_text("Apply_To_All_Allies")).value_or(false);
+        child_text.record_source(unit, "Bounty_Percentage_Amount", unit.production.bounties.size());
         unit.production.bounties.push_back(std::move(bounty));
     }
 }
@@ -553,6 +607,10 @@ bool Loader::load_special_ability(UnitType& unit, const std::string& name, const
                 constexpr auto max_tag = "Activation_Max_Range";
                 channel.min_range = real(unit.id, min_tag, child_text(min_tag)).value_or(Fixed{});
                 channel.max_range = real(unit.id, max_tag, child_text(max_tag)).value_or(Fixed{});
+                channel.look = ability_look(unit.id, child_text);
+                channel.look.lightning = child_text("Lightning_Effect_Name");
+                channel.look.source_bone = child_text("Lightning_Source_Bone_Name");
+                channel.look.target_bone = child_text("Lightning_Target_Bone_Name");
             }
         }
         load_special_healing(unit, special, child_text);
@@ -641,7 +699,7 @@ void Loader::load_land_reflectors(Object& object, UnitType& unit) {
             continue;
         }
         // Keep paid research on its stricter admission path.
-        if (input_.campaign_scene || !iequals(unit.xml_type, "GroundVehicle")
+        if (input_.campaign_scene || !detail::land_block_class(unit.xml_type)
             || kind != sim::tactical::SpecialAbilityKind::redirect_blaster) continue;
         if (!read.only_unique_fields({"Activation_Style", "Initially_Enabled", "Redirect_Chance", "Block_Chance",
                 "Turn_To_Face_Unblockable_Shots", "Applicable_Unit_Categories", "Applicable_Unit_Types",
@@ -795,6 +853,15 @@ void Loader::load_land_attacks(Object& object, UnitType& unit) {
             attack.chance = read("Activation_Chance").value_or(Fixed{});
             attack.damage_kind = sim::tactical::damage_kind(field("Damage_Type"));
             const auto speed = read("Attack_Animation_Speedup").value_or(Fixed::from_raw(Fixed::scale));
+            // WLAB-48..50: the handlers' own load bounds; an absent chance is certain.
+            const auto unit_interval = [](Fixed value) { return std::clamp(value, Fixed{}, Fixed::from_raw(Fixed::scale)); };
+            const auto not_negative = [](std::optional<Fixed>& value) { if (value && *value < Fixed{}) value = Fixed{}; };
+            if (field("Activation_Chance").empty()) attack.chance = Fixed::from_raw(Fixed::scale);
+            attack.chance = unit_interval(attack.chance);
+            attack.percentage = unit_interval(attack.percentage);
+            attack.amount = std::max(attack.amount, Fixed{});
+            not_negative(attack.range.activation_min);
+            not_negative(attack.range.activation_max);
             if (speed <= Fixed{} || attack.chance <= Fixed{}) continue;
             const auto frame = [&](const char* tag) {
                 Fixed adjusted;
@@ -808,17 +875,37 @@ void Loader::load_land_attacks(Object& object, UnitType& unit) {
                 attack.damage_frame = frame("Target_Destruction_Frame");
                 attack.attach_frame = frame("Attachment_Frame");
                 attack.heal_amount = read("Health_Per_Victim").value_or(Fixed{});
+                // WLAB-49: the destruction frame deals a fixed amount; the authored share and amount are unused.
+                attack.percentage = Fixed{};
+                attack.amount = Fixed::from_raw(999999 * Fixed::scale);
                 if (attack.attach_frame > attack.damage_frame) continue;
             }
             if (attack.style == Style::sweep) {
                 attack.damage_frame = frame("Begin_Applying_Damage_Frame");
-                attack.arc_min = read("Arc_Min_Range").value_or(Fixed{});
-                attack.arc_max = read("Arc_Max_Range").value_or(Fixed{});
-                const auto degrees = read("Arc_Width_In_Degrees").value_or(Fixed{});
+                const auto whole = [](std::int64_t value) { return Fixed::from_raw(value * Fixed::scale); };
+                attack.arc_min = read("Arc_Min_Range").value_or(whole(10));
+                attack.arc_max = read("Arc_Max_Range").value_or(whole(90));
+                const auto degrees = read("Arc_Width_In_Degrees").value_or(whole(90));
                 attack.arc_width = Fixed::from_raw(degrees.raw() / 360);
-                attack.travel = frames("Damage_Sweep_Time_In_Secs");
-                attack.reverse_sweep = boolean(field("Apply_Damage_Right_To_Left")).value_or(false);
+                attack.reverse_sweep = boolean(field("Apply_Damage_Right_To_Left")).value_or(true);
                 if (attack.arc_max < attack.arc_min || attack.arc_width <= Fixed{}) continue;
+                // WLAB-48: each service advances width x speedup / (sweep time x frame rate) until the
+                // whole width is covered, so the last slice may reach past the arc's far edge.
+                const auto seconds = read("Damage_Sweep_Time_In_Secs").value_or(whole(1));
+                attack.arc_step = attack.arc_width;
+                attack.travel = 1;
+                if (seconds > Fixed{}) {
+                    Fixed spread, span;
+                    if (!sim::math::try_multiply(attack.arc_width, speed, spread)
+                        || !sim::math::try_multiply(seconds, whole(sim::tactical::logical_frames_per_second), span)
+                        || !sim::math::try_divide(spread, span, attack.arc_step)) continue;
+                    attack.arc_step = std::max(attack.arc_step, Fixed::from_raw(1));
+                    // The slice count is the exact ceiling of sweep time x frame rate / speedup, not of the rounded step.
+                    const auto slices = span.raw() / speed.raw() + (span.raw() % speed.raw() != 0 ? 1 : 0);
+                    const auto limit = std::min<std::int64_t>(std::numeric_limits<std::uint32_t>::max(),
+                        attack.arc_width.raw() / attack.arc_step.raw() * 2);
+                    attack.travel = static_cast<std::uint32_t>(std::clamp<std::int64_t>(slices, 1, std::max<std::int64_t>(limit, 1)));
+                }
             }
         } else if (attack.kind == Kind::force_telekinesis || attack.style == Style::earthquake) {
             attack.percentage = read("Damage_Percentage").value_or(Fixed{});
@@ -880,6 +967,20 @@ void Loader::load_land_attacks(Object& object, UnitType& unit) {
             attack.radius = read("Lightning_Targets_Radius").value_or(Fixed{});
             const auto count = read_integer(field("Lightning_Max_Targets"), report_, unit.id, "Lightning_Max_Targets");
             attack.max_victims = count && *count > 0 ? static_cast<std::uint32_t>(*count) : 1U; // WLAB-43
+            // WLAB-42: the handler's own names stand where the tag is absent; an empty tag names nothing.
+            const auto named = [&](const char* tag, const char* absent) {
+                return std::any_of(node.children.begin(), node.children.end(),
+                    [&](const auto& child) { return iequals(child.name, tag); }) ? field(tag) : std::string(absent);
+            };
+            attack.look = ability_look(unit.id, field);
+            attack.look.lightning = named("Lightning_Effect_Name", "Force_Lightning");
+            attack.look.source_bone = named("Lightning_Source_Bone_Name", "B_HAND_L");
+            attack.look.target_bone = named("Lightning_Target_Bone_Name", "B_PELVIS");
+            attack.cast_frames = land_ability_clip_frames(unit, object, "fl_attack");
+            // The first clip frame at or past the authored number.
+            const auto start = read("Start_Lightning_Frame_Number").value_or(Fixed{}).raw();
+            if (start > 0) attack.bolt_frames = land_ability_clip_frames(unit, object, "fl_attack", false,
+                static_cast<std::uint32_t>(std::min<std::int64_t>((start - 1) / Fixed::scale + 1, sim::tactical::max_ability_frames)));
         } else if (attack.kind == Kind::stun) {
             attack.radius = read("Stun_Range").value_or(Fixed{});
             attack.travel = frames("Stun_Travel_Time_In_Secs");
@@ -893,10 +994,10 @@ void Loader::load_land_attacks(Object& object, UnitType& unit) {
             attack.radius = read("Drain_Radius").value_or(Fixed{});
             attack.duration = frames("Duration_In_Seconds", true);
             attack.heal = boolean(field("Should_Heal")).value_or(false);
-            attack.beam_effect = field("Drain_Effect_Name");
-            attack.source_bone = field("Drain_Source_Bone_Name");
-            attack.target_bone = field("Drain_Target_Bone_Name");
-            attack.activate_sfx = field("SFXEvent_Activate");
+            attack.look = ability_look(unit.id, field);
+            attack.look.lightning = field("Drain_Effect_Name");
+            attack.look.source_bone = field("Drain_Source_Bone_Name");
+            attack.look.target_bone = field("Drain_Target_Bone_Name");
             if (const auto count = field("Max_Drain_Victims"); !count.empty()) {
                 const auto parsed = read_integer(count, report_, unit.id, "Max_Drain_Victims");
                 if (!parsed || *parsed <= 0) continue;
@@ -912,6 +1013,61 @@ void Loader::load_land_attacks(Object& object, UnitType& unit) {
         }
         data::tag_trace::used(node);
         unit.land_attacks.push_back(std::move(attack));
+    }
+}
+
+// WLAB-85: a mod can author every sound on any handler, so the tags are read apart from the handlers' own gates. A handler
+// that is not bound gives no cue.
+void Loader::load_land_ability_sounds(Object& object, UnitType& unit) {
+    using Kind = sim::tactical::AbilityKind;
+    static constexpr std::array<std::pair<Kind, std::string_view>, 11> handlers{{
+        {Kind::force_whirlwind, "Force_Whirlwind_Ability"}, {Kind::force_confuse, "Force_Confuse_Ability"},
+        {Kind::force_telekinesis, "Force_Telekinesis_Ability"}, {Kind::stun, "Stun_Ability"},
+        {Kind::shield_flare, "Shield_Flare_Ability"}, {Kind::sticky_bomb, "Grenade_Attack_Ability"},
+        {Kind::flame_thrower, "Personal_Flame_Thrower_Ability"}, {Kind::capture_vehicle, "Vehicle_Thief_Ability"},
+        {Kind::tactical_bribe, "Tactical_Bribe_Ability"}, {Kind::radioactive_contaminate, "Radioactive_Contaminate_Ability"},
+        {Kind::summon, "Summon_Ability"},
+    }};
+    for (const auto* list : object.ability_lists("Abilities")) for (const auto& node : list->children) {
+        auto kind = Kind::none;
+        if (!iequals(node.name, "Earthquake_Attack_Ability")) {
+            const auto handler = std::find_if(handlers.begin(), handlers.end(),
+                [&](const auto& row) { return iequals(node.name, row.second); });
+            if (handler == handlers.end()) continue;
+            kind = handler->first;
+            const auto name = std::find_if(node.attributes.begin(), node.attributes.end(),
+                [](const auto& attribute) { return iequals(attribute.name, "Name"); });
+            if (name == node.attributes.end() || std::none_of(unit.abilities.begin(), unit.abilities.end(), [&](const auto& row) {
+                    return sim::tactical::land_ability_kind(row.type) == kind
+                        && iequals(row.gui_activated_ability_name, trim(name->value));
+                })) continue;
+        }
+        if (std::any_of(unit.land_ability_sounds.begin(), unit.land_ability_sounds.end(),
+                [&](const auto& row) { return row.kind == kind; })) continue;
+        const AbilityFields read{node};
+        UnitType::AbilitySounds sounds;
+        sounds.kind = kind;
+        if (kind == Kind::tactical_bribe) {
+            sounds.look.success_sfx = read("SFXEvent_Success");
+            sounds.look.fail_sfx = read("SFXEvent_Fail");
+        } else if (kind == Kind::summon) {
+            sounds.look.object_sfx = read("SFXEvent_Unit_Summoned");
+        } else if (kind == Kind::shield_flare) {
+            sounds.look = ability_look(unit.id, read); // WLAB-86: its particle and light start with the sound
+        } else {
+            sounds.look.activate_sfx = read("SFXEvent_Activate");
+            sounds.look.target_sfx = read("SFXEvent_Target_Affected");
+        }
+        if (kind == Kind::radioactive_contaminate) {
+            sounds.look.object_sfx = read("SFXEvent_Radioactive");
+            constexpr auto tag = "Spray_Time_In_Secs";
+            const auto time = read(tag);
+            const auto seconds = time.empty() ? Fixed{} : real(unit.id, tag, time).value_or(Fixed{});
+            constexpr auto rate = sim::tactical::logical_frames_per_second;
+            sounds.loop_frames = static_cast<std::uint32_t>(std::clamp<std::int64_t>(seconds.raw(), 0,
+                Fixed::scale * sim::tactical::max_ability_frames / rate) * rate / Fixed::scale);
+        }
+        unit.land_ability_sounds.push_back(std::move(sounds));
     }
 }
 

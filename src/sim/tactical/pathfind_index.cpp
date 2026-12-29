@@ -17,7 +17,11 @@ void build_index(Calc& calc, const std::vector<TrackedLeaf>& leaves, BoxIndex& i
     index.cells.clear();
     index.wide.clear();
     index.boxes.reserve(leaves.size());
-    for (const auto& leaf : leaves) index.boxes.push_back(box_of(calc, leaf));
+    index.largest_room = {};
+    for (const auto& leaf : leaves) {
+        index.boxes.push_back(box_of(calc, leaf));
+        index.largest_room = std::max(index.largest_room, leaf.parking_room);
+    }
     if (leaves.size() < grid_leaves) return;
     for (std::uint32_t leaf = 0; leaf < index.boxes.size(); ++leaf) {
         const Box& box = index.boxes[leaf];

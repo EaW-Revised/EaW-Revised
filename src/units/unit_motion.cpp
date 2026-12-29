@@ -5,6 +5,7 @@
 #include "eawr/units/note_source.hpp"
 #include "eawr/units/unit_tables.hpp"
 #include "unit_internal.hpp"
+#include "eawr/units/revised_fixes.hpp"
 
 #include <algorithm>
 #include <cstdint>
@@ -17,6 +18,17 @@
 // The #70 motion table: the unit tables' movement values in the shape the tactical session binds
 // (docs/behaviour/space-movement.md, MV-01).
 namespace eawr::units {
+
+std::pair<Fixed, Fixed> route_box_extents(const SpaceFootprint& box, const bool route) {
+    const auto mode = route ? box.route_box : RouteBoxMode::off;
+    const bool corrected = mode != RouteBoxMode::off;
+    const auto axis = [&](const std::optional<Fixed> custom, const std::optional<Fixed> model) {
+        return mode != RouteBoxMode::always && custom && custom->raw() > 0 ? *custom : model.value_or(Fixed{});
+    };
+    return {axis(box.custom_hard_x, corrected ? box.collision_y : box.collision_x),
+            axis(box.custom_hard_y, corrected ? box.collision_x : box.collision_y)};
+}
+
 namespace {
 
 namespace tactical = sim::tactical;
@@ -128,8 +140,35 @@ Fixed motion_product(Fixed value, Fixed scale, const std::string& object, const 
 // Scale_Factor; the soft radius is Custom_Soft_Footprint_Radius, else Space_Obstacle_Radius,
 // else the larger collision half extent, times Scale_Factor. AT-10: the single-axis form takes the
 // model box's other axis (bow/stern from box Y, beam from box X) where a custom value is absent.
+// DEV-66. Attached meshes already share the model origin and bind pose.
+[[nodiscard]] Fixed hull_sweep(const UnitType& unit, core::LoadNoteBuffer& notes) {
+    Fixed farthest{};
+    bool vertices = false;
+    const auto visit = [&](Fixed x, Fixed y) {
+        Fixed xx, yy, square;
+        if (!sim::math::try_multiply(x, x, xx) || !sim::math::try_multiply(y, y, yy)
+            || !sim::math::try_add(xx, yy, square)) farthest = Fixed::from_raw(INT64_MAX);
+        else farthest = std::max(farthest, square);
+    };
+    for (const auto& mesh : unit.collision_meshes) {
+        for (const auto& point : mesh.triangles.vertices()) {
+            vertices = true;
+            visit(point.x, point.y);
+        }
+    }
+    if (!vertices && unit.collision) {
+        const auto& box = *unit.collision;
+        visit(std::max(magnitude(box.min.x), magnitude(box.max.x)), std::max(magnitude(box.min.y), magnitude(box.max.y)));
+    }
+    Fixed radius{};
+    if (farthest.raw() == INT64_MAX || !sim::math::try_sqrt(farthest, radius)) return Fixed::from_raw(INT64_MAX);
+    return motion_product(radius, unit.scale_factor.value_or(Fixed::from_raw(Fixed::scale)), unit.id,
+        "Scale_Factor", "EAWR-LOAD-0157", notes);
+}
+
 [[nodiscard]] std::optional<detail::SpaceGeometry> footprint_of(const std::string& id, const std::string& layer_name,
-    const std::optional<Fixed>& scale_factor, const SpaceFootprint& data, core::LoadNoteBuffer& load_notes) {
+    const std::optional<Fixed>& scale_factor, const SpaceFootprint& data, core::LoadNoteBuffer& load_notes,
+    const bool route = true) {
     const auto layer = space_layer(layer_name);
     const Fixed scale = scale_factor.value_or(Fixed::from_raw(Fixed::scale));
     const auto times = [&](const Fixed value, const char* tag) {
@@ -208,6 +247,23 @@ Fixed motion_product(Fixed value, Fixed scale, const std::string& object, const 
         footprint.y_extent, "Custom_Hard_XExtent");
     geometry.beam_extent = single_axis(data.custom_hard_y, footprint.y_extent, box_x, !positive(data.custom_hard_x),
         footprint.x_extent, "Custom_Hard_YExtent");
+    // AT-10 above must reuse the original pair even when both custom axes are overridden.
+    if (route && data.route_box != RouteBoxMode::off) {
+        const auto [along, across] = route_box_extents(data);
+        auto& resolved = geometry.footprint;
+        geometry.original_extents = sim::math::Vec2{footprint.x_extent, footprint.y_extent};
+        resolved.x_extent = times(along, "Custom_Hard_XExtent");
+        resolved.y_extent = times(across, "Custom_Hard_YExtent");
+        clamp(resolved.x_extent, 0, limit, "Custom_Hard_XExtent");
+        clamp(resolved.y_extent, 0, limit, "Custom_Hard_YExtent");
+    }
+    // A-07: each deployed value replaces its own axis when it is positive.
+    const auto deployed_axis = [&](const std::optional<Fixed>& custom, const char* tag) -> std::optional<Fixed> {
+        if (!positive(custom)) return std::nullopt;
+        return Fixed::from_raw(std::clamp<std::int64_t>(times(*custom, tag).raw(), 0, limit));
+    };
+    geometry.deployed_bow = deployed_axis(data.custom_hard_x_deployed, "Custom_Hard_XExtent_Deployed");
+    geometry.deployed_beam = deployed_axis(data.custom_hard_y_deployed, "Custom_Hard_YExtent_Deployed");
     return geometry;
 }
 
@@ -332,13 +388,21 @@ std::optional<core::Diagnostic> append_avoidance_footprints(const UnitTables& ta
                 if (auto geometry = footprint_of(unit->id, unit->movement.space_layer, unit->scale_factor, unit->footprint, load_notes)) {
                     geometry->footprint.asteroid_damage = unit->footprint.hazard.asteroid_damage;
                     geometry->footprint.locomotor = unit->locomotion;
+                    if (!geometry->footprint.obstacle && geometry->footprint.layer != tactical::SpaceLayer::static_object)
+                        geometry->footprint.hull_sweep = hull_sweep(*unit, load_notes);
+                    if (geometry->original_extents)
+                        table.original_extents.emplace(geometry->footprint.type_id, *geometry->original_extents);
                     table.footprints.push_back(geometry->footprint);
+                    if (unit->footprint.special_submit) table.special_submit_types.push_back(geometry->footprint.type_id);
                 }
             } else {
                 const auto& obstacle = *candidate.obstacle;
                 if (space_layer(obstacle.space_layer) == tactical::SpaceLayer::none) continue;
                 if (auto geometry = footprint_of(obstacle.id, obstacle.space_layer, obstacle.scale_factor, obstacle.footprint,
-                        load_notes)) table.footprints.push_back(geometry->footprint);
+                        load_notes)) {
+                    table.footprints.push_back(geometry->footprint);
+                    if (obstacle.footprint.special_submit) table.special_submit_types.push_back(geometry->footprint.type_id);
+                }
             }
         }
     }
@@ -355,9 +419,27 @@ void append_craft_motion_profiles(const UnitTables& tables, tactical::MotionTabl
     for (const auto& unit : tables.units) {
         if (!type_selection.keeps(unit)) continue;
         const auto& movement = unit.movement;
+        // A live override applies to eligible fog and arrival boxes as well as tracked hulls.
+        // Resolve all modes from the same unmodified data, including the unit's own file rule.
+        if (tables.domain == tactical::BattleDomain::space && unit.kind != UnitKind::station && unit.kind != UnitKind::squadron
+            && !unit.footprint.space_obstacle && unit.footprint.collision_x && unit.footprint.collision_y
+            && space_layer(movement.space_layer) != tactical::SpaceLayer::static_object) {
+            auto& choices = table.route_boxes[assets::object_type_crc(unit.id)];
+            core::LoadNoteBuffer ignored;
+            auto box = unit.footprint;
+            for (const auto mode : {RouteBoxMode::off, RouteBoxMode::missing_only, RouteBoxMode::always}) {
+                box.route_box = mode;
+                const auto resolved = footprint_of(unit.id, movement.space_layer, unit.scale_factor, box, ignored);
+                choices[1 + static_cast<std::size_t>(mode)] = {resolved->footprint.x_extent, resolved->footprint.y_extent};
+            }
+            choices[0] = choices[1 + static_cast<std::size_t>(unit.footprint.route_box)];
+        }
         if (unit.kind == UnitKind::craft && movement.max_speed && movement.max_rate_of_turn) {
             tactical::CraftProfile craft;
             craft.type_id = assets::object_type_crc(unit.id);
+            // WR-26: a member widens its slot without becoming a tracked ship.
+            if (tables.domain == tactical::BattleDomain::space)
+                craft.arrival_extents = scaled_route_box(unit, &load_notes);
             craft.max_speed = scaled(*movement.max_speed, unit.id, "Max_Speed");
             craft.min_speed = scaled(movement.min_speed.value_or(Fixed{}), unit.id, "Min_Speed");
             craft.rate_of_turn = scaled(*movement.max_rate_of_turn, unit.id, "Max_Rate_Of_Turn");
@@ -602,9 +684,17 @@ void append_spawner_motion_profiles(const UnitTables& tables, tactical::MotionTa
 
 } // namespace
 
+sim::math::Vec2 scaled_route_box(const UnitType& type, core::LoadNoteBuffer* notes) {
+    core::LoadNoteBuffer ignored;
+    const auto shape = footprint_of(type.id, type.movement.space_layer, type.scale_factor, type.footprint,
+        notes ? *notes : ignored);
+    return {shape->footprint.x_extent, shape->footprint.y_extent};
+}
+
 core::Result<detail::SpaceGeometry> detail::space_footprint(const std::string& id,
-    const std::optional<Fixed>& scale_factor, const SpaceFootprint& data, core::LoadNoteBuffer& load_notes) {
-    const auto geometry = footprint_of(id, {}, scale_factor, data, load_notes);
+    const std::optional<Fixed>& scale_factor, const SpaceFootprint& data, core::LoadNoteBuffer& load_notes,
+    const bool route) {
+    const auto geometry = footprint_of(id, {}, scale_factor, data, load_notes, route);
     return core::Result<detail::SpaceGeometry>::success(*geometry);
 }
 
@@ -649,6 +739,7 @@ core::Result<tactical::MotionTable> motion_table(const UnitTables& tables, const
     if (!arc) return Result::failure(failure("MaxRotationsSpace: " + arc.error().message));
     table.rules.arc_degrees = arc.value();
     table.rules.expansion_distance = expansion;
+    table.rules.speed_multiplier = *multiplier;
     // OR-06, OR-14: authored intervals use the retail integer conversion (SKI-26, LSA-P1),
     // then degrade to the supported frame range before unsigned storage.
     if (const std::optional<Fixed> interval = motion_scalar(tables, "MovementReevaluationFrameCount", load)) {
@@ -699,6 +790,7 @@ core::Result<tactical::MotionTable> motion_table(const UnitTables& tables, const
     append_spawner_motion_profiles(tables, table, spawn_policy, campaign, one, load);
 
     std::sort(table.hyperspace_cancel_types.begin(), table.hyperspace_cancel_types.end());
+    std::sort(table.special_submit_types.begin(), table.special_submit_types.end());
     std::sort(table.profiles.begin(), table.profiles.end(),
               [](const auto& left, const auto& right) { return left.type_id < right.type_id; });
     for (std::size_t index = 1; index < table.profiles.size(); ++index) {

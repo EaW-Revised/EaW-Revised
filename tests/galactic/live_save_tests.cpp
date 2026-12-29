@@ -783,6 +783,14 @@ void campaign_identity(std::size_t workers, const std::string& directory) {
     platform::LiveSaveCampaign expected{source.campaign, source.campaign_set,
         "Mod_Faction_" + std::to_string(initial.seats[0].player), source.difficulty, 1, false, source.custom};
     for (const auto& player : source.factions) expected.player_names.emplace_back(player.player, player.display_name);
+    // A human who joined a loaded save has a seat in the running game's table only; their own file names their faction all the same.
+    auto joined = initial.seats;
+    joined.push_back({{joined.back().seat_id.value + 1}, initial.players.back().player_id, galactic::SeatKind::human, 0, true, 2});
+    const auto joiner = platform::save_detail::save_campaign(with_identity.saves, joined, joined.back().seat_id);
+    expect(joiner && joiner->seat == joined.back().seat_id.value
+        && joiner->faction == "Mod_Faction_" + std::to_string(joined.back().player),
+        "a save by a player who joined later carries the campaign and that player's faction");
+    expect(!platform::save_detail::save_campaign(with_identity.saves, initial.seats, joined.back().seat_id), "a seat the game does not have names no campaign");
     const auto slot = take(platform::read_save_slot(directory, "identity"));
     expect(!slot.diagnostic && slot.campaign == expected && slot.completed_tick == live->completed_tick(),
         "session-free slot read returns the saving seat's authored campaign, set, faction and difficulty");
@@ -1134,6 +1142,40 @@ void script_text_origins(const std::filesystem::path& root) {
     (void)take(view.seal_content());
     expect(take(platform::saved_script_texts(view, scripts)) == record, "the record is the same through a sealed multiplayer view");
 }
+// DC-7 #8374: a multiplayer game whose host allowed cheats is marked in the save information from its first save, before any cheat,
+// and stays marked after a load. The switch off and single player leave a save clean.
+void host_cheats_mark(std::size_t workers, const std::string& directory) {
+    const auto listed = [&](const bool multiplayer, const bool switch_on, const std::string& name) {
+        auto initial = setup(); initial.debug_commands = switch_on;
+        if (multiplayer) mark_multiplayer(initial);
+        auto with_identity = options(workers, directory);
+        platform::LiveSaveCampaignSource source;
+        source.campaign = "Mod_Campaign"; source.campaign_set = "Mod_Set"; source.difficulty = "Mod_Hard"; source.multiplayer = multiplayer;
+        for (const auto& player : initial.players)
+            source.factions.push_back({player.player_id, "Mod_Faction_" + std::to_string(player.player_id)});
+        with_identity.saves.campaign = source;
+        // A multiplayer load needs an auto-resolver; this galaxy has no battle to give it.
+        auto services = std::make_shared<platform::CampaignServiceConfiguration>();
+        services->restore.auto_resolve = [](const auto&, const auto&, const auto&, const auto&) {
+            return eawr::core::Result<std::optional<campaign::AutoResolveOutcomeApplication>>::success(std::nullopt);
+        };
+        with_identity.services = services;
+        auto live = take(platform::LiveGameSession::start(initial, with_identity));
+        live->advance_to(2); expect(live->wait_for(2, 5s), name + ": the galaxy reaches its save boundary");
+        (void)save(*live, name);
+        expect(!live->debug_used(), name + ": no cheat was used");
+        const auto slot = take(platform::read_save_slot(directory, name));
+        expect(!slot.diagnostic && slot.campaign && slot.campaign->multiplayer == multiplayer, name + ": the slot reads");
+        auto restored = take(platform::LiveGameSession::start(take(live->prepare_load(name)), with_identity));
+        (void)save(*restored, name + "-again");
+        expect(take(platform::read_save_slot(directory, name + "-again")).cheated == slot.cheated, name + ": the mark survives a load");
+        restored->stop(); live->stop();
+        return slot.cheated;
+    };
+    expect(listed(true, true, "mp-on"), "a multiplayer save whose host allowed cheats is marked before any cheat");
+    expect(!listed(true, false, "mp-off"), "a multiplayer save with the switch off is clean");
+    expect(!listed(false, true, "sp"), "a single-player save is clean until a cheat is used");
+}
 }
 int case_galactic_live_save_tests(int argc, char** argv) {
     try {
@@ -1147,6 +1189,7 @@ int case_galactic_live_save_tests(int argc, char** argv) {
             const auto root = (std::filesystem::path(directory) / std::to_string(workers)).string();
             galaxy_roundtrip(workers, root); speed_step_roundtrip(workers, root + "-speed"); seed_restore(workers, root + "-seed"); player_load(workers, root); fog_switch_load(workers, root + "-fog"); pending_roundtrip(workers, root); prebattle_autosave(workers, root + "-prebattle"); child_roundtrip(workers, root);
             disk_failure(workers, root); refused_save_says_why(workers, root + "-refused"); campaign_identity(workers, root); discovery_roundtrip(workers, root); mounted_mod_notes(workers, root); seating_record_written(workers, root); name_record_written(workers, root); script_texts_written(workers, root);
+            host_cheats_mark(workers, root + "-cheats");
             const auto bytes = saved_bytes(root);
             if (reference_bytes.empty()) reference_bytes = bytes;
             else expect(reference_bytes == bytes, "all live save boundaries have identical bytes on 1/2/4/8 workers");

@@ -273,6 +273,7 @@ struct PendingSignature {
     std::optional<double> pid;
     std::string launch_id;
     std::string written;
+    std::optional<std::string> start_time; // of that process; a marker of an older launcher has none
     bool operator==(const PendingSignature&) const = default;
 };
 std::optional<PendingSignature> read_pending_signature(const fs::path& path) {
@@ -283,6 +284,7 @@ std::optional<PendingSignature> read_pending_signature(const fs::path& path) {
     if (pid && pid->kind == JsonValue::Kind::number) signature.pid = pid->number;
     if (const auto* id = json->string_member("launch_id")) signature.launch_id = *id;
     if (const auto* written = json->string_member("written_utc")) signature.written = *written;
+    if (const auto* started = json->string_member("process_start_time")) signature.start_time = *started;
     return signature;
 }
 // Compare-then-delete: removes the marker only while it still has the signature that was judged. There is a tiny window between
@@ -304,7 +306,7 @@ public:
     PendingMark(fs::path path, const std::string& profile, unsigned pid)
         : path_(std::move(path)), pid_(pid), launch_id_(make_launch_id(pid)) {
         // Its own temp name (pid + launch id), so two writers never share a temp file.
-        write_loop_file(path_, launch_pending_json(profile, pid_, launch_id_), launch_id_);
+        write_loop_file(path_, launch_pending_json(profile, pid_, launch_id_, process_start_time(pid_).value_or(std::string())), launch_id_);
     }
     PendingMark(const PendingMark&) = delete;
     PendingMark& operator=(const PendingMark&) = delete;
@@ -349,11 +351,11 @@ void clear_stale_launch_pending(const fs::path& path, Log& log) {
         return;
     }
     const auto pid = static_cast<unsigned>(value);
-    bool stale = process_gone(pid, std::nullopt);
+    bool stale = process_gone(pid, judged->start_time);
     if (!stale) {
         const auto image = process_image_name(pid);
         const auto own = process_image_name(current_process_identity().pid);
-        stale = image && own && *image != *own;   // a live pid that is not EAWR.exe: the pid was reused
+        stale = image && own && *image != *own;   // a live pid that is not EAWR.exe: the pid was reused (the start time tells a later EAWR.exe, also one in its helper role)
     }
     if (stale && remove_pending_if_unchanged(path, judged)) log.line("removed stale launch-pending state");
 }
@@ -698,9 +700,10 @@ void Log::line(const std::string& text) {
     if (stream) stream << timestamp() << ' ' << text << '\n';
 }
 
-std::string launch_pending_json(const std::string& profile, unsigned pid, const std::string& launch_id) {
+std::string launch_pending_json(const std::string& profile, unsigned pid, const std::string& launch_id, const std::string& start_time) {
     return "{\"profile\":" + json_quote(profile) + ",\"pid\":" + std::to_string(pid)
         + (launch_id.empty() ? std::string() : ",\"launch_id\":" + json_quote(launch_id))
+        + (start_time.empty() ? std::string() : ",\"process_start_time\":" + json_quote(start_time))
         + ",\"written_utc\":\"" + timestamp() + "\"}\n";
 }
 
@@ -904,6 +907,7 @@ int run_launcher(const Options& options, const RegistryReader& registry, Ui& ui,
     inputs.no_fog = options.no_fog;
     inputs.engine_unverified = engine_unverified;
     inputs.report = state_dir / "front-end-report.json";
+    if (!options.launcher_program.empty()) inputs.helper_program = options.launcher_program;
     fs::path settings_file;
     {
         const fs::path viewer_data = multi ? instance_viewer_dir(options.user_data, instance) : primary_viewer;

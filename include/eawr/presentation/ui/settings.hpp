@@ -208,6 +208,7 @@ struct GameplaySettings final {
     bool absolute_scrolling{true};
     bool delay_tooltips{false};
     bool reinforcement_areas_only_while_placing{true}; // PD-01: presentation only.
+    bool space_fleet_grouping{};
     bool animated_loading_background{true};
     bool fit_radar_to_galaxy{true}; // WGUI-177 / DEV-9: galactic radar expansion, on by default (the original's fixed frame is the opt-out).
     bool space_pauses_galactic{true}; // DEV-13: off restores Space as the cinematic tour.
@@ -216,7 +217,6 @@ struct GameplaySettings final {
     int unit_icon_colours{0}; // #9033 WU-21a: 0 the unit icon image multiplied by the owner colour (retail), 1 frame colour only.
     int battle_audio_voices{0}; // #8667: 0 default, 1 the original's 32 3D voices, 2 64, 3 128, 4 256.
     int developer_console_height_permille{250}; // Window-height fraction, in thousandths.
-    bool developer_console{true}; // DC-2 (owner decision D1): the debug console is on until 1.0; Options > Tweaks switches it off.
     int galactic_build_tray{-1}; // GBT-13: -1 follows the layer's default (untouched), 0 off, 1 tray, 2 replace the bar.
     bool show_energy_bars{false}; // Per-client presentation choice, off by default.
     int hover_owner_names{1}; // -1 retains the saved mode-dependent choice (MP on, solo off), 0 off, 1 on.

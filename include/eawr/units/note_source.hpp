@@ -4,6 +4,7 @@
 #include "eawr/units/unit_tables.hpp"
 
 #include <array>
+#include <span>
 #include <string_view>
 
 // #9052, #5297, #5382: a load note names where its value was authored (file, load layer, line), never the "stock" default.
@@ -13,9 +14,9 @@ namespace eawr::units {
 // A note stamped once keeps its source; an unknown source (synthetic tables) changes nothing.
 inline void stamp_note(core::LoadNote& note, const AuthoredSource& source) {
     if (!note.file.empty() || source.file.empty()) return;
-    note.file = source.file;
+    note.file = source.file.str();
     if (source.line != 0) note.line = source.line;
-    if (!source.layer.empty()) note.layer.mod_id = source.layer;
+    if (!source.layer.empty()) note.layer.mod_id = source.layer.str();
 }
 
 // The GameConstants node of `tag`; for an omitted constant the file that left it out, without a line.
@@ -25,16 +26,26 @@ inline void stamp_note(core::LoadNote& note, const AuthoredSource& source) {
     return tables.constants_file;
 }
 
-// The economy tags of a type whose own node a load note can name.
-inline constexpr std::array<std::string_view, 6> economy_tags{"Capture_Point_Radius",
-    "Capture_Point_Transition_Time_Seconds", "Minimum_Time_Before_Pad_Can_Build_Again",
-    "Tactical_Build_Attachment_Bone_Name", "Tactical_Build_Time_Seconds", "Tactical_Respawn_Time_In_Secs"};
+// XML fields in the order of the tactical combat bonus components.
+inline constexpr std::array<std::string_view, 7> combat_bonus_tags{"Health_Bonus_Percentage", "Damage_Bonus_Percentage",
+    "Energy_Pool_Bonus_Percentage", "Shield_Bonus_Percentage", "Defense_Bonus_Percentage",
+    "Movement_Speed_Bonus_Percentage", "Fire_Range_Bonus_Percentage"};
 
-// The node that authored the type's effective value of `tag` (its own, or an inherited one in a variant's base);
-// the type's definition for a tag without a recorded node.
-[[nodiscard]] inline const AuthoredSource& economy_source(const UnitType& type, const std::string_view tag) {
-    for (const auto& row : type.economy_sources)
-        if (row.tag == tag) return row.source;
+[[nodiscard]] inline const AuthoredSource* field_source(std::span<const TagSource> sources,
+    std::string_view tag, std::size_t slot = 0) {
+    for (const auto& row : sources)
+        if (row.slot == slot && row.tag == tag) return &row.source;
+    return nullptr;
+}
+
+inline void stamp_field(core::LoadNote& note, const UnitType& type, std::string_view tag, std::size_t slot = 0) {
+    if (const auto* source = field_source(type.economy_sources, tag, slot)) stamp_note(note, *source);
+    stamp_note(note, type.source);
+}
+
+// Missing and synthetic fields fall back to the type definition.
+[[nodiscard]] inline const AuthoredSource& economy_source(const UnitType& type, std::string_view tag) {
+    if (const auto* source = field_source(type.economy_sources, tag)) return *source;
     return type.source;
 }
 

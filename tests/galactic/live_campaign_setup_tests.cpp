@@ -780,6 +780,16 @@ void installed(bool domains_only = false, bool slots_only = false, std::string_v
             // WGCH-39/40/206: the stock smuggler's Siphon_Credits_Ability binds through the authored activated-name list.
             const auto smuggler = std::find_if(host.profiles.begin(), host.profiles.end(), [](const auto& row) { return row.siphon.has_value(); });
             expect(smuggler != host.profiles.end(), "an installed siphon bearer reaches the live ability host");
+            // WGCH-20/52: a siphon is a target without a cost too, so every bearer keeps a permission row.
+            for (const auto& row : host.profiles) if (row.siphon)
+                expect(std::any_of(host.neutralization_targets.begin(), host.neutralization_targets.end(),
+                    [&](const auto& target) { return target.type == row.type; }), "a siphon bearer has its neutralization permissions");
+            // WGCH-52: the generic mark is kept for every bound type, with or without an ability profile.
+            for (const auto& row : options.types) {
+                const auto* type = types.find(row.original_type);
+                if (type) expect(std::binary_search(host.generic_hero_types.begin(), host.generic_hero_types.end(), row.id)
+                    == type->generic_hero.value_or(false), "the ability host lists exactly the generic heroes");
+            }
             if (smuggler != host.profiles.end()) {
                 const auto half = eawr::sim::math::Fixed::from_raw(eawr::sim::math::Fixed::scale / 2);
                 expect(smuggler->siphon->minimum == half && smuggler->siphon->maximum == half && smuggler->siphon->cycles == 5
@@ -1725,7 +1735,10 @@ void required_planets_build_tab_note() {
         return std::string("<") + element + " Name=\"" + name + "\"><Behavior>" + behavior + "</Behavior><Affiliation>A</Affiliation>"
             "<Build_Cost_Credits>100</Build_Cost_Credits><Build_Time_Seconds>10</Build_Time_Seconds>"
             "<Required_Ground_Base_Level>1</Required_Ground_Base_Level><Required_Planets>Second</Required_Planets>"
-            "<Build_Tab_Land_Units>Yes</Build_Tab_Land_Units></" + element + ">";
+            "<Build_Tab_Land_Units>Yes</Build_Tab_Land_Units>"
+            "<Abilities><Galactic_Sabotage_Ability Name=\"Unlisted_Sab\"><Activation_Style>Ground_Activated</Activation_Style></Galactic_Sabotage_Ability>"
+            "<Hack_Super_Weapon_Ability Name=\"Unlisted_Hack\"><Activation_Style>Ground_Activated</Activation_Style></Hack_Super_Weapon_Ability>"
+            "</Abilities></" + element + ">";
     };
     const auto planet = [](const char* name, const char* position) {
         return std::string("<Planet Name=\"") + name + "\"><Behavior>PLANET</Behavior><Galactic_Position>" + position + "</Galactic_Position>"
@@ -1748,7 +1761,8 @@ void required_planets_build_tab_note() {
         mount.layer_id = "required-planets-note";
         mount.data_root = root / "Data";
         const auto files = eawr::vfs::Vfs::mount(std::vector{mount}).value();
-        cp::Prepared prepared;
+        const auto owned = std::make_shared<cp::Prepared>();
+        auto& prepared = *owned;
         prepared.catalog = eawr::data::load_catalog(files, eawr::data::Profile::foc).value().catalog;
         prepared.data = eawr::data::galactic::load_galactic_data(files, prepared.catalog).value();
         prepared.starting.types = eawr::units::galactic_type_table(prepared.catalog);
@@ -1785,6 +1799,182 @@ void required_planets_build_tab_note() {
         expect(std::any_of(notes.begin(), notes.end(), [](const auto& note) {
             return note.object == "Carrier" && note.retail.find("a transport") != std::string::npos;
         }), "the transport's note gives its own reason");
+
+        // The same synthetic campaign has no activated names. Its ground abilities must still reach computer players.
+        cp::CampaignSetupServices services;
+        cp::install_live_ability_services(services, owned);
+        setup.census.emplace().types = {{2, {}, 0}};
+        setup.economy_corruption.emplace();
+        const auto host = services.ability_host(plan.value(), setup);
+        if (!host) throw std::runtime_error(eawr::core::format_diagnostic(host.error()));
+        const auto& profiles = host.value().profiles;
+        expect(profiles.size() == 1 && profiles.front().sabotage && profiles.front().sabotage->name == "UNLISTED_SAB"
+            && profiles.front().hack && profiles.front().hack->name == "UNLISTED_HACK"
+            && profiles.front().ground_activated == std::vector{gc::AbilityKind::superweapon_hack, gc::AbilityKind::structure_sabotage},
+            "live setup retains both unlisted ground abilities for computer landings");
+    }
+    eawr::testing::remove_temp_directory(root);
+}
+
+// #12847: planets whose offers take equal inputs share one table, and a planet that differs in a single input has its own. Ten planets
+// of a small mod: each input that a type can read makes one of them differ. The rows, the income basis and the load notes are those of
+// a start that works every planet out by itself.
+void equal_planets_share_their_offers() {
+    using Fixed = eawr::sim::math::Fixed;
+    const auto root = std::filesystem::temp_directory_path()
+        / ("eawr-shared-offers-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto write = [&](const char* path, const std::string& value) {
+        std::filesystem::create_directories((root / path).parent_path());
+        std::ofstream output(root / path);
+        output << value;
+        expect(output.good(), "shared offers fixture is written");
+    };
+    const std::vector<std::string> names{"Plain", "Twin", "Higher", "Foreign", "Yards", "Mirror", "Named", "Placed", "Unplaced", "Docks"};
+    std::string objects = "<Objects>", locations;
+    for (std::size_t i = 0; i < names.size(); ++i) {
+        objects += "<Planet Name=\"" + names[i] + "\"><Behavior>PLANET</Behavior><Galactic_Position>" + std::to_string(i * 50)
+            + ", 0, 0</Galactic_Position><Planet_Surface_Accessible>Yes</Planet_Surface_Accessible></Planet>";
+        locations += (i ? "," : "") + names[i];
+    }
+    write("Data/XML/GameObjectFiles.xml", "<Game_Object_Files><File>Objects.xml</File></Game_Object_Files>");
+    // The hull reads the starbase level and counts yards and docks, the local company names a planet in another letter case, and the
+    // marked structure needs an initial placement. A negative tech level is noted once, whatever number of planets offers it.
+    write("Data/XML/Objects.xml", objects + R"XML(
+      <SpecialStructure Name="Yard"><Behavior>DUMMY_GROUND_STRUCTURE</Behavior><Affiliation>A</Affiliation>
+        <Build_Cost_Credits>100</Build_Cost_Credits><Build_Time_Seconds>10</Build_Time_Seconds><Tech_Level>-1</Tech_Level></SpecialStructure>
+      <SpecialStructure Name="Dock"><Behavior>DUMMY_ORBITAL_STRUCTURE</Behavior><Affiliation>B</Affiliation>
+        <Build_Cost_Credits>100</Build_Cost_Credits><Build_Time_Seconds>10</Build_Time_Seconds>
+        <Required_Star_Base_Level>1</Required_Star_Base_Level></SpecialStructure>
+      <SpaceUnit Name="Hull"><Behavior>DUMMY_STARSHIP</Behavior><Affiliation>A</Affiliation><Tech_Level>0</Tech_Level>
+        <Build_Cost_Credits>100</Build_Cost_Credits><Build_Time_Seconds>120</Build_Time_Seconds>
+        <Required_Star_Base_Level>1</Required_Star_Base_Level><Required_Special_Structures>Yard | Dock</Required_Special_Structures>
+        <Build_Time_Reduced_By_Multiple_Factories>Yes</Build_Time_Reduced_By_Multiple_Factories></SpaceUnit>
+      <GroundCompany Name="Local"><Behavior>DUMMY_GROUND_COMPANY</Behavior><Affiliation>A</Affiliation>
+        <Build_Cost_Credits>100</Build_Cost_Credits><Build_Time_Seconds>10</Build_Time_Seconds>
+        <Required_Ground_Base_Level>1</Required_Ground_Base_Level><Required_Planets>NAMED</Required_Planets></GroundCompany>
+      <SpecialStructure Name="Marked"><Behavior>DUMMY_GROUND_STRUCTURE</Behavior><Affiliation>A</Affiliation>
+        <Build_Cost_Credits>100</Build_Cost_Credits><Build_Time_Seconds>10</Build_Time_Seconds>
+        <Build_Requires_Initial_Placement>Yes</Build_Requires_Initial_Placement></SpecialStructure>
+    </Objects>)XML");
+    write("Data/XML/FactionFiles.xml", "<Faction_Files><File>Factions.xml</File></Faction_Files>");
+    write("Data/XML/Factions.xml", R"XML(<Factions>
+      <Faction Name="A"><Is_Playable>Yes</Is_Playable><Benefits_From_Corruption>No</Benefits_From_Corruption></Faction>
+      <Faction Name="B"><Is_Playable>Yes</Is_Playable><Benefits_From_Corruption>No</Benefits_From_Corruption></Faction>
+      <Faction Name="Neutral"><Is_Neutral>Yes</Is_Neutral></Faction></Factions>)XML");
+    write("Data/XML/CampaignFiles.xml", "<Campaign_Files><File>Campaigns.xml</File></Campaign_Files>");
+    write("Data/XML/Campaigns.xml", "<Campaigns><Campaign Name=\"Ten\"><Locations>" + locations + "</Locations></Campaign></Campaigns>");
+    write("Data/XML/HardPointDataFiles.xml", "<Hard_Point_Files/>"); write("Data/XML/SFXEventFiles.xml", "<SFXEvent_Files/>");
+    write("Data/XML/AbilityFiles.xml", "<AbilityFiles/>"); write("Data/XML/TradeRouteFiles.xml", "<Trade_Route_Files/>");
+    write("Data/XML/GameConstants.xml", "<GameConstants/>");
+    {
+        eawr::vfs::MountSpec mount;
+        mount.layer_id = "shared-offers";
+        mount.data_root = root / "Data";
+        const auto files = eawr::vfs::Vfs::mount(std::vector{mount}).value();
+        cp::Prepared prepared;
+        prepared.catalog = eawr::data::load_catalog(files, eawr::data::Profile::foc).value().catalog;
+        prepared.data = eawr::data::galactic::load_galactic_data(files, prepared.catalog).value();
+        prepared.starting.types = eawr::units::galactic_type_table(prepared.catalog);
+        constexpr gc::TypeId yard = 1, dock = 2, hull = 3, local = 4, marked = 5;
+        prepared.starting.bindings = {{yard, "Yard"}, {dock, "Dock"}, {hull, "Hull"}, {local, "Local"}, {marked, "Marked"}};
+        for (const auto& binding : prepared.starting.bindings) prepared.identities.emplace(cp::key(binding.original_type), binding.id);
+        prepared.production_speed = Fixed::from_integer(1).value(); prepared.ai_time = Fixed::from_integer(2).value();
+        for (std::size_t i = 0; i < prepared.base_time.size(); ++i) prepared.base_time[i] = Fixed::from_integer(static_cast<std::int64_t>(i) + 1).value();
+        cp::CampaignSetupOptions options;
+        options.players = {{{1, 1, 0}, "A", true}, {{2, 2, 0}, "B", true}, {{3, 3, 0}, "Neutral", true}};
+        options.types = prepared.starting.bindings;
+        const auto plan = cp::plan_campaign_setup(prepared.data, prepared.starting.types, "Ten", options);
+        if (!plan) throw std::runtime_error("shared offers fixture: " + eawr::core::format_diagnostic(plan.error()));
+        auto setup = plan.value().galaxy();
+        setup.production.emplace(); setup.control.emplace(); setup.player_economy.emplace();
+        for (const auto& location : plan.value().locations()) {
+            gc::PlanetProduction production; production.planet = location.planet->id;
+            gc::ControlPlanet control; control.planet = production.planet; control.starbase.level = 1;
+            gc::PlanetControl state; state.planet = production.planet; state.target_player = 1;
+            setup.production->planets.push_back(std::move(production));
+            setup.control->planets.push_back(std::move(control)); setup.control->state.push_back(state);
+        }
+        const auto at = [&](const std::string_view name) {
+            const auto& all = plan.value().locations();
+            const auto found = std::find_if(all.begin(), all.end(), [&](const auto& row) { return row.original_type == name; });
+            if (found == all.end()) throw std::runtime_error("shared offers fixture has no planet " + std::string(name));
+            return static_cast<std::size_t>(found - all.begin());
+        };
+        eawr::sim::EntityId next = 1000;
+        const auto build = [&](const std::string_view name, const gc::TypeId type, const gc::ProductionKind kind = gc::ProductionKind::structure) {
+            gc::ProductionObject object; object.id = ++next; object.type = type; object.owner = 1; object.kind = kind;
+            setup.production->planets[at(name)].objects.push_back(object);
+        };
+        const auto place = [&](const std::string_view name, const bool placed) {
+            gc::ProductionOffer row; row.type = marked; row.initially_placed = placed;
+            setup.production->planets[at(name)].offers.push_back(row);
+        };
+        setup.control->planets[at("Higher")].starbase.level = 2;
+        setup.control->state[at("Foreign")].target_player = 2;
+        build("Yards", yard); build("Yards", yard); build("Yards", dock);
+        // The same factories in another order, a structure that no type counts, and a unit of a counted type.
+        build("Mirror", dock); build("Mirror", yard); build("Mirror", marked); build("Mirror", yard, gc::ProductionKind::unit); build("Mirror", yard);
+        build("Docks", dock); build("Docks", dock);
+        place("Placed", true); place("Unplaced", false);
+
+        const auto made = [&](const bool share) {
+            auto result = cp::complete_production(prepared, plan.value(), setup, share);
+            if (!result) throw std::runtime_error("shared offers fixture: " + eawr::core::format_diagnostic(result.error()));
+            eawr::core::LoadNoteCollector collector; collector.merge(prepared.load_buffer);
+            return std::pair{std::move(result).value(), eawr::core::load_notes_json(collector.snapshot())};
+        };
+        const auto [alone, alone_notes] = made(false);
+        const auto [shared, shared_notes] = made(true);
+        expect(alone == shared, "a start with shared offer tables has the rows of one that works every planet out");
+        expect(alone_notes == shared_notes && alone_notes.find("Tech_Level") != std::string::npos, "both starts report the same load notes");
+        const std::map<std::string, std::string> table_of{{"Twin", "Plain"}, {"Unplaced", "Plain"}, {"Mirror", "Yards"}};
+        const auto group = [&](const std::string& name) { const auto same = table_of.find(name); return same == table_of.end() ? name : same->second; };
+        for (const auto& left : names) for (const auto& right : names) {
+            if (left >= right) continue;
+            const auto& a = shared.planets[at(left)].offers; const auto& b = shared.planets[at(right)].offers;
+            expect(a.size() == 5 && a.shares_storage_with(b) == (group(left) == group(right)), left + " and " + right + ": share a table exactly when their inputs are equal");
+            expect(!alone.planets[at(left)].offers.shares_storage_with(alone.planets[at(right)].offers), "the start to compare with shares nothing");
+        }
+        // Every difference shows in the rows, so sharing one of these tables by mistake would not pass the comparison above.
+        for (const auto* name : {"Higher", "Foreign", "Yards", "Named", "Placed", "Docks"})
+            expect(alone.planets[at(name)].offers != alone.planets[at("Plain")].offers, std::string(name) + ": its input changes a row");
+
+        auto priced = setup; priced.production = shared;
+        const auto basis = [&](const bool share) {
+            auto result = cp::income_offers(prepared, plan.value(), priced, share);
+            if (!result) throw std::runtime_error("shared income fixture: " + eawr::core::format_diagnostic(result.error()));
+            return std::move(result).value();
+        };
+        const auto income = basis(false);
+        expect(income.size() == names.size() * 5 && income == basis(true), "the income rows of equal planets are those of each planet worked out");
+        // The same inputs but other types: the rows are not those of the first planet.
+        priced.production->planets[at("Twin")].offers.mutable_rows().erase(priced.production->planets[at("Twin")].offers.mutable_rows().begin());
+        const auto shorter = basis(false);
+        expect(shorter.size() == income.size() - 1 && shorter == basis(true), "a planet that lists other types has its own income rows");
+        const auto refusal = [&](const bool share) {
+            auto broken = priced; broken.production->planets.back().planet = std::numeric_limits<gc::PlanetId>::max();
+            const auto rows = cp::complete_production(prepared, plan.value(), broken, share);
+            const auto money = cp::income_offers(prepared, plan.value(), broken, share);
+            return (rows ? std::string("rows") : rows.error().message) + "|" + (money ? std::string("income") : money.error().message);
+        };
+        expect(refusal(true) == refusal(false) && refusal(true).find("rows") == std::string::npos && refusal(true).find("income") == std::string::npos,
+            "an unbound planet is refused as before");
+
+        // The passes after it keep equal tables shared, and close an omitted template as writing every row did.
+        auto passed = shared; auto written = alone;
+        eawr::core::LoadNoteBuffer buffer;
+        cp::normalize_campaign_offers(passed, buffer, "Ten"); cp::close_omitted_offers(passed, {hull});
+        for (auto& planet : written.planets) for (auto& row : planet.offers.mutable_rows()) if (row.type == hull) row.direct_build_allowed = false;
+        expect(passed == written && passed != shared, "an omitted template is closed on every planet");
+        expect(passed.planets[at("Plain")].offers.shares_storage_with(passed.planets[at("Twin")].offers)
+            && !passed.planets[at("Plain")].offers.shares_storage_with(passed.planets[at("Yards")].offers), "the closed tables are shared like before");
+        cp::close_omitted_offers(passed, {99});
+        expect(passed == written, "a template without an offer changes nothing");
+        // The offer bound cuts one planet of a shared table and leaves the others.
+        auto cut = shared; cp::normalize_campaign_offers(cut, buffer, "Ten", 7);
+        std::vector<std::size_t> kept; for (const auto& planet : cut.planets) kept.push_back(planet.offers.size());
+        expect(kept.size() == 10 && kept[0] == 5 && kept[1] == 2 && kept[2] == 0 && cut.planets[0].offers == shared.planets[0].offers,
+            "a cut offer table does not cut the planets that shared it");
     }
     eawr::testing::remove_temp_directory(root);
 }
@@ -2717,7 +2907,7 @@ void installed_guard_load_notes(bool production_guard = false) {
             expect(note->classification == eawr::core::LoadCategory::retail_accepts
                 && note->action == eawr::core::LoadAction::accepted
                 && note->effective_value == "0/" + std::to_string(Fixed::scale)
-                && target == abilities.neutralization_targets.end(), "nonnumeric cost is reported as retail zero and has no target");
+                && (target == abilities.neutralization_targets.end() || target->cost == Fixed{}), "nonnumeric cost is reported as retail zero; at most a siphon bearer keeps a row");
         }
     }
     for (std::size_t i = 0; i < sabotage_probe_types.size(); ++i) {
@@ -2956,6 +3146,28 @@ void installed_retail_production_numbers() {
             const auto [memo_setup, memo_notes, memo_diagnostics, memo_trace, memo_refusals] = reference_load(false);
             expect(reference_setup.production == memo_setup.production, "legacy and memo production setups are identical");
             expect(reference_setup.income == memo_setup.income, "legacy and memo income setups are identical");
+            // #12847: the reference works every planet out by itself. The recorded start and every hash are the same.
+            const auto distinct_tables = [](const gc::GalacticSetup& value) {
+                std::set<const gc::ProductionOffer*> tables;
+                for (const auto& planet : value.production->planets) tables.insert(planet.offers.data());
+                return tables.size();
+            };
+            expect(distinct_tables(reference_setup) == reference_setup.production->planets.size()
+                && distinct_tables(memo_setup) < memo_setup.production->planets.size(), "only the memo setup shares offer tables, up to the running game");
+            std::vector<std::string> reference_hashes;
+            for (const auto workers : {1U, 2U, 4U, 8U}) {
+                const eawr::platform::ThreadWorkerAdapter executor(workers);
+                const auto run = [&](const gc::GalacticSetup& value) {
+                    auto session = gc::GalacticSession::create(value).value();
+                    std::vector<std::string> hashes;
+                    for (int tick = 0; tick < 3; ++tick) hashes.push_back(session.step(executor).value().state_hash.get());
+                    return std::pair{std::move(hashes), gc::write_replay(session.record()).value()};
+                };
+                const auto each = run(reference_setup), joined = run(memo_setup);
+                expect(each == joined, "shared offer tables give the same hashes and recording");
+                if (workers == 1U) reference_hashes = joined.first;
+                expect(joined.first == reference_hashes, "shared offer tables are equal on 1/2/4/8 workers");
+            }
             expect(reference_setup.ability_host == memo_setup.ability_host, "legacy and memo ability setups are identical");
             expect(reference_notes == memo_notes, "legacy and memo load notes are identical");
             expect(reference_diagnostics.size() == memo_diagnostics.size()
@@ -3759,7 +3971,9 @@ int main(int argc, const char* const argv[]) {
         else if (argc == 2 && std::string_view(argv[1]) == "--origin-starbases") installed_origin_starbases();
         else if (argc == 2 && std::string_view(argv[1]) == "--start-owners") installed_start_owners();
         else if (argc == 2 && std::string_view(argv[1]) == "--start-owner-order") start_owner_order();
-        else if (argc == 2 && std::string_view(argv[1]) == "--build-tab-notes") { unoffered_build_tab_notes(); required_planets_build_tab_note(); }
+        else if (argc == 2 && std::string_view(argv[1]) == "--build-tab-notes") {
+            unoffered_build_tab_notes(); required_planets_build_tab_note(); equal_planets_share_their_offers();
+        }
         else if (argc == 2 && std::string_view(argv[1]) == "--native-ai-restore-matrix") {
             // Where does the restore start to refuse, and does the single-player shape refuse too?
             installed_coop_native_ai_restore("Sandbox_Equal_Footing_Underworld", 300, true);

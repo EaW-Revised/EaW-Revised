@@ -68,9 +68,9 @@ void sensor_rows() {
     };
     const auto* hq_row = find("synthetic-hq");
     expect(hq_row && hq_row->reveals && hq_row->reveal_range == whole(300) && hq_row->multisample
-            && hq_row->dense_multiplier == Fixed::from_ratio(1, 4).value() && hq_row->box_offset.x == whole(3)
-            && hq_row->box_offset.y == whole(-2) && hq_row->half_extents.x == whole(24) && hq_row->half_extents.y == whole(16),
-        "LC-86: a placed structure reveals its authored range; its fog box follows the authored extents and offsets");
+            && hq_row->dense_multiplier == Fixed::from_ratio(1, 4).value() && hq_row->box_offset.x == whole(6)
+            && hq_row->box_offset.y == whole(-4) && hq_row->half_extents.x == whole(24) && hq_row->half_extents.y == whole(16),
+        "LC-86: a placed structure reveals its authored range; its fog box follows the authored extents and offsets, both scaled");
     const auto* bare_row = find("synthetic-bare");
     expect(bare_row && bare_row->reveals && bare_row->reveal_range == Fixed{},
         "LC-86: a REVEAL structure without a range reveals with range 0 (the sensor floors it)");

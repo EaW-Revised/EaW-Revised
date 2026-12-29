@@ -120,7 +120,23 @@ void MapMode::State::write_report_lighting(std::ostream& output) const {
         write_vector({environment.ambient.r, environment.ambient.g, environment.ambient.b});
         output << ", \"shadow_color\": ";
         write_vector({environment.shadow.r, environment.shadow.g, environment.shadow.b});
-        output << "}, \"sh_light_all_coefficients\": [";
+        output << "}, \"applied\": ";
+        if (const auto* light = renderer && renderer->lighting() ? &*renderer->lighting() : nullptr) {
+            // What the renderer draws with now; the rest of this section is what the map asked for.
+            output << "{\"toward_light\": ";
+            write_vector(light->toward_light);
+            output << ", \"sun_diffuse\": ";
+            write_vector(light->sun_diffuse);
+            output << ", \"ambient\": ";
+            write_vector(light->ambient);
+            output << ", \"shadow_floor\": ";
+            write_vector(light->shadow_floor);
+            output << ", \"shadow_mode\": " << json(to_string(light->shadow_layout)) << ", \"shadow_split_offsets\": ";
+            write_vector(light->shadow_split_offsets);
+            output << ", \"shadow_max_distance\": " << light->shadow_max_distance
+                << ", \"shadow_normal_bias\": " << light->shadow_normal_bias.value_or(0.0F) << '}';
+        } else output << "null";
+        output << ", \"sh_light_all_coefficients\": [";
         const auto coefficients = lighting::project_lights(
             std::span<const lighting::DirectionalLight>(environment.lights.data(), 3));
         for (std::size_t channel = 0; channel < 3; ++channel) {
@@ -164,7 +180,18 @@ void MapMode::State::write_report_lighting(std::ostream& output) const {
             << ", \"models_without_shadow_mesh\": [";
         for (std::size_t index = 0; index < models_without_shadow_mesh.size(); ++index)
             output << (index ? ", " : "") << json(models_without_shadow_mesh[index]);
-        output << "], \"shadow_receiving_legacy_materials\": "
+        output << "], \"models_casting_from_shadow_mesh\": [";
+        for (std::size_t index = 0; index < models_casting_from_shadow_mesh.size(); ++index)
+            output << (index ? ", " : "") << json(models_casting_from_shadow_mesh[index]);
+        const auto light_axis = renderer ? renderer->light_axis_stats() : GodotRenderer::LightAxisStats{};
+        output << "], \"light_axis\": {\"pieces\": " << light_axis.pieces << ", \"turned\": " << light_axis.turned
+            << ", \"grouped\": " << light_axis.grouped << ", \"turns\": " << light_axis.turns << "}";
+        // As they stood in the picture with shadows; the pieces are gone by the time of the report.
+        const auto left_out = far_casters ? *far_casters : renderer ? renderer->caster_reach_stats() : GodotRenderer::CasterReachStats{};
+        output << ", \"far_casters\": {\"pieces\": " << left_out.pieces << ", \"left_out\": " << left_out.left_out << ", \"limit\": ";
+        if (left_out.limit) output << *left_out.limit; else output << "null";
+        output << ", \"switches\": " << left_out.switches << "}"
+            << ", \"shadow_receiving_legacy_materials\": "
             << (renderer ? renderer->shadow_receiving_materials() : 0U)
             << ", \"shadow_variant_failures\": " << (renderer ? renderer->shadow_variant_failures() : 0U)
             << ", \"evidence\": {\"status\": " << json(shadow_evidence_status)

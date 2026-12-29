@@ -190,8 +190,11 @@ void Engine::order_block(Block& block, const TaskForce& taskforce, const Plan& p
     }
     // EX-31 (#3087): an attack on an object hands squadrons and TARGETING movers the attack order.
     // Attack admission refuses a non-hostile target (WHZ-51): a refused mover gets no order and
-    // leaves the block silently. The other movers move to the object.
+    // leaves the block silently. The other movers move to the object. A space attack-move on an
+    // object goes through the same admission (EX-33).
     const bool attack = destination != nullptr && block.order == Block::Order::attack;
+    const bool checked = attack || (destination != nullptr && block.order == Block::Order::attack_move
+        && host_->setup.domain == sim::tactical::BattleDomain::space);
     const bool hostile = destination != nullptr && destination->owner != 0 && !host_->neutral(destination->owner)
         && !host_->allied(destination->owner, plan.player);
     bool refused = false;
@@ -201,7 +204,7 @@ void Engine::order_block(Block& block, const TaskForce& taskforce, const Plan& p
         const AiType* type = host_->type(unit->type);
         if (type == nullptr || !type->locomotor) continue;
         const bool attacker = type->squadron || type->targeting;
-        if (attack && attacker && !hostile) {
+        if (checked && attacker && !hostile) {
             refused = true;
             continue;
         }
@@ -346,9 +349,9 @@ void Engine::emit_ability_finished(const Plan& plan, const TaskForce& taskforce,
     emit_call(plan, taskforce, "Unit_Ability_Finished", {Value{authoritative::Handle{handle_game_object, unit}}});
 }
 
-// EX-14: whether a TaskForce has no unit left and none still to come.
+// EX-14: whether a TaskForce has no unit left, none still to come and no pad build on its list.
 bool Engine::nothing_left(const TaskForce& taskforce) {
-    if (!taskforce.units.empty() || !taskforce.pooled.empty()) return false;
+    if (!taskforce.units.empty() || !taskforce.pooled.empty() || selected_for_pad(taskforce)) return false;
     const Plan* owner = this->plan(taskforce.plan);
     const PlayerAi* player = owner ? player_ai(owner->player) : nullptr;
     return !player || std::none_of(player->tasks.begin(), player->tasks.end(),
@@ -697,7 +700,7 @@ void Engine::service_taskforce_events() {
                 emit_call(plan, tf, "Unit_Destroyed", {});
             }
             if (!dead.empty() && tf.units.empty()) {
-                bool pending = false;
+                bool pending = selected_for_pad(tf);
                 if (const PlayerAi* player = player_ai(plan.player)) {
                     for (const BuildTask& task : player->tasks) pending = pending || (task.taskforce == tf.id && !task.finished);
                 }

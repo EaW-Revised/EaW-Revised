@@ -1,6 +1,8 @@
 """Contract tests for tools/gc_quality: statistics, decision-log parsing, the comparison report, the sweep plan and the
-corpus dry-run comparison. Everything runs on synthetic logs; no game data and no build are needed."""
+corpus dry-run comparison, and the set-up of the galactic HUD facts suite. Everything runs on synthetic logs and made-up
+XML; no game data and no build are needed."""
 import gzip
+import importlib
 import json
 import math
 import random
@@ -9,10 +11,12 @@ import subprocess
 import sys
 import tempfile
 import unittest
+import xml.etree.ElementTree as ET
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "tools"))
+sys.path[:0] = [str(ROOT), str(ROOT / "tools")]
 
 from gc_quality import compare, corpus_upgrade, logs, metrics, runner, stats, techup  # noqa: E402
 
@@ -419,6 +423,109 @@ class TechupReport(unittest.TestCase):
         run.tgoals.append({"r": "tgoal", "t": 600, "line": "player 2 goal=7 definition=ADVANCE_TECH_EMPIRE target=0 desire=1 active=1 plan=EMPIREADVANCETECHPLAN running=99 retained_move_requests=0"})
         entry = techup.goal_rows(run)[2]["details"]["ADVANCE_TECH_EMPIRE"]
         self.assertEqual((entry["samples"], entry["running"], entry["first_running"]), (1, 1, 600))
+
+
+def write_probe_install(root):
+    """A made-up install: loose XML only, with the few files the galaxy generator of the HUD facts suite reads."""
+    spots = [(0, 0), (45, 25), (190, -10), (15, 105), (120, 95), (205, 110), (-20, 210), (95, 190), (180, 215)]
+    planets = [f"Alpha_{i}" for i in range(len(spots))]
+    owners = ("Empire", "Rebel", "Underworld")
+    files = {
+        "gameconstants.xml": "<GameConstants><MaximumFleetMovementDistance> 130.0 </MaximumFleetMovementDistance></GameConstants>",
+        "planets.xml": "<Planets>" + "".join(
+            f'<Planet Name="{name}"><Behavior>PLANET</Behavior><Galactic_Position>{x}.0, {y}.0, 5.0</Galactic_Position></Planet>'
+            for name, (x, y) in zip(planets, spots)) + "</Planets>",
+        "traderoutes.xml": "<TradeRoutes>" + "".join(
+            f'<TradeRoute Name="Lane_{i}"><Point_A>{planets[i]}</Point_A><Point_B>{planets[i + 1]}</Point_B></TradeRoute>'
+            for i in range(8)) + "</TradeRoutes>",
+        "factions.xml": "<Factions>" + "".join(
+            f'<Faction Name="{name}"><Enemies>Pirates</Enemies><Primary_Enemy>Pirates</Primary_Enemy></Faction>'
+            for name in owners[:2]) + "</Factions>",
+        "expansion_factions.xml": '<Factions><Faction Name="Underworld"><Enemies>Pirates</Enemies></Faction></Factions>',
+        "ships.xml": '<Ships><Ship Name="Probe_Ship"><Affiliation>Empire</Affiliation></Ship></Ships>',
+        "campaigns_underworld_gc.xml": '<Campaigns><Campaign Name="Sandbox_Equal_Footing_Underworld">'
+            f"<Locations>{', '.join(planets)}</Locations><Trade_Routes>{', '.join(f'Lane_{i}' for i in range(8))}</Trade_Routes>"
+            "<Starting_Active_Player>Underworld</Starting_Active_Player>" + "".join(
+                f"<Starting_Credits> {name}, 7 </Starting_Credits>"
+                f"<Starting_Forces> {name}, {planets[i]}, {name}_Kit </Starting_Forces>" for i, name in enumerate(owners))
+            + "</Campaign></Campaigns>",
+    }
+    for folder in ("GameData", "corruption"):
+        (root / folder / "Data" / "XML").mkdir(parents=True)
+        (root / folder / "Data" / "MegaFiles.xml").write_text("<Mega_Files><File>Absent.meg</File></Mega_Files>", encoding="utf-8")
+    for name, text in files.items():
+        (root / "corruption/Data/XML" / name).write_text(text, encoding="utf-8")
+    # The expansion's file wins over the base game's.
+    (root / "GameData/Data/XML/ships.xml").write_text("<Ships/>", encoding="utf-8")
+
+
+class HudFactsSuiteTests(unittest.TestCase):
+    """tools/performance/gc_render_hud_facts_suite.py needs a GPU host; what it does before the first viewer start does not."""
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.suite = importlib.import_module("tools.performance.gc_render_hud_facts_suite")
+
+    def test_setup_generates_the_synthetic_galaxy(self):
+        suite = self.suite
+        write_probe_install(self.root / "game")
+        viewer = self.root / "viewer.dll"
+        viewer.write_bytes(b"viewer")
+        work = self.root / "work"
+        work.mkdir()
+
+        class Case(suite.HudFactsPair):
+            pass
+
+        with mock.patch.multiple(suite, GAME_ROOT=str(self.root / "game"), INSTALLED=viewer, HEAD_ONLY=True), \
+                mock.patch.object(suite.tempfile, "mkdtemp", return_value=str(work)):
+            Case.setUpClass()
+        campaigns = ET.parse(Case.mod / "Data/XML/campaigns_underworld_gc.xml").getroot()
+        campaign = next(row for row in campaigns if row.get("Name") == suite.SYNTH)
+        locations = suite.gen.split_names(campaign.findtext("Locations"))
+        planets = {row.get("Name") for row in ET.parse(Case.mod / "Data/XML/planets.xml").getroot()}
+        self.assertEqual(len([name for name in locations if name in planets]), 250)
+        homes = [suite.gen.split_names(row.text) for row in campaign.findall("Home_Location")]
+        self.assertEqual(len({faction for faction, _ in homes}), 12)
+        self.assertEqual(len({planet for _, planet in homes}), 12)
+        routes = {row.get("Name"): row for row in ET.parse(Case.mod / "Data/XML/traderoutes.xml").getroot()}
+        links = [(routes[name].findtext("Point_A"), routes[name].findtext("Point_B"))
+                 for name in suite.gen.split_names(campaign.findtext("Trade_Routes"))]
+        self.assertTrue(links)
+        self.assertLessEqual({end for link in links for end in link}, planets)
+        ship = ET.parse(Case.mod / "Data/XML/ships.xml").getroot().findtext("Ship/Affiliation")
+        self.assertEqual(suite.gen.split_names(ship), ["Empire"] + [f"Empire_{i}" for i in range(2, 7)])
+        # Only the all-AI copy gives the local faction a controller.
+        control = "Underworld, AI_Player_Underworld"
+        for mod, expected in ((Case.mod, 0), (Case.mod_all_ai, 1)):
+            self.assertEqual((mod / "Data/XML/campaigns_underworld_gc.xml").read_text(encoding="utf-8").count(control), expected)
+        self.assertIn(control, next(Case.stock_all_ai.rglob("campaigns_underworld_gc.xml")).read_text(encoding="utf-8"))
+
+    def test_the_same_seed_gives_the_same_small_galaxy(self):
+        gen = self.suite.gen
+        write_probe_install(self.root / "game")
+        stock = gen.Stock(gen.extract_effective_xml(self.root / "game", self.root / "stock-xml"))
+        trees = []
+        for name in ("one", "two"):
+            stats = gen.generate(stock, self.root / name, 12, 4, 5)
+            self.assertEqual(stats["owned_planets"], {"Empire": 3, "Rebel": 3, "Underworld": 3, "Empire_2": 3})
+            trees.append({path.relative_to(self.root / name): path.read_bytes()
+                          for path in (self.root / name).rglob("*") if path.is_file()})
+        self.assertEqual(trees[0], trees[1])
+
+    def test_measuring_driver_and_summary(self):
+        gpu = self.suite.gpu
+        text = gpu.DRIVER
+        for name in ("__WARMUP__", "__MEASURE__", "__SAMPLES__", "__SHOT__"):
+            self.assertIn(name, text)
+            text = text.replace(name, "1")
+        self.assertNotIn("__", text)
+        self.assertIn('"frame_ms"', text)
+        self.assertIn('"process_ms"', text)
+        row = gpu.summarize([3.0, 1.0, 2.0])
+        self.assertEqual((row["avg"], row["p50"], row["max"], row["samples"]), (2.0, 2.0, 3.0, 3))
 
 
 if __name__ == "__main__":

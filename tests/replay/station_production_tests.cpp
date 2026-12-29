@@ -109,8 +109,8 @@ void test_upgrade_holder_loss() {
 // WPR-57 (#1016): in a skirmish whose side has several stations, a held upgrade moves to a live allied holder that lists it for
 // the upgrade owner's faction, whatever that ally's own faction. Its bonus continues; without such a holder it is lost.
 void test_skirmish_upgrade_rehoming() {
-    enum class Case { ally, entity_order, unlisted, enemy_only, unplayable };
-    for (const auto scenario : {Case::ally, Case::entity_order, Case::unlisted, Case::enemy_only, Case::unplayable}) for (const bool staged : {false, true}) {
+    enum class Case { ally, player_order, unlisted, enemy_only, unplayable };
+    for (const auto scenario : {Case::ally, Case::player_order, Case::unlisted, Case::enemy_only, Case::unplayable}) for (const bool staged : {false, true}) {
         std::vector<std::string> reference;
         for (const auto workers : {1U, 2U, 4U, 8U}) {
             auto start = setup();
@@ -124,7 +124,7 @@ void test_skirmish_upgrade_rehoming() {
             if (scenario == Case::enemy_only) start.units[1].owner = 4;
             // The ally stays allied but has no economy row, like a side nobody plays.
             if (scenario == Case::unplayable) std::erase_if(rules.players, [](const auto& row) { return row.player == 2; });
-            if (scenario == Case::entity_order) {
+            if (scenario == Case::player_order) {
                 start.units[1].type_id = 10;
                 start.units.push_back({6, 40, 2, {}, m::identity_quat(), {}});
                 start.units.push_back({7, 40, 1, {}, m::identity_quat(), {}});
@@ -154,13 +154,13 @@ void test_skirmish_upgrade_rehoming() {
             else expect(static_cast<bool>(world.submit({{3, 1, 2}, {1}, t::DamagePayload{whole(100000)}})), "WPR-57: holder dies");
             if (!staged && !advance(4)) return;
             const auto& held = account(world, 1).completed;
-            if (scenario != Case::ally && scenario != Case::entity_order) {
+            if (scenario != Case::ally && scenario != Case::player_order) {
                 expect(held.empty() && world.durability_state(3)->hull == whole(100),
                     "WPR-57: without a listing ally the upgrade and its bonus are lost");
             } else {
-                const eawr::sim::EntityId home = scenario == Case::ally ? 2 : 6;
+                const eawr::sim::EntityId home = scenario == Case::ally ? 2 : 7;
                 expect(held.size() == 1 && held.front().type == 90 && held.front().station == home && held.front().object == object,
-                    "WPR-57: the same upgrade object moves to the first listing allied station in entity order, the owner's own not preferred");
+                    "WPR-57: the same upgrade object moves to the first listing station of the first allied player in the list");
                 expect(world.durability_state(3)->hull == whole(125), "WPR-57: its bonus continues without a gap");
             }
             expect(account(world, 1).lifetime.at(90) == 1, "WPR-57: moving is not another purchase");
@@ -169,6 +169,70 @@ void test_skirmish_upgrade_rehoming() {
             else expect(hashes == reference, "WPR-57: rehoming agrees on 1/2/4/8 workers");
         }
     }
+}
+// WPR-87: a destroyed tech card costs its owner one level. A card that moves costs nothing, and allies keep theirs.
+void test_tech_card_loss() {
+    enum class Case { lost, moved, plain };
+    for (const auto scenario : {Case::lost, Case::moved, Case::plain}) for (const bool staged : {false, true}) {
+        std::vector<std::string> reference;
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            auto rules = economy();
+            rules.upgrades.back().loss_lowers_tech = scenario != Case::plain;
+            const auto start = scenario == Case::moved ? setup() : setup_without_rehoming(rules, 0, 94);
+            auto made = t::TacticalSession::create(start, {}, durability(), {}, std::nullopt, {}, {}, {}, rules);
+            expect(static_cast<bool>(made), "WPR-87: tech card battle creates");
+            if (!made) { std::cerr << made.error().message << '\n'; return; }
+            auto world = std::move(made).value();
+            expect(static_cast<bool>(world.submit(buy(0, 1, 0, 1, 94))), "WPR-87: tech card submits");
+            eawr::platform::ThreadWorkerAdapter executor(workers);
+            std::vector<std::string> hashes;
+            const auto advance = [&](const std::uint64_t tick) {
+                while (world.completed_tick() < tick) {
+                    const auto stepped = world.step(executor);
+                    expect(static_cast<bool>(stepped), "WPR-87: tech card battle steps");
+                    if (!stepped) return false;
+                    hashes.push_back(stepped.value().state_sha256 + stepped.value().snapshot->sha256());
+                }
+                return true;
+            };
+            if (!advance(3)) return;
+            expect(account(world, 1).completed.size() == 1 && account(world, 1).tech_level == 2
+                && account(world, 3).tech_level == 2 && account(world, 2).tech_level == 1,
+                "WPR-22: the card raises its buyer and the ally of the same faction");
+            if (staged) expect(static_cast<bool>(world.stage_remove(1)), "WPR-87: holder stages removal");
+            else expect(static_cast<bool>(world.submit({{3, 1, 1}, {1}, t::DamagePayload{whole(100000)}})), "WPR-87: holder dies");
+            if (!advance(8)) return;
+            expect(account(world, 1).completed.size() == (scenario == Case::moved ? 1U : 0U)
+                && account(world, 1).tech_level == (scenario == Case::lost ? 1U : 2U),
+                "WPR-87: only a destroyed card that authors the loss lowers its owner's level, once");
+            expect(account(world, 3).tech_level == 2 && account(world, 2).tech_level == 1 && account(world, 4).tech_level == 1,
+                "WPR-87: nobody else loses a level");
+            if (workers == 1) reference = hashes;
+            else expect(hashes == reference, "WPR-87: tech loss agrees on 1/2/4/8 workers");
+        }
+    }
+    // WPR-22 step 5: allies at different levels all take the buyer's level plus one.
+    for (const std::uint32_t ally : {0U, 2U, 3U}) {
+        auto rules = economy();
+        rules.players[2].start_tech = ally;
+        auto world = create(rules); if (!world) return;
+        expect(static_cast<bool>(world->submit(buy(0, 1, 0, 1, 94))), "WPR-22: unequal tech card submits");
+        through(*world, 3);
+        expect(account(*world, 1).tech_level == 2 && account(*world, 3).tech_level == 2,
+            "WPR-22: completion sets the ally to the buyer's new level");
+    }
+    // A next level destroys the card before it, which costs a level, and then raises from there.
+    auto rules = economy();
+    rules.upgrades.front().increments_tech = true;
+    rules.upgrades.front().loss_lowers_tech = true;
+    auto world = create(rules); if (!world) return;
+    expect(static_cast<bool>(world->submit(buy(0, 1, 0, 1, 90))), "WPR-87: first level submits");
+    through(*world, 3);
+    expect(account(*world, 1).tech_level == 2, "WPR-22: the first level raises tech");
+    expect(static_cast<bool>(world->submit(buy(3, 1, 1, 1, 93))), "WPR-87: next level submits");
+    through(*world, 6);
+    expect(account(*world, 1).completed.size() == 1 && account(*world, 1).tech_level == 2 && account(*world, 3).tech_level == 2,
+        "WPR-22/87: the replaced card's loss comes before the new card's increment");
 }
 void test_respawn_inherits_upgrade() {
     auto rules = economy();

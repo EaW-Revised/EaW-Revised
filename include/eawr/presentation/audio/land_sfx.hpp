@@ -7,6 +7,7 @@
 #include <optional>
 #include <set>
 #include <span>
+#include <string_view>
 #include <utility>
 
 namespace eawr::presentation::audio {
@@ -102,6 +103,28 @@ using LandTerminals = std::multiset<std::pair<sim::tactical::TypeId, Vec3>>;
     if (receipt == created.end()) return false;
     created.erase(receipt);
     return true;
+}
+
+// WLAB-23, WSD-11: the object a land SELF_DESTRUCT blows up as, empty when the type has none. The simulation applies its
+// blast without creating it, so only this name leads to its Projectile_SFXEvent_Detonate.
+template<class Type>
+[[nodiscard]] std::string_view land_self_destruct_object(const Type& type) {
+    for (const auto& ability : type.abilities) {
+        if (ability.type == "SELF_DESTRUCT" && ability.land_payload && ability.land_payload->object)
+            return ability.spawned_object;
+    }
+    return {};
+}
+
+// `before` is the destroyed body in the last snapshot that held it. The blast comes in the tick that ends the countdown,
+// also when a shot takes the body in that same tick. A body lost earlier, or after a cancel, makes no blast.
+template<class Sounds>
+[[nodiscard]] const SfxEvent* land_self_destruct_sound(const Sounds& sounds, const sim::tactical::TacticalInstance& before) {
+    for (const auto& status : before.abilities) {
+        if (status.kind == sim::tactical::AbilityKind::self_destruct)
+            return status.active && status.total_frames && !status.remaining_frames ? sounds.self_destruct_blast : nullptr;
+    }
+    return nullptr;
 }
 
 // Land snapshots publish body motion, not the space locomotor's speed.

@@ -39,4 +39,11 @@ struct LandDuelPose {
     std::uint32_t variant{}, elapsed{};
 };
 
+// LDU-04. One duelist died and the other lives. Tick output, never state, snapshot or hash.
+struct LandDuelWin {
+    EntityId winner{}, loser{}; // the two bodies
+    TypeId winner_type{}, loser_type{};
+    friend bool operator==(const LandDuelWin&, const LandDuelWin&) = default;
+};
+
 } // namespace eawr::sim::tactical

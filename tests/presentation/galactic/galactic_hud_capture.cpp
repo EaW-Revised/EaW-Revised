@@ -311,6 +311,9 @@ bool CaptureHudFixture::configure_setup(GalacticMode::State& state) {
     if (options.campaign == galactic_view::synthetic_campaign && galactic_view::ground_fixture(options.hud_fixture))
         galactic_view::configure_ground_fixture(galaxy_setup,galaxy->local.player,options.hud_fixture,
             fleet_display_traits,fleet_visibility,production_names);
+    if (synthetic_ && name_ == galactic_view::battle_choice_surface)
+        galactic_view::configure_battle_choice_surface(galaxy_setup, galaxy->local.player,
+            fleet_display_traits, fleet_visibility, production_names);
     // GPD-02/14/22: the land-tray fixture gives synthetic planet 101 a stock land map, so the advanced map has unit pads.
     // Synthetic content carries no planet art; the map name is the stock one for Coruscant.
     if (options.campaign == galactic_view::synthetic_campaign && options.hud_fixture == "ground-tray" && content)
@@ -763,12 +766,12 @@ bool CaptureHudFixture::configure_hud(GalacticMode::State& state) {
                 && options.hud_fixture != "hack-fractional"
                 && !galactic_view::weapon_action_live_fixture(options.hud_fixture)
                 && !galactic_view::black_market_fixture(options.hud_fixture)
-                && !options.hud_fixture.starts_with("battle-retreat") && options.hud_fixture != "battle-choice" && options.hud_fixture != "battle-land" && options.hud_fixture != "battle-progress"
+                && !options.hud_fixture.starts_with("battle-retreat") && options.hud_fixture != "battle-choice" && options.hud_fixture != galactic_view::battle_choice_surface && options.hud_fixture != "battle-land" && options.hud_fixture != "battle-progress"
                 && options.hud_fixture != "battle-single" && options.hud_fixture != "battle-begin"
                 && options.hud_fixture != "battle-refusal" && options.hud_fixture != "battle-observer"
                 && options.hud_fixture != "battle-passive" && options.hud_fixture != "battle-side-voted"
                 && options.hud_fixture != "battle-join" && options.hud_fixture != "battle-join-disabled"
-                && options.hud_fixture != "battle-join-spectating" && options.hud_fixture != "battle-join-spectating-disabled"
+                && options.hud_fixture != "battle-join-spectating"
                 && options.hud_fixture != "battle-timeout" && options.hud_fixture != "battle-forced"
                 && !options.hud_fixture.starts_with("battle-summary")
                 && options.hud_fixture != "battle-invasion" && options.hud_fixture != "battle-invasion-candidate"
@@ -838,6 +841,13 @@ void CaptureHudFixture::update_hud(GalacticMode::State& state) {
     }
     if (!synthetic_ && name_ == "steal-stock") stage_steal(state);
     if (!synthetic_ && name_.starts_with("ability-stock:")) stage_ability(state);
+    if (synthetic_ && name_ == "battle-join-spectating") {
+        // #10375: a seat that watches has no join prompt; its galaxy offers "Watch battle" on the pause banner. A live game
+        // sets these three from the running battle each frame; this galaxy runs none, so they are set just before the
+        // banner reads them.
+        state.watch_offered = state.stayout_orders_open = true;
+        state.watched_planet = 101;
+    }
     if (synthetic_ && name_ == "audio-mixer" && audio) {
         if (hud_updates == 5) audio->ui_sound("GUI_Dial_Switch_SFX");
         if (hud_updates == 10) audio->ui_sound("Unit_Fleet_Move_Star_Destroyer");
@@ -934,7 +944,7 @@ bool CaptureHudFixture::battle_dialog(GalacticMode::State& state) {
         view.conflict = 9001; view.planet = "Coruscant"; view.involved = options.hud_fixture != "battle-observer" && options.hud_fixture != "battle-passive";
         view.passive = options.hud_fixture == "battle-passive"; // #8353: the multiplayer prompt of a fight the player is not in
         view.pending_land = options.hud_fixture == "battle-land";
-        view.phase = (options.hud_fixture == "battle-choice" || options.hud_fixture == "battle-refusal" || view.pending_land
+        view.phase = (options.hud_fixture == "battle-choice" || options.hud_fixture == galactic_view::battle_choice_surface || options.hud_fixture == "battle-refusal" || view.pending_land
             || options.hud_fixture == "battle-single" || options.hud_fixture == "battle-begin" || view.passive
             || options.hud_fixture == "battle-side-voted" || options.hud_fixture == "battle-timeout"
             || options.hud_fixture == "battle-forced" || options.hud_fixture.starts_with("battle-retreat") || options.hud_fixture.starts_with("battle-join")) ? galactic_view::BattleDialogPhase::choice

@@ -95,6 +95,7 @@ struct GalacticType {
     std::vector<std::string> behavior, space_behavior, land_behavior;
     // WST-34: read for the story's destroy notice alone, so they stay outside the content identity.
     std::optional<bool> generic_hero{};
+    std::optional<bool> special_weapon_in_space{}; // WTA-36: read for builds_hero alone, outside the content identity too
     std::vector<std::string> galactic_behavior{};
     std::array<std::vector<GalacticSpawn>, 6> starting_spawned_units; // WAR-23, authored tech rows
     std::vector<GalacticStrengthBonus> strength_bonuses; // WAR-26
@@ -119,6 +120,10 @@ struct GalacticTypeTable {
 // WST-34: whether removing an object of this type in the galaxy raises STORY_TACTICAL_DESTROY: a named or generic hero, or
 // selectable there (SELECTABLE in Behavior or GalacticBehavior).
 [[nodiscard]] bool destroy_raises_story_notice(const GalacticType&) noexcept;
+// WTA-36, the Lua type query Is_Hero: the type's first company unit, else its first squadron unit, else the type itself, is a
+// named hero or a special weapon in space. Every company class counts. A listed name the table does not hold is skipped, as
+// the member marks skip it; a type the table does not hold is no hero.
+[[nodiscard]] bool builds_hero(const GalacticTypeTable&, std::string_view name) noexcept;
 // WGS-92: resolved inheritance precedes shared constructor defaults. Invalid
 // consumed numeric quantities refuse instead of becoming omission defaults.
 [[nodiscard]] core::Result<GalacticType> resolve_initial_galactic_type(

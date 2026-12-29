@@ -20,6 +20,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -2717,6 +2718,187 @@ end
 }
 
 
+// FH-24a (#11903), TL-27 (#11908): in one battle a ship holds another in its tractor beam until the beam runs out, and far
+// away an ion shot stuns a third until the stun ends; the scripts of the source and of the stunned ship read both states. The
+// first script also makes a player an actor that has an AI and owns nothing yet, twice, and then spawns a ship for it: the AI
+// takes the ship into its free store. A script that reads a wrong answer raises an error; one that read all of them
+// ends with a Set_Selectable order.
+void ability_effect_battle() {
+    namespace m = eawr::sim::math;
+    const auto whole = [](const std::int64_t value) { return m::Fixed::from_integer(value).value(); };
+    const auto at = [&](const std::int64_t x) { return m::Vec3{whole(x), {}, {}}; };
+    constexpr tactical::TypeId beam_ship = 101, held_ship = 102, ion_ship = 103, stunned_ship = 104, spawned_ship = 105;
+    tactical::TacticalSetup initial;
+    initial.seed = 11903;
+    initial.players = {{1, 1, 1, tactical::player_flag_commandable}, {2, 2, 2, tactical::player_flag_commandable},
+        {3, 3, 3, tactical::player_flag_commandable}};
+    initial.units = {{1, beam_ship, 1, at(0), m::identity_quat(), {}}, {2, held_ship, 2, at(100), m::identity_quat(), {}},
+        {3, ion_ship, 1, at(5000), m::identity_quat(), {}}, {4, stunned_ship, 2, at(5300), m::identity_quat(), {}}};
+    std::vector<tactical::SensorProfile> sensors;
+    tactical::DurabilityTable health;
+    health.damage.emplace();
+    health.damage->damage_types = 1; health.damage->armor_types = 1; health.damage->armor_mods = {whole(1)};
+    health.damage->shield_recharge_frames = 90;
+    tactical::CombatTable combat;
+    tactical::EconomyRules economy;
+    economy.players = {{1, {}, 0, true}, {2, {}, 0, true}, {3, {}, 0, true}};
+    economy.footprints.push_back(tactical::FootprintProfile{spawned_ship, std::nullopt, m::Fixed{}});
+    foc::AiSetup config;
+    for (const auto id : {beam_ship, held_ship, ion_ship, stunned_ship, spawned_ship}) {
+        sensors.push_back({id, whole(3000)});
+        tactical::DurabilityProfile body;
+        body.type_id = id; body.max_hull = whole(2000); body.ion_stun_effect = id == stunned_ship;
+        health.profiles.push_back(body);
+        tactical::CombatProfile profile;
+        profile.type_id = id; profile.category_bits = id == held_ship ? 2U : 1U;
+        profile.collision = tactical::CollisionBox{{whole(-20), whole(-10), whole(-10)}, {whole(20), whole(10), whole(10)}};
+        if (id == ion_ship) {
+            tactical::WeaponProfile gun;
+            gun.range = whole(700);
+            gun.min_recharge_hundredths = 300; gun.max_recharge_hundredths = 300;
+            gun.pulse_count = 1; gun.pulse_delay_frames = 6;
+            gun.cone_width = whole(360); gun.cone_height = whole(180);
+            gun.opportunity_when_idle = true; gun.opportunity_when_targeting = true;
+            gun.shot = tactical::ShotProfile{whole(1), 0, whole(25), whole(700), true, true, {}};
+            gun.shot->ion_stun = tactical::IonStunShot{30, m::Fixed::from_ratio(1, 2).value(), m::Fixed::from_ratio(1, 2).value(), false, {}};
+            profile.max_attack_distance = whole(700);
+            profile.weapons = {gun};
+        }
+        combat.profiles.push_back(profile);
+        foc::AiType type;
+        type.type_id = id; type.selectable = true;
+        config.content.types.push_back(type);
+    }
+    tactical::AbilityProfile beam;
+    beam.kind = tactical::AbilityKind::tractor_beam;
+    beam.expiration_frames = 40; beam.recharge_frames = 20000;
+    beam.gui_activated_ability_name = "beam";
+    tactical::SpecialAbilityProfile handler;
+    handler.name = "beam"; handler.style = tactical::SpecialActivationStyle::user_input;
+    handler.kind = tactical::SpecialAbilityKind::tractor_beam;
+    handler.service_interval = 1; handler.beam_min_range = whole(5); handler.beam_max_range = whole(300);
+    handler.filter.applicable_categories = 2;
+    tactical::UnitAbilityProfile holder;
+    holder.type_id = beam_ship; holder.abilities = {beam}; holder.special = {handler};
+    tactical::AbilityTable abilities;
+    abilities.profiles = {holder}; abilities.beam_damage_type = 0;
+    tactical::MotionTable motion;
+    for (const auto id : {beam_ship, held_ship}) motion.profiles.push_back({id, whole(2), whole(1), whole(1), whole(5), whole(1)});
+
+    config.seed = initial.seed;
+    config.players = {{1, "REBEL", false, false, ""}, {2, "EMPIRE", false, false, ""}, {3, "PIRATES", false, true, ""}};
+    config.freestore_module = "Data/Scripts/FreeStore/ActorFree.lua";
+    config.bounds = foc::AiBounds{Real(-8000), Real(8000), Real(8000), Real(-8000)};
+    config.xml = {{"data/xml/gameconstants.xml", "<Root><AI_SpaceThreatDecayStep>0.05</AI_SpaceThreatDecayStep></Root>"}};
+    auto& types = config.content.types;
+    types[0].name = "BEAM_SHIP"; types[1].name = "HELD_SHIP"; types[2].name = "ION_SHIP"; types[3].name = "STUNNED_SHIP";
+    types[4].name = "SPAWNED_SHIP"; types[4].locomotor = true; types[4].moves = true;
+    types[0].abilities = {"TRACTOR_BEAM"};
+    types[0].lua_script = "BEAM_PROBE"; types[3].lua_script = "STUN_PROBE";
+    std::map<std::string, std::string> modules{
+        {"Data/Scripts/GameObject/BEAM_PROBE.lua", R"lua(
+function Base_Definitions() ServiceRate = 0 end
+function check(ok, what) if not ok then error("beam probe: " .. what) end end
+function main()
+    local held = Find_First_Object("HELD_SHIP")
+    check(held.Is_Under_Effects_Of_Ability("TRACTOR_BEAM") == false, "not held before the beam")
+    local pirates = Find_Player("PIRATES")
+    check(pirates.Enable_As_Actor() == nil, "the actor call answers nothing")
+    check(pirates.Enable_As_Actor() == nil, "nor does a second call")
+    Spawn_Unit(Find_Object_Type("SPAWNED_SHIP"), {0, 2000, 0}, pirates)
+    local waited, frames = 0, 0
+    while not held.Is_Under_Effects_Of_Ability("TRACTOR_BEAM") do
+        waited = waited + 1
+        check(waited < 20, "the beam never held")
+        coroutine.yield(true)
+    end
+    while held.Is_Under_Effects_Of_Ability("TRACTOR_BEAM") do
+        frames = frames + 1
+        check(frames < 60, "the beam never let go")
+        check(held.Is_Under_Effects_Of_Ability("Tractor_Beam") == true, "any letter case")
+        check(held.Is_Under_Effects_Of_Ability("ION_CANNON_SHOT") == false, "a beam is no ion stun")
+        check(Object.Is_Under_Effects_Of_Ability("TRACTOR_BEAM") == false, "the source is not held")
+        coroutine.yield(true)
+    end
+    check(frames > 20, "held while the beam was on")
+    Object.Set_Selectable(false)
+    while true do coroutine.yield(true) end
+end
+)lua"},
+        {"Data/Scripts/GameObject/STUN_PROBE.lua", R"lua(
+function Base_Definitions() ServiceRate = 0 end
+function check(ok, what) if not ok then error("stun probe: " .. what) end end
+function main()
+    local waited, frames = 0, 0
+    check(Object.Is_Under_Effects_Of_Ability("ION_CANNON_SHOT") == false, "not stunned before the shot")
+    while not Object.Is_Under_Effects_Of_Ability("ION_CANNON_SHOT") do
+        waited = waited + 1
+        check(waited < 300, "never stunned")
+        coroutine.yield(true)
+    end
+    while Object.Is_Under_Effects_Of_Ability("ion_cannon_shot") do
+        frames = frames + 1
+        check(frames < 40, "the stun never ended")
+        check(Object.Is_Under_Effects_Of_Ability("TRACTOR_BEAM") == false, "an ion stun is no beam")
+        coroutine.yield(true)
+    end
+    check(frames > 20, "stunned for its frames")
+    Object.Set_Selectable(false)
+    while true do coroutine.yield(true) end
+end
+)lua"},
+        {"Data/Scripts/FreeStore/ActorFree.lua",
+            "function Base_Definitions() ServiceRate=0; UnitServiceRate=0; seen=0 end\n"
+            "function main() while true do coroutine.yield(true) end end\n"
+            "function FreeStoreService() end\n"
+            "function On_Unit_Service(object) seen=seen+1 end\n"},
+        {"Data/Scripts/Library/PGAICommands.lua", "function Base_Definitions() EnemyContrastTypes={}; FriendlyContrastTypes={} end"},
+        {"Data/Scripts/Library/PGBaseDefinitions.lua", ""}};
+    for (const auto name : {"PGCommands", "PGBase", "PGDebug", "PGEvents", "PGTaskForce"})
+        modules.emplace(std::string("Data/Scripts/Library/") + name + ".lua", "");
+    std::vector<std::string> golden;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        const std::string on = " on " + std::to_string(workers) + " workers";
+        auto world = tactical::TacticalSession::create(initial, sensors, health, motion, std::nullopt, combat, {}, abilities, economy);
+        expect(world.has_value(), "FH-24a: the effect battle creates");
+        if (!world) { std::cerr << world.error().message << '\n'; return; }
+        auto session = foc::create_session(std::move(world).value(), config, modules);
+        expect(session.has_value(), "FH-24a: the scripted effect battle creates");
+        if (!session) { std::cerr << session.error().message << '\n'; return; }
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        std::vector<std::string> hashes;
+        std::set<std::uint64_t> finished;
+        // The beam is switched on by its player's order: a targeted beam is not switched from Lua.
+        const std::vector<tactical::PlayerCommand> order{{{5, 1, 0}, {1}, tactical::AbilityPayload{
+            tactical::AbilityKind::tractor_beam, tactical::AbilityAction::activate, 2}}};
+        for (unsigned frame = 0; frame < 360; ++frame) {
+            const auto tick = frame == 5 ? session.value().step(executor, order) : session.value().step(executor);
+            expect(tick.has_value(), "FH-24a: the effect battle steps" + on);
+            if (!tick) { std::cerr << tick.error().message << '\n'; return; }
+            hashes.push_back(tick.value().state_sha256);
+            for (const auto& row : tick.value().scripts.diagnostics) {
+                expect(false, "FH-24a, TL-27: the scripts leave no note and no fault" + on);
+                std::cerr << row.message << '\n';
+            }
+            for (const auto& command : tick.value().scripts.commands)
+                if (command.verb == foc::verb_selectable) finished.insert(command.issuer);
+        }
+        expect(finished == std::set<std::uint64_t>{foc::first_object_instance + 1, foc::first_object_instance + 4},
+            "FH-24a: both scripts read the right answers to their end" + on);
+        const auto saved = session.value().save_scripts();
+        auto inspect = foc::prepare_session(config, modules);
+        const bool readable = saved && inspect && inspect.value().scripts.load(saved.value().scheduler);
+        expect(readable, "TL-27: the free store's state reads back" + on);
+        if (readable) {
+            const auto seen = inspect.value().scripts.read_global(foc::freestore_instance(3), "seen");
+            const auto* count = seen && seen.value() ? std::get_if<Real>(&seen.value()->data) : nullptr;
+            expect(count && *count > Real(0), "TL-27: the actor's battle AI still runs and takes the spawned ship into its free store" + on);
+        }
+        if (golden.empty()) golden = hashes;
+        expect(hashes == golden, "FH-24a: the battle is the same" + on);
+    }
+}
+
 // SOS-T1 (legacy #9571): a station's object script reads its owner's tech level and pays from the wallet inside the
 // object turn; the debit is in the ledger when that tick's world step ends, and a replay applies it at the same seam.
 void object_turn_wallet_contracts() {
@@ -3180,7 +3362,68 @@ end
 }
 
 
+// HA-03 (#12781): the object service tells the goals whose attached script has ended, in ascending object order, the same at
+// every worker count and after a load. An object without a script and one whose script still runs are not listed.
+static void ended_object_script_contracts() {
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto host = std::make_shared<foc::detail::Host>();
+        auto view = std::make_shared<foc::detail::WorldView>();
+        host->view = view;
+        foc::AiType ends; ends.type_id = 100; ends.lua_script = "Ends";
+        foc::AiType runs; runs.type_id = 101; runs.lua_script = "Runs";
+        foc::AiType plain; plain.type_id = 102;
+        host->setup.content.types = {ends, runs, plain};
+        for (const auto& type : host->setup.content.types) host->types.emplace(type.type_id, &type);
+        for (const auto& [id, type] : {std::pair{10U, 100U}, std::pair{20U, 101U}, std::pair{30U, 102U}, std::pair{40U, 100U}}) {
+            foc::detail::ViewUnit unit; unit.id = id; unit.type = type; unit.owner = 1;
+            view->units.push_back(unit);
+        }
+        const auto make_scripts = [&] {
+            auth::ModuleManifest modules;
+            expect(modules.add("Data/Scripts/GameObject/ENDS.lua", "function Base_Definitions() ServiceRate=0 end; function main() end").has_value()
+                && modules.add("Data/Scripts/GameObject/RUNS.lua",
+                    "function Base_Definitions() ServiceRate=0 end; function main() while true do coroutine.yield(true) end end").has_value(),
+                "HA-03: object script modules");
+            auth::SessionConfig config; config.tick_duration = {1, 30};
+            auto created = auth::ScriptScheduler::create(config, std::move(modules));
+            if (!created) throw std::runtime_error(created.error().message);
+            return std::move(created).value();
+        };
+        auto scripts = make_scripts();
+        const auto prepare = [&] {
+            std::uint64_t sequence = 0;
+            std::uint32_t active = 0, pumps = 0;
+            std::vector<auth::ScriptDiagnostic> diagnostics;
+            expect(foc::tactical_ai_detail::service_objects(executor, host, scripts, sequence, diagnostics, active, pumps).has_value()
+                && diagnostics.empty(), "HA-03: object service");
+        };
+        prepare();
+        expect(host->ended_object_scripts.empty(), "HA-03: a script attached this tick counts as running");
+        const auto service = [&] {
+            auth::ServiceOptions options; options.host_paced = [](std::uint64_t) { return true; };
+            expect(scripts.service(executor, options).has_value(), "HA-03: script service");
+            view->tick = scripts.completed_tick() + 1;
+        };
+        for (int frame = 0; frame < 4; ++frame) {
+            service();
+            prepare();
+        }
+        const std::vector<sim::EntityId> expected{10, 40};
+        expect(host->ended_object_scripts == expected, "HA-03: the objects whose script ended are listed");
+        service(); // the pumps of this tick are used before the save
+        auto saved = scripts.save(executor);
+        auto fresh = make_scripts();
+        expect(saved && fresh.load(saved.value()).has_value(), "HA-03: the scheduler restores");
+        scripts = std::move(fresh);
+        host->ended_object_scripts.clear();
+        prepare();
+        expect(host->ended_object_scripts == expected, "HA-03: a load gives the same list");
+    }
+}
+
 void object_script_contracts() {
+    ended_object_script_contracts();
     // MAT-23: a map marker that is no unit runs the object script of its setup entry, once the root is mounted; an entry
     // without a position is a physical object and runs none, and a missing root only loses the attachment.
     {

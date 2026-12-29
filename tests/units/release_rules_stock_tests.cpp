@@ -626,6 +626,7 @@ void describe(units::UnitType rounded, const units::UnitType& exact) {
     EAWR_DIFFERS(members);
     EAWR_DIFFERS(homogeneous);
     EAWR_DIFFERS(lua_script);
+    EAWR_DIFFERS(script_on_type);
     EAWR_DIFFERS(build_cost_credits);
     EAWR_DIFFERS(strafe_distance);
     EAWR_DIFFERS(guard_chase_range);

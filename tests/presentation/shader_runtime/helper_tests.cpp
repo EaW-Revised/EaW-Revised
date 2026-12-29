@@ -3,14 +3,23 @@
 //   shader_helper_tests --fake <program>         a helper that misbehaves (Windows)
 //   shader_helper_tests --package-env <program>  the real helper with the real package (Windows)
 //   shader_helper_tests --other-package <program>  a helper built for another package than the one given (Windows)
-#include "../../../src/presentation/shader_stage/helper_protocol.hpp"
+//   shader_helper_tests --fake-role <program>      the same stand-in, asked as EAWR.exe is (Windows)
+//   shader_helper_tests --package-role <EAWR.exe>  EAWR.exe in its helper role with the real package (Windows)
+#include "../../../src/presentation/shader_stage/child_start.hpp"
+#include "../../../src/presentation/shader_stage/helper_role.hpp"
 #include "../../../src/presentation/shader_stage/internal.hpp"
+#include "../../../src/presentation/shader_stage/launch_wait.hpp"
+#include "eawr/core/build_identity.hpp"
 #include "eawr/presentation/shader_helper.hpp"
 
+#include <atomic>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -22,7 +31,8 @@
 #ifndef NOMINMAX
 #define NOMINMAX
 #endif
-#include <windows.h>
+#include "held_program.hpp"
+#include <tlhelp32.h>
 #endif
 
 using namespace eawr::presentation::shader_runtime;
@@ -110,10 +120,98 @@ void byte_forms() {
     check(refused(translate_stage(unverified, program.value(), options()), DiagnosticPhase::package_load, DiagnosticReason::dependency_unavailable)
         && !compiler_identity(unverified) && counting->calls == 0U, "without a verified package nothing is asked");
 }
+// The helper start waits on its own thread so a Skip or a close is never held by a start the system
+// is sitting on. This is the heart of that wait: it never runs past its limit, cancel ends it at once,
+// and a start that comes back is taken. The real launch leaves a start that never returns to finish on
+// its own thread; here the wait is exercised with a flag that may never be set.
+void launch_wait_forms() {
+    using namespace std::chrono_literals;
+    using Clock = std::chrono::steady_clock;
+    // A start that never comes back: the wait gives up at its limit instead of hanging.
+    {
+        std::atomic<bool> done{false};
+        Clock::duration took{};
+        const auto begin = Clock::now();
+        const bool in_time = detail::await_start(done, 100ms, nullptr, took);
+        const auto waited = Clock::now() - begin;
+        check(!in_time, "a start that never returns is not waited for without end");
+        check(waited < 5s, "the wait ends near its limit, not forever");
+        check(took >= 90ms, "the wait does last about its limit");
+    }
+    // Cancel ends the wait at once, long before a 60 s limit: this is what Skip and close rely on.
+    {
+        std::atomic<bool> done{false};
+        std::atomic<bool> cancelled{true};
+        Clock::duration took{};
+        const auto begin = Clock::now();
+        const bool in_time = detail::await_start(done, 60s, &cancelled, took);
+        check(!in_time, "a cancelled start is not taken");
+        check(Clock::now() - begin < 5s, "cancel ends the wait at once");
+    }
+    // A start that comes back in time is taken as done.
+    {
+        std::atomic<bool> done{false};
+        std::thread setter([&] { std::this_thread::sleep_for(50ms); done.store(true, std::memory_order_release); });
+        Clock::duration took{};
+        const bool in_time = detail::await_start(done, 10s, nullptr, took);
+        setter.join();
+        check(in_time, "a start that comes back in time is taken");
+    }
+}
+// The retry across the two tries: a cancelled or failed first try does the right thing, and no stale note
+// from a timed-out first try survives. The single start is a fake here, because a real timed-out start needs
+// the system to hold CreateProcess, which cannot be staged in a test.
+void retry_forms() {
+    using namespace std::chrono_literals;
+    using detail::StartOutcome;
+    using Clock = std::chrono::steady_clock;
+    // A start that comes back on the first try: taken once, no retry, and the adopted start's cleared note stays.
+    {
+        std::string note = "stale";
+        std::size_t tries = 0; Clock::duration waited{}; int calls = 0;
+        const auto out = detail::start_with_retry([&](std::chrono::milliseconds) { ++calls; note.clear(); return StartOutcome::ok; },
+            20s, nullptr, note, tries, waited, 5s);
+        check(out == StartOutcome::ok && calls == 1 && tries == 1 && note.empty(), "a first-try start is taken once and keeps its cleared note");
+    }
+    // Timed out first, then ready: retried, and the first try's note does not survive the success.
+    {
+        std::string note;
+        std::size_t tries = 0; Clock::duration waited{}; int calls = 0;
+        const auto out = detail::start_with_retry([&](std::chrono::milliseconds) {
+            if (++calls == 1) { note = "the translator's helper program did not start within 5000 ms"; return StartOutcome::timed_out; }
+            note.clear(); return StartOutcome::ok; }, 20s, nullptr, note, tries, waited, 5s);
+        check(out == StartOutcome::ok && calls == 2 && tries == 2 && note.empty(),
+              "a timed-out first try is retried and the stale note does not survive a success");
+    }
+    // A Skip seen between the tries: cancelled, not timed_out, no second try, and the did-not-start note is replaced.
+    {
+        std::string note;
+        std::atomic<bool> cancelled{false};
+        std::size_t tries = 0; Clock::duration waited{}; int calls = 0;
+        const auto out = detail::start_with_retry([&](std::chrono::milliseconds) {
+            ++calls; cancelled.store(true);
+            note = "the translator's helper program did not start within 5000 ms"; return StartOutcome::timed_out; },
+            20s, &cancelled, note, tries, waited, 5s);
+        check(out == StartOutcome::cancelled && calls == 1, "a Skip between the tries is a cancel and starts no second try");
+        check(note.find("did not start") == std::string::npos && note.find("cancelled") != std::string::npos,
+              "the first try's did-not-start note is replaced on a cancel between tries");
+    }
+    // A failed first try (not a timeout) is not retried.
+    {
+        std::string note = "the translator's helper program could not start (pin, Windows error 5)";
+        std::atomic<bool> cancelled{false};
+        std::size_t tries = 0; Clock::duration waited{}; int calls = 0;
+        const auto out = detail::start_with_retry([&](std::chrono::milliseconds) { ++calls; return StartOutcome::failed; },
+            20s, &cancelled, note, tries, waited, 5s);
+        check(out == StartOutcome::failed && calls == 1, "a failed first try is not retried");
+    }
+}
 #ifdef _WIN32
 using Clock = std::chrono::steady_clock;
+std::string role_build; // not empty: the program is asked to take the helper role, as EAWR.exe of this build
+constexpr const char* fake_build = "0.3.16+1111111111111111111111111111111111111111+gcsync1"; // fake_shader_helper.cpp
 HelperSettings settings(const std::filesystem::path& program, const std::filesystem::path& package = L"C:\\none") {
-    return {.program = program.wstring(), .package = package.wstring(), .time_limit = std::chrono::milliseconds(20000), .memory_bytes = std::size_t{128U} * 1024U * 1024U,
+    return {.program = program.wstring(), .package = package.wstring(), .role_build = role_build, .time_limit = std::chrono::milliseconds(20000), .memory_bytes = std::size_t{128U} * 1024U * 1024U,
         .effects_per_helper = 0U, .failures_in_a_row = 3U};
 }
 void mode(const wchar_t* name) { SetEnvironmentVariableW(L"EAWR_FAKE_HELPER", name); }
@@ -160,7 +258,8 @@ void misbehaving(const std::filesystem::path& program_path) {
         quick.time_limit = std::chrono::milliseconds(4000);
         Helper helper(quick);
         const auto begin = Clock::now();
-        check(refused(helper.translate(program, asked), compile, stopped) && helper.take_failure(), "a helper that hangs is ended");
+        check(refused(helper.translate(program, asked), compile, stopped) && !helper.take_failure() && helper.take_note().find("time limit") != std::string::npos,
+            "a helper that hangs is ended, and no effect is to blame");
         check(Clock::now() - begin < std::chrono::seconds(20), "after the time limit");
         for (int index = 0; index < 2; ++index) check(refused(helper.translate(program, asked), compile, stopped), "it may fail three times");
         check(refused(helper.translate(program, asked), DiagnosticPhase::package_load, DiagnosticReason::dependency_unavailable) && helper.starts() == 3U,
@@ -177,6 +276,19 @@ void misbehaving(const std::filesystem::path& program_path) {
         skip.join();
         check(!result.artifact && result.diagnostics[0].reason == DiagnosticReason::cancelled && !helper.take_failure(), "a skip is no failure");
         check(took < std::chrono::seconds(10), "a skip does not wait for the time limit");
+    }
+    {
+        // A line that nobody has read yet belongs to the helper before; it must not be told after a skip while the next one gets ready.
+        mode(L"ends");
+        Helper helper(settings(program_path));
+        check(refused(helper.translate(program, asked), compile, stopped) && helper.starts() == 1U, "the first helper ends and leaves its line");
+        mode(L"start-hangs");
+        std::atomic<bool> cancelled{};
+        std::thread skip([&] { std::this_thread::sleep_for(std::chrono::milliseconds(700)); cancelled = true; });
+        const auto result = helper.translate(program, asked, &cancelled);
+        skip.join();
+        check(!result.artifact && result.diagnostics[0].reason == DiagnosticReason::cancelled, "a skip while the helper gets ready is a skip");
+        check(helper.starts() == 2U && helper.take_note().empty(), "and the old line is gone");
     }
     for (const auto* name : {L"start-ends", L"package-refused", L"start-hangs"}) {
         mode(name);
@@ -223,7 +335,7 @@ void misbehaving(const std::filesystem::path& program_path) {
         Helper helper(quick);
         for (std::size_t index = 1U; index <= 3U; ++index) {
             check(refused(helper.translate(program, asked), compile, DiagnosticReason::invalid_shader), "a refusal");
-            check(refused(helper.translate(program, asked), compile, stopped) && helper.take_failure() && helper.starts() == index, "then a hang");
+            check(refused(helper.translate(program, asked), compile, stopped) && !helper.take_failure() && helper.starts() == index, "then a hang");
         }
         check(refused(helper.translate(program, asked), DiagnosticPhase::package_load, DiagnosticReason::dependency_unavailable) && helper.starts() == 3U,
             "refusals between the failures do not start a fourth helper");
@@ -231,11 +343,11 @@ void misbehaving(const std::filesystem::path& program_path) {
     {
         Helper helper(settings(program_path.parent_path() / "no-such-helper.exe"));
         check(refused(helper.translate(program, asked), DiagnosticPhase::package_load, DiagnosticReason::dependency_unavailable) && helper.starts() == 0U
-            && !helper.take_failure() && helper.take_note() == "the translator's helper program is missing", "a missing helper is an absent translator");
+            && !helper.take_failure() && helper.take_note().starts_with("the translator's helper program is missing"), "a missing helper is an absent translator");
         check(helper.cannot_run() && !Helper(settings(program_path)).cannot_run(), "only a helper that was needed can be missed");
         Helper by_name(settings(program_path.filename()));
         check(refused(by_name.translate(program, asked), DiagnosticPhase::package_load, DiagnosticReason::dependency_unavailable) && by_name.starts() == 0U
-            && by_name.take_note() == "the translator's helper program is missing", "a helper is never looked up in the current folder");
+            && by_name.take_note().starts_with("the translator's helper program is missing"), "a helper is never looked up in the current folder");
     }
     {
         const auto file = std::filesystem::temp_directory_path() / ("eawr-shader-helper-" + std::to_string(GetCurrentProcessId()) + ".txt");
@@ -247,6 +359,125 @@ void misbehaving(const std::filesystem::path& program_path) {
         const bool written = std::filesystem::remove(file, error);
         check(!written && refused(result, compile, DiagnosticReason::invalid_shader), "no file, no child process, no memory over the limit");
     }
+}
+// EAWR.exe is started as the helper only when the file says that it belongs to this build, and nobody can change it meanwhile.
+void other_program(const std::filesystem::path& program_path) {
+    const auto bytes = vertex();
+    const auto program = eawr::assets::read_shader_program(bytes).value();
+    const auto asked = asked_for(options());
+    mode(L"answers");
+    const auto absent = [&](const std::filesystem::path& file, const std::string& build, const std::string_view line, const std::string& what) {
+        auto one = settings(file);
+        one.role_build = build;
+        Helper helper(one);
+        const auto begin = Clock::now();
+        check(refused(helper.translate(program, asked), DiagnosticPhase::package_load, DiagnosticReason::dependency_unavailable)
+            && helper.starts() == 0U && helper.cannot_run() && !helper.take_failure(), what);
+        const auto note = helper.take_note();
+        check(note.find(line) != std::string::npos, what + ": " + note);
+        check(Clock::now() - begin < std::chrono::seconds(4), what + " is known at once");
+    };
+    absent(program_path, "0.3.16+2222222222222222222222222222222222222222+gcsync1", "another version", "the same version of another commit is not started");
+    absent(program_path, "0.3.17+1111111111111111111111111111111111111111+gcsync1", "another version", "another version of the same commit is not started");
+    absent(program_path, "0.3.16", "another version", "the whole identity counts, not its beginning");
+    absent(program_path, std::string(fake_build) + std::string(80, 'x'), "another version", "an identity that no record can hold");
+    std::wstring self(32768, L'\0');
+    self.resize(GetModuleFileNameW(nullptr, self.data(), static_cast<DWORD>(self.size())));
+    absent(std::filesystem::path(self).parent_path() / "no-such-launcher.exe", fake_build, "missing", "a program that is not there");
+    const auto copy = std::filesystem::temp_directory_path() / ("eawr-role-" + std::to_string(GetCurrentProcessId()) + ".exe");
+    std::filesystem::copy_file(program_path, copy, std::filesystem::copy_options::overwrite_existing);
+    {
+        // Somebody writes to it right now, as an update does.
+        const auto writer = CreateFileW(copy.c_str(), GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        check(writer != INVALID_HANDLE_VALUE, "the copy can be written");
+        absent(copy, fake_build, "could not start", "a program that is being written");
+        CloseHandle(writer);
+    }
+    {
+        auto one = settings(copy);
+        one.role_build = fake_build;
+        Helper helper(one);
+        check(refused(helper.translate(program, asked), DiagnosticPhase::stage_compile, DiagnosticReason::invalid_shader) && helper.starts() == 1U, "then it starts");
+    }
+    std::error_code error;
+    std::filesystem::remove(copy, error);
+    check(!GetEnvironmentVariableW(helper::role_variable, nullptr, 0), "the sign is only in the child's environment");
+}
+// Starts that the system does not let go: they never pile up, whoever gives them up, and leave nothing behind when they come back.
+void starts_that_hang(const std::filesystem::path& program_path) {
+    using Outcome = helper::ChildStart::Outcome;
+    mode(L"answers");
+    const auto copy = std::filesystem::temp_directory_path() / ("eawr-held-" + std::to_string(GetCurrentProcessId()) + ".exe");
+    HeldProgram held(program_path, copy);
+    check(held.held(), "the program can be held");
+    const auto none_under_way = [] {
+        for (int tries = 0; tries < 400 && helper::starts_under_way() != 0; ++tries) std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        return helper::starts_under_way() == 0;
+    };
+    const auto start = [&](const std::filesystem::path& file, const std::chrono::milliseconds limit, const std::atomic<bool>* cancelled) {
+        helper::Child child;
+        const helper::ChildPlan plan{.program = file.wstring(), .role_build = fake_build, .role = helper::role_shader, .argument = L"C:\\none",
+            .shared_bytes = sizeof(helper::Exchange) + helper::capacity, .memory_bytes = std::size_t{128U} * 1024U * 1024U, .head = {}, .body = {}};
+        const auto outcome = helper::start_child(plan, limit, cancelled, child).outcome;
+        check((outcome == Outcome::started) == static_cast<bool>(child.process), "a child only with a start");
+        return outcome;
+    };
+    const std::atomic<bool> already{true};
+    check(start(copy, std::chrono::seconds(20), &already) == Outcome::cancelled && helper::starts_under_way() == 0, "who is cancelled starts nothing");
+    {
+        std::atomic<bool> cancelled{false};
+        std::thread later([&] { std::this_thread::sleep_for(std::chrono::milliseconds(200)); cancelled = true; });
+        const auto outcome = start(copy, std::chrono::seconds(20), &cancelled);
+        later.join();
+        check(outcome == Outcome::cancelled && helper::starts_under_way() == 1, "a cancel during the start leaves one");
+    }
+    check(start(program_path, std::chrono::seconds(20), nullptr) == Outcome::started && helper::starts_under_way() == 1, "another start still finds a place");
+    check(start(copy, std::chrono::milliseconds(200), nullptr) == Outcome::timed_out && helper::starts_under_way() == 2, "a second one that hangs");
+    for (int more = 0; more < 5; ++more) {
+        const auto begin = Clock::now();
+        check(start(copy, std::chrono::seconds(20), nullptr) == Outcome::busy && start(program_path, std::chrono::seconds(20), nullptr) == Outcome::busy
+            && helper::starts_under_way() == 2 && Clock::now() - begin < std::chrono::seconds(4), "no third one, and it is known at once");
+    }
+    {
+        Helper asked(settings(program_path));
+        const auto bytes = vertex();
+        check(refused(asked.translate(eawr::assets::read_shader_program(bytes).value(), asked_for(options())), DiagnosticPhase::package_load, DiagnosticReason::dependency_unavailable)
+            && asked.take_note().find("still holds earlier starts") != std::string::npos, "the log says why");
+    }
+    held.release();
+    check(none_under_way(), "both come back and free their places");
+    check(start(copy, std::chrono::seconds(20), nullptr) == Outcome::started, "then it starts again");
+    std::error_code error;
+    for (int tries = 0; tries < 100 && !std::filesystem::remove(copy, error); ++tries) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    check(!std::filesystem::exists(copy, error), "no late helper keeps the program open");
+}
+// The libraries of the one child this process has, by file name.
+std::string child_libraries() {
+    DWORD child{};
+    const auto processes = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    check(processes != INVALID_HANDLE_VALUE, "the processes can be listed");
+    PROCESSENTRY32W entry{};
+    entry.dwSize = sizeof(entry);
+    for (BOOL more = Process32FirstW(processes, &entry); more; more = Process32NextW(processes, &entry))
+        if (entry.th32ParentProcessID == GetCurrentProcessId()) child = entry.th32ProcessID;
+    CloseHandle(processes);
+    check(child != 0U, "the helper is running");
+    HANDLE modules = INVALID_HANDLE_VALUE;
+    for (int tries = 0; tries < 20 && modules == INVALID_HANDLE_VALUE; ++tries) {
+        modules = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, child);
+        if (modules == INVALID_HANDLE_VALUE) std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    }
+    check(modules != INVALID_HANDLE_VALUE, "its libraries can be listed");
+    std::string names;
+    MODULEENTRY32W module{};
+    module.dwSize = sizeof(module);
+    for (BOOL more = Module32FirstW(modules, &module); more; more = Module32NextW(modules, &module)) {
+        for (const auto* letter = module.szModule; *letter; ++letter)
+            names += static_cast<char>(*letter >= L'A' && *letter <= L'Z' ? *letter - L'A' + L'a' : *letter);
+        names += ' ';
+    }
+    CloseHandle(modules);
+    return names;
 }
 std::wstring test_package() {
     std::wstring package(32768, L'\0');
@@ -299,7 +530,7 @@ int real(const std::filesystem::path& program_path) {
         Runtime runtime;
         check(runtime.verify(package) == Status::verified && !runtime.verified_lock_sha256().empty(), "the package is verified: " + runtime.diagnostic());
         check(!runtime.public_export(Backend::vkd3d, "vkd3d_shader_compile"), "a verified package has no functions");
-        const auto client = std::make_shared<Helper>(HelperSettings{.program = program_path.wstring(), .package = package});
+        const auto client = std::make_shared<Helper>(HelperSettings{.program = program_path.wstring(), .package = package, .role_build = role_build});
         CompilerSession session(std::move(runtime), client);
         check(compiler_identity(session).has_value() && client->starts() == 0U, "the identity needs no helper");
         check(!prepare_stage(session, program, options()).request, "a scan needs the libraries");
@@ -310,6 +541,13 @@ int real(const std::filesystem::path& program_path) {
         const auto second = translate_stage(session, program, options());
         const auto end = Clock::now();
         check(second.artifact && client->starts() == 1U, "one helper translates both");
+        if (!role_build.empty()) {
+            const auto names = child_libraries();
+            std::cout << "libraries of the role: " << names << '\n';
+            check(names.find("libvkd3d-shader-1.dll") != std::string::npos, "the translator runs in the child");
+            for (const auto* window : {"user32.dll", "shell32.dll", "ole32.dll", "combase.dll", "comctl32.dll", "gdi32.dll", "advapi32.dll"})
+                check(names.find(window) == std::string::npos, std::string("the role does not load ") + window);
+        }
         outside = *encode_stage_result(*first.artifact).bytes;
         check(encode_stage_result(*second.artifact).bytes == outside, "the same stage gives the same bytes");
         const auto ms = [](const auto time) { return std::chrono::duration_cast<std::chrono::milliseconds>(time).count(); };
@@ -335,11 +573,29 @@ int main(int argc, char** argv) {
         const std::string_view what = argc > 1 ? argv[1] : "";
 #ifdef _WIN32
         if (what == "--fake" && argc == 3) { misbehaving(argv[2]); std::cout << "a misbehaving helper leaves the game running\n"; return 0; }
+        if (what == "--fake-role" && argc == 3) {
+            role_build = fake_build;
+            misbehaving(argv[2]);
+            other_program(argv[2]);
+            starts_that_hang(argv[2]);
+            std::cout << "a program in its helper role is held to the same\n";
+            return 0;
+        }
         if (what == "--package-env" && argc == 3) return real(argv[2]);
+        if (what == "--package-role" && argc == 3) {
+            // Both come from the same commit, so the launcher has to hold the identity that the game asks for. This needs no package.
+            role_build = std::string(eawr::core::build_identity());
+            std::ifstream file(argv[2], std::ios::binary);
+            const std::string bytes{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+            check(helper::offers_role(std::as_bytes(std::span(bytes)), role_build), "EAWR.exe offers the role for " + role_build);
+            return real(argv[2]);
+        }
         if (what == "--other-package" && argc == 3) return other_package(argv[2]);
 #endif
         check(what.empty(), "unknown arguments");
         byte_forms();
+        launch_wait_forms();
+        retry_forms();
         std::cout << "the byte forms of the helper pass\n";
         return 0;
     } catch (const std::exception& error) {

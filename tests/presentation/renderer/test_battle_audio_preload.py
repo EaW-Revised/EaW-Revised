@@ -329,11 +329,15 @@ class AudioPreloadSourceTests(unittest.TestCase):
         # event() notes the cue for the type being bound: skipping a key another type already bound would leave this
         # type's footsteps and motors out of its look-ahead.
         source = (ROOT / 'apps/viewer/src/battle_audio_prepare.cpp').read_text(encoding='utf-8')
-        rows = source[source.index('if (options_.land && !animation_sfx_.empty()) {'):]
+        rows = source[source.index('const auto bind_clip_rows = ['):]
         rows = rows[:rows.index('surface_cues_.emplace(key, cues);')]
         self.assertIn('if (!asked.emplace(row.surface, key).second) continue;', rows)
         self.assertIn('animation_cues_.emplace(key, event(row.name, where));', rows)
         self.assertNotIn('_cues_.contains(', rows)
+        # What was asked already is noted anew for each type, inside the loop over the types.
+        types = source[source.index('if (options_.land && !animation_sfx_.empty()) {'):]
+        types = types[:types.index('bind_clip_rows(rows, asked, where);')]
+        self.assertIn('AskedRows asked;', types)
 
     def test_runtime_paths_queue_instead_of_opening_files(self):
         source = (ROOT / 'apps/viewer/src/battle_audio_prepare.cpp').read_text(encoding='utf-8')

@@ -40,6 +40,16 @@ struct DerivedStamp final {
     friend bool operator==(const DerivedStamp&, const DerivedStamp&) = default;
 };
 
+// For tests. merge_copied() is called once per merge, on the merging thread and without the store's lock, when the merged copy
+// is complete and not yet published. The merge waits for it to return, so a test can hold a merge open while other threads
+// look up. It must not call flush() or finish().
+class DerivedMergeObserver {
+public:
+    virtual void merge_copied() = 0;
+protected:
+    ~DerivedMergeObserver() = default;
+};
+
 struct DerivedStoreOptions final {
     std::string folder_utf8;               // empty: memory only (still correct, nothing persists)
     std::array<std::uint8_t, 16> epoch{};  // a segment of another epoch is ignored (engine build, extractor version)
@@ -59,6 +69,7 @@ struct DerivedStoreOptions final {
     std::chrono::milliseconds flush_interval{10'000};
     unsigned compact_after_segments{8};
     bool writer_thread{true};              // false: records are written only by flush()
+    DerivedMergeObserver* merge_observer{}; // for tests; not owned, must outlive the store
 };
 
 struct DerivedStoreStats final {

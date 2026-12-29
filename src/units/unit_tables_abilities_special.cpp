@@ -12,6 +12,47 @@
 
 namespace eawr::units::unit_tables_detail {
 
+sim::tactical::AbilityLook Loader::ability_look(const std::string& owner, const AbilityFields& read) {
+    using LightKind = sim::tactical::HealingLightKind;
+    const auto light = [&](const std::string& side) {
+        sim::tactical::AbilityLight result;
+        const auto kind = read(side + "_Light_Effect_Type");
+        if (iequals(kind, "Linear_Pulse")) result.kind = LightKind::linear_pulse;
+        else if (iequals(kind, "Two_Way_Pulse")) result.kind = LightKind::two_way_pulse;
+        else if (!iequals(kind, "Color_Flash")) return result;
+        const auto colour = [&](const std::string& tag) {
+            std::array<Fixed, 3> channels{};
+            const auto values = tokens(read(tag));
+            for (std::size_t i = 0; i < std::min(values.size(), channels.size()); ++i)
+                channels[i] = real(owner, tag, values[i]).value_or(Fixed{});
+            return channels;
+        };
+        const auto number = [&](const std::string& tag, const std::int64_t absent) {
+            const auto value = read(tag);
+            return value.empty() ? absent : real(owner, tag, value).value_or(Fixed{}).raw();
+        };
+        result.colour = colour(side + "_Light_Effect_Color");
+        if (result.kind == LightKind::two_way_pulse) result.colour2 = colour(side + "_Light_Effect_Color2");
+        constexpr std::int64_t rate = sim::tactical::logical_frames_per_second;
+        const auto seconds = std::clamp<std::int64_t>(number(side + "_Light_Effect_Duration", 0), 0,
+            static_cast<std::int64_t>(sim::tactical::max_ability_frames) * Fixed::scale / rate);
+        result.frames = static_cast<std::uint32_t>((seconds * rate + Fixed::scale / 2) / Fixed::scale);
+        result.pulses = static_cast<std::uint32_t>(std::clamp<std::int64_t>(
+            number(side + "_Light_Effect_Pulse_Count", Fixed::scale) / Fixed::scale, 1, 65535));
+        return result;
+    };
+    sim::tactical::AbilityLook look;
+    look.activate_sfx = read("SFXEvent_Activate");
+    look.target_sfx = read("SFXEvent_Target_Affected");
+    look.owner_particle = read("Owner_Particle_Effect");
+    look.target_particle = read("Target_Particle_Effect");
+    look.owner_bones = tokens(read("Owner_Particle_Bone_Name"));
+    look.target_bones = tokens(read("Target_Particle_Bone_Name"));
+    look.owner_light = light("Owner");
+    look.target_light = light("Target");
+    return look;
+}
+
 void Loader::load_special_healing(UnitType& unit, sim::tactical::SpecialAbilityProfile& special, const AbilityFields& child_text) {
     const auto special_kind = special.kind;
     if (special_kind == sim::tactical::SpecialAbilityKind::force_healing) {

@@ -15,7 +15,8 @@ its duties are met by separate shared libraries with the licence, the build opti
 ## Runtime playback and validation, 2026-10-30
 
 The viewer can play Bink 1 HUD movies using the player's installed `bink2w64.dll`
-in a bounded helper process. It validates inputs before handing them to the helper,
+in a bounded helper process, which in an installed game is `EAWR.exe` in its helper role
+([SHP-10 to SHP-15](../behaviour/shader-helper.md)). It validates inputs before handing them to the helper,
 keeps decoding off the render thread, and falls back to the converted Theora cache
 when direct playback fails. Failure leaves the portrait empty without stopping
 speech or gameplay and records load note `EAWR-LOAD-1237`. The tested DLL exposes
@@ -243,7 +244,8 @@ required for the visible portrait placement and blend comparison.
 Story bindings (2026-12-03): `MULTIMEDIA` parameter 9 and `COMMANDBAR_MOVIE` reach the movie slot of the command bar the
 player sees (the galaxy's `Movie_galactic`, or the running battle's `Movie_tactical`) as story presentation requests, and
 `STOP_COMMANDBAR_MOVIE` ends the movie. A story movie is prepared by name when its request arrives, shows once its first
-frames are ready, loops or plays once by its flag, and is tied to no speech. A voiced corruption outcome (WGCH-09/128,
+frames are ready, loops or plays once by its flag, and is tied to no speech. In the
+galactic slot every movie stands still exactly while the galaxy's speech is held (WST-109). A voiced corruption outcome (WGCH-09/128,
 WGM-81) shows the planet's `Corruption_N_Success_Bink_Hologram_Name` or `Corruption_N_Failure_Bink_Hologram_Name` in the
 galactic slot, looping while its speech is queued or playing (SND-69 external admission). The original voices an outcome and
 shows its hologram only while the planet's `ENABLE_GALACTIC_CORRUPTION_HOLOGRAM` flag is on, which defaults to on and which

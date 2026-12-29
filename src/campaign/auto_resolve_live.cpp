@@ -1159,6 +1159,11 @@ core::Result<LiveConflictAdapters> make_stock_auto_resolver(const vfs::Vfs& file
         }
         const auto* campaign = p->data.campaign(p->plan.campaign_name()); if (!campaign) return fail<std::optional<RecordedAdmission>>("missing campaign admission rules");
         inputs.tutorial_disables_auto = campaign->tutorial.value_or(false);
+        // WST-146: the local tutorial player gets no auto-resolve choice either.
+        if (const auto* control = snapshot.control(); control && p->plan.mode() == CampaignSetupMode::single_player)
+            if (const auto local = p->plan.solo_reference_human())
+                inputs.tutorial_disables_auto = inputs.tutorial_disables_auto || std::any_of(control->players.begin(), control->players.end(),
+                    [&](const auto& row) { return row.player == *local && row.tutorial; });
         inputs.story_restricts_auto = campaign->is_autoresolve_allowed == false; // WAR-03/75: the location list only gates UI.
         inputs.custom_option = p->plan.auto_resolve(); // WAR-03/06, WGP-71
         // WAR-04: overrun is weighed only in single player with a nonzero authored multiple; the powers are read only then.
@@ -1374,6 +1379,9 @@ core::Result<void> install_live_conflict_adapters(GameSession& game, const vfs::
         };
         layer.decorate = [space](const ConflictRecord& record, const sim::tactical::TacticalSession& battle, BattleResult& result) {
             return space->decorate_result(record, battle, result);
+        };
+        layer.built = [space](const ConflictRecord& record, const sim::tactical::TacticalSession& battle, const auto before, const auto gone) {
+            return space->built_changes(record, battle, before, gone);
         };
         layer.pending_retreat = [space](const ConflictRecord& record) {
             return space->pending_retreat(record);

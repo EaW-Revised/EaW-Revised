@@ -90,6 +90,16 @@ void GalacticSession::Impl::dispatch_ground_ability(EntityId supplied, PlanetId 
             }
             if (kind == AbilityKind::black_market && market_restricted(target)) continue; // WGEP-139
             if (!ground_ability_enabled(*profile, *service, kind, (ai_slicer && kind == AbilityKind::technology_theft) || (human_market && kind == AbilityKind::black_market))) continue;
+            // Unlisted abilities are retained for computer landings. On a human landing they must
+            // neither reject the order nor prevent the next passenger from opening a menu.
+            if (ai_purchaser && ai_purchaser->human
+                && (kind == AbilityKind::superweapon_hack || kind == AbilityKind::structure_sabotage)) {
+                const auto& host = *setup.ability_host;
+                const bool hack = kind == AbilityKind::superweapon_hack;
+                const auto& names = hack ? host.activated_hack_abilities : host.activated_sabotage_abilities;
+                const auto& name = hack ? profile->hack->name : profile->sabotage->name;
+                if (std::find(names.begin(), names.end(), name) == names.end()) continue;
+            }
             // WGCH-187: neutralization is ground-activated for every seat. A human's drop or landing opens its menu, an AI's
             // chooses and executes in the same step (WGCH-24/93, ability_neutralize.cpp).
             if (kind == AbilityKind::technology_theft || kind == AbilityKind::system_spy || kind == AbilityKind::credit_siphon) {
@@ -327,6 +337,12 @@ core::Result<void> validate_ability_host(const GalacticSetup& setup) {
         if (!t.type || t.type <= previous) return bad();
         previous = t.type;
     }
+    if (host.generic_hero_types.size() > galactic_max_objects) return bad();
+    previous = 0;
+    for (const auto type : host.generic_hero_types) {
+        if (!type || type <= previous) return bad();
+        previous = type;
+    }
     for (const auto& p : host.profiles) {
         if (p.sabotage && (p.sabotage->name.empty() || p.sabotage->name.size() > 4096 || p.sabotage->name.find('\0') != std::string::npos
             || p.sabotage->cost_factor.raw() < 0 || !setup.control || !setup.production || !setup.economy_corruption)) return bad();
@@ -395,13 +411,14 @@ void GalacticSession::Impl::voice_ability_result(const GalacticFeedbackNotice::K
     feedback_notice_handler({kind, owner, planet, preceding_events});
 }
 void GalacticSession::Impl::show_ability_effect(const AbilityKind kind, const PlanetId planet, const std::size_t preceding_events,
-    const bool revealed_only) {
+    const bool revealed_only, const CensusObject* bearer) {
     if (!feedback_notice_handler || !observer) return;
     for (const auto human : observer->human_observers) {
         if (revealed_only && std::none_of(observer->records.begin(), observer->records.end(), [&](const auto& row) {
             return row.player == human && row.planet == planet && row.discovered; })) continue;
         GalacticFeedbackNotice notice{}; notice.kind = GalacticFeedbackNotice::Kind::ability_effect; notice.player = human;
         notice.planet = planet; notice.ability = kind; notice.preceding_events = preceding_events;
+        if (bearer) { notice.actor_type = bearer->current_type; notice.acting_player = bearer->owner; }
         feedback_notice_handler(notice);
     }
 }
@@ -453,7 +470,7 @@ void GalacticSession::Impl::refresh_ability_actor(const CensusObject& row) {
     sync_auto_spies(row.id, row.current_type, &row);
     const bool same_profile = state && state->type == row.current_type;
     if (!same_profile) {
-        if (!state && ability_host->actors.size() >= galactic_max_objects) { failed = true; return; }
+        if (!state && ability_host->actors.size() >= galactic_max_objects) return stop("too many ability actors");
         put(ability_host->actors, AbilityActorState{row.id, row.current_type, profile->has_market && profile->initially_enabled, false,
             profile->theft && profile->theft->initially_enabled, false,
             profile->corruption && profile->corruption->initially_enabled, false,
@@ -481,7 +498,7 @@ void GalacticSession::Impl::refresh_ability_actor(const CensusObject& row) {
     // Unrelated sparse actor facts must not erase the retained execution marker.
     if (!same_profile) { value.despawn_requested = false; value.prepared_absence = {}; }
     if (before && *before == value) return;
-    if (!before && economy_corruption->buyers.size() >= galactic_max_objects) { failed = true; return; }
+    if (!before && economy_corruption->buyers.size() >= galactic_max_objects) return stop("too many black-market buyers");
     put(economy_corruption->buyers, std::move(value), [](const auto& p) { return p.buyer; });
     dirty[static_cast<std::size_t>(StateSection::economy_corruption)] = true;
 }
@@ -507,6 +524,16 @@ void GalacticSession::Impl::lose_ability_actor(EntityId id) {
         if (menu->active) { menu->active = false; dirty[static_cast<std::size_t>(StateSection::economy_corruption)] = true; }
     }
     // Keep prepared facts: execution performs a live actor check; loss is not repricing.
+}
+bool GalacticSession::Impl::generic_hero(const TypeId type) const {
+    const auto& generics = setup.ability_host->generic_hero_types;
+    return std::binary_search(generics.begin(), generics.end(), type);
+}
+// Only a hero whose current type has the generic mark is captured: the named mark neither protects it nor is its absence enough.
+// A planet that does not author the flag captures nothing (off by default, WGCH-25).
+bool GalacticSession::Impl::planet_captures(const CensusObject& actor, const PlanetId planet) const {
+    const auto* content = find(setup.ability_host->theft_planets, planet, [](const auto& row) { return row.planet; });
+    return content && content->auto_capture_minor.value_or(false) && generic_hero(actor.current_type);
 }
 std::optional<HeroDefeat> GalacticSession::Impl::prepare_ability_defeat(const CensusObject& actor_value, math::Fixed absence, bool bypass) {
     HeroDefeat defeat; defeat.bypass_companions = bypass;
@@ -693,7 +720,7 @@ void GalacticSession::Impl::execute_ability(const GameCommand& command, std::uin
         execute_black_market({command.key, PrepareBlackMarket{actor, planet}}, tick, events);
         if (failed || events.size() == before || events.back().kind == GalacticEventKind::command_rejected) return;
         const auto* menu = find(economy_corruption->menus, actor, [](const auto& p) { return p.buyer; });
-        if (!menu) { failed = true; return; }
+        if (!menu) return stop("the prepared black-market menu is missing");
         const auto request = ability_host->next_request++;
         put(ability_host->preparations, AbilityPreparation{request, actor, planet, menu->offers, menu->absence, true, AbilityKind::black_market, {}},
             [](const auto& p) { return p.actor; });
@@ -764,7 +791,7 @@ void GalacticSession::Impl::execute_ability(const GameCommand& command, std::uin
     retained->open = false; changed();
     if (profile->market.causes_despawn) {
         auto consumed = ability_consumption_handler(defeat);
-        if (!consumed) { failed = true; return; }
+        if (!consumed) return stop(consumed.error());
     }
     put(ability_host->results, AbilityResult{ability_host->next_request++, prepared.preparation,
         actor, prepared.planet, actor_value.owner, prepared.item, AbilityOutcome::purchased}, [](const auto& p) { return p.actor; });

@@ -1,6 +1,7 @@
 #include "eawr/presentation/shader_activation.hpp"
 #include "eawr/presentation/translator_state.hpp"
 #include "eawr/core/sha256.hpp"
+#include <algorithm>
 #include <chrono>
 #include <iostream>
 #include <stdexcept>
@@ -152,6 +153,72 @@ void work_by_layer() {
         REQUIRE(generation->effects[index].input.bytes.empty());
     }
 }
+// SAC-42: several variants are begun before the first is confirmed; the answer is the same as one at a time.
+void confirmed_in_order() {
+    struct Named final : Artifact { std::string name; };
+    for (const std::size_t together : {std::size_t{0}, std::size_t{1}, std::size_t{3}, std::size_t{99}}) {
+        std::size_t begun = 0, confirmed = 0, most = 0;
+        std::vector<std::string> order;
+        Operations plan{[](const Input&, const Cancellation&) { return Prepared{payload(), {{0, 0}, {1, 0}}, {}}; },
+            [&](const Input& effect, const Prepared&, const Variant variant, const Cancellation&) {
+                if (effect.effect == "d") return Admitted{}; // refused before anything is begun
+                auto made = std::make_shared<Named>(); made->name = effect.effect + std::to_string(variant.technique);
+                most = std::max(most, ++begun - confirmed);
+                return Admitted{made, {}};
+            }};
+        plan.together = together;
+        plan.confirm = [&](const Input& effect, const Artifact& artifact, const Cancellation&) {
+            const auto& name = dynamic_cast<const Named&>(artifact).name;
+            REQUIRE(name.starts_with(effect.effect));
+            order.push_back(name); ++confirmed;
+            if (name == "b1") return std::vector<Diagnostic>{{report::FailureStage::godot_admission, report::Reason::admission_failure}};
+            return std::vector<Diagnostic>{};
+        };
+        Job job(1, "chain", {input("a"), input("b"), input("c"), input("d")}, plan);
+        std::size_t finished = 0;
+        while (job.progress().state == State::running) {
+            job.step(1);
+            REQUIRE(job.finished_effects() >= finished && (confirmed == 6U || !job.result()));
+            finished = job.finished_effects();
+            REQUIRE(finished <= confirmed / 2U + 1U); // an effect with an unconfirmed variant is not finished
+        }
+        REQUIRE(job.progress().state == State::complete && finished == 4U && begun == 6U);
+        REQUIRE((order == std::vector<std::string>{"a0", "a1", "b0", "b1", "c0", "c1"}));
+        REQUIRE(most == std::min<std::size_t>(std::max<std::size_t>(together, 1U), 6U));
+        REQUIRE(job.progress().admitted == 5U && job.progress().failed_variants == 3U && job.progress().variants == 8U);
+        const auto generation = job.result();
+        REQUIRE(route(generation->effects[1], {0, 0}) == report::Route::translated);
+        REQUIRE(route(generation->effects[1], {1, 0}) == report::Route::surface_omitted);
+        REQUIRE(!generation->effects[1].variants[1].artifact && generation->effects[1].variants[1].diagnostics.size() == 1U);
+        Job stopped(2, "chain", {input("a")}, plan);
+        stopped.step(2); stopped.cancel(); stopped.step(100);
+        REQUIRE(stopped.progress().state == State::cancelled && !stopped.result());
+    }
+}
+// SAC-42: a begun variant that does not draw gives its room back; the one that found none is asked again, as one at a time.
+void room_comes_back() {
+    for (const std::size_t together : {std::size_t{1}, std::size_t{4}}) for (const bool draws : {false, true}) {
+        std::size_t used = 0;
+        struct Room final : Artifact { std::size_t& used; explicit Room(std::size_t& count) : used(count) { ++used; } ~Room() override { --used; } };
+        Operations plan{[](const Input&, const Cancellation&) { return Prepared{payload(), {{0, 0}}, {}}; },
+            [&](const Input&, const Prepared&, Variant, const Cancellation&) {
+                if (used == 2U) return Admitted{{}, {{report::FailureStage::godot_admission, report::Reason::budget_exceeded}}, true};
+                return Admitted{std::make_shared<Room>(used), {}};
+            }};
+        plan.together = together;
+        plan.confirm = [&](const Input& effect, const Artifact&, const Cancellation&) {
+            if (draws || effect.effect != "b") return std::vector<Diagnostic>{};
+            return std::vector<Diagnostic>{{report::FailureStage::godot_admission, report::Reason::admission_failure}};
+        };
+        Job job(1, "chain", {input("a"), input("b"), input("c")}, plan);
+        for (std::size_t steps = 0; job.progress().state == State::running; ++steps) { REQUIRE(steps < 20U); job.step(1); }
+        const auto generation = job.result();
+        REQUIRE(generation && job.progress().admitted == 2U && job.progress().failed_variants == 1U);
+        const auto& last = generation->effects[2].variants[0];
+        REQUIRE((last.route == report::Route::translated) == !draws);
+        REQUIRE(last.diagnostics.size() == (draws ? 1U : 0U) && (!draws || last.diagnostics[0].reason == report::Reason::budget_exceeded));
+    }
+}
 // SAC-41: the translator worked at the start and is lost in the middle of a load, for good after the third failure.
 void translator_lost_in_the_middle() {
     std::size_t preparations = 0, admissions = 0;
@@ -242,6 +309,6 @@ void prepare_beside_the_frames() {
 }
 }
 int main() {
-    try { work_by_layer(); translator_lost_in_the_middle(); reasons_in_one_run(); prepare_beside_the_frames(); deterministic_work_and_routes(); policy_and_missing(); publication_and_cancellation(); limits_and_failure(); }
+    try { work_by_layer(); confirmed_in_order(); room_comes_back(); translator_lost_in_the_middle(); reasons_in_one_run(); prepare_beside_the_frames(); deterministic_work_and_routes(); policy_and_missing(); publication_and_cancellation(); limits_and_failure(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }

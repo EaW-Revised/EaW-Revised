@@ -4,6 +4,7 @@
 #include <atomic>
 #include <chrono>
 #include <compare>
+#include <deque>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -59,6 +60,7 @@ struct Prepared {
 struct Admitted {
     std::shared_ptr<const Artifact> artifact;
     std::vector<Diagnostic> diagnostics;
+    bool no_room{}; // refused for a limit that begun variants count against: final only once none of them is left (SAC-42)
 };
 struct VariantResult {
     Variant variant;
@@ -114,6 +116,10 @@ struct Cancellation {
 struct Operations {
     std::function<Prepared(const Input&, const Cancellation&)> prepare;
     std::function<Admitted(const Input&, const Prepared&, Variant, const Cancellation&)> admit;
+    // SAC-42: with `confirm`, admit only begins the prewarm and confirm ends it: the variant counts as admitted once confirm
+    // answers without a diagnostic. Up to `together` variants are between the two; the oldest is confirmed first.
+    std::function<std::vector<Diagnostic>(const Input&, const Artifact&, const Cancellation&)> confirm{};
+    std::size_t together{1U};
 };
 // Runs prepare on a thread of its own, one effect at a time, and answers `pending`
 // until it is done. A step waits up to `wait` for it, so work that takes less costs
@@ -129,13 +135,13 @@ public:
     Job(std::uint64_t id, std::string chain_identity, std::vector<Input> inputs,
         Operations operations, Limits limits = {}, bool gaps_only = false, std::vector<std::string> unchecked = {});
     // Single worker owns step/progress/result. Other threads may cancel only.
-    // One unit is one prepare or one admission/prewarm, including failed calls.
+    // One unit is one prepare, one admission/prewarm or one confirmation, including failed calls.
     // The effects of one layer are worked on together; the result keeps its order.
     void step(std::size_t work_budget);
     void cancel() noexcept;
     [[nodiscard]] Progress progress() const noexcept { return progress_; }
     // Effects that need no further step, of progress().effects.
-    [[nodiscard]] std::size_t finished_effects() const noexcept { return effect_; }
+    [[nodiscard]] std::size_t finished_effects() const noexcept { return begun_.empty() ? effect_ : begun_.front().place; }
     // The last step ended while prepare is still at work on another thread.
     [[nodiscard]] bool waiting() const noexcept { return waiting_; }
     [[nodiscard]] std::shared_ptr<const Generation> result() const;
@@ -150,7 +156,13 @@ private:
     std::vector<std::size_t> order_; // effect_ counts in this order
     std::size_t effect_{}, variant_{}, diagnostic_count_{};
     bool preparing_{true}, waiting_{};
+    struct Begun { std::size_t place{}, variant{}; }; // place counts in order_, like effect_
+    std::deque<Begun> begun_; // admitted and not confirmed, the oldest first
     void advance();
+    bool confirm_one_{}; // the next admission waits for room
+    void end_when_done();
+    [[nodiscard]] bool confirms_next() const noexcept;
+    void confirm();
     bool retain(std::size_t count);
 };
 class Publisher final {

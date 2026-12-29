@@ -1,9 +1,11 @@
 #include "skirmish_start_support.hpp"
+#include "../../src/sim/tactical/combat_internal.hpp"
 #include "../../apps/viewer/src/space_removed_records.hpp"
 #include "../../apps/viewer/src/land_point_models.hpp"
 #include "eawr/core/build_identity.hpp"
 #include "eawr/core/result.hpp"
 #include "eawr/core/diagnostic.hpp"
+#include "eawr/data/xml.hpp"
 #include "eawr/sim/match_identity.hpp"
 #include "eawr/sim/world.hpp"
 #include "eawr/sim/math/geometry.hpp"
@@ -12,6 +14,7 @@
 #include "eawr/sim/tactical/fog_cells.hpp"
 #include "eawr/sim/tactical/types.hpp"
 #include "eawr/units/unit_tables_common.hpp"
+#include "eawr/units/revised_fixes.hpp"
 #include "eawr/units/unit_tables_combat.hpp"
 
 #include <algorithm>
@@ -425,7 +428,81 @@ void synthetic_lookup_only_types() {
     expect(contains(rules.starbase_types, "Station_A"), "SSU-09: the roster's own station still counts");
 }
 
+static void synthetic_route_boxes() {
+    using Mode = eawr::units::RouteBoxMode;
+    using Domain = tactical::BattleDomain;
+    auto tables = synthetic_tables();
+    auto& ship = tables.units[3];
+    auto& box = ship.footprint;
+    box.collision_x = whole(138);
+    box.collision_y = whole(608);
+    ship.multisample_fow = true;
+    const auto original = eawr::units::content_identity(tables);
+    eawr::units::RevisedFixes settings;
+    box.route_box = settings.resolve({}, ship, Domain::space);
+    expect(original == eawr::units::content_identity(tables), "Off preserves unit identity");
+    settings.global = Mode::always;
+    box.route_box = settings.resolve({}, ship, Domain::space);
+    expect(original != eawr::units::content_identity(tables), "resolved mode participates in unit identity");
+    auto excluded = ship;
+    excluded.kind = UnitKind::station;
+    expect(settings.resolve({}, excluded, Domain::space) == Mode::off, "station retains original fog and route box");
+    excluded.kind = UnitKind::ship;
+    excluded.movement.space_layer = "StaticObject";
+    excluded.footprint.hazard.nebula = true;
+    expect(settings.resolve({}, excluded, Domain::space) == Mode::off, "static hazard stays unchanged");
+    excluded = ship;
+    excluded.footprint.space_obstacle = true;
+    expect(settings.resolve({}, excluded, Domain::space) == Mode::off, "soft-radius obstacle stays unchanged");
+    excluded = ship;
+    excluded.footprint.collision_x.reset();
+    expect(settings.resolve({}, excluded, Domain::space) == Mode::off
+        && settings.resolve({}, ship, Domain::land) == Mode::off, "no model and land stay unchanged");
+
+    struct Example { std::optional<int> x, y; int off_x, off_y, missing_x, missing_y; };
+    for (const auto& row : {Example{{}, {}, 138, 608, 608, 138}, Example{750, {}, 750, 608, 750, 138},
+             Example{{}, 175, 138, 175, 608, 175}, Example{750, 175, 750, 175, 750, 175},
+             Example{0, 175, 138, 175, 608, 175}, Example{-1, -2, 138, 608, 608, 138}}) {
+        box.custom_hard_x = row.x ? std::optional{whole(*row.x)} : std::nullopt;
+        box.custom_hard_y = row.y ? std::optional{whole(*row.y)} : std::nullopt;
+        for (const auto mode : {Mode::off, Mode::missing_only, Mode::always}) {
+            box.route_box = mode;
+            const auto x = mode == Mode::off ? row.off_x : mode == Mode::always ? 608 : row.missing_x;
+            const auto y = mode == Mode::off ? row.off_y : mode == Mode::always ? 138 : row.missing_y;
+            expect(eawr::units::route_box_extents(box) == std::pair{whole(x), whole(y)}, "route box axis table");
+            ship.scale_factor = whole(2);
+            tables.units[4].footprint = box;
+            tables.units[2].footprint = box;
+            const auto combat = eawr::units::combat_table(tables);
+            const auto* target = combat ? combat.value().footprint(skirmish::type_id(ship.id)) : nullptr;
+            expect(target && target->x_extent == whole(2 * x) && target->y_extent == whole(2 * y)
+                && target->bow_extent == whole(2 * row.missing_x) && target->beam_extent == whole(2 * row.missing_y),
+                "approach pair scales once and single-axis target range stays unchanged");
+            for (const auto id : {"Fighter", "Fighter_Squadron"}) {
+                const auto* member = combat ? combat.value().footprint(skirmish::type_id(id)) : nullptr;
+                expect(member && member->x_extent == whole(row.off_x) && member->y_extent == whole(row.off_y),
+                    "squadron targeting keeps both original member and team pairs");
+            }
+            if (combat) {
+                const std::array<std::optional<tactical::TypeId>, 1> members{skirmish::type_id("Fighter")};
+                const auto team = tactical::detail::formation_target_footprint(combat.value(), nullptr, members, {});
+                expect(team && team.value().x_extent == whole(row.off_x) && team.value().y_extent == whole(row.off_y),
+                    "ideal squadron target box stays unchanged");
+            }
+            const auto sensors = skirmish::sensor_table(tables);
+            const auto sensor = std::find_if(sensors.begin(), sensors.end(), [&](const auto& profile) {
+                return profile.type_id == skirmish::type_id(ship.id);
+            });
+            expect(sensor != sensors.end() && target && sensor->half_extents == eawr::sim::math::Vec2{
+                target->x_extent, target->y_extent}, "multisample fog uses the scaled route box");
+        }
+    }
+    std::swap(box.collision_x, box.collision_y);
+    expect(eawr::units::route_box_extents(box) == std::pair{whole(138), whole(608)}, "wide ship stays wide");
+}
+
 void synthetic_start() {
+    synthetic_route_boxes();
     {
         auto selected_tables = synthetic_tables();
         auto selected_fixture = synthetic_fixture();
@@ -879,6 +956,64 @@ void synthetic_start() {
                 && ai_mismatch && ai_mismatch->message.find("ai-data") != std::string::npos,
                 "actual source-byte changes flip and name the right match domains");
         }
+        const auto lower = revised / "xml/RevisedFixes.xml";
+        const auto upper = mod / "xml/RevisedFixes.xml";
+        const std::vector<eawr::vfs::MountSpec> layers{mod_mount, revised_mount, mount};
+        const auto no_file = read_layers(layers);
+        std::ofstream(lower) << R"(<Revised_Fixes><Space_Route_Box Mode="Off"/></Revised_Fixes>)";
+        const auto off = read_layers(layers);
+        std::ofstream(lower) << R"(<Revised_Fixes><Space_Route_Box Mode="Always"/></Revised_Fixes>)";
+        std::ofstream(upper) << "<Revised_Fixes/>";
+        const auto active = read_layers(layers);
+        std::ofstream(lower) << R"(<Revised_Fixes><!-- same --><Space_Route_Box Mode="ALWAYS"/></Revised_Fixes>)";
+        const auto comment = read_layers(layers);
+        std::ofstream(lower) << R"(<Revised_Fixes><Space_Route_Box Mode="Missing_Only"/></Revised_Fixes>)";
+        const auto different = read_layers(layers);
+        expect(no_file && off && active && comment && different
+            && no_file.value().ai_data_digest == off.value().ai_data_digest
+            && active.value().ai_data_digest == comment.value().ai_data_digest
+            && active.value().ai_data_digest != different.value().ai_data_digest,
+            "merged settings hash lower copies and ignore comments and empty defaults");
+        write("xml/GameObjectFiles.xml", "<Game_Object_Files><File>ships.xml</File></Game_Object_Files>");
+        write("xml/ships.xml", R"(<Objects><SpaceUnit Name="Base"/><SpaceUnit Name="Parent"/><SpaceUnit Name="Own"/></Objects>)");
+        std::ofstream(lower) << R"(<Revised_Fixes><Space_Route_Box Mode="Missing_Only">
+            <Object Name="Base" Mode="Always"/><Object Name="Parent" Mode="Off"/></Space_Route_Box></Revised_Fixes>)";
+        std::ofstream(upper) << R"(<REVISED_FIXES><Bad/><space_route_box mode="Always">
+            <Object name="parent" mode="bad"/><Object Name="Unknown" Mode="Always"/>
+            <Object Name="Own" Mode="Off"/><Object Name="OWN" Mode="Missing_Only"/></space_route_box></REVISED_FIXES>)";
+        using Mode = eawr::units::RouteBoxMode;
+        const auto settings = [&](const eawr::data::Catalog* catalog = nullptr) {
+            auto files = eawr::vfs::Vfs::mount(layers);
+            std::vector<eawr::units::InputFile> consumed;
+            auto fixes = eawr::units::read_revised_fixes(files.value(), catalog, &consumed);
+            expect(consumed.size() == 2, "both settings copies are consumed");
+            return fixes;
+        };
+        const auto unfiltered = settings();
+        expect(unfiltered.objects.size() == 4 && unfiltered.objects.contains("unknown") && unfiltered.notes.size() == 2,
+            "identity keeps undeclared names without unknown-unit notes");
+        const auto files = eawr::vfs::Vfs::mount(layers);
+        eawr::data::LoadOptions options;
+        options.parse_unregistered_xml = false;
+        const auto registry = eawr::data::load_catalog(files.value(), eawr::data::Profile::foc, options);
+        expect(static_cast<bool>(registry), "route settings fixture catalog loads");
+        const auto merged = settings(registry ? &registry.value().catalog : nullptr);
+        expect(!merged.objects.contains("unknown") && merged.canonical() != unfiltered.canonical(),
+            "only catalog-backed reads discard undeclared names");
+        auto ship = unit_type("Own", UnitKind::ship, "Rebel", 1);
+        ship.footprint.collision_x = whole(1);
+        ship.footprint.collision_y = whole(2);
+        const std::vector<std::string> chain{"Own", "Parent", "Base"};
+        expect(merged.global == Mode::always && merged.objects.size() == 3 && merged.notes.size() == 3
+            && merged.resolve(chain, ship, tactical::BattleDomain::space) == Mode::missing_only
+            && merged.resolve(std::span(chain).subspan(1), ship, tactical::BattleDomain::space) == Mode::off,
+            "case, last duplicate, own then nearest parent before higher global, unknown entries ignored");
+        for (const auto invalid : {"<Revised_Fixes>", "<Wrong/>"}) {
+            std::ofstream(upper) << invalid;
+            const auto skipped = settings();
+            expect(skipped.global == Mode::missing_only && skipped.objects.size() == 2 && skipped.notes.size() == 1,
+                "broken XML or wrong root skips just that layer");
+        }
         std::filesystem::remove_all(directory);
     }
 
@@ -1128,7 +1263,7 @@ void synthetic_start() {
     expect(fog_sensor != fog_sensors.end() && fog_sensor->multisample
         && fog_sensor->dense_multiplier == fog_type.dense_fow_multiplier
         && fog_sensor->half_extents == eawr::sim::math::Vec2{whole(80), whole(600)}
-        && fog_sensor->box_offset == eawr::sim::math::Vec2{whole(5), whole(-7)}
+        && fog_sensor->box_offset == eawr::sim::math::Vec2{whole(10), whole(-14)}
         && fog_sensor->flash_offset == Vec3{Fixed{}, whole(100), Fixed{}}
         && fog_sensor->flash_radius == whole(300), "V-21/V-19: hard sample extents and model flash bounds stay distinct");
     eawr::units::ObstacleType fog_obstacle;

@@ -198,6 +198,7 @@ public:
         bool loading_begin_barrier{true};
         // ADR-019: compose the ordinary tactical presentation over the retained child.
         bool observer_multiplayer{};
+        bool movement_host{};
         std::function<std::vector<presentation::ui::mp_roster::Row>()> shared_roster{};
         sim::SeatId controller_seat{};
         std::vector<std::pair<std::uint32_t, sim::SeatId>> chat_seats{};

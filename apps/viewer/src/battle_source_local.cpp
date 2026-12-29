@@ -554,7 +554,8 @@ std::vector<BattleSource::Stage> BattleSourceState::local_stages(const vfs::Vfs&
         return true;
     });
     // 5: the setup, the rules and the placed ships.
-    stages.push_back([this, attract, holder](std::string& failure) -> bool {
+    const bool grouping = !options_.lan && !attract && options_.load_path.empty() && local_fleet_grouping();
+    stages.push_back([this, attract, holder, grouping](std::string& failure) -> bool {
         const auto local = *holder;
         auto& fixture = local->fixture;
         auto& tables = local->tables;
@@ -569,6 +570,7 @@ std::vector<BattleSource::Stage> BattleSourceState::local_stages(const vfs::Vfs&
         } else {
             setup_ = skirmish::recording_setup(fixture, *start_);
         }
+        if (grouping) setup_->space_fleet_grouping = true;
         if (options_.lan && !attract) *setup_ = lan_recording_setup(fixture, *start_);
         if (options_.lan && !attract && options_.skirmish.cheats_permitted) setup_->debug_permitted = true; // DC-7 #8374 staging: --eawr-skirmish-cheats on
         // DC-4 #8372: a single-player skirmish permits debug commands from the start (using one is what marks the game);

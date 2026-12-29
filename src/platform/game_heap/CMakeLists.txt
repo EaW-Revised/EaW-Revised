@@ -3,11 +3,11 @@
 # block taken inside it and freed here (or the other way round) would meet two allocators.
 #
 # EAWR_GAME_HEAP_DEFAULT is what a process uses without EAWR_GAME_HEAP in its environment. A public preview or release
-# starts with the system heap; development builds and private kits (label <version>-kit.<n>) start with mimalloc, so our
+# starts with the system heap; development builds and private kits (label <version>-preview.<p>.kit.<n>) start with mimalloc, so our
 # tests and replay checks run what a kit runs.
 set(EAWR_GAME_HEAP_DEFAULT "" CACHE STRING "Default allocator of new/delete on Windows: system, mimalloc, or empty for the rule by kit label")
 if(EAWR_GAME_HEAP_DEFAULT STREQUAL "")
-    if("${EAWR_KIT_LABEL}" STREQUAL "" OR "${EAWR_KIT_LABEL}" MATCHES "-kit\\.[0-9]+$")
+    if("${EAWR_KIT_LABEL}" STREQUAL "" OR "${EAWR_KIT_LABEL}" MATCHES "[.-]kit\\.[0-9]+$")
         set(EAWR_GAME_HEAP_DEFAULT mimalloc)
     else()
         set(EAWR_GAME_HEAP_DEFAULT system)

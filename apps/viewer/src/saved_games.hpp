@@ -29,6 +29,8 @@
 #include <string_view>
 #include <vector>
 
+namespace eawr::checkpoint { struct Checkpoint; }
+
 namespace eawr::viewer {
 
 // A local calendar time, as the retail sort key and date column take it.
@@ -44,7 +46,7 @@ struct SavedGameFile final {
     std::uint64_t completed_tick{}, galactic_frame{}, bytes{};
     bool child{};            // saved during a tactical battle
     bool skirmish{};         // #3989: a skirmish battle save
-    bool cheated{};          // DC-4 #8372 / DC-3 #8377: the save used debug commands (battle or galaxy)
+    bool cheated{};          // DC-4 #8372 / DC-3 #8377: the save used debug commands, or its multiplayer host allowed them (DC-7 #8374)
     bool this_pc_only{};     // #8876: a multiplayer save the other players did not agree to
     std::string problem;     // why the file cannot be read; empty when it parses
 };
@@ -140,10 +142,11 @@ private:
     ProgressiveSaveList reader_;
 };
 
-// Explicit worker operation: ordinary list() never performs admission.
+// Explicit worker operation: ordinary list() never performs admission. Each playable row's file is read and parsed once
+// here (#9041); `admission` (its refusal, empty when admitted) and `observe` both get that parsed save.
 [[nodiscard]] presentation::ui::SavedGameListing checked_saved_game_listing(const DirectorySavedGameStore&,
-    const std::function<std::string(std::span<const std::uint8_t>)>& admission,
-    const std::function<void(std::string_view, std::span<const std::uint8_t>)>& observe = {});
+    const std::function<std::string(const checkpoint::Checkpoint&)>& admission,
+    const std::function<void(std::string_view, const checkpoint::Checkpoint&)>& observe = {});
 
 // Installed-mod name by key ("workshop:<id>"), empty when the mod is not installed or its name is unknown.
 // A callback supplied to SavedGameModBlock must be safe to call on a worker and outlive an in-flight call.
@@ -167,6 +170,7 @@ enum class SavedGameRestoreStage { checkpoint, owner_start, reconstruction };
     const presentation::ui::SavedGameRequest& request, const mods::ModDescription& mounted,
     const InstalledModNames& installed = {});
 [[nodiscard]] std::optional<mods::ModDescription> saved_game_mod_description(std::span<const std::uint8_t> bytes);
+[[nodiscard]] std::optional<mods::ModDescription> saved_game_mod_description(const checkpoint::Checkpoint& saved);
 [[nodiscard]] std::string saved_game_mod_details(const std::optional<mods::ModDescription>& saved,
     const mods::ModDescription& mounted, const InstalledModNames& installed = {});
 

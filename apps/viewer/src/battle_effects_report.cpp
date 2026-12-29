@@ -71,6 +71,11 @@ void BattleEffects::release() {
         if (entry.second.resource != 0) backend_->destroy_emitter(entry.second.resource);
         entry.second.resource = 0;
     }
+    for (auto& entry : effect_mesh_batches_) {
+        if (entry.second.resource != 0) backend_->destroy_emitter(entry.second.resource);
+        entry.second.resource = 0;
+    }
+    model_effects_.clear();
     for (auto& [type, look] : leech_beams_) {
         static_cast<void>(type);
         if (look.lightning.batch.resource != 0) backend_->destroy_emitter(look.lightning.batch.resource);
@@ -143,7 +148,11 @@ void BattleEffects::write_report(std::ostream& output) const {
             << lightning.last_uv_ends[2] << ',' << lightning.last_uv_ends[3] << ',' << lightning.last_uv_ends[4] << ','
             << lightning.last_uv_ends[5] << "]}";
     };
-    output << ", \"land_beams_drawn\": " << land_beams_drawn_ << ", \"land_beam_looks\": [";
+    output << ", \"model_effects\": {\"started\": " << model_effects_started_ << ", \"frames_drawn\": " << model_effect_frames_
+        << ", \"triangles\": " << model_effect_triangles_ << ", \"largest_radius\": " << model_effect_radius_ << ", \"first_light\": [";
+    if (const auto& light = model_effect_first_light_) output << (*light)[0] << ", " << (*light)[1] << ", " << (*light)[2];
+    output << "]}";
+    output << ", \"land_beams_drawn\": " << land_beams_drawn_ << ", \"land_beams_on_clones\": " << land_beams_on_clones_ << ", \"land_beam_looks\": [";
     for (bool first = true; const auto& [name, look] : land_beams_) {
         output << (first ? "{\"effect\":" : ",{\"effect\":") << json(name);
         lightning_report(look); output << '}';

@@ -1,5 +1,6 @@
 #include "../support/result.hpp"
 #include "galactic_support.hpp"
+#include "galactic/story_hud_state.hpp"
 #include "eawr/campaign/galactic_story_scripts.hpp"
 #include "eawr/campaign/story_gui_request.hpp"
 #include "eawr/campaign/game_session.hpp"
@@ -82,7 +83,10 @@ void gui_call_contract() {
         && refused("GUI_Button_Icon", {text("ExampleButton"), text("icon.tga"), number(-1), number(0), number(0), number(1)})
         && refused("GUI_Button_Icon", {text("Missing"), text("icon.tga"), number(0), number(0), number(0), number(1)}),
         "GUI icon refuses a short list, a non-string texture, a non-number channel, a channel below 0 and an unknown name");
-    expect(refused("GUI_Component_Flash", {text("ExampleButton"), auth::Value{true}}), "only the four GUI calls parse");
+    expect(refused("GUI_Component_Flash", {text("ExampleButton"), auth::Value{true}}), "starting a flash is a separate call");
+    expect(refused("GUI_Component_Stop_Flash", {}) && refused("GUI_Component_Stop_Flash", enabled)
+        && refused("GUI_Component_Stop_Flash", {number(1)}) && refused("GUI_Component_Stop_Flash", {text("Missing")}),
+        "stopping a flash requires exactly one linked component name");
     expect(cpn::parse_story_gui_request("GUI_Component_Visibility", {text("EXAMPLEBUTTON"), auth::Value{false}}, peer_one)
         && !cpn::parse_story_gui_request("GUI_Component_Visibility", {text("ExampleButton"), auth::Value{false}}, cpn::StoryGuiRegistry(std::vector<std::string>{})),
         "an empty registry (a host with no command-bar data) finds no component");
@@ -102,6 +106,7 @@ function main()
     GUI_Component_Enable("ExampleButton", false)
     GUI_Component_Text("ExampleButton", "TEXT_EXAMPLE")
     GUI_Button_Icon("ExampleButton", "icon.tga", 0, 1, 0, 1)
+    GUI_Component_Stop_Flash("EXAMPLEbutton")
     Letter_Box_In(2)
     for i = 1, 20 do coroutine.yield(true) end
     Letter_Box_Out(0)
@@ -201,6 +206,9 @@ Outcome run(const std::size_t workers, const std::filesystem::path& root, const 
         }));
     }
 
+    eawr::viewer::galactic::StoryHudState hud;
+    hud.flash_until_pressed("ExampleButton");
+    hud.flash_until_pressed("OtherButton");
     Outcome out;
     std::vector<std::string> requests_one, requests_two, gui_requests;
     std::size_t faults{}, gui_faults{};
@@ -209,6 +217,7 @@ Outcome run(const std::size_t workers, const std::filesystem::path& root, const 
         for (const auto& row : tick.story_presentation) {
             const auto* request = std::get_if<st::ConsumerRequest>(&row.payload);
             if (request && request->consumer == st::Consumer::gui) {
+                hud.apply(*request);
                 if (!out.first_gui_tick) out.first_gui_tick = tick.completed_tick;
                 std::string line = std::to_string(row.owner) + ":" + request->reward_name;
                 for (const auto& parameter : request->parameters) line += ":" + parameter;
@@ -232,7 +241,10 @@ Outcome run(const std::size_t workers, const std::filesystem::path& root, const 
     } else {
         expect(gui_requests == (std::vector<std::string>{"1:GUI_Component_Visibility:ExampleButton:1",
             "1:GUI_Component_Enable:ExampleButton:0", "1:GUI_Component_Text:ExampleButton:TEXT_EXAMPLE",
-            "1:GUI_Button_Icon:ExampleButton:icon.tga:0:1:0:1"}), "GUI calls reach only the plot owner in script order");
+            "1:GUI_Button_Icon:ExampleButton:icon.tga:0:1:0:1", "1:GUI_Component_Stop_Flash:EXAMPLEbutton"}),
+            "GUI calls reach only the plot owner in script order");
+        expect(hud.take_finished() == std::vector<std::string>{"ExampleButton"} && hud.flashes().size() == 1
+            && hud.flashes().front().component == "OtherButton", "the script stops just the named perpetual flash");
         expect(requests_one == (std::vector<std::string>{"LETTER_BOX_IN:2", "LETTER_BOX_OUT:0", "LETTER_BOX_IN:0.5"}),
             "the owner's seat gets the calls in script order, with the seconds as written");
         expect(requests_two == std::vector<std::string>{"LETTER_BOX_IN:9"},

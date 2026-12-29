@@ -43,6 +43,7 @@
 #include <utility>
 
 #include "live_session_internal.hpp"
+#include "viewer_log_path.hpp"
 
 namespace eawr::presentation::godot_backend {
 namespace tactical = sim::tactical;
@@ -145,11 +146,11 @@ void LiveSessionView::save_failure_replay() {
     if (!saved) {
         if (connection_loss) std::filesystem::remove(reason_path, error);
         failure_replay_error_ = "could not write " + ViewerPath::utf8(path);
-        godot::UtilityFunctions::printerr(godot::String(("live session: " + failure_replay_error_).c_str()));
+        godot::UtilityFunctions::printerr(viewer_log_text("live session: " + failure_replay_error_));
         return;
     }
     failure_replay_ = ViewerPath::utf8(path);
-    godot::UtilityFunctions::print(godot::String(("live session: the failure replay is " + failure_replay_).c_str()));
+    godot::UtilityFunctions::print("live session: the failure replay is ", viewer_log_path(failure_replay_));
 }
 
 std::vector<platform::LiveTickCost> LiveSessionView::tick_costs_after(const std::uint64_t after) const {
@@ -649,7 +650,15 @@ void LiveSessionView::write_report_frame_progress_and_visibility(std::ostream& o
 
 void LiveSessionView::write_report_fog(std::ostream& output) const {
     output << ", \"fading_units\": " << fading_units_
-           << ", \"occlusion_silhouettes\": {\"types\": " << silhouette_types_.size() << ", \"ships\": " << silhouette_sent_.size() << "}"
+           << ", \"occlusion_silhouettes\": {\"types\": " << silhouette_types_.size() << ", \"ships\": " << silhouette_sent_.size()
+           << ", \"shown\": " << std::count_if(silhouette_sent_.begin(), silhouette_sent_.end(), [](const auto& sent) { return sent.second.shown; })
+           << ", \"shown_units\": [" << [&] {
+                  std::string units;
+                  for (const auto& [ship, sent] : silhouette_sent_)
+                      if (sent.shown) units += (units.empty() ? "" : ", ") + std::to_string(sent.entity);
+                  return units;
+              }() << "]"
+           << ", \"scenery\": " << silhouette_gate_.scenery_count() << ", \"segments\": " << silhouette_gate_.segments() << "}"
            << ", \"fog_ghost_pieces\": " << fog_ghost_instances_.size()
            << ", \"fog_ghost_log\": [" << [&] {
                   std::string rows;
@@ -816,6 +825,7 @@ void LiveSessionView::write_report_time_controls(std::ostream& output) const {
 }
 
 void LiveSessionView::write_report_light_effects(std::ostream& output) const {
+    output << ", \"clone_light_samples\": " << clone_light_samples_;
     output << ", \"healing_light_samples\": [";
     bool first_healing_light = true;
     for (const auto& row : healing_light_samples_) {

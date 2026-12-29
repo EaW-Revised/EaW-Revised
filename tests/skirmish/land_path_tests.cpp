@@ -2,6 +2,7 @@
 #include "eawr/sim/tactical/land_placement.hpp"
 #include "land_test_support.hpp"
 #include "eawr/skirmish/land_terrain.hpp"
+#include "eawr/units/land_companies.hpp"
 #include "../support/check.hpp"
 #include "../support/env.hpp"
 #include "../support/reverse_partition_executor.hpp"
@@ -94,7 +95,14 @@ void occupation_grids() {
     req.end = centre(4, 2);
     expect(plan(field, req).status == LandPathStatus::destination_blocked, "the second row and column of an even grid count");
     req.occupation_width = 0;
-    expect(plan(field, req).status == LandPathStatus::found, "missing style retains the soft footprint");
+    expect(plan(field, req).status == LandPathStatus::found, "width zero converts the soft radius");
+    req.occupation_width = units::land_occupation_none;
+    expect(plan(field, req).status == LandPathStatus::destination_blocked
+        && !land_segment_admitted(field.occupancy, req.start, req.start, req.radius, req.mask, req.occupation_width)
+        && !land_segment_admitted(field.occupancy, req.start, centre(3, 2), req.radius, req.mask, req.occupation_width),
+        "WLPA-06: no cell of open ground admits a type without a size class");
+    const auto zones = LandZones::build(field.occupancy, req.mask, req.occupation_width);
+    expect(zones.zone_of(2 * field.columns + 2) == 0, "and no zone holds it");
 }
 
 void open_ground() {

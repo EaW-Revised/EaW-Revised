@@ -7,6 +7,9 @@
 #include "foc_ai_contract_fixtures.hpp"
 #include "ai_script_evaluators.hpp"
 #include "tactical_ai_internal.hpp"
+#include "galactic_ai_goal_state.hpp"
+#include "galactic_ai_parent_context_runtime.hpp"
+#include "eawr/sim/galactic/session.hpp"
 #include "../../galactic/workshop_mod_folder.hpp"
 #include "../../support/env.hpp"
 #include "../../support/result.hpp"
@@ -24,6 +27,7 @@
 #include <cctype>
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -58,6 +62,10 @@ std::map<std::string, std::string> corpus() {
             "function Evaluate() local flag = 0\n  if Target then flag = 1 end\n  return PlayerObject.Get_ID() * 1000 + flag\nend\n"},
         {"Data/Scripts/Evaluators/Reach.lua", base +
             "function Evaluate()\n  local station = PlayerObject.Get_Space_Station()\n  return Target.Get_Distance(station.Get_Position())\nend\n"},
+        // RGC-198: 1000 plus the GameRandom() draws outside 0 to 32766.
+        {"Data/Scripts/Evaluators/Roll.lua", base +
+            "function Evaluate()\n  local answer = 1000\n  for draw = 1, 400 do\n    local value = GameRandom()\n"
+            "    if value < 0 or value > 32766 then answer = answer + 1 end\n  end\n  return answer\nend\n"},
         {"Data/Scripts/Evaluators/Broken.lua", "this is not lua (\n"},
         // A cache write of a table, as the mounted Remake team helper makes: refused everywhere (L-55), not a failure.
         {"Data/Scripts/Evaluators/TableCache.lua", base +
@@ -98,6 +106,7 @@ constexpr char equations_xml[] =
     "<CountFail>Script_Counter.Evaluate{Parameter_Script_String = \"fail\"}</CountFail>"
     "<BoundEq>Script_Bound.Evaluate</BoundEq>"
     "<ReachEq>Script_Reach.Evaluate</ReachEq>"
+    "<RollEq>Script_Roll.Evaluate</RollEq>"
     "<BrokenEq>Script_Broken.Evaluate</BrokenEq>"
     "<TableCacheEq>Script_TableCache.Evaluate</TableCacheEq>"
     "<ScalarWriteEq>Script_ScalarWrite.Evaluate</ScalarWriteEq>"
@@ -166,13 +175,14 @@ void numeric_and_failures() {
     EvaluatorRig rig;
     if (!rig.evaluators) return;
     const auto names = rig.evaluators->names();
-    expect(names == std::vector<std::string>({"BOOM", "BOUND", "BROKEN", "COUNTER", "ECHO", "LOST", "REACH", "SCALARWRITE", "SUM", "TABLECACHE", "TEAMCOUNT", "WORDS", "ZERO"}),
+    expect(names == std::vector<std::string>({"BOOM", "BOUND", "BROKEN", "COUNTER", "ECHO", "LOST", "REACH", "ROLL", "SCALARWRITE", "SUM", "TABLECACHE", "TEAMCOUNT", "WORDS", "ZERO"}),
         "WGA-453: the catalogue is the Lua modules directly under the evaluator directory");
     expect(rig.evaluators->known("SUM") && rig.evaluators->known("BROKEN") && !rig.evaluators->known("DEEP")
         && !rig.evaluators->known("NOTES"), "WGA-453: nested files and non-Lua files are not evaluators");
     expect(rig.eval("SumEq") == ai::real(5), "WGA-453: a numeric result succeeds, with the script parameters as arguments");
     expect(!rig.eval("WordsEq").has_value(), "WGA-453: a non-numeric result is a failure, not a value");
     expect(!rig.eval("BoomEq").has_value(), "WGA-453: an error is a failure, not zero");
+    expect(rig.eval("RollEq") == ai::real(1000), "RGC-198: GameRandom() in an evaluator stays from 0 to 32766");
     expect(rig.eval("ZeroEq") == ai::real(0), "WGA-453: a numeric zero is a result");
     expect(!rig.eval("MissingEq").has_value(), "WGA-453: a module the corpus does not supply is a failure");
     expect(!rig.eval("DeepEq").has_value(), "WGA-453: a module outside the evaluator directory is a failure");
@@ -956,6 +966,444 @@ void object_turn_script_perception() {
     }
 }
 
+// #13332 (SOS-48, WGA-80): the shared parts of the battles below. Player 1 is a computer player; players 2 and 3 are human.
+std::map<std::string, std::string> context_modules() {
+    std::map<std::string, std::string> modules = corpus();
+    modules["Data/Scripts/FreeStore/ObjFree.lua"] =
+        "function Base_Definitions() ServiceRate=0; UnitServiceRate=0 end\n"
+        "function main() while true do coroutine.yield(true) end end\n";
+    modules["Data/Scripts/Library/PGAICommands.lua"] = "function Base_Definitions() EnemyContrastTypes={}; FriendlyContrastTypes={} end";
+    for (const auto name : {"PGCommands", "PGBase", "PGDebug", "PGEvents", "PGTaskForce"})
+        modules.emplace(std::string("Data/Scripts/Library/") + name + ".lua", "");
+    return modules;
+}
+// The shape of the mod's carrier script: it asks every service until it gets an answer. Each empty answer costs one credit, the
+// first number 1000 and a hundred times the number. It asks for the first time in its service `first`, and divides an answer by
+// `scale`.
+std::string asking_script(const std::string& call, const int first = 1, const int scale = 1) {
+    return "function Base_Definitions() ServiceRate=0; LastService=0; launched=false; services=0 end\n"
+        "function main()\n  while true do\n    services = services + 1\n    if not launched and services >= " + std::to_string(first) + " then\n"
+        "      local owner = Object.Get_Owner()\n      local fighters = " + call + "\n"
+        "      if fighters == nil then owner.Give_Money(-1)\n"
+        "      else\n        launched = true\n        owner.Give_Money(-(1000 + 100 * fighters / " + std::to_string(scale) + "))\n      end\n"
+        "    end\n    coroutine.yield(true)\n  end\nend\n";
+}
+struct ContextBattle {
+    tactical::TacticalSetup setup;
+    tactical::TacticalContent content;
+    foc::AiSetup ai;
+    std::map<std::string, std::string> modules = context_modules();
+    ContextBattle() {
+        using Number = eawr::script::numeric::LuaNumber;
+        setup.seed = 13332;
+        tactical::EconomyRules economy;
+        for (const auto id : {1, 2, 3}) {
+            const auto player = static_cast<tactical::PlayerId>(id);
+            setup.players.push_back({player, player, player, tactical::player_flag_commandable});
+            tactical::EconomyPlayer row;
+            row.player = player;
+            row.credits = eawr::sim::math::Fixed::from_integer(25000).value();
+            row.ai = id == 1;
+            row.start_tech = 1U;
+            row.max_tech = 5U;
+            economy.players.push_back(row);
+        }
+        content.economy = economy;
+        ai.seed = setup.seed;
+        ai.players = {{1, "EMPIRE", false, true, "Probe"}, {2, "REBEL", false, false, ""}, {3, "HUTTS", false, false, ""}};
+        ai.players[1].human = ai.players[2].human = true;
+        ai.players[1].profile = true; // the campaign assigns player 2 a type; player 3 has none
+        ai.perception.campaign_game = true;
+        ai.freestore_module = "Data/Scripts/FreeStore/ObjFree.lua";
+        ai.bounds = foc::AiBounds{Number(-1000), Number(1000), Number(1000), Number(-1000)};
+        ai.xml = {{"data/xml/gameconstants.xml", "<Root/>"},
+            {"data/xml/ai/players/probe.xml", "<AIPlayerType><Name>Probe</Name></AIPlayerType>"},
+            {"data/xml/ai/perceptualequations/objectprobe.xml",
+                "<Root><PlainEq>7</PlainEq><ZeroEq>0</ZeroEq><FailEq>Function_Absent.Evaluate</FailEq>"
+                "<EnemyEq>Variable_Enemy.CreditsUnnormalized</EnemyEq></Root>"}};
+    }
+    // One object of `owner` that runs `script`.
+    void add(const eawr::sim::EntityId id, const tactical::PlayerId owner, const std::string& script) {
+        const auto type_id = static_cast<tactical::TypeId>(100 + id);
+        setup.units.push_back({id, type_id, owner});
+        foc::AiType type;
+        type.type_id = type_id;
+        type.name = type.lua_script = "OBJ_" + std::to_string(id);
+        ai.content.types.push_back(type);
+        modules["Data/Scripts/GameObject/" + type.name + ".lua"] = script;
+    }
+};
+struct ContextOutcome {
+    std::vector<std::int64_t> paid; // players 1..3, whole credits
+    std::vector<std::string> hashes, diagnostics;
+    [[nodiscard]] std::size_t count(const std::string_view text) const {
+        return static_cast<std::size_t>(std::count_if(diagnostics.begin(), diagnostics.end(),
+            [&](const auto& line) { return line.find(text) != std::string::npos; }));
+    }
+};
+// `reload_at`: the battle is saved and loaded before that frame, with the setup `reloaded` gives (the rebuilt parent).
+std::optional<ContextOutcome> run_context_battle(const ContextBattle& battle, const std::size_t workers,
+    const std::optional<unsigned> reload_at = {}, const std::function<foc::AiSetup()>& reloaded = {}) {
+    auto world = tactical::TacticalSession::create(battle.setup, battle.content);
+    expect(world.has_value(), "#13332: the world creates");
+    if (!world) return std::nullopt;
+    auto session = foc::create_session(std::move(world).value(), battle.ai, battle.modules);
+    expect(session.has_value(), "#13332: the session creates");
+    if (!session) { std::cerr << session.error().message << '\n'; return std::nullopt; }
+    const eawr::platform::ThreadWorkerAdapter executor(workers);
+    ContextOutcome out;
+    for (unsigned frame = 0; frame < 14; ++frame) {
+        if (reload_at == frame) {
+            const auto saved = session.value().save_scripts();
+            const auto checkpoint = session.value().world().save_checkpoint_state();
+            auto prepared = foc::prepare_session(reloaded ? reloaded() : battle.ai, battle.modules);
+            auto rebuilt = tactical::TacticalSession::from_replay(session.value().record(), battle.content);
+            expect(saved && checkpoint && prepared && rebuilt, "#13332: the battle saves");
+            if (!saved || !checkpoint || !prepared || !rebuilt) return std::nullopt;
+            expect(rebuilt.value().load_checkpoint_state(checkpoint.value()).has_value(), "#13332: the world loads");
+            auto restored = auth::ScriptedTacticalSession::restore(std::move(rebuilt).value(), std::move(prepared.value().scripts), saved.value());
+            expect(restored && prepared.value().bind(restored.value()), "#13332: the scripts load");
+            if (!restored) return std::nullopt;
+            session = std::move(restored);
+        }
+        auto tick = session.value().step(executor);
+        expect(tick.has_value(), "#13332: the object turn completes");
+        if (!tick) { std::cerr << tick.error().message << '\n'; return std::nullopt; }
+        out.hashes.push_back(tick.value().state_sha256);
+        for (const auto& diagnostic : tick.value().scripts.diagnostics) out.diagnostics.push_back(diagnostic.message);
+    }
+    for (const auto& ledger : session.value().world().ledgers())
+        out.paid.push_back(25000 - ledger.credits.raw() / eawr::sim::math::Fixed::scale);
+    expect(out.paid.size() == 3, "#13332: three ledgers");
+    return out.paid.size() == 3 ? std::optional{std::move(out)} : std::nullopt;
+}
+std::string galactic_call(const std::string& name) { return "Evaluate_In_Galactic_Context('" + name + "', owner)"; }
+
+// The order of the calls, with a stub for the parent that logs every question. A refusal ends the script: it pays its one credit
+// and never asks again. A pcall cannot be suspended, so it is refused before the parent is asked. A skirmish asks nobody.
+void object_turn_galactic_order() {
+    using Refusal = foc::GalacticContextAnswer::Refusal;
+    const auto run = [](const std::size_t workers, const bool campaign, std::vector<std::string>& asked) {
+        ContextBattle battle;
+        battle.ai.perception.campaign_game = campaign;
+        battle.ai.evaluate_in_galactic_context = [&asked](std::string_view name, tactical::PlayerId player) -> foc::GalacticContextAnswer {
+            asked.push_back(std::string(name) + ":" + std::to_string(player));
+            if (name == "Unknown") return Refusal::unknown_equation;
+            if (player == 2) return Refusal::no_manager;
+            if (player == 3) return Refusal::no_profile;
+            return eawr::script::numeric::LuaNumber(3);
+        };
+        battle.add(10, 1, asking_script(galactic_call("First")));
+        battle.add(20, 1, asking_script(galactic_call("Second")));
+        battle.add(30, 2, asking_script(galactic_call("Third")));
+        battle.add(40, 3, asking_script(galactic_call("Fourth")));
+        battle.add(50, 1, asking_script(galactic_call("Unknown")));
+        battle.add(60, 1, "function Base_Definitions() ServiceRate=0; LastService=0; done=false end\n"
+            "function main()\n  while true do\n    if not done then\n      done = true\n      local owner = Object.Get_Owner()\n"
+            "      pcall(Evaluate_In_Galactic_Context, 'Protected', owner)\n      owner.Give_Money(-5000)\n"
+            "    end\n    coroutine.yield(true)\n  end\nend\n");
+        return run_context_battle(battle, workers);
+    };
+    std::optional<ContextOutcome> golden, skirmish;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        std::vector<std::string> asked;
+        const auto outcome = run(workers, true, asked);
+        if (!outcome) continue;
+        expect(asked == std::vector<std::string>{"First:1", "Second:1", "Third:2", "Fourth:3", "Unknown:1"},
+            "SOS-48: the parent is asked in ascending instance order, once per script, and never from a pcall");
+        expect(outcome->paid == std::vector<std::int64_t>{2 * 1300 + 1, 1, 1}, "WGA-80: a number ends the loop, a refusal ends the script");
+        expect(outcome->count("manager is missing") == 1 && outcome->count("player with no AI") == 1
+            && outcome->count("unrecognised perception function Unknown") == 1 && outcome->diagnostics.size() == 3,
+            "SOS-48: each refusal is one script error that names its reason");
+        if (!golden) golden = outcome;
+        else expect(golden->hashes == outcome->hashes && golden->diagnostics == outcome->diagnostics, "#13332: equal on 1/2/4/8 workers");
+    }
+    for (const std::size_t workers : {1U, 4U}) {
+        std::vector<std::string> asked;
+        const auto outcome = run(workers, false, asked);
+        if (!outcome) continue;
+        expect(asked.empty() && !outcome->diagnostics.empty()
+            && outcome->count("only available in tactical games spawned from campaign mode") == outcome->diagnostics.size(),
+            "WGA-80: a skirmish battle answers nothing with a warning and asks no parent");
+        if (!skirmish) skirmish = outcome;
+        else expect(skirmish->hashes == outcome->hashes, "#13332: the skirmish run equal on 1/4 workers");
+    }
+}
+
+// A real parent galaxy: planet 10 and three players. The computer plays player 1; the campaign assigns the human player 2 a type
+// and the human player 3 none. The closed files of the campaign entry are not needed for that.
+// Without `computer` player 1 is a third human without a type, and the galaxy has no computer player (#13380).
+struct ContextParent {
+    std::shared_ptr<foc::detail::Host> host = std::make_shared<foc::detail::Host>();
+    std::shared_ptr<ai::GalacticWorld> world;
+    std::shared_ptr<ai::Engine> engine;
+    std::unique_ptr<ai::GoalStateContributor> goals;
+    auth::ScriptScheduler scripts = eawr::testing::must(auth::ScriptScheduler::create({}, {}));
+    std::uint64_t sequence{};
+    explicit ContextParent(const eawr::sim::PartitionExecutor& executor, const bool computer = true) {
+        namespace gc = eawr::sim::galactic;
+        using eawr::testing::must;
+        const auto whole = [](std::int64_t value) { return must(eawr::sim::math::Fixed::from_integer(value)); };
+        ai::GalacticPerceptionSetup perception;
+        perception.seed = 42;
+        perception.players = {{1, 1, "Empire", "Normal", false, computer, !computer, 10}, {2, 2, "Rebel", "Normal", false, false, true, 0, true},
+            {3, 3, "Hutts", "Normal", false, false, true, 0, false}};
+        perception.planets = {{10, "ALPHA", 1000, ai::real(4), {}, {}, {}, {}}};
+        world = std::make_shared<ai::GalacticWorld>(perception);
+        ai::AiData data;
+        data.equations = must(ai::EquationSet::parse({{"parent.xml", "<Equations><Positive>1</Positive>"
+            "<Income>Variable_Target.BaseIncome</Income><Level>Variable_Target.StarbaseLevelUnnormalized</Level>"
+            "<Fails>Function_Absent.Evaluate</Fails></Equations>"}},
+            [](std::string_view, std::string_view) -> std::optional<ai::Real> { return {}; }));
+        ai::GoalType goal;
+        goal.name = "GOAL"; goal.mode = "GALACTIC"; goal.category = "OFFENSIVE"; goal.reachability = "ANY"; goal.application = {"FRIENDLY"};
+        data.goals["GOAL"] = goal;
+        data.goal_categories["OFFENSIVE"] = 1;
+        data.function_sets["FUNCTIONS"] = {{"GOAL", "Positive"}};
+        ai::PlayerType type;
+        type.name = "FIXTURE"; type.function_sets = {"FUNCTIONS"}; type.difficulty["NORMAL"] = "NORMAL";
+        data.players["FIXTURE"] = type;
+        data.difficulties["NORMAL"] = {};
+        ai::PlanDef plan;
+        plan.name = "FIXTURE"; plan.module = "fixture.lua"; plan.goals = {"GOAL"}; plan.ignore_target = true;
+        host->ai_world = world;
+        host->setup.seed = 42;
+        host->setup.players = {{1, "Empire", false, computer, computer ? "FIXTURE" : "", !computer}, {2, "Rebel", false, false, "", true}, {3, "Hutts", false, false, "", true}};
+        for (const auto& player : host->setup.players) host->players.emplace(player.player, &player);
+        engine = std::make_shared<ai::Engine>(host, std::move(data), std::vector{plan});
+        host->engine = engine.get();
+        gc::GalacticSetup galaxy;
+        galaxy.players = {{1, 1, 0}, {2, 2, 0}, {3, 3, 0}};
+        galaxy.planets = {{10, {}, 1}};
+        galaxy.player_economy = gc::PlayerEconomySetup{{{1, {}, whole(1000), 1, 5}, {2, {}, whole(1000), 1, 5}, {3, {}, whole(1000), 1, 5}}};
+        galaxy.fiscal = gc::FiscalSetup{whole(1000), {{1, true, whole(1)}, {2, true, whole(1)}, {3, true, whole(1)}}, {{10, whole(4)}}};
+        galaxy.rules.fiscal_cycle_frames = 10000;
+        galaxy.rules.maximum_fleet_movement_distance = whole(0);
+        galaxy.fleet_control.emplace();
+        gc::PlanetProduction planet;
+        planet.planet = 10;
+        planet.target_owner = planet.ground_occupier = 1;
+        galaxy.production = gc::ProductionSetup{5, {{1, false, true, false, {}, {}, {}, {}, {}, {}}, {2, false, true, false, {}, {}, {}, {}, {}, {}},
+            {3, false, true, false, {}, {}, {}, {}, {}, {}}}, {planet}};
+        auto session = must(gc::GalacticSession::create(galaxy));
+        must(world->bind(session.snapshot(), {}, executor, 0, 100));
+        if (computer) {
+            const std::array selected{foc::galactic_ai::PlayerSelection{1, "FIXTURE", "NORMAL", {}, {}}};
+            must(engine->begin_galactic_barrier(*world, {}, scripts, sequence, selected, &executor));
+            foc::galactic_ai::TemplatePolicy policy;
+            policy.goal_types["GOAL"] = {true, 1};
+            policy.plan_names["FIXTURE"] = {true, 1};
+            must(engine->apply_galactic_policy(1, policy));
+        } else must(engine->begin_galactic_barrier(*world, {}, scripts, sequence, {}));
+        goals = std::make_unique<ai::GoalStateContributor>(engine, std::string(64, 'a'));
+    }
+    [[nodiscard]] std::string hash() const {
+        return eawr::testing::must(world->state_hash()) + eawr::testing::must(goals->state_hash());
+    }
+    // What the computer player does next: a goal for the planet. It draws the plan from the player's own stream, and the state holds
+    // the goal, its plan and the stream.
+    [[nodiscard]] std::string decide() {
+        const auto goal = eawr::testing::must(engine->allocate_galactic_goal(1, 0, engine->target_of_object(10)->id));
+        expect(goal.has_value(), "#13332: the computer player proposes its goal");
+        return hash();
+    }
+};
+
+// A ship script of a human player asks a real parent galaxy, through a save and load of the battle and of the parent.
+void object_turn_galactic_human() {
+    std::optional<ContextOutcome> golden;
+    std::string decided;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) for (const bool asks : {true, false}) for (const bool reload : {false, true}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto parent = std::make_unique<ContextParent>(executor);
+        const auto before = parent->hash();
+        ContextBattle battle;
+        const auto query = [](const ContextParent& from) {
+            return [ask = foc::galactic_ai::galactic_parent_evaluator(from.engine, from.world, 10)](std::string_view name, tactical::PlayerId player)
+                -> foc::GalacticContextAnswer { return ask(name, player); };
+        };
+        battle.ai.evaluate_in_galactic_context = query(*parent);
+        const auto call = [&](const std::string& name) { return asks ? galactic_call(name) : std::string("0"); };
+        battle.add(10, 1, asking_script(call("Income")));
+        battle.add(20, 2, asking_script(call("Income")));
+        battle.add(30, 2, asking_script(call("Level")));
+        battle.add(40, 2, asking_script(call("Fails")));
+        battle.add(50, 3, asking_script(call("Income")));
+        battle.add(60, 2, asking_script(call("Income"), 6)); // asks after the load
+        std::unique_ptr<ContextParent> loaded;
+        const auto outcome = run_context_battle(battle, workers, reload ? std::optional{3U} : std::nullopt, [&] {
+            const auto world_state = eawr::testing::must(parent->world->capture());
+            const auto goal_state = eawr::testing::must(parent->goals->capture());
+            loaded = std::make_unique<ContextParent>(executor);
+            eawr::testing::must(loaded->world->restore(world_state));
+            eawr::testing::must(loaded->goals->restore(goal_state));
+            auto rebuilt = battle.ai;
+            rebuilt.evaluate_in_galactic_context = query(*loaded);
+            return rebuilt;
+        });
+        if (!outcome) continue;
+        auto& after = loaded ? *loaded : *parent;
+        expect(after.hash() == before, "WGA-81: the battle's questions leave the parent galaxy's bytes as they were");
+        expect(!after.engine->has_ai_player(2) && !after.engine->has_ai_player(3) && after.engine->galactic_goals(2).empty()
+            && !after.engine->allocate_galactic_goal(2, 0, after.engine->target_of_object(10)->id),
+            "#13332: a human with an assigned type gets no goal, plan, order or reservation");
+        const auto next = after.decide();
+        if (decided.empty()) decided = next;
+        else expect(next == decided, "#13332: the computer player decides as in a game in which no script asks");
+        if (!asks) continue;
+        // Income is 4 for the computer player and for the human alike; Level is a real 0; the failed equation ends its script.
+        expect(outcome->paid == std::vector<std::int64_t>{1400, 1400 + 1000 + 1 + 1400, 1},
+            "WGA-80: a human with an assigned type gets its number, 0 included (paid " + std::to_string(outcome->paid[1]) + ")");
+        expect(outcome->count("error evaluating the perception function Fails") == 1 && outcome->count("player with no AI") == 1
+            && outcome->diagnostics.size() == 2, "SOS-48: a failed equation and a player without a type are one script error each");
+        if (!golden) golden = outcome;
+        else expect(golden->hashes == outcome->hashes && golden->diagnostics == outcome->diagnostics,
+            "#13332: equal on 1/2/4/8 workers and through a save and load");
+    }
+}
+
+// #13380: the same questions in a galaxy and a battle whose players are all human. Player 2 holds an assigned type, players 1 and 3
+// none. The galaxy gives its planets as targets without a computer player, and nobody in it gets a goal.
+void object_turn_all_human() {
+    std::optional<ContextOutcome> golden;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) for (const bool reload : {false, true}) {
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        auto parent = std::make_unique<ContextParent>(executor, false);
+        const auto before = parent->hash();
+        ContextBattle battle;
+        battle.ai.players[0] = {1, "EMPIRE", false, false, ""};
+        battle.ai.players[0].human = true;
+        battle.content.economy.players[0].ai = false;
+        const auto query = [](const ContextParent& from) {
+            return [ask = foc::galactic_ai::galactic_parent_evaluator(from.engine, from.world, 10)](std::string_view name, tactical::PlayerId player)
+                -> foc::GalacticContextAnswer { return ask(name, player); };
+        };
+        battle.ai.evaluate_in_galactic_context = query(*parent);
+        const auto tactical = [](const std::string& name) { return "EvaluatePerception('" + name + "', owner)"; };
+        battle.add(10, 1, asking_script(galactic_call("Income")));
+        battle.add(20, 2, asking_script(galactic_call("Income")));
+        battle.add(30, 2, asking_script(galactic_call("Level")));
+        battle.add(40, 2, asking_script(tactical("PlainEq")));
+        battle.add(50, 2, asking_script(tactical("ZeroEq")));
+        battle.add(60, 3, asking_script(tactical("PlainEq")));
+        battle.add(70, 2, asking_script(galactic_call("Income"), 6)); // these two ask after the load
+        battle.add(80, 2, asking_script(tactical("PlainEq"), 6));
+        std::unique_ptr<ContextParent> loaded;
+        const auto outcome = run_context_battle(battle, workers, reload ? std::optional{3U} : std::nullopt, [&] {
+            const auto world_state = eawr::testing::must(parent->world->capture());
+            const auto goal_state = eawr::testing::must(parent->goals->capture());
+            loaded = std::make_unique<ContextParent>(executor, false);
+            eawr::testing::must(loaded->world->restore(world_state));
+            eawr::testing::must(loaded->goals->restore(goal_state));
+            auto rebuilt = battle.ai;
+            rebuilt.evaluate_in_galactic_context = query(*loaded);
+            return rebuilt;
+        });
+        if (!outcome) continue;
+        auto& after = loaded ? *loaded : *parent;
+        expect(after.hash() == before, "WGA-81: the questions leave the bytes of a galaxy without a computer player as they were");
+        for (const tactical::PlayerId player : {1U, 2U, 3U})
+            expect(!after.engine->has_ai_player(player) && after.engine->galactic_goals(player).empty(), "#13380: no human gets an AI player or a goal");
+        expect(outcome->paid == std::vector<std::int64_t>{1, 1400 + 1000 + 1700 + 1000 + 1400 + 1700, 1},
+            "#13380: only the human with an assigned type gets numbers, 0 included (paid " + std::to_string(outcome->paid[1]) + ")");
+        expect(outcome->count("player with no AI") == 2 && outcome->diagnostics.size() == 2,
+            "#13380: a human without a type gets one script error, in the galaxy's question and in the battle's");
+        if (!golden) golden = outcome;
+        else expect(golden->hashes == outcome->hashes && golden->diagnostics == outcome->diagnostics,
+            "#13380: equal on 1/2/4/8 workers and through a save and load");
+    }
+}
+
+// SOS-48: EvaluatePerception for a human in the battle. With an assigned type it answers; without one it is a script error; while
+// the battle has no AI manager (no bounds here) it is a warning, and the script asks again.
+void object_turn_human_profile() {
+    const auto call = [](const std::string& name) { return "EvaluatePerception('" + name + "', owner)"; };
+    std::optional<ContextOutcome> golden, waiting;
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) for (const bool manager : {true, false}) {
+        ContextBattle battle;
+        if (!manager) battle.ai.bounds.reset();
+        battle.add(5, 1, "function Base_Definitions() ServiceRate=0; LastService=0 end\nfunction main() while true do coroutine.yield(true) end end\n");
+        battle.add(10, 2, asking_script(call("PlainEq")));
+        battle.add(20, 2, asking_script(call("ZeroEq")));
+        battle.add(30, 3, asking_script(call("PlainEq")));
+        if (manager) {
+            battle.add(40, 2, asking_script(call("FailEq")));
+            battle.add(50, 2, asking_script(call("EnemyEq"), 1, 25000)); // player 1, who pays nothing: 1
+        }
+        const auto outcome = run_context_battle(battle, workers);
+        if (!outcome) continue;
+        expect(outcome->paid[0] == 0 && outcome->paid[2] == 1 && outcome->count("player with no AI") == 1,
+            "SOS-48: a human without a type is one script error, and the script ends");
+        if (manager) {
+            expect(outcome->paid[1] == 1700 + 1000 + 1 + 1100, "SOS-48: a human with an assigned type gets its number, 0 included (paid "
+                + std::to_string(outcome->paid[1]) + ")");
+            expect(outcome->count("error evaluating the perception function") == 1 && outcome->diagnostics.size() == 2,
+                "SOS-48: a failed evaluation ends the human's script");
+        } else {
+            const auto warnings = outcome->count("not initialized yet");
+            const auto answered = static_cast<std::size_t>(outcome->paid[1]); // the last frame's payment may still be on its way
+            expect(warnings > 4 && answered <= warnings && answered + 2 >= warnings && outcome->diagnostics.size() == warnings + 1,
+                "SOS-48: a human whose manager is not there gets a warning, and the script asks again");
+        }
+        auto& reference = manager ? golden : waiting;
+        if (!reference) reference = outcome;
+        else expect(reference->hashes == outcome->hashes && reference->diagnostics == outcome->diagnostics, "#13332: equal on 1/2/4/8 workers");
+    }
+}
+
+// PE-06: the assigned human's enemy is chosen once, at the battle's start, among the hostile players that own an object then; the
+// conflict's sides go first only among those. A battle loaded after the owners changed keeps the choice, an empty one too.
+void object_turn_human_enemy() {
+    const std::string idle = "function Base_Definitions() ServiceRate=0; LastService=0 end\nfunction main() while true do coroutine.yield(true) end end\n";
+    // Goes to `faction` in its second service; its owner in the fifth pays one credit.
+    const auto handed_to = [](const std::string& faction) {
+        return "function Base_Definitions() ServiceRate=0; LastService=0; services=0 end\n"
+            "function main()\n  while true do\n    services = services + 1\n"
+            "    if services == 2 then Object.Change_Owner(Find_Player('" + faction + "')) end\n"
+            "    if services == 5 then Object.Get_Owner().Give_Money(-1) end\n    coroutine.yield(true)\n  end\nend\n";
+    };
+    enum class Start { attacker_without, attacker_with, attacker_later, nobody };
+    for (const auto start : {Start::attacker_without, Start::attacker_with, Start::attacker_later, Start::nobody}) {
+        std::optional<ContextOutcome> golden[2];
+        for (const std::size_t workers : {1U, 2U, 4U, 8U}) for (const bool reload : {false, true}) {
+            ContextBattle battle;
+            battle.ai.perception.campaign_defender = 2;
+            battle.ai.perception.campaign_attacker = 3;
+            battle.content.economy.players[2].credits = eawr::sim::math::Fixed::from_integer(12500).value();
+            // The first question comes after the objects changed hands and, in the loaded battle, after the load: 1200 credits for
+            // the enemy with 25000 credits (player 1), 1100 for the one with 12500 (player 3).
+            const auto question = asking_script("EvaluatePerception('EnemyEq', owner)", 8, 12500);
+            battle.add(10, 2, question);
+            if (start == Start::attacker_without || start == Start::attacker_with) battle.add(5, 1, idle);
+            if (start == Start::attacker_with) battle.add(6, 3, idle);
+            if (start == Start::attacker_later) battle.add(6, 1, handed_to("HUTTS")); // player 1 keeps nothing, player 3 gets its first
+            if (start == Start::nobody) battle.add(6, 2, handed_to("EMPIRE")); // player 1 gets its first
+            const auto outcome = run_context_battle(battle, workers, reload ? std::optional{6U} : std::nullopt);
+            if (!outcome) continue;
+            const auto paid = [&](const std::size_t player, const std::int64_t expected, const char* rule) {
+                expect(outcome->paid[player] == expected, std::string(rule) + " (paid " + std::to_string(outcome->paid[player]) + ")");
+            };
+            if (start == Start::attacker_without)
+                paid(1, 1200, "PE-06: a conflict side without an object at the start is not the assigned human's enemy");
+            if (start == Start::attacker_with)
+                paid(1, 1100, "PE-06: the attacker goes first when it owns an object at the start");
+            if (start == Start::attacker_later) {
+                paid(2, 12501, "PE-06: the object went to the attacker after the start");
+                paid(1, 1200, "PE-06: the attacker's first object after the start and the enemy's last loss change nothing");
+            }
+            if (start == Start::nobody) {
+                paid(0, 1, "PE-06: the object went to player 1 after the start");
+                paid(1, 1, "PE-06: nobody qualified at the start, so the question gets no number");
+                expect(outcome->count("error evaluating the perception function") == 1 && outcome->diagnostics.size() == 1,
+                    "PE-06: an equation that reads the empty choice is one script error");
+            } else expect(outcome->diagnostics.empty(), "PE-06: the other questions are answered without a report");
+            auto& reference = golden[reload ? 1 : 0];
+            if (!reference) reference = outcome;
+            else expect(reference->hashes == outcome->hashes && reference->diagnostics == outcome->diagnostics, "PE-06: equal on 1/2/4/8 workers");
+        }
+    }
+}
+
 // The goal pass: a numeric evaluator proposes; a failing one is a rejection that names its lookup.
 void goal_pass() {
     EvaluatorRig rig;
@@ -1020,6 +1468,11 @@ void script_evaluator_contracts() {
     freestore_script_perception();
     plan_thread_script_perception();
     object_turn_script_perception();
+    object_turn_galactic_order();
+    object_turn_galactic_human();
+    object_turn_all_human();
+    object_turn_human_profile();
+    object_turn_human_enemy();
     object_turn_pad_contents();
     goal_pass();
     // Equal inputs, equal results: two independent hosts agree call by call.

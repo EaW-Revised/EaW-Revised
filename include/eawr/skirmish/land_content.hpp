@@ -9,6 +9,7 @@
 #include "eawr/core/text.hpp"
 
 #include <algorithm>
+#include <limits>
 #include <map>
 #include <optional>
 #include <set>
@@ -44,6 +45,7 @@ struct LandStaticGate {
         "CategoryMask", "Property_Flags", "Attack_Category_Restrictions", "Special_Weapon_Valid_Targets",
         "Ranged_Target_Z_Adjust", "Target_Bones", "Should_Cause_Limited_Turrets_To_Turn", "Projectile_Types", "Projectile_Damage", "Projectile_Fire_Recharge_Seconds",
         "Projectile_Fire_Pulse_Count", "Projectile_Fire_Pulse_Delay_Seconds", "Targeting_Fire_Inaccuracy", "Fires_Forward",
+        "Projectile_Appearance_Delay_Frames",
         "Turret_Rotate_Extent_Degrees", "Turret_Elevate_Extent_Degrees", "Turret_Bone_Name", "Barrel_Bone_Name",
         "Turret_Rotate_Speed", "Turret_Rotate_To_Rest_Delay_Sec", "Turret_XY_Only", "Turret_Rest_Angle",
         "Death_Clone", "Death_Fade_Time",
@@ -366,6 +368,18 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
     for (const auto& unit : tables.units) if (unit.land_obstacle) obstacles.push_back(type_id(unit.id));
     std::sort(obstacles.begin(), obstacles.end());
     obstacles.erase(std::unique(obstacles.begin(), obstacles.end()), obstacles.end());
+    // LR6-16. Prepare the model top and hard extents once per tracked type.
+    const auto roof = [&](const auto& object) {
+        const auto& box = object.flight_bounds;
+        if (!box) return;
+        const auto x = land_saturated_product(box->half_x, box->scale);
+        const auto y = land_saturated_product(box->half_y, box->scale);
+        if (x > Fixed{} && y > Fixed{})
+            result.land.flight_obstacles.try_emplace(type_id(object.id),
+                LandSessionContent::FlightObstacle{x, y, land_saturated_product(box->top, box->scale)});
+    };
+    for (const auto& object : tables.land_static_objects) roof(object);
+    for (const auto& unit : tables.units) roof(unit);
     std::sort(result.land.pad_bodies.begin(), result.land.pad_bodies.end(),
         [](const auto& a, const auto& b) { return a.type < b.type; });
     std::vector<std::string> collision_names;
@@ -657,6 +671,17 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
                 result.movement_masks.push_back({member.movement_class, movement_bits});
             binding.members.push_back(std::move(output));
         }
+        // WLPA-06: a type without a size class is bound but no ground cell admits it. The start names it, so a mod author sees why.
+        const auto immobile = [&](const std::string& type) {
+            auto note = type + ": OccupationStyle: no size class, so this type cannot move on land; author 1x1";
+            if (std::find(result.static_notes.begin(), result.static_notes.end(), note) == result.static_notes.end())
+                result.static_notes.push_back(std::move(note));
+        };
+        // A generic team never steps itself (LC-83): its members are named, not the shared container type.
+        if (company->container_occupation_width == units::land_occupation_none && !equal(company->team_locomotor, "TEAM_LOCOMOTOR"))
+            immobile(company->team_type);
+        for (std::size_t i = 0; i < company->members.size(); ++i)
+            if (company->locomotion[i].occupation_width == units::land_occupation_none) immobile(company->members[i].type);
         result.land.companies.push_back(std::move(binding));
         return std::nullopt;
     };
@@ -736,6 +761,7 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
             if (unit.tactical_bribe_cost) result.land.bribe_prices.emplace(body, *unit.tactical_bribe_cost);
             if (!unit.conversion_replacement.empty())
                 result.land.conversion_replacements.emplace(body, type_id(unit.conversion_replacement));
+            if (unit.converted_die_seconds) result.land.converted_die_seconds.emplace(body, *unit.converted_die_seconds);
             if (!unit.vehicle_thief_inside_clone.empty()) {
                 const auto clone = type_id(unit.vehicle_thief_inside_clone);
                 const auto* profile = result.abilities.find(clone);
@@ -817,13 +843,15 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
     const auto land_damage_types = units::damage_type_index(tables);
     for (const auto& unit : tables.units) {
         if (unit.land_attacks.empty() && !unit.telekinesis_target && !unit.stunnable && !unit.earthquake_target
-            && !unit.destroy_stunned_over_water && !unit.burning) continue;
+            && !unit.destroy_stunned_over_water && !unit.burning && !unit.wander && !unit.death_blast) continue;
         const auto key = core::to_lower(unit.id);
         if (listed.contains(key) && !chosen.contains(key)) continue;
         const auto type = type_id(unit.id);
         if (unit.telekinesis_target) result.land.telekinesis_targets.push_back(type);
         if (unit.stunnable) result.land.stunnable_types.push_back(type);
         if (unit.burning) result.land.burning.emplace(type, *unit.burning);
+        if (unit.wander) result.land.wanderers.emplace(type, *unit.wander);
+        if (unit.death_blast) result.land.death_blasts.emplace(type, *unit.death_blast);
         if (unit.destroy_stunned_over_water) result.land.destroy_stunned_over_water.push_back(type);
         if (unit.earthquake_target) result.land.earthquake_targets.push_back(type);
         if (!unit.land_attacks.empty()) {
@@ -868,6 +896,40 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
             const auto seconds = std::min<std::int64_t>(disable_time->raw(), std::int64_t{3600} * Fixed::scale);
             const auto whole = seconds * static_cast<std::int64_t>(sim::tactical::logical_frames_per_second) / Fixed::scale;
             result.land.force_disable_frames = static_cast<std::uint32_t>(3 + whole);
+        }
+    }
+    // LBS-01/02: the base shields of the same selection and their recovery wait.
+    {
+        std::set<TypeId> seen;
+        for (const auto& unit : tables.units) {
+            const auto key = core::to_lower(unit.id);
+            if (!unit.base_shield || unit.base_shield->always_off || (listed.contains(key) && !chosen.contains(key))) continue;
+            const auto type = type_id(unit.id);
+            const bool dome = !unit.base_shield->dome.triangles.empty();
+            if (seen.insert(type).second) result.land.base_shields.push_back({type, unit.base_shield->radius, dome});
+        }
+        std::sort(result.land.base_shields.begin(), result.land.base_shields.end(),
+            [](const auto& a, const auto& b) { return a.type < b.type; });
+        for (const auto& value : tables.constants.scalars) {
+            if (!equal(value.tag, "Base_Shield_Delay_Time") || !value.value) continue;
+            const auto seconds = std::clamp<std::int64_t>(value.value->raw(), 0, std::int64_t{3600} * Fixed::scale);
+            result.land.base_shield_delay_frames
+                = Fixed::from_raw(seconds * static_cast<std::int64_t>(sim::tactical::logical_frames_per_second));
+        }
+        // LBS-07/08: the types the domes act on, and their two factors (kept within the arithmetic domain only).
+        for (const auto& unit : tables.units) {
+            const auto key = core::to_lower(unit.id);
+            if (!unit.affected_by_shield || (listed.contains(key) && !chosen.contains(key))) continue;
+            result.land.shield_affected.push_back(type_id(unit.id));
+        }
+        std::sort(result.land.shield_affected.begin(), result.land.shield_affected.end());
+        result.land.shield_affected.erase(std::unique(result.land.shield_affected.begin(), result.land.shield_affected.end()),
+            result.land.shield_affected.end());
+        for (const auto& value : tables.constants.scalars) {
+            if (!value.value) continue;
+            auto* factor = equal(value.tag, "Base_Shield_Speed_Modifier") ? &result.land.base_shield_speed
+                : equal(value.tag, "Base_Shield_Vulnerability_Modifier") ? &result.land.base_shield_vulnerability : nullptr;
+            if (factor) *factor = Fixed::from_raw(std::clamp<std::int64_t>(value.value->raw(), 0, std::int64_t{1000} * Fixed::scale));
         }
     }
     if (std::any_of(tables.units.begin(), tables.units.end(), [](const auto& unit) {
@@ -920,6 +982,42 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
             result.land.starting_garrisons.push_back({type_id(unit.id), company->type, static_cast<std::uint32_t>(entry.count)});
         }
     }
+    // WGT-103..107: a placed spawner's entries name bodies (bound through their placement-only company) or companies.
+    for (const auto& unit : tables.units) {
+        if (!unit.indigenous_spawner) continue;
+        if (std::none_of(tables.land_static_objects.begin(), tables.land_static_objects.end(),
+                [&](const auto& row) { return equal(row.id, unit.id); })) continue;
+        const auto& data = *unit.indigenous_spawner;
+        const auto bound = [&](const std::string& name) -> TypeId {
+            const auto authored = type_id(name);
+            const auto company = std::find_if(result.land.companies.begin(), result.land.companies.end(),
+                [&](const auto& binding) {
+                    if (binding.company.direct_object)
+                        return binding.members.size() == 1 && binding.members.front().type == authored
+                            && equal(binding.company.members.front().type, name);
+                    return binding.type == authored && equal(binding.company.id, name);
+                });
+            if (company != result.land.companies.end()) return company->type;
+            result.static_notes.push_back(unit.id + ": unbound indigenous spawn type " + name);
+            return TypeId{};
+        };
+        sim::tactical::LandSessionContent::IndigenousSpawner row;
+        row.type = type_id(unit.id);
+        for (const auto& name : data.units) row.units.push_back(bound(name));
+        row.quantity = data.quantity;
+        // The debug build truncates the logical frame rate times the seconds.
+        const auto raw = std::max<std::int64_t>(data.delay_seconds.raw(), 0);
+        constexpr std::int64_t fps = sim::tactical::logical_frames_per_second;
+        const auto frames = raw / Fixed::scale * fps + raw % Fixed::scale * fps / Fixed::scale;
+        row.delay_frames = static_cast<std::uint32_t>(std::min<std::int64_t>(frames, std::numeric_limits<std::uint32_t>::max()));
+        row.radius = data.radius; row.chance = data.chance; row.leash = data.leash; row.packs = data.packs;
+        result.land.indigenous_spawners.push_back(std::move(row));
+    }
+    std::sort(result.land.indigenous_spawners.begin(), result.land.indigenous_spawners.end(),
+        [](const auto& a, const auto& b) { return a.type < b.type; });
+    result.land.indigenous_spawners.erase(std::unique(result.land.indigenous_spawners.begin(),
+        result.land.indigenous_spawners.end(), [](const auto& a, const auto& b) { return a.type == b.type; }),
+        result.land.indigenous_spawners.end());
     // Bind the complete land-only authored inputs plus external gates. Space never calls this adapter.
     auto bytes = units::canonical_encoding(tables);
     const auto number = [&](std::uint64_t value) { for (unsigned shift = 0; shift < 64; shift += 8) bytes.push_back(static_cast<std::uint8_t>(value >> shift)); };
@@ -927,7 +1025,7 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
     const auto text = [&](const std::string& value) { number(value.size()); bytes.insert(bytes.end(), value.begin(), value.end()); };
     // v12: a human's new land units start on autofire (AB-45), so an older land replay is refused, not replayed differently.
     // v13: land units test the ground with the occupation grid their type authors.
-    text("land-content-adapter-v13"); // coordinator-reserved
+    text("land-content-adapter-v14"); // LR6-16 flight obstacle bounds
     if (!result.land.vehicle_thieves.empty() || !result.land.captured_vehicles.empty()) {
         text("vehicle-theft-v1");
         number(result.land.vehicle_thieves.size());
@@ -956,6 +1054,11 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
         number(result.land.conversion_replacements.size());
         for (const auto& [type, replacement] : result.land.conversion_replacements) { number(type); number(replacement); }
     }
+    if (!result.land.conversion_blasts.empty()) {
+        text("land-conversion-decay-v1");
+        number(result.land.converted_die_seconds.size());
+        for (const auto& [type, seconds] : result.land.converted_die_seconds) { number(type); fixed(seconds); }
+    }
     if (!result.land.confusion.empty() || !result.land.cables.empty()) {
         text("land-crowd-control-v1");
         for (const auto* rows : {&result.land.confusion, &result.land.cables}) {
@@ -972,11 +1075,34 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
     number(result.land.force_disablers.size());
     for (const auto& row : result.land.force_disablers) { number(row.type); fixed(row.range); }
     number(result.land.force_disable_frames);
+    if (!result.land.base_shields.empty()) {
+        text("land-base-shields-v1");
+        number(result.land.base_shields.size());
+        for (const auto& row : result.land.base_shields) { number(row.type); fixed(row.radius); number(row.dome); }
+        fixed(result.land.base_shield_delay_frames);
+    }
+    if (!result.land.shield_affected.empty()) {
+        text("land-shield-affected-v1");
+        number(result.land.shield_affected.size());
+        for (const auto type : result.land.shield_affected) number(type);
+        fixed(result.land.base_shield_speed);
+        fixed(result.land.base_shield_vulnerability);
+    }
     if (!result.land.burning.empty()) {
         text("land-burning-v1");
         number(result.land.burning.size());
         for (const auto& [type, rule] : result.land.burning) {
             number(type); fixed(rule.damage_per_second); fixed(rule.speed); number(rule.targeting); number(rule.can_stop); number(rule.walks);
+        }
+    }
+    if (!result.land.wanderers.empty() || !result.land.death_blasts.empty()) {
+        text("land-wander-v1");
+        number(result.land.wanderers.size());
+        for (const auto& [type, rule] : result.land.wanderers) { number(type); number(rule.can_stop); }
+        number(result.land.death_blasts.size());
+        for (const auto& [type, blast] : result.land.death_blasts) {
+            number(type); number(blast.count); number(blast.fleeing.size());
+            for (const auto index : blast.fleeing) number(index);
         }
     }
     if (!result.land.attacks.empty() || !result.land.telekinesis_targets.empty()) {
@@ -1007,10 +1133,21 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
                 number(attack.duration); number(attack.max_victims); number(attack.heal); number(attack.charge_frames);
                 number(static_cast<std::uint8_t>(attack.style)); number(attack.attach_frame); number(attack.damage_frame);
                 if (attack.kind == AbilityKind::infection) number(attack.toss_release_frame);
+                if (attack.kind == AbilityKind::force_lightning && attack.cast_frames) number(attack.cast_frames);
                 fixed(attack.heal_amount); fixed(attack.arc_width); fixed(attack.arc_min); fixed(attack.arc_max);
-                number(attack.reverse_sweep); fixed(attack.speed); fixed(attack.catch_distance); fixed(attack.periodic_damage);
+                number(attack.reverse_sweep); fixed(attack.arc_step); fixed(attack.speed); fixed(attack.catch_distance); fixed(attack.periodic_damage);
                 text(attack.projectile_damage); number(attack.damage_type); number(attack.shield_damage); number(attack.hitpoint_damage);
             }
+        }
+    }
+    if (!result.land.indigenous_spawners.empty()) {
+        text("land-indigenous-spawners-v1");
+        number(result.land.indigenous_spawners.size());
+        for (const auto& row : result.land.indigenous_spawners) {
+            number(row.type); number(row.units.size());
+            for (const auto type : row.units) number(type);
+            number(static_cast<std::uint64_t>(row.quantity)); number(row.delay_frames);
+            fixed(row.radius); fixed(row.chance); fixed(row.leash); number(row.packs);
         }
     }
     number(result.static_objects.size());
@@ -1068,6 +1205,13 @@ inline constexpr sim::math::Fixed land_physical_limit = sim::math::Fixed::from_r
         text("land-obstacles-v1");
         number(result.land.obstacle_types.size());
         for (const auto type : result.land.obstacle_types) number(type);
+    }
+    if (!result.land.flight_obstacles.empty()) {
+        text("land-flight-obstacles-v1");
+        number(result.land.flight_obstacles.size());
+        for (const auto& [type, box] : result.land.flight_obstacles) {
+            number(type); fixed(box.half_x); fixed(box.half_y); fixed(box.top);
+        }
     }
     if (!result.land.cover_damage_factors.empty()) {
         text("land-material-cover-v1");

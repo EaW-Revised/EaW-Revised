@@ -141,6 +141,81 @@ void information(const eawr::sim::PartitionExecutor& pool, std::vector<std::stri
     hashes.push_back(take(game.step(pool)).state_hash.get());
     expect(game.story_engine()->triggered("OPEN.xml", "OPEN"), "information opening reaches the seat's live story engine");
 }
+// WST-140/141: the ability's own corruption menu raises STORY_GENERIC corruption_dialog (the information-only menu does not), the
+// corruption it begins increase_corruption and a removal decrease_corruption, each to every plot; the removal a change of the
+// planet's owner starts tells the story nothing.
+void story_begins(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
+    namespace story = gc::story;
+    const auto plot_events = [] {
+        const auto event = [](const char* name, const char* type, const char* text, const char* reward = "CREDITS") {
+            story::EventDef e; e.name = name; e.type = type; e.params[0] = {text}; e.reward_type = reward; e.reward_params[0] = {"PLANET_A"};
+            return e;
+        };
+        // The acting human's plot: a plain click reaches only the clicking player's plots, every generic notice every plot.
+        story::SubPlotDef plot; plot.name = "BEGIN.xml"; plot.owner = 2; plot.active = true;
+        plot.events = {event("DIALOG", "STORY_GENERIC", "corruption_dialog"), event("UP", "STORY_GENERIC", "Increase_Corruption"),
+            event("DOWN", "STORY_GENERIC", "DECREASE_CORRUPTION"), event("REMOVE", "STORY_CLICK_GUI", "remove", "REMOVE_CORRUPTION")};
+        return plot;
+    };
+    {
+        const auto config = setup(); const auto target = config.planets[0].id;
+        auto game = take(eawr::campaign::GameSession::create(config));
+        game.set_story_identities({{target, "PLANET_A"}}, {}, {}, {});
+        take(game.install_story({}, {{2, "BEGIN.xml"}}, {plot_events()}));
+        game.set_story_rewards([target](gc::GalacticSession& world, const story::Triggered& record, const eawr::sim::PartitionExecutor&)
+            -> eawr::core::Result<eawr::campaign::GameSession::StoryRewardOutcome> {
+            using Outcome = eawr::campaign::GameSession::StoryRewardOutcome;
+            if (record.reward_type != "REMOVE_CORRUPTION") return eawr::core::Result<Outcome>::success(Outcome{true, {}});
+            auto changed = world.begin_corruption(target, gc::corruption_fixture::Type::none, f(1));
+            if (!changed) return eawr::core::Result<Outcome>::failure(changed.error());
+            return eawr::core::Result<Outcome>::success(Outcome{changed.value(), {}});
+        });
+        const auto* plots = game.story_engine();
+        const auto fired = [&](const char* name) { return plots->triggered("BEGIN.xml", name); };
+        const auto prepared = prepare(game, config, pool, hashes);
+        expect(game.galaxy().corruption_dialog_prepared(2, target) && !game.galaxy().corruption_dialog_prepared(1, target),
+            "only the acting owner's open preparation makes the ability's own dialog");
+        expect(!fired("DIALOG"), "preparing the ability raises no dialog notice before the menu opens");
+        order(game, 2, gc::CorruptionDialogOpened{target}); hashes.push_back(take(game.step(pool)).state_hash.get());
+        expect(fired("DIALOG") && !fired("UP"), "the ability's own menu opening is STORY_GENERIC corruption_dialog, for every plot");
+        order(game, 3, gc::ExecutePreparedAbility{prepared}); hashes.push_back(take(game.step(pool)).state_hash.get());
+        const auto state = game.galaxy().ability_state()->transitions[0].transition;
+        expect(state.increasing && fired("UP") && !fired("DOWN"), "the begun corruption is STORY_GENERIC increase_corruption");
+        for (unsigned guard = 0; game.galaxy().clock().galactic_frame <= state.end && guard < 600; ++guard)
+            hashes.push_back(take(game.step(pool)).state_hash.get());
+        expect(!fired("DOWN"), "a corruption that completes tells no removal");
+        order(game, 4, gc::GuiClick{"remove"});
+        for (int i = 0; i < 2; ++i) hashes.push_back(take(game.step(pool)).state_hash.get());
+        expect(game.galaxy().ability_state()->transitions[0].transition.decreasing && fired("DOWN"),
+            "a removal a story reward begins is STORY_GENERIC decrease_corruption");
+    }
+    {
+        auto config = setup(); const auto target = config.planets[0].id;
+        ability_fixture::add_observer(config, 1, {1000, 3000});
+        auto game = take(eawr::campaign::GameSession::create(config));
+        game.set_story_identities({{target, "PLANET_A"}}, {}, {}, {});
+        take(game.install_story({}, {{2, "BEGIN.xml"}}, {plot_events()}));
+        expect(game.galaxy().corruption_dialog_admitted(1, target) && !game.galaxy().corruption_dialog_prepared(1, target),
+            "the beneficiary's dialog at the planet is the information-only one");
+        take(game.submit({{game.completed_tick(), {1}, 1}, gc::CorruptionDialogOpened{target}}));
+        hashes.push_back(take(game.step(pool)).state_hash.get());
+        expect(!game.story_engine()->triggered("BEGIN.xml", "DIALOG"), "the information-only menu raises no corruption_dialog");
+    }
+    {
+        // The beneficiary loses the planet, so the change of owner begins the corruption's removal by itself.
+        auto config = setup(); const auto target = config.planets[0].id;
+        config.economy_corruption->planets[0].corruption = gc::corruption_fixture::Type::piracy;
+        auto world = take(gc::GalacticSession::create(config));
+        std::vector<gc::GalacticSession::AbilityStoryNotice::Kind> told;
+        world.set_ability_story_handler([&](const gc::GalacticSession::AbilityStoryNotice& notice) {
+            told.push_back(notice.kind); return eawr::core::Result<void>::success();
+        });
+        expect(take(world.set_planet_faction(target, 2)), "the planet changes owner");
+        hashes.push_back(take(world.step(pool)).state_hash.get());
+        expect(world.ability_state()->transitions[0].transition.decreasing && told.empty(),
+            "the removal a change of owner begins tells the story nothing");
+    }
+}
 void information_admission(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
     namespace story = gc::story;
     for (unsigned variant = 0; variant < 9; ++variant) {
@@ -268,6 +343,52 @@ void direct_voice(const eawr::sim::PartitionExecutor& pool, std::vector<std::str
                 "the notice names the acting owner, the planet and the chosen slot");
         } else expect(voiced == 0, "a non-local acting owner voices nothing");
     }
+}
+// WGCH-128 (#13229): a direct corruption asks every human player once for the bearer's activation, whoever acts. A refusal, a
+// mission (accepted, won or lost) and a mission's timed stand-in ask nobody. The bearer is player 2's.
+void direct_activation(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
+    enum class Case { direct, forged, stale_unit, timed_mission, won_mission, lost_mission };
+    for (const auto which : {Case::direct, Case::forged, Case::stale_unit, Case::timed_mission, Case::won_mission, Case::lost_mission})
+        for (const std::vector<gc::PlayerId>& humans : {std::vector<gc::PlayerId>{1, 2}, std::vector<gc::PlayerId>{1}}) {
+            const bool mission = which == Case::won_mission || which == Case::lost_mission;
+            auto config = setup(mission || which == Case::timed_mission, which == Case::timed_mission ? 1 : 2);
+            if (which == Case::stale_unit) {
+                auto& choice = config.ability_host->corruption_planets[0].slots[0]; choice.unit_types = {1000}; choice.unit_count = 2;
+                config.ability_host->corruption_prerequisites = {{1000, true, true}};
+            }
+            auto& observer = ability_fixture::add_observer(config, 1, {1000, 3000});
+            observer.human_observers = humans; observer.solo_reference_human = 0;
+            for (auto& player : observer.players) player.ai = std::find(humans.begin(), humans.end(), player.player) == humans.end();
+            const auto type = config.ability_host->profiles[0].type;
+            auto world = take(gc::GalacticSession::create(config));
+            std::vector<gc::PlayerId> asked;
+            world.set_feedback_notice_handler([&](const auto& notice) {
+                if (notice.kind != gc::GalacticFeedbackNotice::Kind::ability_effect) return;
+                expect(notice.ability == gc::AbilityKind::corruption && notice.planet == config.planets[0].id && notice.actor_type == type
+                    && notice.acting_player == 2, "the activation names the consumed bearer's type and owner and the planet");
+                asked.push_back(notice.player);
+            });
+            world.set_ability_consumption_handler([&](const gc::HeroDefeat& defeat) {
+                return world.apply_battle_losses(std::span<const eawr::sim::EntityId>(&defeat.id, 1));
+            });
+            if (mission) world.set_corruption_mission_handler([](const auto&, const auto&) { return eawr::core::Result<bool>::success(true); });
+            take(world.submit({{0, {2}, 1}, gc::PrepareGalacticAbility{buyer(config), config.planets[0].id, gc::AbilityKind::corruption}}));
+            hashes.push_back(take(world.step(pool)).state_hash.get());
+            expect(asked.empty(), "opening the choice asks nobody");
+            auto prepared = gc::prepared_ability(world.ability_state()->preparations[0], 0);
+            if (which == Case::forged) prepared.price = f(1);
+            take(world.submit({{1, {2}, 2}, gc::ExecutePreparedAbility{prepared}})); hashes.push_back(take(world.step(pool)).state_hash.get());
+            const bool begins = which == Case::direct || which == Case::timed_mission;
+            expect(world.ability_state()->transitions[0].transition.active() == begins && world.ability_state()->missions.size() == (mission ? 1U : 0U),
+                "the fixture reaches the intended outcome");
+            if (mission) {
+                take(world.finish_corruption_mission(world.ability_state()->missions[0].request,
+                    which == Case::won_mission ? gc::CorruptionMissionState::succeeded : gc::CorruptionMissionState::failed));
+                hashes.push_back(take(world.step(pool)).state_hash.get());
+            }
+            expect(asked == (which == Case::direct ? humans : std::vector<gc::PlayerId>{}), which == Case::direct
+                ? "every human player is asked for the activation exactly once" : "a refusal, a mission and its timed stand-in ask nobody");
+        }
 }
 void staged_ai_invocation(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
     namespace auth = eawr::script::authoritative;
@@ -1472,7 +1593,7 @@ int case_galactic_ability_corruption_tests(int argc, char** argv) {
     std::size_t phase_index = 0; // names the phase in a thrown failure
     try {
         using Phase = void (*)(const eawr::sim::PartitionExecutor&, std::vector<std::string>&);
-        const Phase phases[] = {information, information_admission, direct, direct_voice, ai_invocation, staged_ai_invocation, story_policy, story_policy_capture, human_refusal, undiscovered_target, market_refusals, market_restriction, missions, land_timed, stale_units, representative, mission_voice, unsuccessful_missions, accepted_space_mission, stale_owned_target, same_tick_owner_change, startup, removal, removal_landing_story, planting_landing_story, mission_landing_story, tutorial_steps, consumed_company_transport};
+        const Phase phases[] = {information, information_admission, story_begins, direct, direct_voice, direct_activation, ai_invocation, staged_ai_invocation, story_policy, story_policy_capture, human_refusal, undiscovered_target, market_refusals, market_restriction, missions, land_timed, stale_units, representative, mission_voice, unsuccessful_missions, accepted_space_mission, stale_owned_target, same_tick_owner_change, startup, removal, removal_landing_story, planting_landing_story, mission_landing_story, tutorial_steps, consumed_company_transport};
         std::vector<std::string> baseline;
         for (std::size_t count : {1U, 2U, 4U, 8U}) {
             eawr::platform::ThreadWorkerAdapter workers(count); std::vector<std::string> hashes;

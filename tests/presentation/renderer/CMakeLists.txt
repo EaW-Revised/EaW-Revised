@@ -438,6 +438,8 @@ eawr_add_python_contract(python_presentation_renderer_runtime_renderer tests.pre
 
 
 eawr_add_python_contract(python_presentation_renderer_galactic_backdrop_routes tests.presentation.renderer.test_galactic_backdrop_routes)
+eawr_add_python_contract(python_presentation_renderer_space_backdrop_depth tests.presentation.renderer.test_space_backdrop_depth)
+eawr_add_python_contract(python_presentation_renderer_space_lens_flare tests.presentation.renderer.test_space_lens_flare)
 eawr_add_python_contract(python_presentation_renderer_galactic_distance_fade_report tests.presentation.renderer.test_galactic_distance_fade_report)
 
 eawr_add_python_contract(python_presentation_renderer_space_camera tests.presentation.renderer.test_space_camera NEEDS PIL)
@@ -446,9 +448,8 @@ eawr_add_python_contract(python_presentation_renderer_preshader_oracle_capture t
 
 
 
-eawr_add_python_contract(python_presentation_renderer_shader_first_run tests.presentation.renderer.test_shader_first_run)
+
 eawr_add_python_contract(python_presentation_renderer_translated_zero_arithmetic tests.presentation.renderer.test_translated_zero_arithmetic)
-set_property(TEST python_presentation_renderer_translated_zero_arithmetic APPEND PROPERTY LABELS "gpu")
 
 
 eawr_add_python_contract(python_presentation_renderer_tactical_hud tests.presentation.renderer.test_tactical_hud)
@@ -508,8 +509,10 @@ add_test(NAME python_presentation_renderer_viewer_source_lists
 
 # The source checks of the graphical modules above (EAWR_GPU_TESTS), once more without the gpu label: the test stage
 # leaves that label out, and these classes need no viewer, game or graphics card (#11602).
+
 eawr_add_python_contract(python_presentation_renderer_atlas_overlay_sources tests.presentation.renderer.test_atlas_overlay
     CASES AtlasOverlayContract)
+
 eawr_add_python_contract(python_presentation_renderer_camera_contract_sources tests.presentation.renderer.test_camera_contract
     CASES CameraInventoryDriftGuard CameraViewerContract)
 eawr_add_python_contract(python_presentation_renderer_camera_input_sources tests.presentation.renderer.test_camera_input
@@ -538,6 +541,7 @@ eawr_add_python_contract(python_presentation_renderer_map_mode_sources tests.pre
     CASES LightingStructure MapModeStructure PopulatedStructure)
 eawr_add_python_contract(python_presentation_renderer_map_particles_sources tests.presentation.renderer.test_map_particles
     CASES MapParticlesStructure)
+
 eawr_add_python_contract(python_presentation_renderer_particle_texture_origin_sources tests.presentation.renderer.test_particle_texture_origin
     CASES ParticleTextureChainStructure)
 eawr_add_python_contract(python_presentation_renderer_render_profile_sources tests.presentation.renderer.test_render_profile
@@ -553,6 +557,9 @@ eawr_add_python_contract(python_presentation_renderer_space_fog_sources tests.pr
 
 eawr_add_python_contract(python_presentation_renderer_tactical_hud_sources tests.presentation.renderer.test_tactical_hud
     CASES TacticalHudStructure)
+
+eawr_add_python_contract(python_presentation_renderer_translated_zero_arithmetic_sources tests.presentation.renderer.test_translated_zero_arithmetic
+    CASES TranslatedZeroSource)
 eawr_add_python_contract(python_presentation_renderer_ui_gallery_sources tests.presentation.renderer.test_ui_gallery
     CASES UiGalleryStructure)
 eawr_add_python_contract(python_presentation_renderer_ui_movies_sources tests.presentation.renderer.test_ui_movies
@@ -604,8 +611,10 @@ eawr_add_python_contract(python_presentation_renderer_destruction_survivor_warm 
 eawr_add_python_contract(python_presentation_renderer_live_slot_identity tests.presentation.renderer.test_live_slot_identity)
 
 eawr_add_python_contract(python_presentation_renderer_terminal_wrecks tests.presentation.renderer.test_terminal_wrecks)
+eawr_add_python_contract(python_presentation_renderer_land_presence_owner tests.presentation.renderer.test_land_presence_owner)
 eawr_add_python_contract(python_presentation_renderer_retire_after_effects tests.presentation.renderer.test_retire_after_effects)
 eawr_add_python_contract(python_presentation_renderer_projectile_model_growth tests.presentation.renderer.test_projectile_model_growth)
+eawr_add_python_contract(python_presentation_renderer_ship_builds tests.presentation.renderer.test_ship_builds)
 
 eawr_add_python_contract(python_presentation_renderer_viewer_galactic_hero_bar_runtime tests.presentation.renderer.test_viewer_galactic_hero_bar_runtime)
 set_tests_properties(python_presentation_renderer_viewer_galactic_hero_bar_runtime PROPERTIES LABELS gpu)
@@ -618,6 +627,7 @@ eawr_add_python_contract(python_presentation_renderer_prewarm_mesh_layout tests.
 eawr_add_python_contract(python_presentation_renderer_prewarm_mesh_headless tests.presentation.renderer.test_prewarm_mesh_headless)
 eawr_add_python_contract(python_presentation_renderer_unit_camera tests.presentation.renderer.test_unit_camera)
 eawr_add_python_contract(python_presentation_renderer_render_sync_queries tests.presentation.renderer.test_render_sync_queries)
+eawr_add_python_contract(python_presentation_renderer_particle_group_release tests.presentation.renderer.test_particle_group_release)
 
 # These fixtures share a registration with viewer cases that can skip.
 set_property(TEST APPEND PROPERTY LABELS needs-compiler)
@@ -634,9 +644,11 @@ set_property(TEST
     python_presentation_renderer_destruction_survivor_warm
     python_presentation_renderer_live_slot_identity
     python_presentation_renderer_terminal_wrecks
+    python_presentation_renderer_land_presence_owner
     python_presentation_renderer_retire_after_effects
     python_presentation_renderer_projectile_idle_emitters
     python_presentation_renderer_projectile_model_growth
+    python_presentation_renderer_ship_builds
     python_presentation_renderer_load_job
     python_presentation_renderer_prewarm_mesh_layout
     python_presentation_renderer_unit_camera

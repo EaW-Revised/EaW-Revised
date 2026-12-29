@@ -1,6 +1,7 @@
 #pragma once
 
 #include "eawr/assets/assets.hpp"
+#include "eawr/assets/asset_name_resolver.hpp"
 #include "eawr/assets/texture_chain.hpp"
 #include "eawr/assets/texture_digest.hpp"
 #include "eawr/core/load_profile.hpp"
@@ -8,7 +9,7 @@
 #include "eawr/core/diagnostic.hpp"
 #include "eawr/scene/scene.hpp"
 #include "eawr/scene/texture_prefetch.hpp"
-#include "eawr/vfs/vfs_fwd.hpp"
+#include "eawr/vfs/vfs.hpp"
 #include "texture_stream.hpp"
 
 #include <algorithm>
@@ -20,6 +21,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -91,6 +93,14 @@ namespace eawr::presentation::godot_backend {
     return loaded;
 }
 
+// The texture that a translated material samples where no compose shares one with it (a land map, the unit preview). It names the
+// levels its file lacks and leaves the making to a worker of the renderer, so the calling thread never makes any. Only with the
+// stream or the sharing of textures switched off (measurement) are they made here, or the material would never get them.
+inline void name_missing_levels(assets::Texture& texture) {
+    if (detail::worker_makes_chains()) assets::want_mip_chain(texture, assets::ChainKind::colour);
+    else assets::extend_mip_chain(texture, assets::ChainKind::colour);
+}
+
 // Decoded textures the initial space compose keeps between the surfaces that name them (docs/performance/
 // memory-attribution.md, "Compose texture release"). A texture is decoded once per path while it is held; the renderer
 // copies what it needs on upload, so the held copy only saves a repeat decode for the next surface naming the same
@@ -151,6 +161,49 @@ public:
         return prefetch_ ? key(path, processing) : "authored|" + key(path, processing);
     }
 
+    [[nodiscard]] static std::string shader_path(const vfs::Vfs& filesystem, const std::string_view declared) {
+        return assets::probe_texture(filesystem, declared); // without a line for a miss, as before
+    }
+
+    // Keep the first choice through the entire load. A later adapter may ask for the
+    // same file with a different processing policy after this sampler was planned.
+    [[nodiscard]] scene::TextureProcessing shader_processing(const std::string& path) const {
+        if (prefetch_ && !shader_chains_.empty()) {
+            const auto planned = shader_chains_.find(core::to_lower(path));
+            if (planned != shader_chains_.end()) return planned->second;
+        }
+        return scene::TextureProcessing::colour_mip_chain;
+    }
+
+    // Match the exact parameter spelling and authored-over-default choice in bind_variant.
+    // Unset texels and engine-owned samplers need no file. Return additional paths for the
+    // split loader's wait check. The family has already offered its own bindings.
+    [[nodiscard]] std::string plan_shader_sampler(const vfs::Vfs& filesystem,
+        const std::span<const scene::TextureBinding> bindings, const std::string_view parameter,
+        std::string_view declared, const std::size_t decision) {
+        if (!prefetch_ || !for_mount(filesystem)) return {};
+        if (!parameter.empty()) for (const auto& binding : bindings) {
+            if (binding.parameter == parameter) { declared = binding.declared; break; }
+        }
+        if (declared.empty()) return {};
+        const auto path = shader_path(filesystem, declared);
+        if (path.empty()) return {};
+        // A translated sampler asks for box-filtered pixels. The family's normal
+        // map is identical only while renormalization is disabled. Never substitute
+        // compensated light, resized or authored-only pixels for a colour chain.
+        using P = scene::TextureProcessing;
+        const auto folded = core::to_lower(path);
+        const auto [choice, inserted] = shader_chains_.try_emplace(folded, P::colour_mip_chain);
+        if (inserted && !assets::renormalize_normal_chains && last_use_.contains(key(folded, P::normal_mip_chain))
+            && !last_use_.contains(key(folded, P::colour_mip_chain))) choice->second = P::normal_mip_chain;
+        const auto processing = choice->second;
+        const auto last = last_use_.find(core::to_lower(key(path, processing)));
+        if (last != last_use_.end() && last->second == decision) return {};
+        plan_use(path, processing, decision);
+        prefetch_->offer(path, decision, processing);
+        return path;
+    }
+
     // The base texture of a translated shader: the adapters' own, so both draw the same one. Like theirs it never makes a
     // chain on the calling thread; without a read-ahead a worker of the renderer completes it. Only with the stream or the
     // sharing of textures switched off (measurement) is it made here, or the shader would never get it.
@@ -163,8 +216,9 @@ public:
             return loaded ? std::make_shared<const assets::Texture>(std::move(loaded.value())) : nullptr;
         }
         const bool here = prefetch_ == nullptr && !detail::worker_makes_chains();
-        auto held = get(here ? key(path, colour) : adapter_key(path, colour), [&]() -> std::optional<assets::Texture> {
-            auto loaded = here ? load_texture_chained(filesystem, path, colour) : decode(filesystem, path, colour);
+        const auto processing = shader_processing(path);
+        auto held = get(here ? key(path, colour) : adapter_key(path, processing), [&]() -> std::optional<assets::Texture> {
+            auto loaded = here ? load_texture_chained(filesystem, path, colour) : decode(filesystem, path, processing);
             if (!loaded) return std::nullopt;
             return std::move(loaded.value());
         });
@@ -371,6 +425,7 @@ private:
     std::unordered_map<std::string, std::list<Entry>::iterator> index_;
     std::unordered_map<std::string, Evicted> evicted_; // not held now; erased when decoded again
     std::unordered_map<std::string, std::size_t> last_use_;
+    std::unordered_map<std::string, scene::TextureProcessing> shader_chains_;
     std::unordered_map<std::string, std::vector<std::size_t>> uses_;
     std::map<std::size_t, std::vector<PlannedUse>> plan_; // by decision, in compose order
     std::size_t decision_{};

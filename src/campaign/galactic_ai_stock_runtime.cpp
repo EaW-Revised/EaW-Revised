@@ -638,10 +638,11 @@ core::Result<GalacticAiRuntimeProviderFactory> stock_galactic_ai_providers(
                 const ModeId mode{SessionMode::battle, conflict.id};
                 auto timeline = bind_timeline(mode);
                 return GalacticParentQuery([engine, world, planet = conflict.planet, mode, timeline = std::move(timeline)]
-                    (std::string_view equation, sim::tactical::PlayerId player) -> std::optional<script::numeric::LuaNumber> {
-                    if (!timeline || !*timeline) return {};
+                    (std::string_view equation, sim::tactical::PlayerId player) -> script::foc::GalacticContextAnswer {
+                    using Refusal = script::foc::GalacticContextAnswer::Refusal;
+                    if (!timeline || !*timeline) return Refusal::no_parent;
                     const auto value = (*timeline)();
-                    if (!value || value.value().mode != mode) return {};
+                    if (!value || value.value().mode != mode) return Refusal::no_parent;
                     return script::foc::ai::evaluate_in_galactic_context(
                         {engine.get(), world.get(), planet, true, {}, value.value().value}, equation, player);
                 });

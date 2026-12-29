@@ -217,6 +217,7 @@
   "hosts": [
     {
       "id": "galactic_story",
+      "script_directories": ["data/scripts/library/", "data/scripts/story/"],
       "lane": "gc",
       "mode": "galactic",
       "title": "Galactic story host",
@@ -278,6 +279,7 @@
     },
     {
       "id": "galactic_object",
+      "script_directories": ["data/scripts/library/", "data/scripts/gameobject/"],
       "lane": "gc",
       "mode": "galactic",
       "title": "Galactic object-script host",
@@ -325,6 +327,7 @@
     },
     {
       "id": "galactic_ai",
+      "script_directories": ["data/scripts/library/", "data/scripts/ai/", "data/scripts/freestore/"],
       "lane": "gc",
       "mode": "galactic",
       "title": "Galactic AI host (plans, freestore and perception scripts)",
@@ -391,6 +394,7 @@
     },
     {
       "id": "tactical_object",
+      "script_directories": ["data/scripts/library/", "data/scripts/gameobject/", "data/scripts/ai/spacemode/", "data/scripts/freestore/"],
       "lane": "sk",
       "mode": "tactical",
       "bindings": [
@@ -495,6 +499,7 @@
     },
     {
       "id": "galactic_evaluators",
+      "script_directories": ["data/scripts/library/", "data/scripts/gameobject/", "data/scripts/ai/"],
       "lane": "gc",
       "mode": "galactic",
       "title": "Galactic AI evaluator host",
@@ -545,6 +550,7 @@
     },
     {
       "id": "scoring",
+      "script_directories": ["data/scripts/library/", "data/scripts/miscellaneous/"],
       "lane": "gc",
       "mode": "galactic",
       "title": "Campaign scoring host",
@@ -573,6 +579,7 @@
     },
     {
       "id": "tactical_story",
+      "script_directories": ["data/scripts/library/", "data/scripts/story/", "data/scripts/gameobject/", "data/scripts/ai/spacemode/", "data/scripts/freestore/"],
       "lane": "sk",
       "mode": "tactical",
       "bindings": [
@@ -677,6 +684,7 @@
     },
     {
       "id": "tactical_plan_space",
+      "script_directories": ["data/scripts/library/", "data/scripts/gameobject/", "data/scripts/ai/spacemode/", "data/scripts/freestore/"],
       "lane": "sk",
       "mode": "tactical",
       "bindings": [
@@ -769,6 +777,7 @@
     },
     {
       "id": "tactical_plan_land",
+      "script_directories": ["data/scripts/library/", "data/scripts/gameobject/", "data/scripts/ai/landmode/", "data/scripts/freestore/"],
       "lane": "sk",
       "mode": "ground",
       "bindings": [],
@@ -777,6 +786,7 @@
     },
     {
       "id": "tactical_evaluators",
+      "script_directories": ["data/scripts/library/", "data/scripts/gameobject/", "data/scripts/ai/spacemode/"],
       "lane": "sk",
       "mode": "tactical",
       "bindings": [

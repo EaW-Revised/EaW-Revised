@@ -163,7 +163,7 @@ public:
     // #9636 follow-up (WAR-18): the front invasion's conflict could not be initiated (a side has no combatant) and returns to
     // arbitration: it goes back to the pending state, so the same capable-opponents admission runs again over the live set and
     // either admits a conflict or lands it undefended (WGA-236). False (nothing changed) when the front invasion is not in that
-    // conflict. No effect is recorded: it is decided by the session's own agreed tail, which a replay runs again.
+    // conflict. An order whose AI lost the faction meanwhile ends instead (true as well: it is settled). No effect is recorded: it is decided by the session's own agreed tail, which a replay runs again.
     [[nodiscard]] core::Result<bool> reopen_native_invasion(EntityId conflict);
     [[nodiscard]] core::Result<void> finish_native_invasion(EntityId conflict, PlayerId actual_winner);
     [[nodiscard]] core::Result<void> retire_native_invasion(std::uint64_t request);
@@ -182,6 +182,9 @@ public:
     [[nodiscard]] const GalacticAbilityState* ability_state() const noexcept;
     // WGCH-121: canonical authorization for a dialog-open command; never builds a view projection.
     [[nodiscard]] bool corruption_dialog_admitted(PlayerId, PlanetId) const;
+    // WST-140: the player's own live corruption ability holds an open preparation at the planet (the choice dialog, not the
+    // information-only one).
+    [[nodiscard]] bool corruption_dialog_prepared(PlayerId, PlanetId) const;
     // WGCH-70: the campaign owns the existing saved hero-return queue.
     // Trusted generic service owner; saves/replays retain the enabled/cancelled facts.
     [[nodiscard]] core::Result<void> set_ability_lifecycle(EntityId, bool enabled, bool cancelled, AbilityKind = AbilityKind::black_market);
@@ -330,8 +333,11 @@ public:
     [[nodiscard]] core::Result<void> apply_control_battle(const ControlBattleReturn& returned);
     // WGT-84: the tactical child/parent adapter supplies its conflict planet and
     // holder owner; standalone and linked-resolution writers are excluded there.
+    // A place holds one record: while any record has this X and Y, whatever its type, owner or height, a new one is refused
+    // and the old one stays. That is no error, and nothing is journaled.
     [[nodiscard]] core::Result<void> add_tactical_built_structure(PlanetId,
         const TacticalBuiltStructure&, PlayerId holder_owner);
+    // Matches the type and the horizontal place; the height is ignored (WGT-84).
     [[nodiscard]] core::Result<void> remove_tactical_built_structure(PlanetId, TypeId, math::Vec3 position);
     [[nodiscard]] core::Result<void> fix_tactical_built_structures(PlanetId, PlayerId winner);
 
@@ -502,9 +508,10 @@ public:
     // is the hunter's current type.
     // WGCH-128/134: a hero action that landed without a notice of its own: corruption planted on the direct route by any player,
     // or a computer player's sabotage or hack. `subject` is the hero's current type.
+    // WST-141: a planet's corruption, or its removal, begins (any player's, any cause but a change of the planet's owner).
     struct AbilityStoryNotice {
         enum class Kind : std::uint8_t { black_market_opened, black_market_bought, sabotage_opened, structure_sabotaged,
-            land_mission_skipped, hero_neutralized, hero_landed };
+            land_mission_skipped, hero_neutralized, hero_landed, corruption_begun, corruption_removal_begun };
         Kind kind{};
         PlayerId player{};
         PlanetId planet{};
@@ -541,10 +548,33 @@ public:
     void mark_repeated_step(bool repeated) noexcept;
     [[nodiscard]] bool repeats_recording() const noexcept;
     // WST-57: how far the scripts of a replay have repeated the journaled landings: the frontier their step began at (a resident
-    // script still runs there) and the journal sequence of the last landing a script ordered again. Never saved.
+    // script still runs there) and the journal sequence of the last landing or technology write repeated so far. Never saved.
     [[nodiscard]] std::uint64_t repeated_frontier() const noexcept;
     [[nodiscard]] std::uint64_t repeated_order() const noexcept;
     void pass_repeated_order(std::uint64_t sequence) noexcept;
+    // #12995: a replay applies the entries of a frontier before the scripts that wrote them run. What those entries changed is kept as
+    // it stood just before each: the object, the fleet, or both, by identity and in the order of the entries. `gone`: the entry took
+    // it out of the galaxy. `late`: a script that asked for the change still sees it as before until its service has published.
+    // `absent`: the entry brought it into the galaxy, so before it there is neither.
+    // Never saved.
+    struct RepeatedRow {
+        std::uint64_t sequence{};
+        std::optional<CensusObject> object;
+        std::optional<Fleet> fleet;
+        bool gone{}, late{}, absent{};
+    };
+    [[nodiscard]] std::span<const RepeatedRow> repeated_rows(EntityId) const noexcept;
+    [[nodiscard]] std::vector<EntityId> repeated_losses(std::uint64_t sequence) const; // what that entry took out of the galaxy
+    [[nodiscard]] std::vector<EntityId> repeated_births(std::uint64_t sequence) const; // what it brought in, ascending
+    // #13295: the completed world as the running script service of a replay found it: without what the entries after `reached()` changed in
+    // the objects, the fleets, the planets, the accounts, the production and the political control. It is built once and kept until a
+    // script or the story passes another entry, so `reached` runs once for each service too. Safe for concurrent readers.
+    [[nodiscard]] std::shared_ptr<const GalacticSnapshot> repeated_snapshot(const std::function<std::uint64_t()>& reached) const;
+    [[nodiscard]] std::shared_ptr<const GalacticSnapshot> repeated_snapshot_before(std::uint64_t sequence) const; // the same before one entry, not kept
+    // The entries of the completed frontier that a script call has repeated, each by itself: passing one says nothing about those
+    // before it. Never saved.
+    void pass_repeated_entry(std::uint64_t sequence);
+    [[nodiscard]] bool repeated_entry_passed(std::uint64_t sequence) const noexcept;
     // The journaled effect that a replay is repeating at a barrier now, with those that follow it; empty otherwise.
     [[nodiscard]] std::span<const NativeEffect> repeated_native_effects() const noexcept;
     // WST-20: how many notices the session's owner has told its story, so a reward can see whether it raised one. Never saved.
@@ -590,6 +620,9 @@ public:
     // Ordered trusted writers, journaled independently of ordinary production.
     // Assignment preserves maximum; increment at/above maximum skips the setter.
     [[nodiscard]] core::Result<std::int64_t> set_technology(const TechnologyWrite&);
+    // #13477: why the write above, or the one below, is refused whatever the journal holds: without the owners, for a player without an
+    // account, for an unregistered type. Both writers ask it first.
+    [[nodiscard]] core::Result<void> check_technology(const TechnologyWrite&) const;
     [[nodiscard]] core::Result<std::int64_t> increment_technology(PlayerId);
     // WST-64: one journaled production-lock write (native effect kind 19). Unlock first (the build lock is removed
     // and the type joins the unlocked list), then lock (the type joins the locked list); a zero type skips its
@@ -610,6 +643,14 @@ public:
     }
     struct ProductionLockReceipt { bool tech_incremented{}; };
     [[nodiscard]] core::Result<ProductionLockReceipt> apply_production_lock(const ProductionLockWrite&);
+    [[nodiscard]] core::Result<void> check_production_lock(const ProductionLockWrite&) const;
+    // #13477: a script's Set_Tech_Level, Lock_Tech or Unlock_Tech as its ordered commit hands it to the reward provider: the reward type, the
+    // calling player, then the faction and the level, or the type's name. The rule says whose account the provider writes, or none when it
+    // declines the call, which then has no entry. A replay asks it; the provider binds it with its journal replayers.
+    struct ScriptTechnologyCall { std::string_view call; PlayerId player{}; std::string_view name, level; };
+    using ScriptTechnologyRule = std::function<std::optional<PlayerId>(const GalacticSession&, const ScriptTechnologyCall&)>;
+    void set_script_technology_rule(ScriptTechnologyRule);
+    [[nodiscard]] const ScriptTechnologyRule& script_technology_rule() const noexcept;
     // WST-40 DISABLE_BUILDABLE / ENABLE_BUILDABLE: puts the type on the player's disabled list or takes it off. False when
     // nothing changed. The caller journals it.
     [[nodiscard]] core::Result<bool> set_production_disabled(PlayerId, TypeId, bool disabled);
@@ -729,6 +770,10 @@ public:
     struct NativeProductionOutcome { PlayerId player{}; EntityId build{}, object{}; bool completed{}; };
     using NativeProductionOutcomeHandler = std::function<void(const NativeProductionOutcome&)>;
     void set_native_production_outcome_handler(NativeProductionOutcomeHandler);
+    // Told inside every seat command after which a human controls the faction (WGS-P10), so the AI's owner learns of a takeover even when
+    // the human leaves again before the AI runs next. Rebound by the owner like the other handlers, never saved.
+    using FactionTakenHandler = std::function<void(PlayerId)>;
+    void set_faction_taken_handler(FactionTakenHandler);
     // WGA-314..316: sparse actual world writes, never a membership scan.
     // Changed rows preserve omitted actor flags. A generated birth names its
     // actual source; zero source denotes an ordinary constructor boundary.
@@ -760,6 +805,10 @@ public:
     [[nodiscard]] core::Result<NativeProductionReceipt> start_native_production(const NativeProductionRequest&,
         const session_detail::NativeProductionAdmission& prepared);
     [[nodiscard]] core::Result<void> debug_complete_production(PlayerId);
+    // #13445: the standing form of the line above, for a faction a human controls. The holders, ascending: hashed by the campaign and
+    // saved in the optional debug-console section, both only while there is one.
+    void set_instant_build(PlayerId, bool on);
+    [[nodiscard]] const std::vector<PlayerId>& instant_build_players() const noexcept;
     [[nodiscard]] core::Result<bool> debug_story_victory(PlayerId, const PartitionExecutor&);
     // Whether it cancelled the build. A salvaged task, a build that is gone and one whose planet's owner pays at the order stay as they are.
     [[nodiscard]] core::Result<bool> finish_native_production_task(EntityId build, bool salvage, math::Fixed positive_multiplier);
@@ -777,7 +826,7 @@ public:
         std::vector<MovementContents> contents;
         std::vector<SurfaceForce> landed;
         std::vector<ProductionObject> structures;
-        std::vector<CensusObject> originals;
+        std::vector<CensusObject> originals; // what stands after the creation
         std::optional<ControlBase> starbase, ground_base;
         TypeId starbase_type{};
         std::vector<math::Fixed> special_control;
@@ -785,6 +834,9 @@ public:
         bool clear_space_structures{}; // CGS-10: a base below level two removes the planet's space special structures
         std::vector<NativeConstructedType> constructed{}; // the types this creation made, in creation order
         bool announce_construction{}; // RGC-91: a script's Spawn_Unit or a story reward reports `constructed` to the story
+        // CGS-10: space structures of this creation that its own additional base cleared again. They keep the identity they were
+        // given and count as created, but no record of them enters the galaxy.
+        std::vector<CensusObject> cleared_structures{};
     };
     using NativeForceBuilder = std::function<core::Result<NativeForcePlacement>(const GalacticSnapshot&, EntityId)>;
     struct NativeForceView {
@@ -883,6 +935,17 @@ public:
         [[nodiscard]] std::optional<PlayerId> script_planet_owner(PlanetId) const;
         [[nodiscard]] bool script_removed(EntityId) const noexcept;
         [[nodiscard]] bool has_script_removals() const noexcept;
+        // What a story batch still takes after its earlier calls: a removal, a lift or fleet order, a creation at that planet.
+        [[nodiscard]] bool script_removals_open() const noexcept;
+        [[nodiscard]] bool script_orders_open() const noexcept;
+        [[nodiscard]] bool script_creations_open(PlanetId) const noexcept;
+        // #12995: a call that a replay repeats stages nothing, for the world holds its change already. These keep what the live batch
+        // holds after the same call, so that it goes on to take and to refuse the same calls.
+        void repeat_script_request();
+        void repeat_script_lift(PlanetId from);
+        void repeat_script_fleet_order();
+        void repeat_script_removal(std::span<const EntityId>);
+        void repeat_script_planet_owner(PlanetId, PlayerId, std::span<const EntityId> destroyed);
         void stage_script_journal(NativeEffectKind, std::vector<std::uint8_t>);
         // The command-journal entries this batch will add when published (journal steps and removals).
         [[nodiscard]] std::size_t script_journal_entries() const noexcept;
@@ -947,6 +1010,8 @@ public:
     // Back to the campaign's starting relationships, as the original does when the galaxy resumes after a tactical battle. A
     // pair the campaign data gives no relationship keeps the script's change.
     [[nodiscard]] core::Result<void> reset_player_stances();
+    // WST-146: marks a galaxy player as the tutorial player, for good. The caller journals it (a story reward).
+    [[nodiscard]] core::Result<void> set_tutorial_player(PlayerId player);
     // WGCH-223: a script's galactic Activate_Ability. The unit (a ship, or a transport with its contents) runs its
     // ground-activated abilities on the planet its fleet orbits, as a drop on that planet does. An owner without a seat,
     // or a unit that is gone, does nothing.
@@ -959,14 +1024,22 @@ public:
     // the journal after it has begun changing the world.
     [[nodiscard]] bool native_journal_can_take(std::size_t entries) const noexcept;
     // Keeps one entry of the room for an order that a script batch published and the ordered commit after it writes (a script's
-    // Invade, WST-57). The writer takes it back right before its entry; the commit drops what no order took. A technology or
-    // production-lock write that finds only reserved room is refused and changes nothing. Never saved.
+    // Invade, WST-57, or technology call, WST-126). The writer takes it back right before its entry; the commit drops what no order
+    // took. A technology or production-lock write that finds only reserved room is refused and changes nothing. Never saved.
     void reserve_journal_entry() noexcept;
     void take_reserved_journal_entry() noexcept;
     void drop_reserved_journal_entries() noexcept;
     // Lowers the journal's bound below galactic_max_commands (never raises it) for hosts with a smaller budget and
     // for tests that need the bound reached without writing millions of entries. Not saved.
     void set_command_journal_bound(std::uint64_t bound) noexcept;
+    // The same for the limit of live objects that a native creation meets, galactic_max_objects. Not saved.
+    void set_live_object_bound(std::size_t bound) noexcept;
+    [[nodiscard]] std::size_t live_objects() const noexcept;
+    // #13298, #13341: a script batch on the world as it stood after entry `last` of the completed frontier, in a step that repeats a
+    // recording. It answers what a batch of the live game answered there; nothing of it may be committed. `found`: that world,
+    // repeated_snapshot_before(last + 1).
+    [[nodiscard]] core::Result<NativeActionShadow> begin_repeated_actions(std::size_t max_requests, std::uint64_t last,
+        std::shared_ptr<const GalacticSnapshot> found) const;
     [[nodiscard]] core::Result<NativeActionShadow> begin_native_actions(std::size_t max_requests) const;
     [[nodiscard]] core::Result<NativeActionShadow> begin_native_actions(PlayerId, std::size_t max_requests) const;
     // Legacy immediate batches apply prepared placements and publish once;

@@ -50,6 +50,8 @@ struct LiveGameStepContext {
     // every fallible frontier object first, calls once, and returns no tick from
     // this step: the next context borrows the new owner. No player-load prologue.
     std::function<core::Result<void>(RecoveredGameOwner)> adopt_recovered_owner{};
+    // Local diagnostics only. A manual slot name never travels with its request token.
+    std::function<std::string(const sim::galactic::GalacticEvent&, bool copy)> save_filename{};
 };
 
 // Filled by the writer's session after the barrier (#8828): the sim-thread publish and the disk thread's write. Shared with the

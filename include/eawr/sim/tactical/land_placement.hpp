@@ -59,7 +59,8 @@ private:
 };
 
 // WLPA-25: further rejections the caller owns (object collisions and predicted-segment overlap are land
-// local movement's), asked for a candidate position after the grid gates passed.
+// local movement's), asked for a candidate position after the grid gates passed. The padding of WLPA-24 belongs here:
+// it keeps a distance to other objects and never widens the ground test.
 class LandPlacementFilter {
 public:
     virtual ~LandPlacementFilter() = default;
@@ -79,10 +80,21 @@ struct LandCreationRings {
 
 struct LandPlacementQuery {
     std::uint32_t mask{};
-    math::Vec2 from{};     // the mover: its zone is the connectivity origin and candidates are tried nearest it first
+    math::Vec2 from{};     // the mover: its zone is the connectivity origin
+    // Turns. Each ring is tried counter-clockwise from here; the original takes the unit's own facing, and zero for a new
+    // team, whose search names no unit. Without one the first place of a ring lies on the side of `from` (ours, for searches
+    // the original does not have).
+    std::optional<math::Fixed> facing{};
+    // Turns. On every ring only the places up to this far counter-clockwise of `facing` count (WLPA-57).
+    std::optional<math::Fixed> sweep{};
+    // The first ring lies this far out instead of on the wanted point itself (WLAB-16).
+    math::Fixed start_radius{};
     math::Vec2 desired{};
-    math::Fixed radius{};  // the hard radius of the object (WLPA-24 padding is added to it)
-    math::Fixed formation_spacing{};  // the authored spacing; zero when the type has none
+    math::Fixed radius{};  // the hard radius of the object: it caps the ring step and sets the places on a ring
+    // LP-21: the ground a candidate needs, as the route to it does: the authored grid (land_terrain_footprint), so one cell
+    // for every stock type. Zero converts `footprint`, the soft radius that route keeps clear.
+    std::uint32_t occupation_width{1};
+    math::Fixed footprint{};
     // Candidates must share the mover's zone (WLPA-25). Without zones the gate is off; a mover on ground its mask does not admit has no zone, which also switches the gate off.
     const LandZones* zones{};
     const LandPlacementFilter* filter{};
@@ -100,7 +112,7 @@ struct LandPlacement {
     std::uint32_t tries{};  // rings looked at, the first being the desired position itself
 };
 // WLPA-24: the larger of a quarter of the hard radius and 0.3 times the spacing times the scale; zero radius
-// and spacing give no padding.
+// and spacing give no padding. A distance to other objects, not to closed ground.
 [[nodiscard]] math::Fixed land_placement_padding(math::Fixed radius, math::Fixed formation_spacing) noexcept;
 [[nodiscard]] LandPlacement land_find_open_position(const LandOccupancy& occupancy, const LandPlacementQuery& query);
 

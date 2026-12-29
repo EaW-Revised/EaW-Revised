@@ -4,6 +4,8 @@
 #include "family_textures.hpp"
 #include "legacy/registry.hpp"
 
+#include <span>
+
 namespace eawr::presentation::godot_backend {
 namespace map_mode_detail {
 
@@ -334,6 +336,7 @@ GodotRenderer::LightingState MapMode::State::lighting_state(
     // darkening (#150, #225, docs/rendering.md#shadows).
     state.shadow_floor = {environment.shadow.r, environment.shadow.g, environment.shadow.b};
     state.shadow_max_distance = max_distance;
+    if (caster_ground) state.caster_reach = lighting::caster_reach::Reach{.ground = *caster_ground};
     const auto quality = shadow_settings(active_render_profile(), false);
     state.shadow_atlas_size = quality.atlas_size;
     state.shadow_filter = quality.high_filter ? GodotRenderer::ShadowFilter::soft_high
@@ -415,6 +418,14 @@ namespace {
 
 } // namespace
 
+void MapMode::State::note_left_out_casters(const std::string& name) {
+    if (!renderer || name != configured_frame()) return;
+    far_casters = renderer->caster_reach_stats();
+    for (Bounds& bounds : unit_bounds)
+        bounds.left_out = std::any_of(bounds.shadow_pieces.begin(), bounds.shadow_pieces.end(),
+            [this](const sim::EntityId piece) { return renderer->caster_left_out(piece); });
+}
+
 void MapMode::State::measure_shadows() {
     const auto on_bytes = captures.find(configured_frame());
     const auto off_bytes = captures.find("shadows_off");
@@ -430,9 +441,10 @@ void MapMode::State::measure_shadows() {
     const std::vector<std::uint8_t> units = unit_mask(width, height);
     std::vector<std::uint8_t> region(units.size());
     std::vector<std::uint8_t> hull(units.size());
+    std::vector<std::uint8_t> apart(units.size()); // of casters that the picture left out: neither shadow nor control
     const std::array<float, 3> travel{-configured_lighting.toward_light[0], -configured_lighting.toward_light[1],
                                       -configured_lighting.toward_light[2]};
-    const auto fill = [&](std::vector<std::uint8_t>& target, const std::array<std::array<float, 3>, 4>& corners) {
+    const auto fill = [&](std::vector<std::uint8_t>& target, const std::span<const std::array<float, 3>> corners) {
         float left = 1e30F, right = -1e30F, top = 1e30F, bottom = -1e30F;
         for (const auto& corner : corners) {
             const std::array<float, 2> pixel = project(corner);
@@ -451,10 +463,11 @@ void MapMode::State::measure_shadows() {
             }
         }
     };
-    // The shadow a box casts on the ground plane under its base contains the
-    // top face translated along the light by height / -travel.y. That
-    // translated face, shrunk 20% toward its centre, is the measured region;
-    // the hull of base and translated face is excluded from the control.
+    // The shadow a box casts contains its top face, carried along the light to
+    // the ground. That face, shrunk 20% toward its centre, is the measured
+    // region; the hull of the box's foot and the whole carried face is excluded
+    // from the control. A corner whose ray leaves the map, and every corner of
+    // a scene without heights, lands on the plane under the base.
     if (travel[1] < -0.05F) {
         for (const Bounds& bounds : unit_bounds) {
             if (!bounds.casts_shadow) continue;
@@ -462,20 +475,24 @@ void MapMode::State::measure_shadows() {
             const float height_above = bounds.maximum[1] - base;
             if (height_above <= 0.0F) continue;
             const float reach = height_above / -travel[1];
-            const float dx = travel[0] * reach;
-            const float dz = travel[2] * reach;
-            const float cx = (bounds.minimum[0] + bounds.maximum[0]) * 0.5F + dx;
-            const float cz = (bounds.minimum[2] + bounds.maximum[2]) * 0.5F + dz;
-            const float hx = (bounds.maximum[0] - bounds.minimum[0]) * 0.5F * 0.8F;
-            const float hz = (bounds.maximum[2] - bounds.minimum[2]) * 0.5F * 0.8F;
-            fill(region, {{{cx - hx, base, cz - hz}, {cx + hx, base, cz - hz}, {cx - hx, base, cz + hz},
-                           {cx + hx, base, cz + hz}}});
-            const float lx = std::min(bounds.minimum[0], bounds.minimum[0] + dx);
-            const float rx = std::max(bounds.maximum[0], bounds.maximum[0] + dx);
-            const float lz = std::min(bounds.minimum[2], bounds.minimum[2] + dz);
-            const float rz = std::max(bounds.maximum[2], bounds.maximum[2] + dz);
-            fill(hull, {{{lx, base, lz}, {rx, base, lz}, {lx, base, rz}, {rx, base, rz}}});
-            ++shadow_regions;
+            // Render (x, y, z) is source (x, -z, y).
+            const auto landed = [&](const float x, const float z) {
+                const auto at = terrain::shadow_landing(shadow_ground, {x, -z, bounds.maximum[1]}, {-travel[0], travel[2], -travel[1]});
+                return at ? std::array{at->x, at->z, -at->y} : std::array{x + travel[0] * reach, base, z + travel[2] * reach};
+            };
+            const float cx = (bounds.minimum[0] + bounds.maximum[0]) * 0.5F;
+            const float cz = (bounds.minimum[2] + bounds.maximum[2]) * 0.5F;
+            const float hx = (bounds.maximum[0] - bounds.minimum[0]) * 0.5F;
+            const float hz = (bounds.maximum[2] - bounds.minimum[2]) * 0.5F;
+            const std::array inner{landed(cx - hx * 0.8F, cz - hz * 0.8F), landed(cx + hx * 0.8F, cz - hz * 0.8F),
+                                   landed(cx - hx * 0.8F, cz + hz * 0.8F), landed(cx + hx * 0.8F, cz + hz * 0.8F)};
+            if (!bounds.left_out) fill(region, inner);
+            // On uneven ground an inner corner can land outside the outer ones; the region itself never counts as control.
+            fill(bounds.left_out ? apart : hull, std::array{inner[0], inner[1], inner[2], inner[3],
+                                  std::array{cx - hx, base, cz - hz}, std::array{cx + hx, base, cz - hz},
+                                  std::array{cx - hx, base, cz + hz}, std::array{cx + hx, base, cz + hz},
+                                  landed(cx - hx, cz - hz), landed(cx + hx, cz - hz), landed(cx - hx, cz + hz), landed(cx + hx, cz + hz)});
+            if (!bounds.left_out) ++shadow_regions;
         }
     }
     std::uint64_t control_pixels = 0;
@@ -501,7 +518,7 @@ void MapMode::State::measure_shadows() {
             if (hull[index] != 0U) {
                 ++shadow_hull_pixels;
                 if (lit_on < lit_off - darkened) ++shadow_hull_darkened;
-            } else if (inside_footprint) {
+            } else if (inside_footprint && apart[index] == 0U) {
                 ++control_pixels;
                 shadow_control_luminance_on += lit_on;
                 shadow_control_luminance_off += lit_off;

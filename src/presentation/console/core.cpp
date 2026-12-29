@@ -294,6 +294,8 @@ ParseResult parse_arguments(const Command& command, const std::vector<std::strin
 }
 void History::add(std::string line) {
     if (capacity_ == 0 || line.empty()) return;
+    // #13446: a repeat of the newest line is not stored again; recall starts from the end all the same.
+    if (!lines_.empty() && lines_.back() == line) { cursor_ = lines_.size(); return; }
     if (lines_.size() == capacity_) lines_.pop_front();
     lines_.push_back(std::move(line)); cursor_ = lines_.size();
 }

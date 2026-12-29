@@ -8,6 +8,7 @@
 #include "eawr/net/gns_transport.hpp"
 #include <array>
 #include <chrono>
+#include <filesystem>
 #include <iostream>
 #include <thread>
 
@@ -108,7 +109,8 @@ int play(const Options& options, std::istream& in, std::ostream& out, Log& log) 
         rooms = viewer::host_standalone_room(match_options, "Online test", 2);
         if (!rooms) throw Failure{"", "The room could not be configured."};
     }
-    auto match = viewer::make_online_match(match_options);
+    const auto diagnostics = std::filesystem::absolute(options.log_path).parent_path() / "online-test-desync";
+    auto match = viewer::make_online_match(match_options, diagnostics);
     if (!options.content_root.empty()) match->configure_skirmish_content([root = options.content_root] {
         const std::array specs{eawr::vfs::MountSpec{"diagnostic", root, "data", {}}};
         auto mounted = eawr::vfs::Vfs::mount(specs);

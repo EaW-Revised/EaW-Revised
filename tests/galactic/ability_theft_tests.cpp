@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <set>
 #include <string>
@@ -134,6 +135,127 @@ void cases(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& h
             && game.return_state().heroes.empty(), "initially empty list refuses before free technology or consumption");
     }
 }
+// #13514: a technology whose price is too large for our numbers, or whose chance curve gives no value, stays listed and cannot be
+// bought; the one beside it can.
+void unworkable_prices(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
+    for (const bool chance : {false, true}) for (const bool human : {true, false}) {
+        auto config = setup(true, true);
+        auto& ability = *config.ability_host->profiles[0].theft;
+        if (chance) { // the first technology is built in space, the second on the ground
+            ability.space = {{f(0), f(-400'000'000'000)}, {f(5), f(400'000'000'000)}};
+        } else {
+            ability.availability = {{f(0), f(2)}, {f(5), f(2)}};
+            config.ability_host->technologies[0].price = f(400'000'000'000);
+        }
+        if (!human) for (auto& row : config.economy_corruption->players) if (row.player == 2) row.human = false;
+        auto game = take(eawr::campaign::GameSession::create(config));
+        const auto left = f(chance ? 900 : 800);
+        if (!human) {
+            order(game, 1, gc::PrepareGalacticAbility{buyer(config), config.planets[0].id, gc::AbilityKind::technology_theft});
+            hashes.push_back(take(game.step(pool)).state_hash.get());
+        } else {
+            static_cast<void>(prepare(game, config, pool, hashes));
+            const auto menu = game.galaxy().ability_state()->preparations.at(0);
+            expect(menu.theft_choices.size() == 2 && menu.theft_choices[0].price.raw() == std::numeric_limits<std::int64_t>::max()
+                && menu.theft_choices[1].price == f(chance ? 100 : 200) && !menu.theft_choices[1].advance,
+                "the technology without a price stays listed, so the other gives no advancement");
+            order(game, 2, gc::ExecutePreparedAbility{gc::prepared_ability(menu, 0)}); hashes.push_back(take(game.step(pool)).state_hash.get());
+            expect(game.galaxy().snapshot()->player_economy()->players[1].credits == f(1000) && game.return_state().heroes.empty()
+                && game.galaxy().snapshot()->production()->players[1].unlocked.empty(), "it cannot be bought");
+            order(game, 3, gc::ExecutePreparedAbility{gc::prepared_ability(menu, 1)}); hashes.push_back(take(game.step(pool)).state_hash.get());
+        }
+        const auto snapshot = game.galaxy().snapshot();
+        expect(snapshot->player_economy()->players[1].credits == left && snapshot->player_economy()->players[1].current_tech == 2
+            && snapshot->production()->players[1].unlocked == std::vector<gc::TypeId>{first_type}, "the ordinary technology beside it is bought");
+    }
+}
+// #13565 (WGCH-33): the clamped chance follows the exact sum, also where the sum or a part of it leaves our numbers.
+void extreme_chances(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
+    constexpr std::int64_t edge = 549'755'813'887; // the largest whole number that fits
+    const auto half = take(Fixed::from_ratio(1, 2)), one = f(1);
+    // The space curve's values at base level 0 and 5 (the planet has 1), the ground curve, the difficulty and the affinity adjustment.
+    struct Case { const char* what; Fixed space_low, space_high, ground, difficulty, affinity, chance; };
+    const std::vector<Case> cases{
+        {"a sum above the range is certain success", f(500'000'000'000), f(500'000'000'000), f(-100'000'000'000), f(100'000'000'000), {}, one},
+        {"a sum below the range is certain failure", f(-500'000'000'000), f(-500'000'000'000), f(100'000'000'000), f(-100'000'000'000), {}, {}},
+        {"a part sum above the range, the whole inside 0..1", f(edge), f(edge), {}, {}, take(eawr::sim::math::subtract(f(-edge), half)), half},
+        {"a part sum above the range, the whole 0", f(edge), f(edge), {}, {}, f(-edge - 1), {}},
+        {"a part sum below the range, the whole a failure inside it", f(-300'000'000'000), f(-300'000'000'000), f(300'000'000'000),
+            f(-300'000'000'000), f(540'000'000'000), {}},
+        {"a curve without a value, success in any case", f(-400'000'000'000), f(400'000'000'000), f(-500'000'000'000), f(500'000'000'000), {}, one},
+        {"a curve without a value, failure in any case", f(-400'000'000'000), f(400'000'000'000), f(500'000'000'000), f(-500'000'000'000), {}, {}}};
+    for (const auto& row : cases) for (const std::uint32_t pick : {0U, 1U}) {
+        auto config = setup(true, true);
+        auto& ability = *config.ability_host->profiles[0].theft;
+        ability.space = {{f(0), row.space_low}, {f(5), row.space_high}};
+        ability.ground = {{f(0), row.ground}, {f(5), row.ground}};
+        ability.difficulty = {{f(0), row.difficulty}, {f(5), row.difficulty}};
+        ability.affinity_chance = row.affinity;
+        for (auto& planet : config.ability_host->theft_planets) planet.affinity_types = {first_type + 1};
+        auto game = take(eawr::campaign::GameSession::create(config));
+        static_cast<void>(prepare(game, config, pool, hashes));
+        const auto menu = game.galaxy().ability_state()->preparations.at(0);
+        const bool listed = menu.theft_choices.size() == 2;
+        expect(listed && menu.theft_choices[0].price == f(200) && menu.theft_choices[0].chance == row.chance
+            && menu.theft_choices[1].price == f(100) && menu.theft_choices[1].chance == one, row.what);
+        if (!listed) return;
+        order(game, 2, gc::ExecutePreparedAbility{gc::prepared_ability(menu, pick)}); hashes.push_back(take(game.step(pool)).state_hash.get());
+        const auto chance = menu.theft_choices[pick].chance;
+        if (chance == half) continue; // either outcome is right
+        const auto snapshot = game.galaxy().snapshot();
+        const auto& unlocked = snapshot->production()->players[1].unlocked;
+        const auto& results = game.galaxy().ability_state()->results;
+        if (chance == one) expect(unlocked == std::vector<gc::TypeId>{first_type + (pick ? 0U : 1U)}
+            && snapshot->player_economy()->players[1].credits == f(pick ? 900 : 800), "a certain theft succeeds");
+        else expect(unlocked.empty() && results.size() == 1 && results[0].outcome == gc::AbilityOutcome::refused, "a hopeless theft can be tried and fails");
+    }
+}
+bool present(const eawr::campaign::GameSession& game, eawr::sim::EntityId id) {
+    const auto snapshot = game.galaxy().snapshot(); const auto actors = snapshot->actor_records();
+    return std::any_of(actors.begin(), actors.end(), [&](const auto& row) { return row.id == id && !row.dead; });
+}
+// #13528: the planet captures a slicer by the generic mark alone. Without the authored flag every slicer goes on.
+void capture_marks(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
+    for (const auto flag : {std::optional<bool>{}, std::optional<bool>{false}, std::optional<bool>{true}})
+        for (const bool named : {false, true}) for (const bool generic : {false, true}) {
+            const std::string who = std::string(named ? generic ? " (both marks" : " (named only" : generic ? " (generic only" : " (neither mark")
+                + (flag ? *flag ? ", flag set)" : ", flag unset)" : ", flag absent)");
+            auto config = setup();
+            config.ability_host->profiles[0].named = named;
+            if (generic) config.ability_host->generic_hero_types = {1000};
+            for (auto& row : config.ability_host->theft_planets) row.auto_capture_minor = flag;
+            auto game = take(eawr::campaign::GameSession::create(config));
+            const auto prepared = prepare(game, config, pool, hashes);
+            order(game, 2, gc::ExecutePreparedAbility{prepared}); hashes.push_back(take(game.step(pool)).state_hash.get());
+            const bool captured = generic && flag.value_or(false), bought = !captured; // an absent flag is off (WGCH-25)
+            const auto& results = game.galaxy().ability_state()->results;
+            expect(results.size() == 1
+                && results[0].outcome == (captured ? gc::AbilityOutcome::refused : gc::AbilityOutcome::purchased), "the slicer is captured or acts" + who);
+            expect(!present(game, buyer(config)), "no slicer stays" + who);
+            const auto snapshot = game.galaxy().snapshot();
+            expect(snapshot->player_economy()->players[1].credits == f(bought ? 900 : 1000)
+                && snapshot->production()->players[1].unlocked.empty() == !bought, "only a theft that goes on pays and unlocks" + who);
+        }
+}
+// #13528: the current type decides, not the type the hero was built as.
+void capture_current_type(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
+    for (const bool becomes_generic : {false, true}) {
+        auto config = setup(); config.ability_host->profiles[0].named = false;
+        auto changed = config.ability_host->profiles[0]; changed.type = 1002; config.ability_host->profiles.push_back(changed);
+        config.ability_host->generic_hero_types = {becomes_generic ? gc::TypeId{1002} : gc::TypeId{1000}};
+        for (auto& row : config.ability_host->theft_planets) row.auto_capture_minor = true;
+        config.census->types.push_back({1002, f(1), 0});
+        config.fleet_control->types.push_back({1002, false, true, false}); config.control->types.push_back({1002, 0, false, false});
+        ability_fixture::add_movement(config); ability_fixture::add_nested_creation(config, {1000, 1002});
+        auto game = take(eawr::campaign::GameSession::create(config)); const auto prepared = prepare(game, config, pool, hashes);
+        take(game.change_actor_current_type(buyer(config), 1002));
+        take(game.set_ability_lifecycle(buyer(config), true, false, gc::AbilityKind::technology_theft));
+        order(game, 2, gc::ExecutePreparedAbility{prepared}); hashes.push_back(take(game.step(pool)).state_hash.get());
+        const auto& results = game.galaxy().ability_state()->results;
+        expect(results.size() == 1 && results[0].outcome == (becomes_generic ? gc::AbilityOutcome::refused : gc::AbilityOutcome::purchased),
+            becomes_generic ? "a hero that became generic is captured" : "a hero that is generic no more is not captured");
+    }
+}
 // WGP-204: the slicer's roll voices the owner faction's Slice_Success / Slice_Failure cue to a local human owner only.
 void voiced(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>&) {
     std::vector<std::string> scratch; // the observer-seat variants are not part of the worker-count hash comparison
@@ -191,6 +313,7 @@ void advisor_lines(const eawr::sim::PartitionExecutor& pool) {
         "the roll's three failure branches each queue their own line");
     {   // An auto-captured generic hero: no roll, vigilance lines.
         auto config = setup(true); config.ability_host->profiles[0].named = false;
+        config.ability_host->generic_hero_types = {1000};
         for (auto& row : config.ability_host->theft_planets) row.auto_capture_minor = true;
         ability_fixture::add_observer(config, 2, {1000}); config.observer->human_observers = {1, 2}; config.observer->solo_reference_human = 0;
         auto game = take(eawr::campaign::GameSession::create(config));
@@ -881,9 +1004,9 @@ void auto_spy_runtime_landing() {
 int case_galactic_ability_theft_tests() {
     ability_fixture::arm_watchdog();
     try {
-        std::vector<std::string> baseline; eawr::platform::ThreadWorkerAdapter one(1); cases(one, baseline); lifecycle(one, baseline); parent_loss(one, baseline, false); parent_loss(one, baseline, true); landing_theft_seam(one, baseline); ai_landing_theft(one, baseline); ai_landing_loss_notification(one, baseline); spy_cases(one, baseline); spy_landing_story(one, baseline); first_appropriate_bearer(one, baseline); consumed_contained_spy(one, baseline); auto_spy_cases(one, baseline); auto_spy_boundary(one, baseline); auto_spy_landed_group(one, baseline); auto_spy_runtime_landing();
+        std::vector<std::string> baseline; eawr::platform::ThreadWorkerAdapter one(1); cases(one, baseline); unworkable_prices(one, baseline); extreme_chances(one, baseline); capture_marks(one, baseline); capture_current_type(one, baseline); lifecycle(one, baseline); parent_loss(one, baseline, false); parent_loss(one, baseline, true); landing_theft_seam(one, baseline); ai_landing_theft(one, baseline); ai_landing_loss_notification(one, baseline); spy_cases(one, baseline); spy_landing_story(one, baseline); first_appropriate_bearer(one, baseline); consumed_contained_spy(one, baseline); auto_spy_cases(one, baseline); auto_spy_boundary(one, baseline); auto_spy_landed_group(one, baseline); auto_spy_runtime_landing();
         for (std::size_t workers : {2U, 4U, 8U}) {
-            eawr::platform::ThreadWorkerAdapter pool(workers); std::vector<std::string> hashes; cases(pool, hashes); voiced(pool, hashes); advisor_lines(pool); lifecycle(pool, hashes); parent_loss(pool, hashes, false); parent_loss(pool, hashes, true); landing_theft_seam(pool, hashes); ai_landing_theft(pool, hashes); ai_landing_loss_notification(pool, hashes); spy_cases(pool, hashes); spy_landing_story(pool, hashes); first_appropriate_bearer(pool, hashes); consumed_contained_spy(pool, hashes); auto_spy_cases(pool, hashes); auto_spy_boundary(pool, hashes); auto_spy_landed_group(pool, hashes);
+            eawr::platform::ThreadWorkerAdapter pool(workers); std::vector<std::string> hashes; cases(pool, hashes); unworkable_prices(pool, hashes); extreme_chances(pool, hashes); capture_marks(pool, hashes); capture_current_type(pool, hashes); voiced(pool, hashes); advisor_lines(pool); lifecycle(pool, hashes); parent_loss(pool, hashes, false); parent_loss(pool, hashes, true); landing_theft_seam(pool, hashes); ai_landing_theft(pool, hashes); ai_landing_loss_notification(pool, hashes); spy_cases(pool, hashes); spy_landing_story(pool, hashes); first_appropriate_bearer(pool, hashes); consumed_contained_spy(pool, hashes); auto_spy_cases(pool, hashes); auto_spy_boundary(pool, hashes); auto_spy_landed_group(pool, hashes);
             expect(hashes == baseline, "theft effects and restore hashes equal on1/2/4/8");
         }
         observer_and_idle();

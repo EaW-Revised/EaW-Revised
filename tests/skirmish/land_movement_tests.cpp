@@ -1259,6 +1259,126 @@ void start_clip_clock() {
     expect(start_clip_run(reverse, true, true, 29).end == clip.end, "the start clip walk equals with reverse partitions");
 }
 
+// LC-31: an ability can hold a walker that is at rest while its stop clip still runs. The hold stands only around the
+// movement step, so an order given before it is accepted. The turn has to wait for the end of the clip: a state with
+// both clips is refused, by a restore and by the next death of any unit.
+struct HeldTurn {
+    LandMovement::Checkpoint end;
+    int accepted{-1}, opened{-1}; // the tick of the order, and of the first turn pose
+};
+LandMovement::Checkpoint walker_and_bystander(const Field& field) {
+    auto saved = movement(field, 2, 1).checkpoint();
+    for (std::size_t i = 0; i < 2; ++i) {
+        auto& squad = saved.squads[i];
+        auto& body = saved.members[i];
+        squad.has_formation = false; squad.path = {}; squad.next_node = 0; squad.order = LandMoveOrder::idle;
+        squad.collision_class = body.profile.collision_class = units::LandCollisionGroup::none;
+        if (i) squad.position = centre(12, 7);
+        body.slot = {}; body.position = squad.position;
+    }
+    auto& body = saved.members.front();
+    body.source.locomotor = "WALK_LOCOMOTOR";
+    body.profile.walk_transition = body.profile.start_clock = true;
+    body.profile.start_clip_ticks = 9;
+    body.profile.close_enough_angle = {};
+    body.walker.frames = {30, 30, 30, 30, 0};
+    body.walker.steps = {whole(1), whole(1), whole(1), whole(1), {}};
+    body.walker.pivot_rate = Fixed::from_ratio(1, 2).value();
+    body.walker.pivot_ticks = {3, 16, 16, 16, 4, 3, 16, 16, 16, 4};
+    return saved;
+}
+bool held_step(LandMovement& moving, Field& field, const sim::PartitionExecutor& executor, bool held) {
+    const auto object = moving.members().front().object;
+    auto gates = moving.members().front().gates;
+    gates.animation_prevents_movement = held;
+    bool done = moving.set_gates(object, gates);
+    done = moving.step(field.occupancy, executor, dt) && done;
+    gates.animation_prevents_movement = false;
+    return moving.set_gates(object, gates) && done;
+}
+// `release`: held steps after the order. Zero is a free walker.
+HeldTurn held_walker_turn(const sim::PartitionExecutor& executor, int release) {
+    auto field = make_field(std::vector<std::string>(9, std::string(15, '.')));
+    auto saved = walker_and_bystander(field);
+    auto& squad = saved.squads.front();
+    auto& body = saved.members.front();
+    squad.speed = body.speed = whole(10);
+    body.state = LandWalkState::moving;
+    squad.path = {LandPathStatus::found, {centre(2, 3), centre(12, 3)}, whole(200)};
+    squad.next_node = 1; squad.order = LandMoveOrder::following;
+    const auto bystander = saved.members.back().object;
+    auto moving = LandMovement::from_checkpoint(saved).value();
+    HeldTurn result;
+    for (int tick = 0; tick < 120; ++tick) {
+        if (tick == 2) expect(moving.drop_order(0), "stop the walker");
+        if (tick > 2 && result.accepted < 0 && moving.squads().front().speed == Fixed{}
+            && moving.members().front().speed == Fixed{}) {
+            expect(moving.members().front().walker.variant != 0, "the walker is at rest before its stop clip ends");
+            expect(moving.turn_towards(0, at(40, 110), moving.state().tick), "the turn on the spot is accepted");
+            result.accepted = tick;
+        }
+        const bool held = result.accepted >= 0 && tick < result.accepted + release;
+        const auto prior = moving.squads().front().facing;
+        expect(held_step(moving, field, executor, held), "step the stop and the turn");
+        const auto& walker = moving.members().front().walker;
+        expect(!walker.pivot.clip || !walker.variant, "a turn clip never runs together with a stop clip");
+        if (walker.variant) expect(moving.squads().front().facing == prior, "no turn during the stop clip");
+        if (result.opened < 0 && walker.pivot.clip) result.opened = tick;
+        if (result.accepted >= 0) {
+            if (tick == result.accepted) expect(moving.remove_member(bystander), "another unit can die in the window");
+            auto restored = LandMovement::from_checkpoint(moving.checkpoint());
+            expect(static_cast<bool>(restored), "the state can be restored in the window");
+            if (!restored) break;
+            moving = std::move(*restored);
+            // The session drops the order here, before the first step towards the heading marker.
+            if (result.opened >= 0 && !moving.squads().front().turning) break;
+        }
+    }
+    expect(result.accepted >= 0 && result.opened >= 0 && !moving.squads().front().turning
+        && !moving.members().front().walker.pivot.clip && moving.squads().front().facing > Fixed{},
+        "the walker completes the turn");
+    result.end = moving.checkpoint();
+    return result;
+}
+// The same window with a new route: the last whole stop sample is already planted, but a fraction of the clip is left.
+void held_walker_route() {
+    auto field = make_field(std::vector<std::string>(9, std::string(15, '.')));
+    sim::InlineExecutor serial;
+    for (const bool held : {false, true}) {
+        auto saved = walker_and_bystander(field);
+        auto& body = saved.members.front();
+        body.state = LandWalkState::stopping;
+        body.stop_velocity = whole(10);
+        body.walker.variant = 1;
+        body.walker.cursor = Fixed::from_ratio(57, 2).value();
+        const auto bystander = saved.members.back().object;
+        auto moving = LandMovement::from_checkpoint(saved).value();
+        expect(moving.install_path(0, {LandPathStatus::found, {centre(2, 3), centre(2, 7)}, whole(80)}, 0),
+            "a route behind the shoulder is accepted at rest");
+        expect(held_step(moving, field, serial, held), "step the end of the stop clip");
+        const auto& walker = moving.members().front().walker;
+        expect(!walker.variant && (walker.pivot.clip != 0) == !held, "only a free walker opens the turn at the last stop sample");
+        expect(moving.remove_member(bystander) && LandMovement::from_checkpoint(moving.checkpoint()),
+            "a death and a restore are accepted beside the new route");
+        expect(held_step(moving, field, serial, held) && moving.members().front().walker.pivot.clip,
+            "the turn is open one step later");
+    }
+}
+void held_walker_turns() {
+    sim::InlineExecutor serial;
+    const auto free = held_walker_turn(serial, 0), brief = held_walker_turn(serial, 3), whole_clip = held_walker_turn(serial, 60);
+    expect(free.opened == free.accepted, "a free walker opens its turn on the tick of the order");
+    expect(brief.opened == brief.accepted + 3, "a hold that ends inside the stop clip opens the turn on the next step");
+    expect(whole_clip.opened > whole_clip.accepted + 3 && whole_clip.opened < whole_clip.accepted + 60,
+        "under a longer hold the turn opens when the stop clip is over");
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        platform::ThreadWorkerAdapter threads(workers);
+        expect(held_walker_turn(threads, 0).end == free.end && held_walker_turn(threads, 60).end == whole_clip.end,
+            "the held turn is the same on every worker count");
+    }
+    held_walker_route();
+}
+
 void lifecycle_and_gates() {
     auto field = make_field(std::vector<std::string>(9, std::string(15, '.')));
     auto moving = movement(field, 1, 1);
@@ -1406,6 +1526,57 @@ LandMovement::Checkpoint reorder_splice(const sim::PartitionExecutor& executor, 
     expect(moving.squads()[0].order == LandMoveOrder::reached && moving.squads()[0].position == path.nodes.back(),
         "the spliced order completes at the new destination");
     return moving.checkpoint();
+}
+
+// WLPA-103 (legacy #11579): a planted single walker given the same Move again on every tick spends its standing admission
+// sample once, plays its start clip once and walks off with the speed it built, as it does when ordered once.
+void reorder_every_tick_walks() {
+    auto field = make_field(std::vector<std::string>(9, std::string(15, '.')));
+    sim::InlineExecutor executor;
+    auto saved = movement(field, 1, 1).checkpoint();
+    saved.squads.front().has_formation = false;
+    saved.squads.front().order = LandMoveOrder::idle;
+    auto& body = saved.members.front();
+    body.source.locomotor = "WALK_LOCOMOTOR";
+    body.profile.walk_transition = body.profile.start_clock = true;
+    body.profile.start_clip_ticks = 9;
+    body.profile.close_enough_angle = {};
+    body.walker.frames = {30, 30, 0, 0, 0};
+    body.walker.steps = {whole(1), whole(1), {}, {}, {}};
+    body.walker.pivot_rate = Fixed::from_ratio(1, 2).value();
+    body.walker.pivot_ticks = {3, 16, 16, 16, 4, 3, 16, 16, 16, 4};
+    const auto goal = centre(12, 3);
+    const auto walk = [&](bool every_tick) {
+        auto moving = LandMovement::from_checkpoint(saved).value();
+        Fixed clip{};
+        bool walked = false;
+        for (std::uint64_t tick = 0; tick < 30; ++tick) {
+            const auto before = moving.members().front();
+            if (tick == 0 || every_tick) {
+                const auto from = moving.squads().front().position;
+                expect(moving.drop_order(0)
+                    && moving.install_path(0, {LandPathStatus::found, {from, goal}, distance(from, goal)}, tick),
+                    "WLPA-103: the repeated Move installs its path");
+                if (tick == 1) expect(moving.squads().front().following_start == 1,
+                    "WLPA-103: a re-order before the admission sample keeps it");
+                expect(moving.members().front().speed == before.speed, "WLPA-103: a re-order keeps the walker's speed");
+            }
+            expect(static_cast<bool>(moving.step(field.occupancy, executor, dt)), "WLPA-103: walker step");
+            const auto& member = moving.members().front();
+            if (tick == 0) expect(member.position == body.position, "WLPA-103: the standing order spends one sample at rest");
+            if (member.state == LandWalkState::starting) {
+                expect(member.transition_frame > clip, "WLPA-103: a re-order does not restart the start clip");
+                clip = member.transition_frame;
+            }
+            walked = walked || member.state == LandWalkState::moving;
+        }
+        expect(walked, "WLPA-103: the start clip ends and the walker moves on");
+        return distance(body.position, moving.members().front().position);
+    };
+    const auto once = walk(false);
+    const auto repeated = walk(true);
+    expect(once > whole(10), "WLPA-103: a walker ordered once walks off");
+    expect(repeated > Fixed::from_raw(once.raw() / 2), "WLPA-103: a walker re-ordered on every tick walks off as well");
 }
 
 void reorder_gate() {
@@ -1897,7 +2068,7 @@ void allocation_and_stress() {
 
 int main() {
     hover_hull_turn(); stationary_slot_recovery();
-    motion_inputs(); off_centre_start_walks(); motion_input_formation_and_revert(); speed_rules(); straggler_progress_guard(); straggler_near_hold_paths(); zero_heading_boundaries(); lifecycle_and_gates(); start_clip_clock(); neighbour_contract(); reorder_gate();
+    motion_inputs(); off_centre_start_walks(); motion_input_formation_and_revert(); speed_rules(); straggler_progress_guard(); straggler_near_hold_paths(); zero_heading_boundaries(); lifecycle_and_gates(); start_clip_clock(); held_walker_turns(); neighbour_contract(); reorder_gate(); reorder_every_tick_walks();
     corner_fractions(); research_speed(); corner_trajectories(); cornering_reorder_contracts();
     { sim::InlineExecutor reverse_serial; reverse_start(reverse_serial); }
     {

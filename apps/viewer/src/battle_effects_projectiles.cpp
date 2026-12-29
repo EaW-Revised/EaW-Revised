@@ -88,22 +88,9 @@ struct ScreenAxes final {
     return axes;
 }
 
-void grow_bounds(particles::VertexStream& stream, const V point) {
-    stream.bounds_valid = true; // #8471: push() is this file's only vertex writer, so the bounds are exact
-    if (stream.vertices.size() == 1) {
-        stream.bounds_min = point;
-        stream.bounds_max = point;
-        return;
-    }
-    stream.bounds_min = {std::min(stream.bounds_min.x, point.x), std::min(stream.bounds_min.y, point.y),
-                         std::min(stream.bounds_min.z, point.z)};
-    stream.bounds_max = {std::max(stream.bounds_max.x, point.x), std::max(stream.bounds_max.y, point.y),
-                         std::max(stream.bounds_max.z, point.z)};
-}
-
+// This file's only vertex writer: the streams keep exact bounds (#8471).
 void push(particles::VertexStream& stream, const V position, const particles::Color colour, const float u, const float v) {
-    stream.vertices.push_back({position, colour, u, v});
-    grow_bounds(stream, position);
+    live::push_vertex(stream, position, colour, u, v);
 }
 
 // A projectile's pose as a live ship's (BP-60): Q24 position and R-ROT-01 yaw and pitch.
@@ -1064,21 +1051,153 @@ bool BattleEffects::draw_lightning(HeroBeamLook::Lightning& lightning, const sim
     return true;
 }
 
-// WLAB-55: a running drain draws its lightning from the caster's bone to each victim's bone, or to the height a shot aims
-// at where a model has no such bone, for as long as the drain lasts.
+// The first authored bone the model has, else its root.
+std::uint32_t BattleEffects::carrier_bone(const TypeLooks& looks, const std::vector<std::string>& bones) {
+    for (const auto& name : bones)
+        if (const auto bone = looks.named_bones.find(name); bone != looks.named_bones.end()) return bone->second;
+    return looks.root_bone;
+}
+
+// WLAB-86: the owner particle of an ability, in the service that starts the ability. A unit the player cannot see shows none.
+bool BattleEffects::start_land_abilities(const tactical::TacticalSnapshot& latest, const UnitLookup& units) {
+    if (land_ability_looks_.empty()) return true;
+    bool started = true;
+    land_ability_starts_.visit(latest, {}, [&](const audio::LandAbilityCues::Sound sound, const tactical::LandAbilityCue& cue) {
+        if (!started || sound != audio::LandAbilityCues::Sound::activate) return;
+        const auto look = land_ability_looks_.find({cue.holder, cue.kind});
+        const auto unit = look == land_ability_looks_.end() ? std::nullopt : units(cue.caster);
+        if (!unit) return;
+        const auto& particle = look->second.owner_particle;
+        const auto birth = birth_; // the other effects of this frame keep theirs
+        birth_ = static_cast<std::uint64_t>(std::max(0.0,
+            std::ceil(static_cast<double>(cue.tick) - clock_start_.value_or(0.0) - 1.0e-9)));
+        const ParticleType* type = particle_type(particle);
+        if (type && type->model) {
+            const auto looks = types_.find(unit->type);
+            started = start_model_effect(cue.caster, particle, *type,
+                looks == types_.end() ? 0U : carrier_bone(looks->second, look->second.owner_bones), latest.completed_tick());
+        } else {
+            started = start_land_cast(cue.caster, particle, look->second.owner_bones, units, latest.completed_tick());
+        }
+        birth_ = birth;
+    });
+    return started;
+}
+
+bool BattleEffects::start_model_effect(const sim::EntityId entity, const std::string& particle, const ParticleType& type,
+    const std::uint32_t bone, const std::uint64_t tick) {
+    // PS-45 and #370, as for a particle system: the detail setting admits the object, and one whose life is over is not made.
+    if (!(registry_->detail().global > type.minimum_detail)) { ++detail_suppressed_["land_ability:" + particle]; return true; }
+    if (due_ > birth_ && due_ - birth_ >= type.lifetime_frames) { ++expired_["land_ability:" + particle]; return true; }
+    model_effects_.push_back({entity, bone, type.lifetime_frames, birth_, type.model, type.steps});
+    ++model_effects_started_;
+    const auto posed = contact_bones_ ? contact_bones_(entity, bone) : std::nullopt;
+    if (!posed) return true;
+    const auto object = live::effect_frame(posed->frame, live::effect_step(*type.steps, due_ > birth_ ? due_ - birth_ : 0U).scale);
+    for (const auto& child : type.model->children) {
+        const auto frame = particles::contact_world_frame(object, child.frame);
+        const auto before = effects_.size();
+        if (!process_spawn(particle + '/' + child.name, {frame.origin.x, frame.origin.y, frame.origin.z}, frame.basis, "land_ability",
+                tick, entity, bone)) return false;
+        if (effects_.size() == before) continue;
+        auto& effect = effects_.back();
+        effect.contact = LiveEffect::Contact{entity, bone, {}, frame, false, {}};
+        effect.steps = type.steps;
+        effect.in_model = child.frame;
+    }
+    return true;
+}
+
+bool BattleEffects::draw_model_effects(const UnitLookup& units) {
+    std::erase_if(model_effects_, [&](const auto& effect) { return due_ > effect.born && due_ - effect.born >= effect.lifetime; });
+    if (model_effects_.empty() && effect_mesh_batches_.empty()) return true;
+    for (auto& entry : effect_mesh_batches_) entry.second.stream.clear();
+    for (const auto& effect : model_effects_) {
+        if (due_ < effect.born) continue; // a frame between two ticks: it and its carrier's light start with the next one
+        const auto posed = units(effect.owner) && contact_bones_ ? contact_bones_(effect.owner, effect.bone) : std::nullopt;
+        if (!posed || !posed->visible) continue;
+        const auto step = live::effect_step(*effect.steps, due_ - effect.born);
+        const auto frame = live::effect_frame(posed->frame, step.scale);
+        const auto light = live::carried_light(step.light, unit_light_ ? unit_light_(effect.owner) : std::array<float, 3>{1.0F, 1.0F, 1.0F});
+        if (!model_effect_first_light_) model_effect_first_light_ = light;
+        for (const auto& mesh : effect.model->meshes) {
+            auto& batch = effect_mesh_batches_[mesh.texture];
+            if (batch.resource == 0) {
+                batch.resource = backend_->create_emitter(effect_mesh_plan(mesh.texture));
+                if (batch.resource == 0) { failure_ = "effect mesh " + mesh.texture + ": " + backend_->failure_cause(); return false; }
+            }
+            const auto first = batch.stream.vertices.size();
+            const auto drawn = batch.stream.indices.size();
+            live::append_effect_mesh(batch.stream, mesh, frame, light,
+                healing_presented_tick_ / static_cast<double>(tactical::logical_frames_per_second), camera_frame_.position);
+            for (auto corner = first; corner < batch.stream.vertices.size(); ++corner)
+                model_effect_radius_ = std::max(model_effect_radius_, length(sub(batch.stream.vertices[corner].position, posed->frame.origin)));
+            model_effect_triangles_ += (batch.stream.indices.size() - drawn) / 3U;
+        }
+        ++model_effect_frames_;
+    }
+    for (const auto& entry : effect_mesh_batches_) if (entry.second.resource != 0) backend_->update_emitter(entry.second.resource, entry.second.stream);
+    return true;
+}
+
+// WLAB-87: the particle a handler hangs on its caster or its first victim when the bolts start. It follows the first authored
+// bone the model has, else the root; a victim that is dead by then has it on its death clone.
+bool BattleEffects::start_land_cast(const sim::EntityId entity, const std::string& particle, const std::vector<std::string>& bones,
+    const UnitLookup& units, const std::uint64_t tick) {
+    if (particle.empty()) return true;
+    LiveEffect::Contact contact;
+    contact.owner = entity;
+    if (const auto unit = units(entity)) {
+        contact.last.origin = vec(unit->position);
+        const auto looks = types_.find(unit->type);
+        if (looks != types_.end()) contact.bone = carrier_bone(looks->second, bones);
+        if (const auto posed = contact_bones_ ? contact_bones_(entity, contact.bone) : std::nullopt) contact.last = posed->frame;
+    } else {
+        auto names = bones;
+        names.emplace_back("root");
+        std::optional<CloneBone> clone;
+        for (const auto& name : names) {
+            clone = clone_bones_ ? clone_bones_(entity, name) : std::nullopt;
+            contact.clone_bone = name;
+            if (!clone || clone->named) break;
+        }
+        if (!clone) return true; // nobody sees the victim
+        contact.last = clone->bone.frame;
+    }
+    const auto& at = contact.last.origin;
+    const auto before = effects_.size();
+    if (!process_spawn(particle, {at.x, at.y, at.z}, contact.last.basis, "land_cast", tick, entity, contact.bone)) return false;
+    if (effects_.size() > before) effects_.back().contact = std::move(contact);
+    return true;
+}
+
+// WLAB-87: a running drain, Force lightning, hack or repair draws its lightning from the caster's bone to each victim's bone,
+// or to the height a shot aims at where a model has no such bone. A dead victim's death clone takes the bolt over. When a cast
+// ends, its bolts run out between the ends they had last; the end of a drain takes them away.
 template <typename ViewFrame, typename Random>
 bool BattleEffects::draw_land_beams(const tactical::TacticalSnapshot& latest, const UnitLookup& units, const ViewFrame& view,
     Random& random) {
     if (land_beams_.empty()) return true;
     for (auto& [name, look] : land_beams_) { static_cast<void>(name); look.batch.stream.clear(); }
-    std::set<sim::EntityId> active;
+    bool started = true;
+    land_cast_starts_.visit(latest.land_beams(), latest.completed_tick(), [&](const tactical::LandBeamView& first) {
+        const auto look = land_casts_.find({first.holder, live::land_cast_form(first)});
+        if (!started || look == land_casts_.end() || !units(first.caster)) return;
+        started = start_land_cast(first.caster, look->second.owner_particle, look->second.owner_bones, units, latest.completed_tick())
+            && start_land_cast(first.victim, look->second.target_particle, look->second.target_bones, units, latest.completed_tick());
+    });
+    if (!started) return false;
+    std::set<sim::EntityId> active, running;
     for (const auto& beam : latest.land_beams()) {
+        // One caster can hold several victims: a record of its own for each pair.
+        const auto key = (beam.caster << 32U) ^ beam.victim;
+        running.insert(key);
+        if (!live::land_bolts_started(beam, latest.completed_tick())) continue;
         const auto source = units(beam.caster), target = units(beam.victim);
-        if (!source || !target) continue;
-        const auto type = types_.find(source->type);
-        if (type == types_.end()) continue;
-        const auto& form = type->second.land_beams[beam.directed ? 1U : 0U];
-        const auto look = land_beams_.find(form.effect);
+        const auto cast = land_casts_.find({beam.holder, live::land_cast_form(beam)});
+        if (!source || cast == land_casts_.end()) continue;
+        const auto& form = cast->second;
+        const auto look = land_beams_.find(form.lightning);
         if (look == land_beams_.end() || look->second.name.empty()) continue;
         const auto end_of = [&](const sim::EntityId id, const UnitFrame& unit, const std::string& bone_name) {
             V point = vec(unit.position);
@@ -1090,12 +1209,35 @@ bool BattleEffects::draw_land_beams(const tactical::TacticalSnapshot& latest, co
             point.z += static_cast<float>(looks->second.target_height);
             return point;
         };
-        // One caster can hold several victims: a record of its own for each pair.
-        const auto key = (beam.caster << 32U) ^ beam.victim;
+        V end;
+        if (target) end = end_of(beam.victim, *target, form.target_bone);
+        else {
+            const auto clone = clone_bones_ ? clone_bones_(beam.victim, form.target_bone) : std::nullopt;
+            if (!clone) continue; // hidden, or gone without a clone
+            end = clone->bone.frame.origin;
+            if (!clone->named)
+                if (const auto type = entity_types_.find(beam.victim); type != entity_types_.end())
+                    if (const auto looks = types_.find(type->second); looks != types_.end())
+                        end.z += static_cast<float>(looks->second.target_height);
+            ++land_beams_on_clones_;
+        }
+        const auto start = end_of(beam.caster, *source, form.source_bone);
+        land_bolts_.insert_or_assign(key, LandBolts{form.lightning, beam.victim, start, end,
+            beam.kind == tactical::AbilityKind::drain_life});
         active.insert(key);
-        if (!draw_lightning(look->second, key, beam.victim, end_of(beam.caster, *source, form.source_bone),
-                end_of(beam.victim, *target, form.target_bone), view, random)) return false;
+        if (!draw_lightning(look->second, key, beam.victim, start, end, view, random)) return false;
         ++land_beams_drawn_;
+    }
+    for (auto row = land_bolts_.begin(); row != land_bolts_.end();) {
+        if (active.contains(row->first)) { ++row; continue; }
+        // The original lets a definition with Replace_Faded run for ever after a cast; ours ends it with the cast.
+        auto& look = land_beams_.at(row->second.effect);
+        const auto bolts = look.sources.find(row->first);
+        if (running.contains(row->first) || row->second.drain || look.replace_faded || bolts == look.sources.end()
+            || (bolts->second.created >= look.count && bolts->second.bolts.empty())) { row = land_bolts_.erase(row); continue; }
+        active.insert(row->first);
+        if (!draw_lightning(look, row->first, row->second.victim, row->second.start, row->second.end, view, random)) return false;
+        ++row;
     }
     for (auto& [name, look] : land_beams_) {
         static_cast<void>(name);
@@ -1377,6 +1519,7 @@ bool BattleEffects::draw_projectiles(const tactical::TacticalSnapshot& previous,
     if (!update_weaken_effects(latest, units)) return false;
     if (!draw_ability_beams(latest, units, view, random)) return false;
     if (!draw_land_beams(latest, units, view, random)) return false;
+    if (!start_land_abilities(latest, units)) return false;
     max_kites_ = std::max<std::uint64_t>(max_kites_, kites_.stream.quads);
     max_beams_ = std::max<std::uint64_t>(max_beams_, beams_.stream.quads);
     timer.finish();

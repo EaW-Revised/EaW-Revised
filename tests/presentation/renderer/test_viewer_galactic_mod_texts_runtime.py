@@ -63,6 +63,11 @@ func escape():
         key.physical_keycode = KEY_ESCAPE
         key.pressed = pressed
         Input.parse_input_event(key)
+# The control of this name that is on the screen; a hidden dialog can hold one of the same name.
+func shown(name):
+    for node in root.find_children(name, "Control", true, false):
+        if node.is_visible_in_tree(): return node
+    return null
 # The command bar's movie, the voice that plays and the rows of the page's lists, as they are now.
 var notes = {}
 func movie_node():
@@ -107,8 +112,8 @@ func _process(delta):
     if step[0] == "wait": next_at = elapsed + step[1]
     elif step[0] == "escape": escape()
     elif step[0] == "press" or step[0] == "hover":
-        var target = root.find_child(step[1], true, false)
-        if target == null or not target.is_visible_in_tree(): return false
+        var target = shown(step[1])
+        if target == null: return false
         if step[0] == "press": press(target.get_global_rect().get_center())
         else: move(target.get_global_rect().get_center())
     elif step[0] == "page": # until the summary window is up
@@ -241,6 +246,63 @@ class GalacticPageSpeechRuntime(ModCampaign, unittest.TestCase):
         self.assertFalse(data["story_summary"]["visible"])
         self.assertEqual(self.notes["speaking"]["voices"], [60.0])
         self.assertEqual((self.notes["closed"]["movie"], self.notes["closed"]["voices"]), (None, []))
+
+
+@unittest.skipUnless(support.RUNTIME and support.GAME_ROOT, "requires GPU viewer and installed FoC")
+class GalacticStoryPauseSpeechRuntime(ModCampaign, unittest.TestCase):
+    """#10705, WST-109: a plot pauses the galaxy, speaks with the speaker's hologram and waits for its line."""
+    CAMPAIGN = "Sandbox_Gateways_Rebel"
+    PLOT = "Story_Sandbox_27_Rebel.XML"  # the campaign's one story plot, which this test replaces
+    SECONDS = 60
+
+    def setUp(self):
+        self.layer = pathlib.Path(tempfile.mkdtemp(prefix="eawr-story-pause-speech-"))
+        data = self.layer / "Data"
+        for folder in ("XML", "Audio/Speech/English"):
+            (data / folder).mkdir(parents=True, exist_ok=True)
+        (data / "XML/SpeechEvents.xml").write_text('<SpeechEvents><SpeechEvent Name="EAWR_PAUSED_SPEECH"><Files>paused.wav</Files>'
+                                                   '<Volume_Percent>10</Volume_Percent></SpeechEvent></SpeechEvents>', encoding="utf-8")
+        with wave.open(str(data / "Audio/Speech/English/paused.wav"), "wb") as stream:
+            stream.setnchannels(1)
+            stream.setsampwidth(2)
+            stream.setframerate(8000)
+            stream.writeframes(b"\x80\x00" * (8000 * self.SECONDS))
+        (data / "XML" / self.PLOT).write_text(
+            '<?xml version="1.0"?>\n<Story>\n'
+            '<Event Name="Hold"><Event_Type>STORY_ELAPSED</Event_Type><Event_Param1>0</Event_Param1>'
+            '<Reward_Type>PAUSE_GALACTIC</Reward_Type></Event>\n'
+            '<Event Name="Speak"><Event_Type>STORY_TRIGGER</Event_Type><Reward_Type>MULTIMEDIA</Reward_Type>'
+            '<Reward_Param8>EAWR_PAUSED_SPEECH</Reward_Param8><Reward_Param9>Tyber_Loop</Reward_Param9>'
+            '<Reward_Param10>1</Reward_Param10><Prereq>Hold</Prereq></Event>\n'
+            '<Event Name="Go"><Event_Type>STORY_SPEECH_DONE</Event_Type><Event_Param1>EAWR_PAUSED_SPEECH</Event_Param1>'
+            '<Reward_Type>UNPAUSE_GALACTIC</Reward_Type></Event>\n</Story>\n', encoding="utf-8")
+
+    def mod_layer(self):
+        return str(self.layer)
+
+    def test_voice_and_hologram_go_on_under_a_storys_pause_and_stop_in_the_options(self):
+        data = self.play("story-pause-speech", [
+            ["movie"], ["wait", 1.5], ["note", "speaking"], ["wait", 0.7], ["note", "later"], ["shot", "1-story-pause"],
+            ["escape"], ["press", "IDC_INGAME_OPTIONS"], ["wait", 1.5], ["note", "options"], ["wait", 1.0], ["note", "options-later"],
+            ["shot", "2-options"], ["press", "IDC_OK_IN_GAME"], ["wait", 1.0], ["press", "IDC_GAME_OPTIONS_RESUME"], ["wait", 1.5],
+            ["note", "resumed"], ["wait", 0.7], ["note", "resumed-later"]], "--eawr-galactic-ai", "off")
+        frame = {label: note["movie"]["frame"] for label, note in self.notes.items()}
+        voices = {label: note["voices"] for label, note in self.notes.items()}
+        self.assertEqual({note["movie"]["name"] for note in self.notes.values()}, {"Tyber_Loop"})
+        speech = [float(self.SECONDS)]
+        self.assertEqual((voices["speaking"], voices["later"]), (speech, speech), "the story's pause does not hold the voice")
+        self.assertNotEqual(frame["speaking"], frame["later"], "nor the hologram, long before the line ends")
+        self.assertEqual((voices["options"], voices["options-later"]), ([], []), "the options hold the voice")
+        self.assertEqual(frame["options"], frame["options-later"], "and the hologram")
+        self.assertEqual((voices["resumed"], voices["resumed-later"]), (speech, speech), "both go on after them")
+        self.assertNotEqual(frame["resumed"], frame["resumed-later"])
+        # The galaxy stood still from the story's pause to the end of the run; the line has not ended yet.
+        session = data["live_session"]
+        self.assertEqual([step["pause_depth"] for step in session["paused_steps"]], [1, 2, 1], session["paused_steps"])
+        self.assertEqual({step["galactic_frame"] for step in session["paused_steps"]}, {session["galactic_frame"]}, session["paused_steps"])
+        self.assertEqual(session["pause_depth"], 1)
+        movie = data["story_summary"]["movie"]
+        self.assertTrue(movie["playing"] and movie["frame"] > 0, movie)
 
 
 @unittest.skipUnless(support.RUNTIME and support.GAME_ROOT and mod_root(AOTR_ID),
