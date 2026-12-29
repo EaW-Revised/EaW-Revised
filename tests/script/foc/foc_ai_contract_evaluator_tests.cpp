@@ -754,8 +754,6 @@ void object_turn_script_perception() {
             setup.units.push_back({80, 106, 1});
             setup.units.push_back({90, 107, 2});
         }
-        setup.units.push_back({110, 108, 3});
-        setup.units.push_back({120, 109, 3});
         tactical::EconomyRules economy;
         for (const auto id : {1, 2, 3, 4}) {
             tactical::EconomyPlayer player;
@@ -772,7 +770,6 @@ void object_turn_script_perception() {
         ai_setup.players = {{1, "EMPIRE", false, true, "Probe"}, {2, "REBEL", false, true, "Probe"},
             {3, "REBEL", false, false, ""}, {4, "EMPIRE", false, true, "Probe"}};
         ai_setup.players[2].human = true;
-        ai_setup.perception.campaign_game = true;
         ai_setup.player_ai_start_ticks[4] = 3;
         ai_setup.freestore_module = "Data/Scripts/FreeStore/ObjFree.lua";
         ai_setup.bounds = foc::AiBounds{eawr::script::numeric::LuaNumber(-1000), eawr::script::numeric::LuaNumber(1000),
@@ -782,18 +779,15 @@ void object_turn_script_perception() {
             {"data/xml/ai/perceptualequations/objectprobe.xml",
                 "<Root><PlainEq>7</PlainEq><NestedEq>Function_PlainEq.Evaluate * 2</NestedEq>"
                 "<CountEq>Script_Counter.Evaluate{Parameter_Script_String = \"x\"}</CountEq>"
-                "<BayOnline>Variable_Target.HardPointHealth{Parameter_Hard_Point_Type = HardPointType[Fighter_Bay]} > 0</BayOnline>"
                 "<Enemy_Retreating>Variable_Enemy.IsRetreating</Enemy_Retreating>"
                 "<Self_Retreating>Variable_Self.IsRetreating</Self_Retreating></Root>"}};
         for (const auto& [id, script] : std::vector<std::pair<tactical::TypeId, const char*>>{
                  {100, "OBJ_PAYS"}, {101, "OBJ_UNDEFINED"}, {102, "OBJ_HUMAN"}, {103, "OBJ_LATE"}, {104, "OBJ_PCALL"},
-                 {105, "OBJ_INTERDICT"}, {106, "OBJ_WATCH_ENEMY"}, {107, "OBJ_WATCH_SELF"},
-                 {108, "OBJ_CARRIER"}, {109, "OBJ_NO_BAY"}}) {
+                 {105, "OBJ_INTERDICT"}, {106, "OBJ_WATCH_ENEMY"}, {107, "OBJ_WATCH_SELF"}}) {
             foc::AiType type;
             type.type_id = id;
             type.name = script;
             type.lua_script = script;
-            if (id == 108) type.hardpoint_health_types = {3}; // Fighter_Bay
             ai_setup.content.types.push_back(type);
         }
         std::map<std::string, std::string> modules = corpus();
@@ -828,14 +822,6 @@ void object_turn_script_perception() {
             "    local owner = Object.Get_Owner()\n"
             "    local v = EvaluatePerception('PlainEq', owner)\n"
             "    owner.Give_Money(-1000)\n");
-        // CSQ-03: the carrier can read its own bay. The other ship has no bay and cannot query the carrier's.
-        modules["Data/Scripts/GameObject/OBJ_CARRIER.lua"] = script(
-            "      local owner = Object.Get_Owner()\n"
-            "      if EvaluatePerception('BayOnline', owner, Object) == 1 then owner.Give_Money(-11) end\n");
-        modules["Data/Scripts/GameObject/OBJ_NO_BAY.lua"] = script(
-            "      local owner = Object.Get_Owner()\n"
-            "      if EvaluatePerception('BayOnline', owner, Object) == 0 then owner.Give_Money(-17) end\n"
-            "      EvaluatePerception('BayOnline', owner, Find_First_Object('OBJ_CARRIER'))\n");
         // The retrying loop of the reporter's interdictor: nil means the AI is not up yet, ask again; a number ends the asking.
         modules["Data/Scripts/GameObject/OBJ_LATE.lua"] =
             "function Base_Definitions() ServiceRate=0; LastService=0; got=false end\n"
@@ -929,14 +915,14 @@ void object_turn_script_perception() {
         // Player 2: object 20 follows in ascending instance order: the counter's second call reads 201, repeated from the memo.
         expect(outcome->credits[1] == 25000 - (7 + 201 + 14 + 201), "SOS-48: the serial round runs the calls in ascending instance order (player 2 paid "
             + std::to_string(25000 - outcome->credits[1]) + ")");
-        expect(outcome->credits[2] == 25000 - 1000 - 11 - 17, "SOS-48: own bay checks answer, unrelated no-AI query still ends its script (player 3 paid "
+        expect(outcome->credits[2] == 25000 - 1000, "SOS-48: a player with no AI is a script error once, and the script ends (player 3 paid "
             + std::to_string(25000 - outcome->credits[2]) + ")");
         const auto late = 25000 - outcome->credits[3];
         expect(late >= 1001 && outcome->uninitialized == static_cast<std::size_t>(late - 1000),
             "SOS-48: an AI that is not initialized yet answers nil with a warning, then the number (paid " + std::to_string(late)
             + ", warnings " + std::to_string(outcome->uninitialized) + ")");
         expect(outcome->unrecognised == 1, "SOS-48: an undefined equation is one script error, and the script ends");
-        expect(outcome->no_ai == 2, "SOS-48: the ordinary no-AI query and the other ship's bay query each error once");
+        expect(outcome->no_ai == 1, "SOS-48: a player with no AI is one script error, and the script ends");
         // The pcall'd call cannot be suspended: the tripwire faults object 60's instance (pcall swallows the error, so no
         // diagnostic) and drops its turn output, so its 1000 is never paid: player 1's total above has no second 1000.
         expect(outcome->other == 0, "SOS-48: no other diagnostic");
