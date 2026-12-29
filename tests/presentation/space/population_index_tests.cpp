@@ -1,4 +1,5 @@
 #include "../../support/check.hpp"
+#include "../../../apps/viewer/src/surface_bind_poses.hpp"
 #include "eawr/presentation/space/compose_slot_pages.hpp"
 #include "eawr/presentation/space/population_index.hpp"
 #include "eawr/presentation/space/parked_places.hpp"
@@ -53,6 +54,35 @@ struct Piece final {
 };
 struct Clip final { std::size_t ship{}; };
 const auto hull = [](const Piece& piece) { return !piece.shield && !piece.attached; };
+
+void test_surface_bind_poses() {
+    using eawr::presentation::godot_backend::SurfaceBindPoses;
+    SurfaceBindPoses poses;
+    eawr::assets::Model model;
+    model.bones.resize(2);
+    for (auto& bone : model.bones) bone.relative_transform = {1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0};
+    model.bones[1].parent = 0;
+    model.bones[0].relative_transform[3] = 3.0F;
+    auto owner = std::make_shared<const eawr::assets::Model>(model);
+    std::weak_ptr<const eawr::assets::Model> geometry = owner;
+    auto first = poses.get(owner);
+    auto second = poses.get(owner);
+    expect(first && first == second && first->at(1).model_asset[12] == 3.0F,
+        "surfaces of the same immutable model share their initial pose");
+    owner.reset();
+    expect(geometry.expired() && !poses.get({}), "a live surface pose must not keep the geometry alive");
+    model.bones[0].relative_transform[3] = -4.0F;
+    owner = std::make_shared<const eawr::assets::Model>(model);
+    auto fresh = poses.get(owner);
+    expect(fresh && fresh != first && fresh->at(1).model_asset[12] == -4.0F
+        && first && first->at(1).model_asset[12] == 3.0F, "a replacement model samples its own hierarchy");
+    std::weak_ptr<const SurfaceBindPoses::Bones> weak = fresh;
+    fresh.reset();
+    expect(weak.expired() && poses.get(owner), "only live surface records retain a pose");
+    model.bones[0].parent = 1;
+    owner = std::make_shared<const eawr::assets::Model>(model);
+    expect(!poses.get(owner) && !poses.get(owner), "invalid hierarchies retain the unposed fallback");
+}
 
 void test_linear_frame_budget() {
     // Interleaved surfaces exercise the index independently of composition order.
@@ -1266,6 +1296,7 @@ void test_land_damage_assets() {
 }
 
 int main() {
+    test_surface_bind_poses();
     test_linear_frame_budget();
     test_append_equals_rebuild();
     test_gathered_pieces_equal_full_walk();

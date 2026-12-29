@@ -287,6 +287,20 @@ turret clip, and the X-wing's S-foil clips need the `SPOILER_LOCK` ability, whic
 snapshot does not carry. The capital ships and stations play their clone's `DIE`
 clip when they die.
 
+## Surface bounds and initial poses
+
+The viewer uploads a model's surfaces separately (GM-03). Adjacent
+surfaces of the same loaded model can share one immutable, unanimated
+pose. Each surface still measures its own vertices in model space,
+including rejected surfaces that contribute to unit selection. An
+invalid hierarchy still uses the original unposed bounds. The cache
+holds both the model and the pose weakly and belongs to one compose batch.
+
+This is a project choice. Local composition traces showed repeated bind
+sampling after renderer upload. The population index contracts check
+replacement, failure and lifetime. The space-map source cases verify that
+rejected geometry uses the same measurement path as drawn surfaces.
+
 ## Cases
 
 - **UA-C1** `rv_corvette_d.alo` has `rv_corvette_d_die_00.ala` and no `_die_01`: one DIE variant.

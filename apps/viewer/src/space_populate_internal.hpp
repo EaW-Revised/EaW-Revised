@@ -38,7 +38,7 @@ namespace eawr::presentation::godot_backend {
 
 struct SpacePopulation::SurfaceUpload final {
     sim::AssetId renderer_asset{};
-    std::optional<std::vector<animation::BonePose>> pose;
+    std::shared_ptr<const std::vector<animation::BonePose>> pose;
     // Source-basis bounds of the posed surface in model space.
     std::array<float, 3> minimum{1e30F, 1e30F, 1e30F};
     std::array<float, 3> maximum{-1e30F, -1e30F, -1e30F};

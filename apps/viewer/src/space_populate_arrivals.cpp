@@ -26,6 +26,7 @@
 #include "eawr/presentation/ui/pads.hpp"
 #include "eawr/presentation/particles/map_attachment_owner.hpp"
 #include "eawr/sim/math/geometry.hpp"
+#include "surface_bind_poses.hpp"
 
 #include <algorithm>
 #include <bit>
@@ -256,6 +257,7 @@ struct SpacePopulation::ComposeBatch final {
         bool hull{};
     };
     std::vector<UnuploadedBounds> unuploaded_bounds;
+    SurfaceBindPoses surface_poses;
     // Keyed by model path, mesh and submesh: a model shared by placements or
     // hardpoints is uploaded once.
     std::map<std::tuple<std::string, std::uint32_t, std::uint32_t, TeamColour>, std::optional<SurfaceUpload>> uploads;
@@ -771,7 +773,8 @@ const SpacePopulation::SurfaceUpload* SpacePopulation::upload_composed_surface(C
     const auto key = std::make_tuple(path, mesh_index, submesh_index, TeamColour{});
     auto found = uploads.find(key);
     if (found == uploads.end()) {
-        found = uploads.emplace(key, upload_surface(renderer, filesystem, cache, textures, next_asset, path, mesh_index, submesh_index, selector, texture_path, TeamColour{},
+        found = uploads.emplace(key, upload_surface(renderer, filesystem, cache, textures, batch.surface_poses,
+            next_asset, path, mesh_index, submesh_index, selector, texture_path, TeamColour{},
             path + " mesh " + std::to_string(mesh_index) + " submesh " + std::to_string(submesh_index))).first;
     }
     return found->second ? &*found->second : nullptr;
@@ -919,7 +922,7 @@ void SpacePopulation::keep_unuploaded_bounds(ComposeBatch& batch, scene::VfsAsse
     // The surface's own load steps may run after the cache dropped its raw model pointers: take a held copy, as the upload does.
     const auto loaded = cache.shared_model(model_path);
     if (!loaded) return;
-    const SurfaceUpload extent = measure_surface(*loaded.value(), mesh_index, submesh_index);
+    const SurfaceUpload extent = measure_surface(loaded.value(), mesh_index, submesh_index, &batch.surface_poses);
     if (extent.minimum[0] > extent.maximum[0]) return;  // a surface with no vertices has no extent
     batch.unuploaded_bounds.push_back({*live_ship, local, extent.minimum, extent.maximum, hull});
 }
@@ -1260,7 +1263,7 @@ void SpacePopulation::compose_piece_animation(ComposeContext& context, ComposeBa
     auto& pieces = batch.pieces;
     using Piece = ComposeBatch::Piece;
     if (std::any_of(pieces.begin() + static_cast<std::ptrdiff_t>(first_piece), pieces.end(),
-            [](const Piece& piece) { return piece.upload->pose.has_value(); })) {
+            [](const Piece& piece) { return piece.upload->pose != nullptr; })) {
         const std::string live_clip_path = live_ship ? options_.placed_ships[*live_ship].clip : std::string{};
         // #6554: a SUPER_LASER's attack clip plays over the model's idle clip, which both stay bound.
         const bool clip_over_idle = live_ship && !live_clip_path.empty() && options_.placed_ships[*live_ship].clip_over_idle;
@@ -1789,7 +1792,7 @@ bool SpacePopulation::commit_composed_pieces(ComposeContext& context, ComposeBat
         pieces_.push_back({{entity, piece.upload->renderer_asset, source_to_render(piece.source)}, piece.gate,
                            piece.live, piece.local, piece.shield, piece.alternate, piece.cloak, piece.cloak_hidden,
                            piece.blast_charged, piece.colour, piece.colorizable, piece.model_mesh,
-                           piece.upload->pose.has_value(), piece.cloak_shown});
+                           piece.upload->pose != nullptr, piece.cloak_shown});
         if (piece.live && !piece.shield && !piece.cloak && !piece.gate
             && (!piece.alternate || *piece.alternate == 0))
             hull_surface_assets_[*piece.live].push_back(piece.upload->renderer_asset);

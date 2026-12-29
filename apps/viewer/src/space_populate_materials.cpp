@@ -9,6 +9,7 @@
 #include "missing_texture.hpp"
 #include "galactic/planet_effect_defaults.hpp"
 #include "space_populate_internal.hpp"
+#include "surface_bind_poses.hpp"
 #include "compose_texture_cache.hpp"
 #include "shield_shell.hpp"
 
@@ -90,7 +91,7 @@ namespace {
 
 std::optional<SpacePopulation::SurfaceUpload> SpacePopulation::upload_surface(
     GodotRenderer& renderer, const vfs::Vfs& filesystem, scene::VfsAssetCache& cache,
-    ComposeTextureCache& textures, sim::AssetId& next_asset,
+    ComposeTextureCache& textures, SurfaceBindPoses& poses, sim::AssetId& next_asset,
     const std::string_view model_path, const std::uint32_t mesh_index, const std::uint32_t submesh_index,
     const scene::LegacySelector& selector, const std::string& texture_path,
     const std::optional<std::array<std::uint8_t, 3>>& colour, const std::string& identity) {
@@ -196,8 +197,8 @@ std::optional<SpacePopulation::SurfaceUpload> SpacePopulation::upload_surface(
         const sim::AssetId asset = next_asset++;
         if (!scene::model_casts_shadow(model)) renderer.set_casts_shadows(asset, false);
         const bool translated = renderer.translated_asset(asset);
-        return register_surface_upload(asset, model, mesh_index, submesh_index,
-            translated ? RenderPass::opaque : material.pass, !translated && legacy::reads_effect_time(material));
+        return register_surface_upload(asset, loaded.value(), mesh_index, submesh_index,
+            translated ? RenderPass::opaque : material.pass, !translated && legacy::reads_effect_time(material), &poses);
     }
 
 // #8799: the report keeps the refusal; godot.log names the asset (identity) and the renderer's diagnostic.
@@ -207,8 +208,10 @@ void SpacePopulation::reject_upload(std::string detail) {
     upload_failures_.push_back(std::move(detail));
 }
 
-SpacePopulation::SurfaceUpload SpacePopulation::measure_surface(const assets::Model& model,
-    const std::uint32_t mesh_index, const std::uint32_t submesh_index) {
+SpacePopulation::SurfaceUpload SpacePopulation::measure_surface(
+    const std::shared_ptr<const assets::Model>& owner, const std::uint32_t mesh_index,
+    const std::uint32_t submesh_index, SurfaceBindPoses* poses) {
+        const auto& model = *owner;
         const assets::Submesh& submesh = model.meshes[mesh_index].submeshes[submesh_index];
         std::optional<core::load_profile::Scope> profile;
         SurfaceUpload upload;
@@ -216,9 +219,7 @@ SpacePopulation::SurfaceUpload SpacePopulation::measure_surface(const assets::Mo
         const std::int32_t bone = model.meshes[mesh_index].bone;
         if (!model.bones.empty() && (bone >= 0 || !submesh.skin_bones.empty())) {
             // Draw the bind pose until this placement's idle clip is sampled.
-            if (auto player = animation::Player::create(model)) {
-                if (auto pose = player.value().sample({})) upload.pose = std::move(pose.value().bones);
-            }
+            upload.pose = poses ? poses->get(owner) : SurfaceBindPoses::sample(model);
         }
         for (const assets::Vertex& vertex : submesh.vertices) {
             std::array<float, 3> point{vertex.position.x, vertex.position.y, vertex.position.z};
@@ -237,9 +238,10 @@ SpacePopulation::SurfaceUpload SpacePopulation::measure_surface(const assets::Mo
         return upload;
     }
 
-SpacePopulation::SurfaceUpload SpacePopulation::register_surface_upload(const sim::AssetId asset, const assets::Model& model,
-    const std::uint32_t mesh_index, const std::uint32_t submesh_index, const RenderPass pass, const bool effect_clock) {
-        SurfaceUpload upload = measure_surface(model, mesh_index, submesh_index);
+SpacePopulation::SurfaceUpload SpacePopulation::register_surface_upload(const sim::AssetId asset,
+    const std::shared_ptr<const assets::Model>& model, const std::uint32_t mesh_index,
+    const std::uint32_t submesh_index, const RenderPass pass, const bool effect_clock, SurfaceBindPoses* poses) {
+        SurfaceUpload upload = measure_surface(model, mesh_index, submesh_index, poses);
         upload.renderer_asset = asset;
         uploaded_.push_back(upload.renderer_asset);
         if (effect_clock) effect_clock_assets_.push_back(upload.renderer_asset);
@@ -340,7 +342,7 @@ std::optional<SpacePopulation::SurfaceUpload> SpacePopulation::upload_planet_sur
         const sim::AssetId asset = next_asset++;
         if (!scene::model_casts_shadow(model)) renderer.set_casts_shadows(asset, false);
         // GPR-05: the planet's clouds run on the effect clock.
-        return register_surface_upload(asset, model, mesh_index, submesh_index, plan.material.pass, true);
+        return register_surface_upload(asset, loaded.value(), mesh_index, submesh_index, plan.material.pass, true);
     }
 
 std::optional<SpacePopulation::SurfaceUpload> SpacePopulation::upload_shell(
@@ -423,9 +425,7 @@ std::optional<SpacePopulation::SurfaceUpload> SpacePopulation::upload_shell(
         if (!texture_free) shield_assets_.push_back(upload.renderer_asset);
         const std::int32_t bone = model.meshes[mesh_index].bone;
         if (!model.bones.empty() && (bone >= 0 || !submesh.skin_bones.empty())) {
-            if (auto player = animation::Player::create(model)) {
-                if (auto pose = player.value().sample({})) upload.pose = std::move(pose.value().bones);
-            }
+            upload.pose = SurfaceBindPoses::sample(model);
         }
         return upload;  // no bounds: the shell is not part of the pick box
     }

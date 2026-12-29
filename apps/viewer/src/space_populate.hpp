@@ -45,6 +45,7 @@ namespace eawr::battle { struct BattleStart; }
 namespace eawr::presentation::godot_backend {
 
 class LandDamageAssets;
+class SurfaceBindPoses;
 
 // `--eawr-populate` on a kind-2 (space) map (P1-11 #32). The static scene
 // builder reads the map (Space_Model_Name chain); scene::classify_space_placements
@@ -540,7 +541,7 @@ private:
     sim::EntityId next_arrival_piece_{std::numeric_limits<sim::EntityId>::max() / 32U};
     [[nodiscard]] std::optional<SurfaceUpload> upload_surface(
         GodotRenderer& renderer, const vfs::Vfs& filesystem, scene::VfsAssetCache& cache,
-        ComposeTextureCache& textures, sim::AssetId& next_asset,
+        ComposeTextureCache& textures, SurfaceBindPoses& poses, sim::AssetId& next_asset,
         std::string_view model_path, std::uint32_t mesh_index, std::uint32_t submesh_index,
         const scene::LegacySelector& selector, const std::string& texture_path,
         const std::optional<std::array<std::uint8_t, 3>>& colour, const std::string& identity);
@@ -553,8 +554,8 @@ private:
         std::span<const scene::TextureBinding> resolved, const std::string& identity, std::string& skipped);
     // The bind-pose pose and model-space bounds of one surface, read from the model's own geometry: no renderer and no
     // upload are involved, so a surface that failed to upload measures the same as one that uploaded.
-    [[nodiscard]] static SurfaceUpload measure_surface(const assets::Model& model, std::uint32_t mesh_index,
-        std::uint32_t submesh_index);
+    [[nodiscard]] static SurfaceUpload measure_surface(const std::shared_ptr<const assets::Model>& owner,
+        std::uint32_t mesh_index, std::uint32_t submesh_index, SurfaceBindPoses* poses);
     // A drawn surface the renderer refused still belongs to its live unit's selection volume: queues its measured bounds
     // on the batch (grown into live_bounds_ / live_hull_bounds_ at commit) without making a piece, so a skipped surface
     // changes only what is drawn. `local` is the surface's frame in the ship's model space; `hull` counts it for the hull box.
@@ -562,8 +563,8 @@ private:
         std::uint32_t mesh_index, std::uint32_t submesh_index, const std::optional<std::size_t>& live_ship,
         const sim::math::Mat3x4& local, bool hull);
     // What every surface upload records once the renderer has it: the asset, its pass and its bind-pose bounds.
-    [[nodiscard]] SurfaceUpload register_surface_upload(sim::AssetId asset, const assets::Model& model,
-        std::uint32_t mesh_index, std::uint32_t submesh_index, RenderPass pass, bool effect_clock);
+    [[nodiscard]] SurfaceUpload register_surface_upload(sim::AssetId asset, const std::shared_ptr<const assets::Model>& model,
+        std::uint32_t mesh_index, std::uint32_t submesh_index, RenderPass pass, bool effect_clock, SurfaceBindPoses* poses = nullptr);
     [[nodiscard]] std::optional<SurfaceUpload> upload_shell(
         GodotRenderer& renderer, const vfs::Vfs& filesystem, scene::VfsAssetCache& cache,
         ComposeTextureCache& textures, sim::AssetId& next_asset, std::string_view model_path, std::uint32_t mesh_index,
