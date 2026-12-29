@@ -1248,6 +1248,19 @@ Missing or invalid `Advisor_Hint_Duration` leaves the HUD usable and disables
 only this text adapter as a named unsourced-default seam. It does not substitute
 a stock duration or suppress the independently delivered faction approach cue.
 
+WGUI-114/122 and WGM-89, live feed regression. A fleet can leave its
+source before a pending landing or orbit conflict there is resolved. Removing
+that obsolete conflict can shorten the event list after the destination
+warning has been staged. Retain the admitted warning once for the defender
+after departure, subject to the same per-player throttle. Do not recreate
+the conflict or replay unrelated feedback.
+
+Evidence comes from the existing departure and conflict rules and a
+synthetic live-session reproduction. The staging order is specific to this
+implementation. Test both kinds of obsolete conflict, the attacking seat's
+filtered feed, a second read at the returned cursor, and destinations with
+only a station or ground base. Neither base alone qualifies for the cue.
+
 The galactic hint producer (legacy EAWR-7265) follows WGUI-71/104 and GFC-28 in the
 viewer: a live single-player campaign's local human, the galactic mode frame, a
 fresh entry at deadline 90 and index 0, the faction's `Galactic_Advisor_Hints`

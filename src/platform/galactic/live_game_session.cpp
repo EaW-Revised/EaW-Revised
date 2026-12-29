@@ -1623,16 +1623,16 @@ public:
         // during a child while the galaxy's tick stays frozen.
         if (stepped.value().galaxy != frame_.latest) {
             std::size_t event_index{}, feedback_index{};
-            const auto publish_feedback = [&] {
+            const auto publish_feedback = [&](bool recover_approaches = false) {
                 while (feedback_index < pending_feedback_.size()
-                    && pending_feedback_[feedback_index].preceding_events <= event_index) {
+                    && (recover_approaches || pending_feedback_[feedback_index].preceding_events <= event_index)) {
                     LiveGalacticEvent published{};
                     const auto notice = pending_feedback_[feedback_index++];
                     if (notice.kind == galactic::GalacticFeedbackNotice::Kind::enemy_approaching) {
                         const auto now = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
                             Clock::now().time_since_epoch()).count());
                         if (!approach_throttle_.admit(notice.player, now)) continue;
-                    }
+                    } else if (recover_approaches) continue;
                     published.cursor = ++galactic_cursor_;
                     published.feedback = notice;
                     galactic_events_.push_back(std::move(published));
@@ -1679,6 +1679,10 @@ public:
                 ++event_index;
             }
             publish_feedback();
+            // WGM-89: the conflict tail can remove a landing or carried orbit
+            // request when its fleet departs. Recover WGUI-114/122 warnings
+            // staged beyond the shortened event list without replaying other cues.
+            if (feedback_index < pending_feedback_.size()) publish_feedback(true);
             pending_feedback_.clear();
         }
     }

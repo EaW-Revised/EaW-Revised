@@ -1,9 +1,11 @@
 #include "galactic_support.hpp"
 #include "ability_fixture.hpp"
+#include "eawr/platform/campaign_service_configuration.hpp"
 #include "eawr/platform/live_game_session.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/campaign/game_session.hpp"
 #include "eawr/presentation/audio/galactic.hpp"
+#include "eawr/script/authoritative/galactic_bridge.hpp"
 #include <array>
 #include <chrono>
 #include <filesystem>
@@ -13,6 +15,88 @@ using namespace galactic_test;
 using eawr::platform::LiveGameSession;
 using namespace std::chrono_literals;
 
+// WST-40 or WGM-39/42: either a carried orbit conflict or a defended landing
+// can be invalidated by the next order before the conflict tail (WGM-89).
+enum class SourceConflict { carried, landing };
+
+void contested_departure(galactic::GalacticSetup setup, std::size_t workers, SourceConflict request) {
+    namespace audio = eawr::presentation::audio;
+    namespace auth = eawr::script::authoritative;
+    using eawr::core::Result;
+    using Kind = galactic::GalacticEventKind;
+    const auto attacker = setup.fleets[1].id;
+    const auto source = setup.planets[1].id, target = setup.planets[0].id;
+    setup.movement->types.front().hyperspace_speed = ability_fixture::whole(1);
+    if (request == SourceConflict::carried) {
+        setup.control->planets[1].starbase = {1, 1};
+        for (auto& row : setup.movement->access)
+            if (row.planet == source && row.player == 2) row.potential_conflict = true;
+    } else {
+        setup.fleet_control->types.front().transport = true;
+        setup.control->types.front().ground_capable = true;
+        setup.control->planets[1].ground_base = {1, 1};
+    }
+    std::swap(setup.seats[0].player, setup.seats[1].player);
+    setup.observer->human_observers = {1, 2};
+    setup.observer->solo_reference_human = 0;
+    for (auto& row : setup.observer->records)
+        if (row.player == 1 && row.planet == source) row.discovered = false;
+    auto services = std::make_shared<eawr::platform::CampaignServiceConfiguration>();
+    services->configure_native_ai = [attacker, request](eawr::campaign::GameSession& game) {
+        game.set_conflict_service([](const auto&, const auto&, auto) {
+            return Result<std::optional<eawr::campaign::RecordedAdmission>>::success({});
+        }, {});
+        if (request == SourceConflict::landing) return Result<void>::success();
+        auth::SessionConfig config; config.seed = 1; config.galactic_clock = true;
+        auto installed = game.install_galactic_scripts(auth::ScriptScheduler::create(config, {}).value(),
+            auth::ScriptScheduler::create(config, {}).value());
+        if (!installed) return installed;
+        eawr::sim::InlineExecutor executor;
+        return game.galactic_scripts()->parent_world().recheck_native_orbit_for_next_step(2, attacker, executor);
+    };
+    LiveGameSession::Options options; options.workers = workers; options.pacing = LiveGameSession::Pacing::driven;
+    options.services = services;
+    auto live = LiveGameSession::start(setup, options).value();
+    std::uint64_t sequence{};
+    if (request == SourceConflict::carried) {
+        const auto initial = live->frame().latest;
+        expect(std::any_of(initial->events().begin(), initial->events().end(), [](const auto& event) {
+            return event.kind == Kind::movement_conflict;
+        }), "the source has a conflict before departure");
+    } else {
+        live->submit({{0, {1}, ++sequence}, galactic::LandFleet{attacker, source}});
+    }
+    live->submit({{0, {1}, ++sequence}, galactic::MoveFleet{attacker, {source, target}, {}}});
+    live->advance_to(1);
+    expect(live->wait_for(1, 10s), "the last invader leaves its contested orbit");
+    const galactic::SeatId defender{2};
+    const auto batch = live->galactic_events_after(0, defender);
+    std::uint64_t departure{};
+    std::size_t warnings{};
+    for (const auto& row : batch.events) {
+        expect(row.event.kind != Kind::movement_conflict && row.event.kind != Kind::land_conflict_requested
+            && row.event.kind != Kind::command_rejected, "the orders are valid and the source conflict is obsolete");
+        if (row.event.kind == Kind::movement_begin && row.event.subject == attacker && row.event.value == target)
+            departure = row.cursor;
+        if (!row.feedback || row.feedback->kind != galactic::GalacticFeedbackNotice::Kind::enemy_approaching) continue;
+        ++warnings;
+        expect(departure && row.cursor == departure + 1 && row.feedback->planet == target && row.feedback->player == 1,
+            "WGUI-114/122: the ordinary departure precedes its warning for the destination owner");
+        expect(audio::galactic_event_sound(row.event, 1, {}, {}, false, {}, row.feedback) == audio::GalacticSound::enemy_approaching,
+            "the retained warning selects the defender's approach cue");
+    }
+    expect(!batch.incomplete && departure && warnings == 1, "removing a stale conflict cannot drop an admitted approach");
+    const auto other = live->galactic_events_after(0, galactic::SeatId{1});
+    expect(!other.incomplete && std::any_of(other.events.begin(), other.events.end(), [&](const auto& row) {
+        return row.cursor == departure && row.event.kind == Kind::movement_begin;
+    }), "the attacking seat receives the same departure");
+    expect(other.through == batch.through && std::none_of(other.events.begin(), other.events.end(), [](const auto& row) {
+        return row.feedback && row.feedback->kind == galactic::GalacticFeedbackNotice::Kind::enemy_approaching;
+    }), "the other seat advances past the private warning without receiving it");
+    expect(live->galactic_events_after(batch.through, defender).events.empty(), "the warning is consumed once");
+    live->stop();
+}
+
 void approach_feedback() {
     using Notice = galactic::GalacticFeedbackNotice;
     eawr::platform::GalacticApproachThrottle clock;
@@ -20,7 +104,7 @@ void approach_feedback() {
     expect(!clock.admit(1, 9999) && clock.admit(2, 5000) && clock.admit(1, 10000),
         "approach clocks are per player and stamp only admitted warnings");
     expect(!clock.admit(0, 20000) && !clock.admit(1, 0), "null recipient and regressed clocks stay silent");
-    for (const auto workers : {1U, 2U, 4U, 8U}) for (const auto control : {0, 1, 2, 3, 4}) {
+    for (const auto workers : {1U, 2U, 4U, 8U}) for (const auto control : {0, 1, 2, 3, 4, 5, 6}) {
         auto setup = ability_fixture::base_setup();
         const auto target = setup.planets[0].id, source = setup.planets[1].id;
         const auto attacker = setup.fleets[1].id;
@@ -43,9 +127,12 @@ void approach_feedback() {
             movement.access.push_back({player, planet.id, true, false});
         if (control == 2) for (auto& relation : setup.production->nested_creation->relations) relation.enemy = false;
         if (control == 3) for (auto& actor : setup.census->objects) if (actor.owner == 2) actor.abilities.combat_skip = true;
-        if (control == 4) {
+        if (control >= 4) {
             setup.fleets[0].orbit = source;
             for (auto& actor : setup.census->objects) if (actor.owner == 1) actor.planet = source;
+            // WGUI-114 requires an orbital fleet even when WGM-202 can admit a battle.
+            if (control == 5) political.planets[0].starbase = {1, 1};
+            if (control == 6) political.planets[0].ground_base = {1, 1};
         }
         auto made = galactic::GalacticSession::create(setup);
         expect(bool(made), "approach fixture is valid");
@@ -67,6 +154,8 @@ void approach_feedback() {
             && notices[0].planet == target && notices[0].player == 1 && notices[0].preceding_events >= 2,
             "enroute commit carries recipient/final planet after its departure events");
         if (control == 0) {
+            for (const auto request : {SourceConflict::carried, SourceConflict::landing})
+                contested_departure(setup, workers, request);
             LiveGameSession::Options options; options.workers = workers; options.pacing = LiveGameSession::Pacing::driven;
             auto live = LiveGameSession::start(setup, options).value();
             live->submit(move); live->advance_to(4);
