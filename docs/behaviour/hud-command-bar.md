@@ -85,7 +85,8 @@
   presentation request; the HUD runs the named control's ordinary press path, so its own action and press state
   happen, but **a forced press does not raise a story click** (see the limit below). An absent, hidden or disabled
   control has no effect (a project choice; WST-75 says only absent or invalid) and each such drop is warned about once
-  per control and reason. The active production tab that authors no selected art is not drawn but keeps its hit area,
+  per control and reason. A dialog tab can still retain selection when only its panel is hidden (SGC-20).
+  The active production tab that authors no selected art is not drawn but keeps its hit area,
   so it can still be pressed by a human or a forced press. Press state of the authored controls: a `Toggle` control
   flips on a press; a `Tab` control selects and clears the other `Tab` controls of any group it shares; a control that
   is both clears again when pressed while selected. A press of the space or planet tab does **not** clear them by

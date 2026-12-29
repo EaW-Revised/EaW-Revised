@@ -211,6 +211,8 @@ int case_galactic_planet_hud_tests() {
         const std::string mod_bar = "<CommandBarComponents>\n<CommandBarComponent Name='synthetic_scroll'>\n"
             "<Type>Button</Type>\n<Blank_Texture_Name>other.tga</Blank_Texture_Name>\n"
             "<Icon_Texture_Name>first.tga Mod_Scroll.tga</Icon_Texture_Name>\n"
+            "</CommandBarComponent>\n<CommandBarComponent Name='synthetic_bar'>\n"
+            "<Type>Bar</Type>\n<Bar_Overlay_Name>empty.tga Full.tga</Bar_Overlay_Name>\n"
             "</CommandBarComponent>\n</CommandBarComponents>";
         eawr::vfs::AssetRecord mod_record;
         mod_record.canonical_path = "data/xml/mod_bar.xml"; mod_record.layer_id = "synthetic_mod";
@@ -222,6 +224,10 @@ int case_galactic_planet_hud_tests() {
         assert(unresolved_ui_texture_note("i_radar_view.tga", catalog) == missing); // no component lists it
         assert(unresolved_ui_texture_note("mod_scroll.tga", catalog, "b_Create_00").layer.mod_id == "stock");
         assert(unresolved_ui_texture_note("mod_scroll.tga", catalog, "SYNTHETIC_scroll").layer.mod_id == "synthetic_mod");
+        const auto overlay = unresolved_ui_texture_note("full.TGA", catalog);
+        assert(overlay.layer.mod_id == "synthetic_mod" && overlay.file == mod_record.canonical_path
+            && overlay.line == 9 && overlay.tag == "Bar_Overlay_Name");
+        assert(unresolved_ui_texture_note("full.TGA", catalog, "synthetic_scroll").layer.mod_id == "stock");
         assert(catalog.find("b_Create_00") && catalog.find("b_Create_00")->in_group("Structure Buttons"));
     }
     {

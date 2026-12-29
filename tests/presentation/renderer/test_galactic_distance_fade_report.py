@@ -5,14 +5,127 @@ directory holding overview.json, zoom_core.json and zoom_rim.json from one galac
 import json
 import os
 import pathlib
+import subprocess
+import sys
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(ROOT / "tools"))
+from native_cpp_fixture import compile_fixture, fixture_directory, select_toolchain
+
 BACKDROP = "Galaxy_Core_Art_Model_Web_Way"
 
 
 def entries(path):
     return json.loads(pathlib.Path(path).read_text(encoding="utf-8"))["distance_fade"]
+
+
+class DistanceFadeSignal(unittest.TestCase):
+    def test_battle_and_galaxy_own_independent_pre_draw_connections(self):
+        # Exercise the adapter against a signal table with Godot's base-callable identity, without a GPU.
+        toolchain = select_toolchain()
+        if not toolchain:
+            self.skipTest("a C++20 compiler is required")
+        source = (ROOT / "src/presentation/godot/renderer_instances.cpp").read_text(encoding="utf-8")
+        begin = source.index("void GodotRenderer::Impl::order_fading_thunk(")
+        end = source.index("\n}", source.index("void GodotRenderer::Impl::follow_fading_objects()", begin)) + 2
+        with fixture_directory("eawr-fade-signal-") as directory:
+            program = directory / "fade_signal.cpp"
+            executable = directory / ("fade_signal.exe" if os.name == "nt" else "fade_signal")
+            program.write_text(FADE_SIGNAL.replace("__ADAPTER__", source[begin:end]), encoding="utf-8")
+            compile_fixture(toolchain, program, executable)
+            subprocess.run([str(executable)], check=True, timeout=10)
+
+
+FADE_SIGNAL = r"""
+#include <algorithm>
+#include <cassert>
+#include <cstdint>
+#include <memory>
+#include <vector>
+namespace godot { constexpr int OK = 0; }
+using String = const char*;
+using ObjectID = std::uint64_t;
+struct Variant {};
+struct GDExtensionCallError { int error; };
+constexpr int GDEXTENSION_CALL_ERROR_TOO_MANY_ARGUMENTS = 1;
+std::uint32_t hash_one_uint64(std::uint64_t value) { return static_cast<std::uint32_t>(value); }
+#define memnew(expression) new expression
+struct CallableCustom {
+    using CompareEqualFunc = bool (*)(const CallableCustom*, const CallableCustom*);
+    using CompareLessFunc = CompareEqualFunc;
+    virtual ~CallableCustom() = default;
+    virtual ObjectID get_object() const = 0;
+    virtual bool is_valid() const = 0;
+    virtual String get_as_text() const = 0;
+    virtual std::uint32_t hash() const = 0;
+    virtual CompareEqualFunc get_compare_equal_func() const = 0;
+    virtual CompareLessFunc get_compare_less_func() const = 0;
+    virtual int get_argument_count(bool&) const = 0;
+    virtual void call(const Variant**, int, Variant&, GDExtensionCallError&) const = 0;
+};
+struct Callable {
+    std::shared_ptr<CallableCustom> callback;
+    explicit Callable(CallableCustom* value) : callback(value) {}
+    bool operator==(const Callable& other) const {
+        return callback->hash() == other.callback->hash()
+            && callback->get_compare_equal_func() == other.callback->get_compare_equal_func()
+            && callback->get_compare_equal_func()(callback.get(), other.callback.get());
+    }
+};
+struct RenderingServer {
+    std::vector<Callable> slots;
+    bool reject{};
+    static RenderingServer* get_singleton() { static RenderingServer server; return &server; }
+    int connect(const char*, const Callable& c) {
+        if (reject || std::find(slots.begin(), slots.end(), c) != slots.end()) return 1;
+        slots.push_back(c);
+        return godot::OK;
+    }
+    void disconnect(const char*, const Callable& c) { assert(std::erase(slots, c) == 1); }
+    void draw() {
+        for (auto& slot : slots) {
+            Variant result;
+            GDExtensionCallError error{1};
+            slot.callback->call(nullptr, 0, result, error);
+            assert(error.error == 0);
+        }
+    }
+};
+struct GodotRenderer {
+    struct Impl {
+        struct Fades { bool sleeping{true}; bool idle() const { return sleeping; } } fading_objects_;
+        bool following_fades_{};
+        int draws{};
+        static void order_fading_thunk(std::int64_t);
+        void order_fading_objects() { ++draws; }
+        void follow_fading_objects();
+        void awake(bool active) { fading_objects_.sleeping = !active; follow_fading_objects(); }
+        ~Impl() { awake(false); }
+    };
+};
+__ADAPTER__
+int main() {
+    auto& server = *RenderingServer::get_singleton();
+    GodotRenderer::Impl galaxy;
+    galaxy.awake(true);
+    galaxy.awake(true);
+    {
+        GodotRenderer::Impl battle;
+        server.reject = true;
+        battle.awake(true);
+        assert(!battle.following_fades_);
+        server.reject = false;
+        battle.awake(true);
+        server.draw();
+        assert(server.slots.size() == 2 && galaxy.draws == 1 && battle.draws == 1);
+    }
+    server.draw();
+    assert(server.slots.size() == 1 && galaxy.draws == 2);
+    galaxy.awake(false);
+    assert(server.slots.empty());
+}
+"""
 
 
 class DistanceFadeSourceContract(unittest.TestCase):

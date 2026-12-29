@@ -134,6 +134,31 @@ int case_galactic_command_press_tests() {
         assert(drops.size() == 4 && hud.pressed.size() == 4);
     }
     {
+        // SGC-20: a selector prepares the overlays of several pages before it leaves only the active page visible.
+        // The hidden page retains the last tab in each group. No hidden widget is activated.
+        CommandPresses presses;
+        ControlStates bar, dialog;
+        dialog.add("locked", {"Choice"}, false, true);
+        dialog.add("available", {"choice"}, false, true);
+        dialog.add("off", {"Choice"}, false, true);
+        dialog.add("hidden", {"Choice"}, false, true);
+        dialog.add("toggle", {}, true, false);
+        Recorder hud(presses, bar);
+        const CommandPresses::Target inactive{true, false, false, &dialog};
+        hud.controls = {{"LOCKED", inactive}, {"available", inactive}, {"off", {true, true, false, &dialog}},
+            {"hidden", {true, false, false}}, {"toggle", inactive}, {"normal", {true, false, true}}};
+        std::vector<CommandPresses::Drop> drops;
+        const auto report = [&](const CommandPresses::Drop& drop) { drops.push_back(drop); };
+        const std::vector<std::string> requests{"LOCKED", "available", "off", "hidden", "toggle", "missing", "normal", "LOCKED"};
+        assert(presses.drain(requests, hud, 3, report) == 3);
+        assert(dialog.selected_names() == std::vector<std::string>{"available"});
+        assert(bar.selected_names().empty() && hud.pressed == std::vector<std::string>{"normal"});
+        assert(hud.actions == hud.pressed && hud.clicks.empty() && hud.refreshes == 0);
+        assert(drops.size() == 5 && drops[0].component == "off" && drops[1].component == "hidden"
+            && drops[2].component == "toggle" && drops[3].component == "missing"
+            && drops[4].reason.find("more forced clicks") != std::string::npos);
+    }
+    {
         // A press that asks for another drain gets none: the guard is part of the press path.
         CommandPresses presses;
         ControlStates states;
