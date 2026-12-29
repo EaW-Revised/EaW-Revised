@@ -22,6 +22,7 @@
 #include "eawr/vfs/vfs.hpp"
 #include "galactic/planet_hud.hpp"
 #include "../../src/script/foc/galactic_ai_economic_replay.hpp"
+#include "../../src/script/foc/galactic_ai_world.hpp"
 #include "../../src/campaign/galactic_ai_runtime.hpp"
 #include "../../src/campaign/galactic_object_perception.hpp"
 #include "../../src/sim/galactic/encoding.hpp"
@@ -3199,6 +3200,87 @@ void world_script_construction_story_contract() {
     expect(heard == std::vector<std::pair<Notice::Kind, gc::TypeId>>{{Notice::Kind::built, 2}, {Notice::Kind::built, 3},
             {Notice::Kind::base_level, 3}} && replay.canonical_state_bytes() == world.canonical_state_bytes(),
         "a replayed Spawn_Unit raises the same notices and the same world");
+
+    // GOL-23: a population script chooses defenses from a perception immediately after spawning a base.
+    // Exercise the real placement and Lua host with an unchanged snapshot throughout that call.
+    const auto root = std::filesystem::temp_directory_path() / ("eawr-story-base-"
+        + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    std::filesystem::create_directories(root / "scripts" / "story");
+    std::filesystem::create_directories(root / "xml" / "ai" / "perceptualequations");
+    std::ofstream(root / "xml" / "ai" / "perceptualequations" / "probe.xml")
+        << "<Equations>\n<Current> Variable_Target.StarbaseLevelUnnormalized </Current>\n"
+           "<Defenses> Function_Current.Evaluate + 10 </Defenses>\n"
+           "<Maximum> Variable_Target.MaxStarbaseLevelUnnormalized </Maximum>\n</Equations>\n";
+    std::ofstream(root / "scripts" / "story" / "Bases.lua") << R"LUA(
+function main()
+    local p, other, owner = FindPlanet("Moon"), FindPlanet("Other"), Find_Player("Copper")
+    local before = EvaluatePerception("Current", owner, p)
+    local result = Spawn_Unit(Find_Object_Type("Mod_Outpost"), p, owner)
+    local after = EvaluatePerception("Defenses", owner, p)
+    if after == 13 then Spawn_Unit(Find_Object_Type("Mod_Base"), p, owner) end
+    Perceived = after == 13
+    Observed = p.Get_Starbase_Level() == 3
+    Unchanged = before == 0 and result == nil and EvaluatePerception("Maximum", owner, p) == 5
+        and EvaluatePerception("Current", owner, other) == 0
+end
+)LUA";
+    eawr::vfs::MountSpec mount; mount.layer_id = "story-base"; mount.data_root = root;
+    const auto files = take(eawr::vfs::Vfs::mount(std::vector{mount}));
+    st::SubPlotDef plot; plot.name = "Bases.xml"; plot.owner = 1; plot.script = "Bases";
+    const auto content = take(campaign::GalacticStoryScripts::load(files, std::vector{plot}));
+    campaign::GalacticStoryPlayers players;
+    players.factions = {"Copper"}; players.players = {{1, "Copper", "Normal"}};
+    players.planets = {{"Moon", 2}, {"Other", 1}}; players.types = {{"Mod_Base", 2}, {"Mod_Outpost", 3}};
+    players.perception = take(campaign::GalacticObjectPerception::load(files));
+    const auto general = std::make_shared<const campaign::GalacticScriptWorld>(eawr::script::foc::ai::GalacticPerceptionSetup{});
+    auto level_three = std::make_shared<campaign::StartingForceInputs>(*inputs);
+    level_three->types.types[1].behavior = {"DUMMY_ORBITAL_STRUCTURE"};
+    level_three->types.types[2].base_level = 3;
+    std::vector<std::uint8_t> reference;
+    for (const bool with_general : {false, true}) for (const auto workers : {1U, 2U, 4U, 8U}) {
+        players.script_world = with_general ? general : nullptr;
+        const eawr::platform::ThreadWorkerAdapter workers_used(workers);
+        auto probe = take(gc::GalacticSession::create(native_force_fixture()));
+        const auto snapshot = probe.snapshot();
+        auth::SessionConfig config; config.galactic_clock = true;
+        auto scripts = take(campaign::create_galactic_story_scheduler(*content, config, false, players, [snapshot] { return snapshot; }));
+        campaign::GalacticWorldImmediateRules staged;
+        campaign::add_galactic_owner_rule(staged);
+        staged.placement = [level_three](const ga::ActionRequest& request, const auto& view, auto first) {
+            return campaign::stock_native_force_shadow_builder(level_three, {request.player, request.target, request.type, {}})(view, first);
+        };
+        require(scripts.set_immediate_effect_host(campaign::make_galactic_world_immediate_host(probe, std::move(staged), 32), 4));
+        std::vector<std::string> notes;
+        require(campaign::start_galactic_story_scripts(scripts, *content, notes));
+        auth::ServiceOptions options; options.time_tick = 1;
+        const auto report = take(scripts.service(workers_used, options));
+        const auto flag = [&](const char* name) {
+            const auto value = take(scripts.read_global(content->find("Bases.xml")->instance, name));
+            const auto* set = value ? std::get_if<bool>(&value->data) : nullptr;
+            return set && *set;
+        };
+        expect(report.diagnostics.size() == 1 && report.diagnostics.front().code == auth::codes::script_warning,
+            "a starbase still reports the empty actor result");
+        expect(flag("Perceived"), "a nested story equation sees the staged base level");
+        expect(flag("Observed"), "Get_Starbase_Level sees the staged base level");
+        expect(flag("Unchanged"), "other sites, the authored maximum and the nil spawn result are unchanged");
+        const auto published = probe.snapshot();
+        const auto& site = published->production()->planets[1];
+        expect(snapshot->production()->planets[1].space_level == 0 && site.space_level == 3,
+            "only publication replaces the completed level");
+        expect(site.objects.size() == 1 && site.objects.front().type == 2 && site.objects.front().domain == gc::ProductionDomain::space,
+            "the level-dependent defense was placed in orbit");
+        auto fresh = take(probe.begin_native_actions(32));
+        expect(!fresh.script_starbase_level(2), "a fresh batch uses the completed base");
+        auto reassigned = fresh;
+        require(reassigned.stage_script_planet_owner(2, 2, gc::NativeEffectKind::story_reward, {}, {}));
+        expect(reassigned.script_starbase_level(2) == 0 && !fresh.script_starbase_level(2),
+            "an owner change clears the staged level without affecting another batch");
+        const auto bytes = probe.canonical_state_bytes();
+        if (reference.empty()) reference = bytes;
+        expect(reference == bytes, "story starbase placement agrees across worker counts");
+    }
+    std::filesystem::remove_all(root);
 }
 // #6378: the world-side immediate host of the world scripts. A batch stages Spawn_Unit, Prevent_AI_Usage, Set_Prefer_Ground and
 // Give_Money on a native shadow of the world; nothing reaches the AI before it publishes; at publication the births and the
