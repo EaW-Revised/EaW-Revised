@@ -81,6 +81,20 @@ do not establish a sensor threshold. Ordinary contact remains governed by
 | FW-31 | A shield surface (`MeshShield.fx`) does not fade with its object: the program reads no strength, so the surface is drawn in full until the object is hidden (FW-18). An enemy ship that cloaks (WST-13) therefore shows its stripes at full strength for about 0.7 s, and then they are gone from one frame to the next. | the compiled effect; film of the original at 60 frames per second (stripes for 47 frames, then nothing) |
 | FW-32 | A unit's own particles (engine lights, smoke, fire) do not fade with it. The original multiplies everything that thins a unit out into one strength of its model: the camera distance (the escape flight of a retreat, RC-07), the fog fade (FW-16), the cloak colour (WST-12), the nebula and the death fade. It submits the particles of the model in full while that strength is at least 0.01 and the model is not hidden (FW-18), and not at all otherwise. So an engine light keeps the brightness of its speed (BP-45) until the ship is gone, and is back in full in the first frame in which the ship shows again. Particles of a projectile keep the fade of the projectile. | debug build (the callback that sets the strength of a model before it is submitted; PS-40); the compiled particle effects (none reads that strength); film of the original at 60 frames per second: three engine lights of a cloaking enemy Vengeance at 246, 206 and about 202 of 255 through all 47 frames, and the brightest at 168 of its final 194 in the first frame of the return, while the hull can hardly be seen |
 
+### Loading textures for FW-24
+
+After space composition and roster admission, the viewer offers the first
+64 distinct hull surfaces of unfogged map props to the optional texture
+budget (GM-04, GM-05). It examines at most 256 placements and 512 matching
+surface references, including duplicates. The ordinary submit path still
+decides which surfaces draw and installs their textures. A declined offer
+or a placement beyond those limits follows the same demand path.
+
+This scheduling choice is specific to the project. Local first-submit
+traces showed pending prop textures whose entity IDs were already classified
+under FW-24 but whose types were absent from the unit prefetch list. The
+population index contracts cover the selection and work limits.
+
 ## Cases
 
 | Case | Staging | Expected |

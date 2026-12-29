@@ -432,7 +432,12 @@ SpacePopulateHook MapMode::State::make_population_hook() {
                             enqueue = context.enqueue] {
                 // Preloading is optional admission. Its failures retain the composed
                 // scene and a visible runtime fallback; they never cancel battle entry.
-                if (live_session) static_cast<void>(live_session->warm_campaign_slots(*population, *renderer));
+                if (live_session) {
+                    static_cast<void>(live_session->warm_campaign_slots(*population, *renderer));
+                    // FW-24: these props can draw immediately, including outside sensor contact.
+                    // GM-04/05: use only optional budget after the roster has been admitted.
+                    population->prewarm_map_textures(*renderer, live_session->unfogged_map_props());
+                }
                 if (emitters) {
                     core::load_profile::Scope prepare_emitters(core::load_profile::Phase::particles);
                     if (enqueue) {

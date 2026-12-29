@@ -168,6 +168,7 @@ public:
     // scene::TexturePrefetch decodes those textures; append_live_ships then takes them while a ticket is in use.
     [[nodiscard]] std::uint64_t arrival_ahead_begin(const vfs::Vfs& filesystem, std::span<const Options::PlacedShip> ships) override;
     void prefetch_textures(GodotRenderer& renderer, const std::set<std::string>& objects) const override;
+    void prewarm_map_textures(GodotRenderer& renderer, std::span<const sim::EntityId> props) const;
     void prefetch_damage_textures(GodotRenderer& renderer, const LandDamageAssets& damage) const;
     [[nodiscard]] AheadState arrival_ahead_poll(std::uint64_t ticket) override;
     void arrival_ahead_use(std::uint64_t ticket, bool on) override;

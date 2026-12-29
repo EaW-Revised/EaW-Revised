@@ -1,5 +1,6 @@
 #include "space_populate.hpp"
 #include "land_damage_assets.hpp"
+#include "map_prop_textures.hpp"
 #include "eawr/core/load_profile.hpp"
 #include "eawr/presentation/space/space.hpp"
 #include "eawr/presentation/space/script_mesh_hide.hpp"
@@ -35,6 +36,11 @@ namespace {
 } // namespace
 
 // SpacePopulation::SpacePopulation and ~SpacePopulation are in space_populate_arrivals.cpp, where PendingAppend is complete.
+
+void SpacePopulation::prewarm_map_textures(GodotRenderer& renderer, const std::span<const sim::EntityId> props) const {
+    const auto surfaces = map_prop_surfaces(options_.placed_ships, hull_surface_assets_, props);
+    if (!surfaces.empty()) renderer.prewarm_textures(surfaces);
+}
 
 void SpacePopulation::prefetch_damage_textures(GodotRenderer& renderer, const LandDamageAssets& damage) const {
     // Composition already chose and uploaded each surface's material. Only streamed
