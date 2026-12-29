@@ -6,9 +6,11 @@
 #include "environment_texture.hpp"
 #include "texture_prefetch_policy.hpp"
 #include "eawr/assets/texture_chain.hpp"
+#include "eawr/core/load_profile.hpp"
 #include "eawr/scene/scene.hpp"
 #include "eawr/scene/texture_prefetch.hpp"
 #include "eawr/vfs/vfs.hpp"
+#include "gpu_memory_ledger.hpp"
 #include "texture_mip_tail.hpp"
 
 #include <algorithm>
@@ -452,6 +454,26 @@ void hull_textures_reach_the_renderer_with_a_full_chain() {
                "and added the bytes the model predicts");
     }
     {
+        // One live ship, many surfaces. Count actual full hash passes, including the first decode.
+        namespace profile = eawr::core::load_profile;
+        auto reference = colour;
+        eawr::assets::want_mip_chain(reference, eawr::assets::ChainKind::colour);
+        const auto expected = eawr::assets::compute_texture_digest(reference);
+        profile::Recording costs;
+        auto* previous = std::exchange(profile::active, &costs);
+        ComposeTextureCache cache;
+        for (unsigned surface = 0; surface < 12; ++surface) {
+            const auto texture = upload_texture(cache, base_path, TextureProcessing::colour_mip_chain);
+            if (!texture) break;
+            const auto item = eawr::presentation::godot_backend::detail::texture_item(*texture);
+            expect(item.key == expected.key && item.check == expected.check, "the cached identity includes the pending chain");
+        }
+        profile::active = previous;
+        expect(cache.stats().decodes == 1 && cache.stats().hits == 11
+                && costs.costs[static_cast<std::size_t>(profile::Phase::texture_hash)].calls == 1,
+               "a live texture shared by twelve surfaces is hashed only once");
+    }
+    {
         // No read-ahead (a ship composed during the battle): as decoded, no generation on the loader.
         ComposeTextureCache cache;
         const auto base = upload_texture(cache, base_path, texture_processing_for(*hull));
@@ -471,6 +493,8 @@ void hull_textures_reach_the_renderer_with_a_full_chain() {
             expect(prepared->mips.size() == 9 && arrival->mips.size() == 1, "only the read-ahead has made the chain before the upload");
             expect(arrival->source.chain_wanted && arrival->source.authored_levels == 0 && !prepared->source.chain_wanted,
                    "the arrival still wants its chain");
+            expect(arrival->content_digest == eawr::assets::compute_texture_digest(*arrival),
+                   "the arrival carries the identity for its specific chain policy");
             const auto same = [](const eawr::assets::Texture& a, const eawr::assets::Texture& b) {
                 return a.mips.size() == b.mips.size() && std::ranges::equal(a.mips, b.mips, [](const auto& x, const auto& y) {
                     return x.width == y.width && x.height == y.height && x.row_pitch == y.row_pitch && x.bytes == y.bytes;
@@ -485,6 +509,7 @@ void hull_textures_reach_the_renderer_with_a_full_chain() {
             std::thread worker([&] { eawr::assets::extend_mip_chain(whole, arrival->source.generated_chain); });
             worker.join();
             expect(same(whole, *prepared) && !whole.source.chain_wanted, "the worker's chain is the read-ahead's, level by level");
+            expect(!whole.content_digest, "the worker discarded the identity of the shorter chain");
             expect(eawr::assets::compute_texture_digest(whole) == eawr::assets::compute_texture_digest(*prepared),
                    "and is the same texture to the renderer");
             return eawr::assets::compute_texture_digest(*arrival);
@@ -496,6 +521,8 @@ void hull_textures_reach_the_renderer_with_a_full_chain() {
                "one file with two chains to come, or none, is kept apart");
         const auto plain = cache.decode(vfs, base_path, TextureProcessing::none);
         expect(plain && !plain.value().source.chain_wanted, "a surface without a chain wants none");
+        expect(plain && plain.value().content_digest == eawr::assets::compute_texture_digest(plain.value()),
+               "a plain live texture carries only the identity of its authored levels");
         auto finished = *base;
         expect(eawr::assets::extend_mip_chain(finished, eawr::assets::ChainKind::colour)
             && !eawr::assets::want_mip_chain(finished, eawr::assets::ChainKind::colour) && !finished.source.chain_wanted,

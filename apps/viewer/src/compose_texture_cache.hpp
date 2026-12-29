@@ -256,10 +256,9 @@ public:
     void set_prefetch(scene::TexturePrefetch* prefetch) noexcept { prefetch_ = prefetch; }
     [[nodiscard]] core::Result<assets::Texture> decode(const vfs::Vfs& filesystem, const std::string_view path,
         const scene::TextureProcessing processing = scene::TextureProcessing::none) const {
-        if (prefetch_ == nullptr) return load_texture_for_play(filesystem, path, processing);
-        auto decoded = prefetch_->acquire(path, processing);
-        // Fallback decodes (including cache re-reads) missed the reader's digest pass. Hash the final
-        // mip chain once while it is hot, before sharing the immutable pixels across surface uploads.
+        auto decoded = prefetch_ ? prefetch_->acquire(path, processing) : load_texture_for_play(filesystem, path, processing);
+        // GM-01: a live append or fallback decode missed the reader's digest pass. Hash once
+        // after choosing the pending chain, before sharing the immutable pixels across surfaces.
         if (decoded && !decoded.value().content_digest) {
             core::load_profile::Scope scope(core::load_profile::Phase::texture_hash);
             decoded.value().content_digest = assets::compute_texture_digest(decoded.value());
