@@ -747,6 +747,7 @@ bool CaptureHudFixture::configure_hud(GalacticMode::State& state) {
                 && options.hud_fixture != "objectives-audio"
                 && options.hud_fixture != "audio-mixer"
                 && options.hud_fixture != "known" && options.hud_fixture != "masked" && options.hud_fixture != "history"
+                && options.hud_fixture != "income-clear"
                 && options.hud_fixture != "known-zero" && options.hud_fixture != "discovered-only" && options.hud_fixture != "known-none"
                 && options.hud_fixture != "production" && options.hud_fixture != "production-unlocks"
                 && options.hud_fixture != "capture-live" && !options.hud_fixture.starts_with("clock-mp-") && !galactic_view::fleet_hud_fixture(options.hud_fixture)
@@ -778,6 +779,7 @@ bool CaptureHudFixture::configure_hud(GalacticMode::State& state) {
         }
         galactic_view::PlanetHudFacts fact;
         fact.planet = 101; fact.discovered = true; fact.display_name = "Synthetic Alpha";
+        if (options.hud_fixture == "income-clear") fact.visible_income = 123456.0;
         fact.name_colour = {185.0F / 255.0F, 40.0F / 255.0F, 39.0F / 255.0F};
         fact.surface_accessible = options.hud_fixture == "accessible";
         if (options.hud_fixture.starts_with("corruption-hover")) fact.local_benefits_from_corruption = true;
@@ -812,6 +814,11 @@ void CaptureHudFixture::update_hud(GalacticMode::State& state) {
     auto& audio = state.audio;
     auto& command_catalog = state.command_catalog;
     auto& hud_updates = state.hud_updates;
+    // GCLW-01: let the wide readout reach the bar before clearing the selection.
+    if (synthetic_ && name_ == "income-clear" && hud_updates >= 5 && state.selected_planet && !state.selected_hud.income.empty()) {
+        const auto planets = state.selection_planets();
+        state.apply_selection(state.map_input.cancel_world(planets, state.seat_flight().state()));
+    }
     if (!synthetic_ && name_ == "cache-corruption-load" && state.game && corruption_fixture_owner_seen_
         && !corruption_fixture_repaused_
         && (corruption_fixture_owner_.owner_before(state.owner_lifetime)

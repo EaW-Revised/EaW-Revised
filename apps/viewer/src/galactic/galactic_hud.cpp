@@ -3385,7 +3385,6 @@ void GalacticMode::State::update_command_bar_labels(const presentation::ui::Shel
         }
         const auto rect = command_bar_screen(placement, anchor->rect);
         label->set_position(rect.position);
-        label->set_size(rect.size);
         // The original anchors a text component at its bone origin plus Text_Offset: left-justified text starts
         // there, right-justified text ends there and unjustified text is centred on it (debug build).
         const bool left_justified = component->flag(data::ui::Field::left_justified);
@@ -3439,6 +3438,8 @@ void GalacticMode::State::update_command_bar_labels(const presentation::ui::Shel
         if (name == "Text_Planet") displayed_text = displayed_text.to_upper();
         set_command_bar_text(*label, displayed_text);
         configure_command_bar_text(placement, *label, *component, *anchor, false, true);
+        // GCLW-01: Godot clamps the box to its minimum. Use the new text and font, even when clearing the selection.
+        label->set_size(rect.size);
         label->set_colour(Color(tint.r / 255.0F, tint.g / 255.0F, tint.b / 255.0F, tint.a / 255.0F));
         // Text wider than its authored box overflows about the anchor, not about the box edge the alignment uses.
         if (const float needed = label->get_minimum_size().x; needed > rect.size.x) {
