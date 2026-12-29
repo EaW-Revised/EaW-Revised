@@ -1,5 +1,7 @@
 #include "eawr/units/script_type_names.hpp"
 
+#include "eawr/core/text.hpp"
+#include "eawr/data/xml.hpp"
 #include "eawr/script/script_text.hpp"
 #include "eawr/vfs/vfs.hpp"
 
@@ -88,14 +90,41 @@ bool concatenated(const std::string_view text, const std::size_t begin, const st
     return after + 1 < text.size() && text[after] == '.' && text[after + 1] == '.';
 }
 
-} // namespace
+// CSQ-01: a carrier can pick its wing from a separate data module and append a size suffix before looking it up.
+// Limit that cross-module search to declared squadrons and suffixes present in a dynamic spawning chunk.
+struct SquadronLookups {
+    bool enabled{};
+    std::vector<std::string> literals, suffixes;
 
-void scan_script_type_names(const std::string_view text, ScriptTypeNames& out) {
+    void finalize() {
+        const auto dedup = [](std::vector<std::string>& items) {
+            std::sort(items.begin(), items.end());
+            items.erase(std::unique(items.begin(), items.end()), items.end());
+        };
+        dedup(literals);
+        dedup(suffixes);
+    }
+
+    static bool has(const std::vector<std::string>& sorted, const std::string_view value) {
+        return std::binary_search(sorted.begin(), sorted.end(), value);
+    }
+
+    bool matches(const std::string_view name) const {
+        if (has(literals, name)) return true;
+        if (suffixes.empty()) return false;
+        for (auto i = name.find('_', 1); i != std::string_view::npos; i = name.find('_', i + 1))
+            if (has(suffixes, name.substr(i)) && has(literals, name.substr(0, i))) return true;
+        return false;
+    }
+};
+
+void scan_chunk(const std::string_view text, ScriptTypeNames& out, SquadronLookups* wings) {
     std::size_t index = 0;
     // #9138: the chunk's short string literals that could be a type name, and whether the chunk looks a type up by a name it
     // builds or picks at run time (or spawns one): then those literals are candidate names.
     std::vector<std::string_view> literals;
     bool dynamic = false;
+    bool spawns = false, runtime_lookup = false;
     while (index < text.size()) {
         const char c = text[index];
         if (c == '-' && index + 1 < text.size() && text[index + 1] == '-') {
@@ -121,7 +150,7 @@ void scan_script_type_names(const std::string_view text, ScriptTypeNames& out) {
         const auto word = text.substr(start, index - start);
         const bool creation = word == creation_function;
         if (word == spawn_function) {
-            if (const auto at = skip_space(text, index); at < text.size() && text[at] == '(') dynamic = true;
+            if (const auto at = skip_space(text, index); at < text.size() && text[at] == '(') spawns = true;
             continue;
         }
         if (word != lookup_function && !creation) continue;
@@ -158,11 +187,27 @@ void scan_script_type_names(const std::string_view text, ScriptTypeNames& out) {
         } else {
             ++out.other_calls;
             dynamic = true;
+            if (!creation) runtime_lookup = true;
         }
     }
-    if (!dynamic || literals.empty()) return;
-    ++out.candidate_chunks;
-    for (const auto literal : literals) out.candidates.push_back(upper(literal));
+    const bool spawner = spawns && runtime_lookup;
+    const bool record_candidates = dynamic || spawns;
+    if (wings) wings->enabled |= spawner;
+    if (literals.empty() || (!wings && !record_candidates)) return;
+    if (record_candidates) ++out.candidate_chunks;
+    for (const auto literal : literals) {
+        auto folded = upper(literal);
+        if (wings && spawner && folded.size() > 1 && folded.front() == '_') wings->suffixes.push_back(folded);
+        if (wings && record_candidates) wings->literals.push_back(folded);
+        if (record_candidates) out.candidates.push_back(std::move(folded));
+        else wings->literals.push_back(std::move(folded));
+    }
+}
+
+} // namespace
+
+void scan_script_type_names(const std::string_view text, ScriptTypeNames& out) {
+    scan_chunk(text, out, nullptr);
 }
 
 void scan_script_literals(const std::string_view text, ScriptLiterals& out) {
@@ -238,7 +283,7 @@ std::vector<std::string> script_type_directories(const bool land) {
         land ? "data/scripts/ai/landmode/" : "data/scripts/ai/spacemode/"};
 }
 
-core::Result<ScriptTypeNames> script_type_names(const vfs::Vfs& filesystem, const bool land) {
+core::Result<ScriptTypeNames> script_type_names(const vfs::Vfs& filesystem, const bool land, const data::Catalog* campaign_catalog) {
     using Result = core::Result<ScriptTypeNames>;
     ScriptTypeNames result;
     auto compiled = filesystem.enumerate("data/scripts/", ".lc");
@@ -256,13 +301,23 @@ core::Result<ScriptTypeNames> script_type_names(const vfs::Vfs& filesystem, cons
     }
     std::sort(paths.begin(), paths.end());
     paths.erase(std::unique(paths.begin(), paths.end()), paths.end());
+    SquadronLookups wings;
     for (const auto& path : paths) {
         const auto module_script = script::read_script(filesystem, path);
         if (!module_script) return Result::failure(module_script.error());
         const script::SearchableScript source(module_script.value());
         ++result.files;
         result.bytes += module_script.value().size();
-        scan_script_type_names(source.text(), result);
+        scan_chunk(source.text(), result, campaign_catalog && !land ? &wings : nullptr);
+    }
+    if (campaign_catalog && wings.enabled) {
+        wings.finalize();
+        for (const auto& definition : campaign_catalog->definitions()) {
+            if (definition.category != data::Category::game_object || !definition.namespace_winner
+                || !core::iequals(definition.type_name, "Squadron")) continue;
+            auto name = upper(definition.id);
+            if (wings.matches(name)) result.candidates.push_back(std::move(name));
+        }
     }
     std::sort(result.names.begin(), result.names.end());
     result.names.erase(std::unique(result.names.begin(), result.names.end()), result.names.end());

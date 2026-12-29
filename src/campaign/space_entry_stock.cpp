@@ -255,7 +255,7 @@ std::set<std::string> record_roots(const units::UnitTables& raw, const ConflictR
 // tables it keeps the loader's meaning, "here only because a script names it" (lookup-only).
 std::optional<units::ScriptTypeNames> script_lookup_scan(const vfs::Vfs& filesystem, units::LoadInput& load) {
     core::gc_load::Scope scan_scope("prep.space_entry.script_type_scan");
-    auto scanned = units::script_type_names(filesystem, false);
+    auto scanned = units::script_type_names(filesystem, false, load.catalog);
     load.script_named_types = true;
     // On a failure the loader scans again and reports it as a missing input; the caller hands the names to the loader.
     if (!scanned) return std::nullopt;

@@ -292,7 +292,7 @@ core::Result<ValueList> evaluate_perception(const Host& host, BindingContext& co
 
 // #10229 (SOS-48): EvaluatePerception from an object script's turn, as the original answers it. In order: a wrong argument is
 // a script error that ends the script and answers no value; an equation the data does not define is the same; a player with
-// no AI is the same; an AI that is not initialized yet is a warning and answers nil (the script goes on and asks again); the
+// no AI is the same except for CSQ-03; an AI that is not initialized yet warns and answers nil (the script can retry); the
 // equation answers a number, and a failed evaluation is a script error that ends the script. Nothing answers 0. The ended script
 // is the host's exit request (the calling instance exits at the end of its invocation, its staged output kept).
 core::Result<ValueList> script_error_and_exit(BindingContext& context, std::string message) {
@@ -317,6 +317,21 @@ struct CompletedScope {
     CompletedScope& operator=(const CompletedScope&) = delete;
 };
 
+// CSQ-03: some carrier scripts decide whether to schedule their next wing by testing their own fighter bay.
+// This query only needs the completed hull, even for a human without an AI target list. Keep player,
+// script, random and other hardpoint queries on the ordinary SOS-48 path.
+bool own_bay_equation(const ai::Equation& equation) {
+    using Kind = ai::Node::Kind;
+    static const ai::Real fighter_bay = ai::real(*hard_point_type_value("FIGHTER_BAY"));
+    if (equation.lookups.size() != 1 || equation.program.size() < 2) return false;
+    const auto& read = equation.lookups.front();
+    return read.tokens.size() == 2 && read.tokens[0] == "VARIABLE_TARGET" && read.tokens[1] == "HARDPOINTHEALTH"
+        && read.parameters.size() == 1 && read.parameters[0] == "PARAMETER_HARD_POINT_TYPE"
+        && equation.program[0].kind == Kind::constant && equation.program[0].value == fighter_bay
+        && equation.program[1].kind == Kind::lookup
+        && std::none_of(equation.program.begin(), equation.program.end(), [](const auto& node) { return node.kind == Kind::random; });
+}
+
 // Runs only in the serial round of an object turn (Host::object_turn_serial_round): the equation is evaluated alone, in
 // ascending instance order, on the completed view the AI turn built, with the completed world readable, so a lookup that reads
 // the threat grid, the economy or a Script_ evaluator answers what it answers in the AI turn. The turn's staged rows come back
@@ -329,16 +344,19 @@ core::Result<ValueList> evaluate_perception_in_turn(Host& host, BindingContext& 
     const std::string* name = as_text(arguments[0]);
     if (name == nullptr) return script_error_and_exit(context, "EvaluatePerception -- parameter 1 is not a string");
     // Without the goal system there is no perception data to name an equation from: the AI manager is not there.
-    if (host.engine != nullptr && host.engine->data().equations.find(*name) == nullptr)
+    const auto* equation = host.engine ? host.engine->data().equations.find(*name) : nullptr;
+    if (host.engine != nullptr && equation == nullptr)
         return script_error_and_exit(context, "EvaluatePerception -- unrecognised perception function " + *name);
     const Handle* player = as_handle(arguments[1], handle_player);
     if (player == nullptr || player->id > std::numeric_limits<tactical::PlayerId>::max())
         return script_error_and_exit(context, "EvaluatePerception -- parameter 2 is not a player");
     const auto player_id = static_cast<tactical::PlayerId>(player->id);
     const ai::Target* target = nullptr;
+    const ViewUnit* completed_object = nullptr;
     if (arguments.size() == 3) {
         if (const Handle* object = as_handle(arguments[2], handle_game_object)) {
-            if (host.view->find(object->id) == nullptr && scope.turn->find(object->id) == nullptr)
+            completed_object = host.view->find(object->id);
+            if (completed_object == nullptr && scope.turn->find(object->id) == nullptr)
                 return script_error_and_exit(context, "EvaluatePerception -- parameter 3 is a dead object");
             if (host.engine != nullptr) target = host.engine->target_of_object(object->id);
         } else if (const Handle* location = as_handle(arguments[2], ai::handle_ai_target)) {
@@ -348,6 +366,16 @@ core::Result<ValueList> evaluate_perception_in_turn(Host& host, BindingContext& 
         }
     }
     const auto found = host.players.find(player_id);
+    if (found != host.players.end() && found->second->human && !found->second->ai
+        && host.setup.perception.campaign_game && host.setup.domain == tactical::BattleDomain::space
+        && completed_object && completed_object->owner == player_id
+        && context.instance() == first_object_instance
+            + (completed_object->script_object_id ? completed_object->script_object_id : completed_object->id)
+        && equation && own_bay_equation(*equation)) {
+        ai::Target self;
+        self.object = completed_object->id;
+        if (const auto value = host.engine->evaluate(*name, player_id, &self)) return one(number(*value));
+    }
     if (found == host.players.end() || !found->second->ai || host.ai_controller_taken(player_id))
         return script_error_and_exit(context, "EvaluatePerception -- cannot evaluate perceptions for a player with no AI");
     if (host.engine == nullptr || !host.ai_admitted(player_id) || !host.engine->has_ai_player(player_id)) {
@@ -397,23 +425,25 @@ core::Result<ValueList> first_object_of_type(Host& host, BindingContext& context
 void register_globals(ScriptScheduler& scripts, const HostPtr& host, std::vector<core::Diagnostic>& errors, bool install_type_lists,
     bool tactical_world_queries, bool evaluator) {
     const auto add = [&](std::string_view name, Binding binding) {
-        // Dynamic manager/parent queries still depend on a completed barrier.
-        // Fail before entering their transitive world/snapshot readers in a turn.
+        // CSQ-02: dynamic manager and retained campaign queries must not run on object workers.
         if (name == "EvaluatePerception" || name == "Evaluate_In_Galactic_Context") {
-            binding = [host, tactical_world_queries, name = std::string(name), call = std::move(binding)](BindingContext& context, const ValueList& arguments) {
-                if (host->in_object_turn && name == "EvaluatePerception") {
+            const bool perception = name == "EvaluatePerception";
+            binding = [host, tactical_world_queries, perception, name = std::string(name), call = std::move(binding)](BindingContext& context, const ValueList& arguments) {
+                // A skirmish's missing-parent warning reads no manager and needs no suspension.
+                if (host->in_object_turn && (perception || !tactical_world_queries || host->setup.perception.campaign_game)) {
                     // #10229: the call runs in the serial round of the turn. In the partitioned phase the thread suspends here
                     // before the call stages, draws or reports anything; a call that cannot be suspended (a pcall, a metamethod,
                     // a callback) keeps the tripwire.
-                    if (host->object_turn_serial_round) return evaluate_perception_in_turn(*host, context, arguments);
+                    if (host->object_turn_serial_round) {
+                        if (perception) return evaluate_perception_in_turn(*host, context, arguments);
+                        return call(context, arguments); // the parent evaluator owns its own world and timeline
+                    }
                     if (context.serial_continuation_eligible()) {
                         context.request_serial();
                         return none();
                     }
                     return fail_turn_read("object turn dynamic-read tripwire: " + name + " (not at a suspendable call)");
                 }
-                if (host->in_object_turn && (name != "Evaluate_In_Galactic_Context" || !tactical_world_queries || host->setup.perception.campaign_game))
-                    return fail_turn_read("object turn dynamic-read tripwire: " + name);
                 return call(context, arguments);
             };
         }
