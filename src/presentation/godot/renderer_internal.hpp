@@ -792,17 +792,20 @@ private:
     struct BatchGroup final {
         RID multimesh, instance;
         sim::AssetId asset{};
-        std::uint32_t capacity{}, members{};
+        std::uint32_t capacity{}, members{};           // CPU slots include members outside the view
+        std::uint32_t buffer_capacity{};               // MultiMesh rows for the compacted visible set
         std::uint64_t surfaces{};
         bool casts{true}, dirty{};
         std::uint64_t cull_serial{~std::uint64_t{0}};  // the view_serial_ this group was last uploaded for
         std::uint32_t drawn{};                          // members the engine draws (all of them with culling off)
-        std::vector<float> uploaded;                    // the rows of the last upload; empty when the engine's buffer is new
+        PackedFloat32Array upload_buffer;               // reused MultiMesh buffer; first drawn * 12 floats hold the last upload
         std::array<float, 4> local_sphere{};          // rest-pose centre xyz + radius
         std::vector<float> transforms;                // capacity * 12, row-major 3x4 per slot
         std::vector<std::array<float, 4>> spheres;    // per-slot world bounding sphere
     };
-    struct BatchCounters final { std::uint64_t flushes{}, uploads{}, audits{}, repairs{}, key_builds{}, slots_seen{}, slots_drawn{}; };
+    struct BatchCounters final {
+        std::uint64_t flushes{}, uploads{}, audits{}, repairs{}, key_builds{}, slots_seen{}, slots_drawn{}, buffer_rows{};
+    };
     [[nodiscard]] bool batch_active() const noexcept;
     void batch_mark(sim::EntityId entity);
     void batch_mark_asset(sim::AssetId asset);
