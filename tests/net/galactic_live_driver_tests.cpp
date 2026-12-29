@@ -156,6 +156,8 @@ public:
         }
         pair.enabled = pair.blocked = false;
     }
+    // The latest recovery vote of each peer, as it sent it.
+    std::map<net::PeerIndex, std::vector<std::uint8_t>> latest_vote;
     std::mutex mutex;
     std::vector<std::deque<net::Received>> inbox_;
     std::vector<bool> open_;
@@ -172,10 +174,16 @@ public:
     [[nodiscard]] bool up(const net::PeerIndex self, const net::PeerIndex peer) const {
         return open_[peer] && links_[self][peer] && !closed_for_good.contains({self, peer}) && !closed_for_good.contains({peer, self});
     }
+    [[nodiscard]] bool link_up(const net::PeerIndex self, const net::PeerIndex peer) { const std::lock_guard lock(mutex); return up(self, peer); }
     // The transport names its connections (an online room does): the generation of the pair each peer reads; 0 names none.
     std::vector<std::uint64_t> generation_ = std::vector<std::uint64_t>(16, 0);
-    // The host's connection to peer 1 falls away under its next frame of this kind: the link reads connecting from that send on.
+    // The connection of `falls_from` (the host, or the guest) to the other one of peers 0 and 1 falls away under its next frame of this
+    // kind: the link reads connecting from that send on.
     std::optional<std::uint8_t> falls_under;
+    net::PeerIndex falls_from{0};
+    // This peer's links refuse its frames of `refused_kind` although they stay open.
+    std::optional<net::PeerIndex> refuses_open_from;
+    std::uint8_t refused_kind{};
     std::vector<unsigned> drains_sent = std::vector<unsigned>(16, 0); // save barriers each peer joined
     std::optional<net::PeerIndex> drop_on_commit;
     // A peer whose recovery votes reach the others with one sealed-log digest bit flipped.
@@ -244,8 +252,16 @@ public:
             return eawr::core::Result<void>::success();
         }
         if (!frame.empty() && frame.front() == net::checkpoint_drain_kind) ++pipes_->drains_sent[self_];
-        if (self_ == 0 && to == 1 && !frame.empty() && pipes_->falls_under == frame.front()) {
+        if (frame.size() == 139 && frame.front() == net::gc_recovery_proof_kind
+            && frame[25] == static_cast<std::uint8_t>(net::GalacticRecoveryStage::vote)) pipes_->latest_vote[self_].assign(frame.begin(), frame.end());
+        if (self_ == pipes_->falls_from && self_ < 2 && to == 1 - self_ && !frame.empty() && pipes_->falls_under == frame.front()) {
             pipes_->connecting_[to] = true; pipes_->falls_under.reset();
+        }
+        if (pipes_->refuses_open_from == self_ && !frame.empty() && frame.front() == pipes_->refused_kind) {
+            eawr::core::Diagnostic error;
+            error.code = "EAWR-TEST-PIPE-REFUSED";
+            error.message = "pipe is open and refuses the frame";
+            return eawr::core::Result<void>::failure(std::move(error));
         }
         // As the online room's transport does: a link that is not open takes no frame.
         if (pipes_->connecting_[to]) {
@@ -2964,6 +2980,10 @@ void saves_are_agreed() {
                         "commit_ms=", "total_ms=", "slowest_peer=", "slowest_proof_ms=", "frames_out_per_peer=", "frames_in=", "peers=0:", ",1:"})
                     expect(line.find(field) != std::string::npos, "the save line of peer " + std::to_string(peer) + " carries " + field);
                 const bool writer = peer == 0;
+                expect(line.find(" requester=" + std::to_string(request.seat.value) + " ") != std::string::npos,
+                    "both peers name the requesting seat");
+                expect(line.find(writer ? " file=\"agreed.eawrsave\" " : " file=none ") != std::string::npos,
+                    "only the requester has a local manual filename, even on write failure");
                 expect((line.find("role=writer") != std::string::npos) == writer, "only the requesting peer is the writer");
                 expect((line.find("publish_ms=none") == std::string::npos) == (writer && !disk_failure),
                     "only the line of a written file carries the publish and disk times");
@@ -3111,6 +3131,9 @@ void prebattle_autosave_copy_failure_stays_local() {
     expect(pair.run_to(60) && !pair.lives[0]->failure() && !pair.lives[1]->failure(), "the battle begins on both peers");
     expect(pair.lives[0]->tick_hashes() == pair.lives[1]->tick_hashes(), "a failed copy keeps two-peer digest agreement");
     for (auto& live : pair.lives) live->stop();
+    for (const auto& peer : lines)
+        expect(peer.size() == 1 && peer.front().find(" requester=" + std::to_string(pair.humans[0].value)
+            + " file=\"Auto Save.eawrsave\" ") != std::string::npos, "each copy names the requesting seat and reserved filename");
     expect(lines[0].size() == 1 && lines[0].front().find("write_failed") == std::string::npos
         && lines[0].front().find("disk_ms=none") == std::string::npos, "the host's line shows its disk write");
     expect(lines[1].size() == 1 && lines[1].front().find("publish_ms=none disk_ms=none write_failed=\"EAWR-SAVE-0101: ") != std::string::npos,
@@ -3985,8 +4008,9 @@ void controller_console_commands(const bool cheats) {
         verb({}, tactical::BattleCheatPayload{tactical::BattleCheatKind::objects_damaged, 0, 0});
         verb({}, tactical::BattleCheatPayload{tactical::BattleCheatKind::cease_fire, 1, 0});
         verb({}, tactical::BattleCheatPayload{tactical::BattleCheatKind::complete, 1, 0}); // #9996
+        verb({enemy->entity_id}, tactical::BattleCheatPayload{tactical::BattleCheatKind::heal, 0, 0}); // #13483: the one kind with units
         verb({}, tactical::BattleCheatPayload{tactical::BattleCheatKind::remove_type, 0, root->type_id});
-        constexpr std::int64_t sent_console_commands = 2 + 7; // money and spawn above, the seven verbs here (victory and endbattle end the child)
+        constexpr std::int64_t sent_console_commands = 2 + 8; // money and spawn above, the eight verbs here (victory and endbattle end the child)
         std::sort(inputs.begin(), inputs.end(), [](const auto& x, const auto& y) { return x.key < y.key; });
         expect(bool(a.install(inputs)) && bool(b.install(inputs)), "#10793: both peers admit the agreed inputs");
         std::reverse(inputs.begin(), inputs.end());
@@ -6138,7 +6162,7 @@ void recovery_steps_refuse_a_save_request_by_name(const std::size_t workers) {
         reason = save(rig, 0, true);
         expect(reason == pending, label + "the source held for the return refuses the save (" + reason + ")");
         if (quarantine) {
-            // An input frame past the size bound cannot be kept for the new game: the returner gives up in that step.
+            // Its source is the one player the returner cannot go on without: a message of it past the size bound, and it gives up in that step.
             { const std::lock_guard lock(rig.pipes.mutex);
               rig.pipes.inbox_[2].push_front({0, std::vector<std::uint8_t>(net::max_batch_bytes + 6, net::sealed_batch_kind)}); }
             reason = save(rig, 2, false);
@@ -6977,8 +7001,12 @@ void adaptive_coop_save_retries_over_a_proposal() {
     for (const auto& row : {Case{330, 44, 160}, Case{2640, 264, 760}}) {
         auto setup = versus_setup();
         const auto rtt = row.rtt;
+        std::vector<std::string> refusals;
         Pair pair(setup, {1, 1}, LiveGameSession::Pacing::driven, 3000, 0, net::max_session_ticks,
-            net::GalacticClockPolicy::limited, [&](viewer::GalacticLanOptions& options, const net::PeerIndex) {
+            net::GalacticClockPolicy::limited, [&](viewer::GalacticLanOptions& options, const net::PeerIndex peer) {
+                if (peer == 0) options.diagnostic_sink = [&](const std::string_view line) {
+                    if (line.starts_with(eawr::platform::save_log::refused)) refusals.emplace_back(line);
+                };
                 options.adaptive_timing = true;
                 options.adaptive_rtt_ms = [rtt](net::PeerIndex) { return std::optional<std::uint64_t>{rtt}; };
             });
@@ -7011,6 +7039,9 @@ void adaptive_coop_save_retries_over_a_proposal() {
         expect(std::filesystem::exists(directory / "inside-proposal.eawrsave"), "the player file exists");
         expect(pair.lives[0]->tick_hashes() == pair.lives[1]->tick_hashes(), "the retried save keeps both peers equal");
         for (auto& live : pair.lives) live->stop();
+        expect(!refusals.empty() && refusals.front().find(" requester=" + std::to_string(request.seat.value)
+            + " file=\"inside-proposal.eawrsave\" ") != std::string::npos,
+            "a barrier refused on the trigger tick names the original requester and file before retry");
         std::filesystem::remove_all(directory);
     }
 }
@@ -8767,6 +8798,84 @@ void recovery_save_during_return_contracts() {
     }
 }
 
+// #11426: a save asked for on each of the last ticks before the fence. Its own tick lies about one input delay after it takes effect, so
+// it can lie before the fence, at it or after it. Up to the fence the save goes first and the return carries it. After the fence nobody
+// could reach it, while the return's last log would wait for it: then the return goes first and the save is agreed right after it.
+// Either way both succeed at once, long before any deadline. Player 0 leads the save and serves the return; both players ask in turn.
+void recovery_save_at_the_fence_contracts() {
+    constexpr std::uint32_t count = 3, target = 2;
+    const std::uint64_t delay = net::SetupOffer{}.input_delay;
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        unsigned save_first = 0, return_first = 0;
+        for (std::uint64_t before = 1; before <= 2 * delay + 5; ++before) {
+            const std::uint32_t writer = before % 2;
+            const std::string label = "save asked " + std::to_string(before) + " ticks before the fence by player " + std::to_string(writer)
+                + ", workers " + std::to_string(workers) + ": ";
+            s_scenario = label;
+            RecoveryPeers rig(count, workers, 512U * 1024U, 30'000); rig.run(20);
+            drop_returner_for_rejoin(rig, target, 100);
+            auto result = rig.matches[target]->request_recovery(0);
+            const auto settled = [&] { return result.wait_for(0ms) == std::future_status::ready; };
+            const auto drive = [&](const std::uint64_t limit, std::span<const LiveGameOrder> orders = {}) {
+                for (std::uint32_t peer = 0; peer < count; ++peer)
+                    rig.step(peer, (peer != target || rig.publications[target]) && rig.games[peer]->completed_tick() < limit,
+                        peer == writer ? orders : std::span<const LiveGameOrder>{});
+            };
+            std::uint64_t fence = 0;
+            for (unsigned round = 0; round < 20'000 && !fence && !settled(); ++round) {
+                drive(1'000'000); std::this_thread::sleep_for(1ms);
+                fence = rig.matches[target]->view().rejoin.fence_tick;
+            }
+            expect(fence != 0 && !settled(), label + "the fence is named");
+            if (!fence || settled()) return;
+            const auto at = fence - before;
+            expect(rig.games[0]->completed_tick() <= at && rig.games[1]->completed_tick() <= at, label + "the match has not come that far yet");
+            for (unsigned round = 0; round < 1'000 && !(rig.games[0]->completed_tick() == at && rig.games[1]->completed_tick() == at); ++round) drive(at);
+            expect(rig.games[0]->completed_tick() == at && rig.games[1]->completed_tick() == at && !settled(), label + "everybody stands where the save is asked");
+            if (settled()) return;
+
+            const std::vector<LiveGameOrder> order{LiveGameOrder{{writer + 1}, galactic::SaveRequest{1, false, false, false}, {}}};
+            const auto asked_at = rig.now;
+            bool ask = true;
+            unsigned refusals = 0;
+            std::optional<eawr::platform::AgreedGameSave> agreed;
+            while (rig.now - asked_at < 20'000 && !(agreed && settled())) { // no deadline of the save or of the return is shorter than 30 s
+                drive(1'000'000, ask ? std::span<const LiveGameOrder>(order) : std::span<const LiveGameOrder>{});
+                ask = false;
+                if (auto answer = rig.drivers[writer]->take_agreed_save()) {
+                    if (answer->failure && answer->retry) { ask = true; ++refusals; } // the live session asks again with the same request
+                    else agreed = std::move(answer);
+                }
+                std::this_thread::sleep_for(1ms);
+            }
+            expect(settled(), label + "the return does not wait for a deadline");
+            expect(agreed && !agreed->failure && !agreed->bytes.empty(), label + "the save is agreed without waiting for one"
+                + (agreed && agreed->failure ? ": " + agreed->failure->message : std::string{}));
+            if (!settled() || !agreed || agreed->failure) return;
+            const auto outcome = result.get();
+            expect(outcome == net::GalacticRecoveryRefusal::none && rebase_rows(rig, "recovery-fence").size() == 1,
+                label + "the player is back at the first request (" + std::string(net::galactic_recovery_reason(outcome)) + ")");
+            expect(refusals <= 1 && rig.refused[0].empty() && rig.refused[1].empty(), label + "the save is asked for again at most once and never refused for good");
+            expect((agreed->completed_tick <= fence) == (rebase_rows(rig, "recovery-carry-save").size() == 1), label + "a save up to the fence is carried into the return");
+            expect(refusals == 0 || agreed->completed_tick > fence, label + "a save that was let go follows the return");
+            ++(agreed->completed_tick <= fence ? save_first : return_first);
+
+            std::uint64_t latest = 0;
+            for (const auto& game : rig.games) latest = std::max(latest, game->completed_tick());
+            rig.run(latest + 30);
+            const auto anchor = rig.matches[0]->view().recovery_anchor;
+            for (std::uint32_t peer = 0; peer < count; ++peer) {
+                expect(rig.games[peer]->completed_tick() == rig.games[0]->completed_tick() && rig.games[peer]->state_sha256() == rig.games[0]->state_sha256()
+                    && rig.games[peer]->history_base() == rig.games[0]->history_base(), label + "all three share one history, player " + std::to_string(peer));
+                expect(anchor && rig.matches[peer]->view().recovery_anchor == anchor && !recovery_quarantined_view(rig.matches[peer]->view()),
+                    label + "player " + std::to_string(peer) + " plays on with the same base");
+            }
+            expect(rig.publications[target] == 1 && rig.publications[0] == 0 && rig.publications[1] == 0, label + "only the returner's game is replaced");
+        }
+        expect(save_first > 0 && return_first > 0, "saves at the fence, workers " + std::to_string(workers) + ": both orders happened");
+    }
+}
+
 // The base a returner kept does not matter for a return that is served a fresh one, also not when a save is carried across: here it
 // names a later tick than the source has and another state, as a player that diverged may. Only the source's side runs.
 void recovery_save_over_a_foreign_anchor_contracts() {
@@ -10283,6 +10392,83 @@ void down_to_two_contracts(const bool online) {
     one([&] { down_to_two_back_in_time(Case{.online = true, .gone = {0}, .workers = 2}); });
     one([&] { down_to_two_back_in_time(Case{.online = true, .adaptive = true, .workers = 2}); });
 }
+// #11421: without the online room's hold, the guest's own link goes from closed to connecting within one long step, so the first the guest
+// hears of its loss is a refused frame of this kind. Its match freezes at once as a lost connection, with its two choices.
+void two_player_guest_send_refused(const std::uint8_t kind, const std::uint32_t workers, const bool alone = false) {
+    const std::string label = "two players, the guest's link opens again under a frame of kind " + std::to_string(kind)
+        + (alone ? ", continues alone" : ", rejoins") + ", workers " + std::to_string(workers) + ": ";
+    s_scenario = label;
+    const bool adaptive = kind == net::timing_ready_kind;
+    const bool saves = kind == net::checkpoint_drain_kind || kind == net::checkpoint_proof_kind;
+    RecoveryPeers rig(2, workers, 8U * 1024U * 1024U, 30'000, true, {}, adaptive, 10, false, true, {}, two_player_ai_turns());
+    if (!adaptive) rig.run(60); // an adaptive match proposes its first delay change early
+    { const std::lock_guard lock(rig.pipes.mutex); rig.pipes.falls_from = 1; rig.pipes.falls_under = kind; }
+    const auto fell = [&] { const std::lock_guard lock(rig.pipes.mutex); return static_cast<bool>(rig.pipes.connecting_[0]); };
+    const std::vector<LiveGameOrder> save{LiveGameOrder{{1}, galactic::SaveRequest{1, false, false, false}, {}}};
+    for (unsigned round = 0; round < 400 && !fell(); ++round) {
+        rig.step(0, true, saves && round == 0 ? std::span<const LiveGameOrder>(save) : std::span<const LiveGameOrder>{});
+        rig.step(1, true);
+    }
+    expect(fell(), label + "the guest sent such a frame" + two_player_state(rig));
+    if (!fell()) return;
+    {
+        const std::lock_guard lock(rig.pipes.mutex);
+        rig.pipes.links_[0][1] = rig.pipes.links_[1][0] = false;
+        rig.pipes.inbox_[0].clear(); rig.pipes.inbox_[1].clear();
+    }
+    const auto from = rig.now;
+    const auto frozen = [&] { return rig.matches[1]->view().phase == viewer::GalacticLanPhase::ended; };
+    while (!frozen() && rig.now - from < 500) { rig.step(0, true); rig.step(1, true); }
+    for (unsigned drain = 0; drain < 4; ++drain) rig.step(1, true);
+    const auto guest = rig.matches[1]->view();
+    const auto said = two_player_state(rig);
+    expect(rig.transports[1]->link(0) == net::LinkState::connecting, label + "the guest's link never read closed");
+    expect(guest.phase == viewer::GalacticLanPhase::ended
+        && (guest.reason == viewer::GalacticLanReason::link_lost || guest.reason == viewer::GalacticLanReason::stalled),
+        label + "the guest's match freezes at once as a lost connection" + said);
+    expect(guest.rejoin.offered && guest.rejoin.can_continue_alone && guest.rejoin.unavailable.empty() && !guest.split,
+        label + "the guest is offered Rejoin and continue alone" + said);
+    const auto host_departed = [&] { return !rig.games[0]->galaxy().seats()[1].active; };
+    for (unsigned round = 0; round < 4000 && !host_departed(); ++round) { rig.step(0, true); rig.step(1, true); }
+    expect(host_departed() && rig.matches[0]->view().phase == viewer::GalacticLanPhase::departed, label + "the host plays on" + two_player_state(rig));
+    if (!frozen() || !host_departed()) return;
+    if (alone) {
+        const auto stands = rig.games[1]->completed_tick();
+        rig.matches[1]->continue_alone();
+        for (unsigned round = 0; round < 4000 && rig.games[1]->completed_tick() < stands + 60; ++round) rig.step(1, true);
+        expect(rig.games[1]->completed_tick() >= stands + 60 && rig.matches[1]->view().split
+            && rig.matches[1]->view().phase == viewer::GalacticLanPhase::departed, label + "the guest plays on alone" + two_player_state(rig));
+        return;
+    }
+    {
+        const std::lock_guard lock(rig.pipes.mutex);
+        rig.pipes.connecting_[0] = false;
+        rig.pipes.links_[0][1] = rig.pipes.links_[1][0] = true;
+        rig.pipes.inbox_[0].clear(); rig.pipes.inbox_[1].clear();
+    }
+    const auto outcome = rejoin_guest_of_two(rig, label);
+    expect(outcome == net::GalacticRecoveryRefusal::none, label + "the guest returns (" + std::string(net::galactic_recovery_reason(outcome)) + ")" + two_player_state(rig));
+    if (outcome != net::GalacticRecoveryRefusal::none) return;
+    static_cast<void>(rig.drivers[0]->take_agreed_save()); // the result of the save the loss met; the saves below read their own
+    expect_one_campaign_of_two(rig, label, 1, !adaptive);
+}
+// The other side of the rule: a frame refused by the same, still open link is a fault and no lost connection.
+void two_player_guest_open_link_refuses(const std::uint8_t kind, const std::uint32_t workers) {
+    const std::string label = "two players, the guest's open link refuses a frame of kind " + std::to_string(kind) + ", workers " + std::to_string(workers) + ": ";
+    s_scenario = label;
+    RecoveryPeers rig(2, workers, 8U * 1024U * 1024U, 30'000, true, {}, false, 10, false, true);
+    rig.run(60);
+    { const std::lock_guard lock(rig.pipes.mutex); rig.pipes.refuses_open_from = 1; rig.pipes.refused_kind = kind; }
+    const auto ended = [&] { return rig.matches[1]->view().phase == viewer::GalacticLanPhase::ended; };
+    for (unsigned round = 0; round < 200 && !ended(); ++round) { rig.step(0, true); rig.step_may_fail(1, true); }
+    const auto guest = rig.matches[1]->view();
+    const auto said = two_player_state(rig);
+    expect(rig.transports[1]->link(0) == net::LinkState::open, label + "the link is open");
+    expect(guest.phase == viewer::GalacticLanPhase::ended && guest.reason == viewer::GalacticLanReason::failed
+        && guest.diagnostic_code == "EAWR-TEST-PIPE-REFUSED", label + "the refusal ends the guest's match as an error" + said);
+    expect(!guest.rejoin.offered && !guest.rejoin.can_continue_alone, label + "no Rejoin is offered" + said);
+}
+
 void two_player_busy_cut_contracts() {
     // Each case is reported even when an earlier one fails.
     const auto one = [](const BusyCut& cut, const std::uint32_t workers) {
@@ -10296,6 +10482,18 @@ void two_player_busy_cut_contracts() {
              net::checkpoint_proof_kind, net::checkpoint_release_kind})
         for (const auto workers : {1U, 4U}) one({.falls_under = kind}, workers);
     one({.falls_under = net::timing_proposal_kind, .adaptive = true}, 1U);
+    // #11421: the same on the guest's side.
+    const auto guest = [](const auto& scenario) {
+        try { scenario(); }
+        catch (const std::exception& error) { expect(false, s_scenario + "threw: " + error.what()); }
+    };
+    for (const auto workers : {1U, 2U, 4U, 8U}) {
+        for (const auto kind : {net::sealed_batch_kind, net::desync_combined_kind, net::checkpoint_drain_kind, net::checkpoint_proof_kind, net::timing_ready_kind})
+            guest([&] { two_player_guest_send_refused(kind, workers); });
+        guest([&] { two_player_guest_send_refused(net::sealed_batch_kind, workers, true); });
+        for (const auto kind : {net::sealed_batch_kind, net::desync_combined_kind})
+            guest([&] { two_player_guest_open_link_refuses(kind, workers); });
+    }
 }
 
 // #11408: the named scenarios are a CTest entry of their own (--hot-join); a new one goes here.
@@ -10459,6 +10657,78 @@ void voter_stays_when_the_source_drops(const bool room) {
         if (recovery_quarantined_view(rig.matches[1]->view())) left = rig.now - began;
     }
     expect(!left, label + "the voter stays in the match, not pushed out after " + std::to_string(left / 1000) + " s");
+}
+
+void out_and_ended(DownToTwo& match, const net::PeerIndex gone, const std::vector<net::PeerIndex>& stayed) {
+    match.lose(gone);
+    if (match.room.online) { match.until(5'000); match.rig.matches[stayed.front()]->keep_seats_open(); }
+    expect(match.wait([&] { return std::all_of(stayed.begin(), stayed.end(), [&](const auto peer) { return !match.active(peer, gone); }); }, 60'000),
+        match.label + "peer " + std::to_string(gone) + " is out" + two_player_state(match.rig));
+}
+void linked_again(DownToTwo& match, const net::PeerIndex peer, const std::vector<net::PeerIndex>& others) {
+    for (const auto other : others) match.set_pair(peer, other, true);
+    const std::lock_guard lock(match.rig.pipes.mutex); ++match.rig.pipes.generation_[peer];
+}
+std::size_t aborted_returns(const RecoveryPeers& rig) {
+    return static_cast<std::size_t>(std::count_if(rig.logs.begin(), rig.logs.end(), [](const auto& line) { return line.find("event=recovery-abort") != std::string::npos; }));
+}
+std::uint64_t voted_barrier(RecoveryPeers& rig, const net::PeerIndex peer) {
+    const std::lock_guard lock(rig.pipes.mutex);
+    const auto vote = rig.pipes.latest_vote.find(peer);
+    return vote == rig.pipes.latest_vote.end() ? 0 : require(net::decode_galactic_recovery_control(vote->second)).barrier;
+}
+void nobody_who_stayed_is_out(const RecoveryPeers& rig, const std::vector<net::PeerIndex>& stayed, const std::uint64_t barrier, const std::string& label) {
+    for (const auto peer : stayed) {
+        const auto view = rig.matches[peer]->view();
+        expect(!recovery_quarantined_view(view) && view.phase != viewer::GalacticLanPhase::ended && rig.games[peer]->completed_tick() > barrier,
+            label + "peer " + std::to_string(peer) + " plays on" + two_player_state(rig));
+        for (const auto other : stayed) expect(rig.games[peer]->galaxy().seats()[other].active, label + "peer " + std::to_string(other) + " keeps its seat on peer " + std::to_string(peer));
+    }
+}
+// Between the commit and the release ordinary messages are kept for later. Somebody who sends more than may be kept loses its connection to
+// the player it sent them to. That player, and everybody else, stays in the match.
+void send_too_much(RecoveryPeers& rig, const net::PeerIndex from, const net::PeerIndex to, const bool in_parts) {
+    const std::vector<std::uint8_t> bytes(net::max_batch_bytes + (in_parts ? 0U : 6U), net::sealed_batch_kind);
+    for (unsigned part = 0; part < (in_parts ? 9U : 1U); ++part) require(rig.transports[from]->send(to, bytes));
+}
+// #13570: a player who stayed does it while somebody else returns: to the host, to another player who stayed, or to the returner.
+void player_sends_too_much(const bool online, const net::PeerIndex to, const bool in_parts) {
+    const net::PeerIndex returner = 2, sender = 3;
+    DownToTwo match({.online = online, .gone = {2, 3}, .workers = 2}, std::string("one who stayed sends ") + (in_parts ? "too many messages" : "a message that is too long")
+        + " to peer " + std::to_string(to) + " during a return", false);
+    auto& rig = match.rig; const auto& label = match.label;
+    rig.pipes.refusal_closes = true;
+    out_and_ended(match, returner, {0, 1, 3});
+    match.skip([&] { return match.view(returner).phase == viewer::GalacticLanPhase::ended; }, 400'000);
+    const auto held = rig.pipes.defer(returner, 0, net::GalacticRecoveryStage::published); // so that the release waits
+    linked_again(match, returner, {0, 1, 3});
+    { const std::lock_guard lock(rig.pipes.mutex); for (const net::PeerIndex other : {0U, 1U, 3U}) ++rig.pipes.pair_connection[{std::min(other, returner), std::max(other, returner)}]; }
+    const auto blocked = [&] { const std::lock_guard lock(rig.pipes.mutex); return rig.pipes.held.at(held).blocked; };
+    expect(match.wait(blocked, 90'000), label + "everybody has the new core" + two_player_state(rig));
+    if (!blocked()) return;
+    for (unsigned pass = 0; pass < 10; ++pass) match.round();
+    const auto barrier = voted_barrier(rig, returner);
+    std::erase(match.playing, sender); // only its connection speaks from here on
+    send_too_much(rig, sender, to, in_parts);
+    for (unsigned pass = 0; pass < 12; ++pass) match.round();
+    expect(!rig.pipes.link_up(to, sender), label + "its connection is closed" + two_player_state(rig));
+    rig.pipes.release(held);
+    for (unsigned pass = 0; pass < 10; ++pass) match.round();
+    out_and_ended(match, sender, {0, 1, 2});
+    nobody_who_stayed_is_out(rig, {0, 1, 2}, barrier, label);
+    expect(match.returned(returner) && aborted_returns(rig) == 0, label + "the return completes" + two_player_state(rig));
+    match.plays_on({0, 1, 2}, 40, "they play on");
+    std::uint64_t level{}; for (const net::PeerIndex peer : {0U, 1U, 2U}) level = std::max(level, match.tick(peer));
+    rig.run(level + 40, false); // everybody but the sender, to one tick
+    expect_equal_checkpoints(rig, {0, 1, 2}, label);
+}
+void excess_input_contracts() {
+    const auto one = [](const auto& scenario) {
+        try { scenario(); }
+        catch (const std::exception& error) { expect(false, s_scenario + "threw: " + error.what()); }
+    };
+    for (const bool online : {false, true}) for (const bool in_parts : {false, true})
+        for (const net::PeerIndex to : {0U, 1U, 2U}) one([&] { player_sends_too_much(online, to, in_parts); });
 }
 
 void live_recovery_protocol_contracts() {
@@ -10994,6 +11264,7 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--save-during-return") {
             run_scenarios("agreed saves during a return", recovery_save_during_return_contracts);
+            run_scenarios("saves on the last ticks before the fence", recovery_save_at_the_fence_contracts);
             run_scenarios("a save during the return of a player with a foreign base", recovery_save_over_a_foreign_anchor_contracts);
             return galactic_test::checker.finish();
         }
@@ -11110,6 +11381,10 @@ int main(int argc, char** argv) {
         if (argc == 3 && std::string_view(argv[1]) == "--down-to-two") {
             const bool online = std::string_view(argv[2]) == "online";
             run_scenarios(online ? "three or more players down to two, online" : "three or more players down to two, LAN", [&] { down_to_two_contracts(online); });
+            return galactic_test::checker.finish();
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--excess-input") {
+            run_scenarios("too much input between commit and release", excess_input_contracts);
             return galactic_test::checker.finish();
         }
         if (argc == 2 && std::string_view(argv[1]) == "--two-player-busy-cut") {

@@ -168,7 +168,7 @@ template <> struct Fields<::eawr::sim::galactic::ControlPlanet> {
 
 template <> struct Fields<::eawr::sim::galactic::ControlPlayer> {
     template <class A, class T> static void apply(A& a, T& v) {
-        a(v.player, v.neutral, v.playable, v.faction);
+        a(v.player, v.neutral, v.playable, v.faction, v.tutorial);
     }
 };
 
@@ -499,7 +499,9 @@ template <> struct Fields<::eawr::sim::galactic::NativeEffect> {
 
 template <> struct Fields<::eawr::sim::galactic::NativeInvasion> {
     template <class A, class T> static void apply(A& a, T& v) {
-        a(v.state, v.request, v.invader, v.defender, v.fleet, v.planet, v.transports, v.conflict, v.success, v.reader_released);
+        std::uint8_t origin = invasion_origin_byte(v); // the reader, who gave the order, and whether it was taken over
+        a(v.state, v.request, v.invader, v.defender, v.fleet, v.planet, v.transports, v.conflict, v.success, origin);
+        if constexpr (A::reading) if (!set_invasion_origin(v, origin)) throw Invalid("invalid invasion origin");
     }
 };
 
@@ -811,7 +813,7 @@ template <> struct Fields<::eawr::sim::galactic::corruption_fixture::Offer> {
 
 template <> struct Fields<::eawr::sim::galactic::corruption_fixture::Siphon> {
     template <class A, class T> static void apply(A& a, T& v) {
-        a(v.active, v.recipient, v.fraction, v.end);
+        a(v.active, v.recipient, v.fraction, v.end, v.source_type, v.company_type);
     }
 };
 

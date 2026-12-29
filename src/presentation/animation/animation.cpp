@@ -1,4 +1,5 @@
 #include "eawr/presentation/animation/animation.hpp"
+#include "eawr/core/text.hpp"
 #include "eawr/diagnostics/owner_census.hpp"
 
 #include <algorithm>
@@ -664,6 +665,10 @@ bool Player::sampled(const Pose& pose) const noexcept {
     return origin_ && !origin_.owner_before(pose.origin_) && !pose.origin_.owner_before(origin_);
 }
 std::size_t Player::bone_count() const noexcept { return bones_.size(); }
+std::optional<std::uint32_t> Player::bone_index(const std::string_view name) const noexcept {
+    const auto found = std::find_if(bones_.begin(), bones_.end(), [name](const Bone& bone) { return core::iequals(bone.name, name); });
+    return found == bones_.end() ? std::nullopt : std::optional(static_cast<std::uint32_t>(found - bones_.begin()));
+}
 
 core::Result<void> Player::apply_bone_transform(Pose& pose, const std::size_t bone, const Matrix& transform) const {
     detail::BoneTransformBatch single(*this, pose);

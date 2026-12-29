@@ -1,6 +1,8 @@
 // Engine-free: the Godot spatial programs for particle plans, so a contract test builds them through the real function.
 #include "particle_program.hpp"
 
+#include "depth_band_source.hpp"
+
 #include <string_view>
 
 namespace eawr::presentation::godot_backend {
@@ -211,6 +213,7 @@ float eawr_particle_fog() {
         source.insert(fragment_end, "\n    ALBEDO *= eawr_particle_fog();");
         source.insert(fragment, fog_source);
     }
+    if (plan.depth_scale != 1.0F) return depth_band_source::banded(source, plan.depth_scale).value_or(std::string{});
     return source;
 }
 

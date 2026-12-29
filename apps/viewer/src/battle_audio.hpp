@@ -1,6 +1,8 @@
 #pragma once
 #include "eawr/core/flat_id_map.hpp"
 #include "eawr/core/text.hpp"
+#include "eawr/presentation/audio/land_ability_cues.hpp"
+#include "eawr/presentation/live/land_casts.hpp"
 
 #include "eawr/diagnostics/memory_capacity.hpp"
 
@@ -21,6 +23,7 @@
 #include "eawr/presentation/audio/sfx.hpp"
 #include "eawr/sim/tactical/land_terrain.hpp"
 #include "eawr/presentation/audio/land_ambient.hpp"
+#include "eawr/presentation/audio/land_notices.hpp"
 #include "eawr/presentation/audio/announcements.hpp"
 #include "eawr/presentation/audio/galactic.hpp"
 #include "eawr/presentation/audio/health_warning.hpp"
@@ -263,12 +266,36 @@ private:
     void present_death_clip_sounds(const LiveSessionView& live);
     std::uint64_t death_clip_heard_{}; // the last death clip span played
     std::set<sim::EntityId> death_heard_; // destroyed units the listener saw up to the kill
+    void present_transport_sounds(const LiveSessionView& live);
+    std::uint64_t transport_clip_heard_{}; // the last landing transport clip span played
+    struct TransportStems final { std::string landing, takeoff; };
+    std::map<std::string, TransportStems, std::less<>> transport_stems_; // .ala stems by landing transport type
+    // SND-19: what each wreck's death clip has started, by the destroyed unit. The wreck is no session object, so its
+    // sounds cannot be attached; a cue that replaces its object's sounds stops these.
+    std::map<sim::EntityId, std::vector<audio::EventQueue::Handle>> wreck_sounds_;
+    std::map<std::string, const audio::SfxEvent*> wreck_end_cues_; // UA-17: Death_SFXEvent_End_Die by lowercase wreck type
+    std::uint64_t wreck_end_heard_{};
     // The rows one clip span crosses; `ground` is the unit's simulation position, for the footstep surface.
     void present_animation_sounds(sim::EntityId attached, const std::string& clip, audio::AnimationClipSpan span,
                                   const audio::Vec3& at, const sim::tactical::LandTerrain* terrain,
-                                  sim::math::Fixed ground_x, sim::math::Fixed ground_y);
+                                  sim::math::Fixed ground_x, sim::math::Fixed ground_y,
+                                  sim::EntityId wreck = sim::invalid_entity_id);
     void present_land_music(const LiveSessionView& live, const LiveSessionView::BattleFrame& battle, sim::tactical::PlayerId local);
     void present_reached_audio(const LiveSessionView& live, const LiveSessionView::BattleFrame& battle, const sim::tactical::PlayerId local);
+    // BA-L-03: what a land battle shares with the space pass, per reached tick and per logged event.
+    void present_land_reached(const LiveSessionView& live, const LiveSessionView::BattleFrame& battle, sim::tactical::PlayerId local);
+    void present_land_events(const LiveSessionView& live, const LiveSessionView::BattleFrame& battle, sim::tactical::PlayerId local);
+    std::optional<std::uint64_t> land_reached_through_;
+    [[nodiscard]] std::uint64_t skip_held_ticks(std::uint64_t through, std::uint64_t reach);
+    void note_tick_units(const sim::tactical::TacticalSnapshot& snapshot);
+    void announce_sightings(const sim::tactical::TacticalSnapshot& snapshot, const LiveSessionView& live,
+                            std::span<const sim::EntityId> visible, std::uint64_t tick);
+    void present_economy_cues(const sim::tactical::TacticalSnapshot& snapshot, const LiveSessionView& live, sim::tactical::PlayerId local);
+    void retire_pad_loops(const LiveSessionView& live);
+    void health_warnings(const platform::LiveTickEvents& record, sim::tactical::PlayerId local);
+    void heal_pulse_cue(const sim::tactical::CombatEvent& pulse, const LiveSessionView& live);
+    void announce_land_notices(const platform::LiveTickEvents& record, const LiveSessionView& live, sim::tactical::PlayerId local);
+    bool present_pad_event(const LiveSessionView& live, const sim::tactical::Event& event, sim::tactical::PlayerId local);
     void present_combat_audio(const LiveSessionView& live, const LiveSessionView::BattleFrame& battle, const sim::tactical::PlayerId local, const std::vector<BattleEffects::TerminalSound>& terminal_sounds);
     void link_type_sounds(const units::UnitTables& tables);
     void expand_initial_audio_types(const units::UnitTables& tables, std::set<sim::tactical::TypeId>& first_types);
@@ -307,12 +334,15 @@ private:
         const audio::SfxEvent* asteroid_damage{};
         audio::HealthWarningCues health_warning;
         const audio::SfxEvent* ambient_moving{};
+        double flyby_height{}; // SND-46: world Z adjustment of a flying source
         const audio::SfxEvent* land_loop{};
         const audio::SfxEvent* engine_idle{};
         const audio::SfxEvent* engine_moving{};
         const audio::SfxEvent* turret_loop{}; // SFXEvent_Turret_Rotating_Loop (BA-89)
         const audio::SfxEvent* cinematic_focus{};
         bool cinematic_focus_invalid{};
+        const audio::SfxEvent* draw_weapon{};    // WLAN-23 SFXEvent_Draw_Weapon
+        const audio::SfxEvent* holster_weapon{}; // WLAN-23 SFXEvent_Holster_Weapon
         const audio::SfxEvent* fleet_move{};
         int ambient_min_delay{150};
         int ambient_max_delay{300};
@@ -370,14 +400,25 @@ private:
         std::map<sim::tactical::AbilityKind, AbilityVoice> ability_voices;
         std::map<sim::tactical::AbilityKind, const audio::SfxEvent*> ability_targets;
         std::map<sim::tactical::AbilityKind, const audio::SfxEvent*> ability_loops;
+        // WLAB-85: the sounds of the type's own nested handlers. Kind none: its attack on structures.
+        struct LandAbility final {
+            const audio::SfxEvent* activate{};
+            const audio::SfxEvent* target{};
+            const audio::SfxEvent* success{};
+            const audio::SfxEvent* fail{};
+            const audio::SfxEvent* object{};
+            std::uint32_t loop_frames{};
+        };
+        std::map<sim::tactical::AbilityKind, LandAbility> land_abilities;
         std::uint32_t super_laser_fire_delay{};
         const audio::SfxEvent* corrupt_activate{};
-        std::array<const audio::SfxEvent*, 2> drain_start{}; // WLAB-55: SFXEvent_Activate, button form [0] and attack form [1]
         // WLD-12: LASER_DEFENSE's Zap_SFXEvent, started on the Crusader at each shot it shoots down.
         const audio::SfxEvent* point_defence_zap{};
         std::vector<const audio::SfxEvent*> heal_pulses;
         // WSD-11: the countdown's start sound (Selt_Destruct_SFXEvent_Start_Die) of a type with SELF_DESTRUCT.
         const audio::SfxEvent* self_destruct_start{};
+        // WLAB-23, WSD-11: the detonation sound of the object a land SELF_DESTRUCT blows up as.
+        const audio::SfxEvent* self_destruct_blast{};
         // WRB-12: a Redirect_Blaster handler's SFXEvent_Activate, played where it deflects a shot.
         const audio::SfxEvent* redirect_block{};
         const audio::SfxEvent* absorb{}; // WABS-05: an Absorb_Blaster handler's SFXEvent_Activate, when it healed
@@ -477,6 +518,7 @@ private:
         const audio::SfxEvent* event{};
         double distance_floor{};  // PA-01: linear floor of the distance law, 0 = none
         double volume_multiplier{1.0};
+        double attachment_height{};
     };
     std::map<audio::EventQueue::Handle, EventState> event_states_;
     std::set<sim::EntityId> silent_sources_;
@@ -500,8 +542,20 @@ private:
         std::optional<audio::EventQueue::Handle> handle;
     };
     std::map<sim::EntityId, AbilityLoop> leech_loops_;
-    std::map<sim::EntityId, std::uint64_t> drains_heard_; // WLAB-55: each running drain's caster, by its first service
-    void start_drains(const sim::tactical::TacticalSnapshot& snapshot, const LiveSessionView& live);
+    // WLAB-87: SFXEvent_Activate and SFXEvent_Target_Affected of the abilities that draw lightning.
+    std::map<live::LandCastKey, std::array<const audio::SfxEvent*, 2>> land_cast_cues_;
+    live::LandCastStarts land_cast_starts_;
+    void start_land_casts(const sim::tactical::TacticalSnapshot& snapshot, const LiveSessionView& live);
+    // WLAB-85: audio.xml's three telekinesis events, which the attack on structures shares, and the two times to come down.
+    struct LandHoldSounds final {
+        const audio::SfxEvent* lift{};
+        const audio::SfxEvent* damage{};
+        const audio::SfxEvent* slam{};
+    };
+    LandHoldSounds land_hold_sounds_;
+    audio::LandAbilityCues::Transitions land_transitions_;
+    audio::LandAbilityCues land_ability_cues_;
+    void start_land_abilities(const sim::tactical::TacticalSnapshot& snapshot, const LiveSessionView& live);
     // WSD-02/WSD-08: each running countdown's start sound; it stops when the countdown stops (a cancel
     // or the unit's end), as the debug build's disable path does.
     std::map<sim::EntityId, audio::EventQueue::Handle> self_destruct_sounds_;
@@ -690,6 +744,11 @@ private:
     audio::Random random_{0x84};
     std::vector<std::string> rankings_;
     std::map<sim::tactical::TypeId, TypeSounds> types_;
+    // Only the build lines, of the land companies that no unit row carries.
+    std::map<sim::tactical::TypeId, TypeSounds> company_production_;
+    [[nodiscard]] const TypeSounds* production_sounds(sim::tactical::TypeId type) const;
+    // LDU-04: by winner type, then loser type.
+    std::map<std::pair<sim::tactical::TypeId, sim::tactical::TypeId>, const SpeechEvent*> duel_win_speech_;
     // The per-instance passes (ambient, engine, sighting) look a type up for every unit every reached tick:
     // a flat cache of types_ (node addresses are stable), refilled whenever types_ gains rows.
     struct TypeSlot final { TypeSounds* sounds{}; };
@@ -864,9 +923,11 @@ private:
     struct DroidArming final {
         const audio::SfxEvent* cue{};
         std::uint64_t frames{};
+        bool mine{}; // WLAB-70: heard by whoever sees it, not by its owner alone
     };
     std::map<sim::tactical::TypeId, DroidArming> droid_arming_;
     std::map<sim::EntityId, std::pair<std::uint64_t, bool>> droid_seen_;
+    bool droids_followed_{}; // what already stood at the first snapshot (a loaded battle) stays silent
     bool ability_memory_started_{};
     std::map<std::string, std::map<sim::tactical::AbilityKind, Toggle>> toggles_;
     std::vector<std::string> ability_log_;
@@ -896,6 +957,7 @@ private:
     // LC-109: the local faction's garrison and vacated sounds, and the occupants last heard.
     const audio::SfxEvent* garrisoned_{};
     const audio::SfxEvent* vacated_{};
+    audio::LandNoticeCues land_notice_cues_; // BA-L-04
     std::map<sim::EntityId, std::pair<sim::EntityId, sim::tactical::PlayerId>> garrison_inside_;
     std::optional<std::uint64_t> garrison_tick_;
     std::map<std::string, const audio::SfxEvent*> arrival_sounds_;

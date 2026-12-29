@@ -23,6 +23,7 @@
 #include "battle_scoring.hpp"
 #include "debris_props.hpp"
 #include "space_environment.hpp"
+#include "wreck_end.hpp"
 #include "battle_scene.hpp"
 
 #include "eawr/core/result.hpp"
@@ -30,11 +31,16 @@
 #include "eawr/platform/live_session.hpp"
 #include "eawr/platform/tactical_feed.hpp"
 #include "eawr/presentation/animation/land_blend.hpp"
+#include "eawr/presentation/animation/land_presence.hpp"
 #include "eawr/presentation/animation/unit_clips.hpp"
+#include "eawr/presentation/animation/land_holster.hpp"
 #include "eawr/presentation/audio/animation_sfx.hpp"
+#include "eawr/presentation/audio/land_ability_cues.hpp"
 #include "eawr/presentation/camera/retreat_flight.hpp"
 #include "eawr/presentation/effects/light_effect.hpp"
 #include "eawr/presentation/live/base_power_clips.hpp"
+#include "eawr/presentation/live/land_casts.hpp"
+#include "eawr/presentation/live/land_transport.hpp"
 #include "eawr/presentation/live/space_console.hpp"
 #include "eawr/presentation/live/unit_fade.hpp"
 #include "eawr/presentation/space/snapshot_index.hpp"
@@ -42,6 +48,7 @@
 #include "eawr/presentation/ui/ability_buttons.hpp"
 #include "eawr/presentation/ui/battle_messages.hpp"
 #include "eawr/presentation/ui/battle_results.hpp"
+#include "eawr/presentation/ui/cheat_notice.hpp"
 #include "eawr/presentation/console/battle.hpp"
 #include "eawr/presentation/console/debug_ids.hpp"
 #include "eawr/presentation/ui/command_sink.hpp"
@@ -54,6 +61,7 @@
 #include "eawr/presentation/ui/world_ui.hpp"
 #include "eawr/presentation/ui/time_controls.hpp"
 #include "eawr/presentation/ui/minimap.hpp"
+#include "eawr/presentation/ui/occlusion_gate.hpp"
 #include "eawr/presentation/ui/occlusion_silhouette.hpp"
 #include "eawr/presentation/ui/pads.hpp"
 #include "eawr/sim/math/geometry.hpp"
@@ -314,6 +322,12 @@ public:
     [[nodiscard]] const auto& land_point_records() const noexcept { return land_point_records_; }
     // TSW-15: the battle's super weapon setup (the target props), null when it has no super weapon object.
     [[nodiscard]] const sim::tactical::TswSetup* tsw_setup() const noexcept { return setup_ && setup_->tsw ? &*setup_->tsw : nullptr; }
+    // WST-146: the local player is the galaxy's tutorial player (its battle has no time controls).
+    [[nodiscard]] bool tutorial_player() const noexcept {
+        if (!setup_ || !setup_->campaign) return false;
+        const auto& rows = setup_->campaign->players;
+        return std::any_of(rows.begin(), rows.end(), [&](const auto& row) { return row.player == player_ && row.tutorial; });
+    }
     // The factions of the battle's seats, each once: their hyperspace arrival sounds are read before Begin.
     [[nodiscard]] std::vector<std::string> seat_factions() const {
         std::set<std::string> names;
@@ -381,6 +395,10 @@ public:
     // behind other geometry, or nothing. OS-R3 also uses the chosen player colour in a played land skirmish.
     [[nodiscard]] std::optional<ui::OcclusionSilhouetteStyle> occlusion_silhouette_style(
         sim::tactical::TypeId type, sim::tactical::PlayerId owner) const;
+    // OS-08: the map's own models that can stand between a unit and the camera, and where the camera is (source coordinates)
+    // when the next frame is made.
+    void set_silhouette_scenery(std::vector<ui::OcclusionGate::Blocker> scenery) { silhouette_gate_.set_scenery(std::move(scenery)); }
+    void set_silhouette_eye(const ui::Vec3f& eye) noexcept { silhouette_eye_ = eye; }
     // Legacy #9305: the colour of the drag-select box (retail: the local faction's resolved colour, or Neutral_UI_Color
     // while Use_Neutral_UI_Color is on; the simplified-faction-colours option swaps the faction colour).
     [[nodiscard]] std::optional<std::array<std::uint8_t, 3>> drag_box_colour() const;
@@ -556,8 +574,13 @@ public:
     // DC-4 #8372: whether this battle has used debug commands (the HUD's CHEATS marker); read off the latest snapshot.
     [[nodiscard]] bool cheats_used() const noexcept { return cheats_used_; }
     // DC-7 #8374: a multiplayer battle whose agreed setup (the lobby host's switch) permits cheats: the HUD says "Cheats allowed".
-    // Single player always permits them and shows nothing until one is used.
-    [[nodiscard]] bool cheats_allowed_line() const noexcept { return options_.lan != nullptr && setup_ && setup_->debug_permitted; }
+    // A battle of a multiplayer campaign says it too. Single player always permits them and shows nothing until one is used.
+    [[nodiscard]] ui::CheatNotice cheat_notice() const noexcept {
+        return ui::cheat_notice(observer_multiplayer(), setup_ && setup_->debug_permitted, cheats_used_);
+    }
+    [[nodiscard]] bool cheats_allowed_line() const noexcept {
+        return ui::cheat_notice(observer_multiplayer(), setup_ && setup_->debug_permitted, false) == ui::CheatNotice::allowed;
+    }
     // DC-6 viewer attachment (#9035, #8991): the console's battle facts from this view (local player, players, spawnable
     // types, the units the local player sees, the selection, the open tick, the agreed debug permission, the sequences of
     // the local player's order scheduler). False while this view takes no orders: loading, results, a replay or a
@@ -613,8 +636,8 @@ public:
     // frame did not pose.
     struct UnitPose final {
         std::array<double, 3> position{};
-        double yaw{}; // degrees, (-180, 180]
-        double scale{1.0}; // the type's Scale_Factor: the drawn model's transform carries it
+        // The drawn model transform without its translation (live::drawn_model_axes), the type's own scale included.
+        std::optional<std::array<std::array<double, 3>, 3>> transform;
         double z_adjust{}; // the type's Ranged_Target_Z_Adjust
     };
     [[nodiscard]] std::optional<UnitPose> unit_pose(sim::EntityId entity) const;
@@ -751,6 +774,8 @@ public:
     // did not start (it keeps its pose).
     using CloneFrame = live_session::CloneFrame;
     [[nodiscard]] std::optional<double> clone_birth_tick(std::size_t ship) const;
+    // Where the death clone of a dead unit lies; nullopt when none is drawn.
+    [[nodiscard]] std::optional<std::array<double, 3>> clone_point(sim::EntityId unit) const;
     [[nodiscard]] std::optional<CloneFrame> clone_frame(const BattleScene& population, std::size_t ship,
                                                         double tick) const;
     // #429: retires the ships of the clones frame() stopped drawing. The map mode calls it once
@@ -833,6 +858,11 @@ public:
         const auto row = land_playback_.find(entity);
         return row != land_playback_.end() && row->second.tick == tick && row->second.aim.yaw ? &row->second.aim : nullptr;
     }
+    // WLAN-23: a land unit's draw and holster cues of the motion ticks after `tick`.
+    [[nodiscard]] std::span<const animation::HolsterCue> land_holster_cues_after(sim::EntityId entity,
+                                                                               std::uint64_t tick) const noexcept;
+    // WLAN-25: the unit's engine loops may not start.
+    [[nodiscard]] bool land_engine_loops_blocked(sim::EntityId entity) const noexcept;
     [[nodiscard]] std::size_t land_flybys_after(sim::EntityId entity, std::uint64_t tick) const noexcept {
         const auto row = land_playback_.find(entity);
         if (row == land_playback_.end()) return 0;
@@ -858,6 +888,25 @@ public:
             [](std::uint64_t at, const DeathClipSpan& item) { return at < item.sequence; });
         return {death_clip_spans_.data() + (first - death_clip_spans_.begin()),
             static_cast<std::size_t>(death_clip_spans_.end() - first)};
+    }
+    // The same for a landing transport's LAND and TAKEOFF clips.
+    struct TransportClipSpan {
+        std::uint64_t sequence{};
+        live::LandTransportClipSpan clip;
+    };
+    [[nodiscard]] std::span<const TransportClipSpan> transport_clip_spans_after(const std::uint64_t sequence) const noexcept {
+        const auto first = std::upper_bound(transport_clip_spans_.begin(), transport_clip_spans_.end(), sequence,
+            [](std::uint64_t at, const TransportClipSpan& item) { return at < item.sequence; });
+        return {transport_clip_spans_.data() + (first - transport_clip_spans_.begin()),
+            static_cast<std::size_t>(transport_clip_spans_.end() - first)};
+    }
+    // UA-07: the draw that picks one of `unit`'s Death_Clone alternatives; the wreck and its effects share it.
+    [[nodiscard]] std::uint64_t death_clone_draw(sim::EntityId unit, std::uint64_t death_tick) const;
+    // UA-17: the wrecks of a land battle that left where the player could see it, oldest first.
+    [[nodiscard]] std::span<const WreckEnd> wreck_ends_after(const std::uint64_t sequence) const noexcept {
+        const auto first = std::upper_bound(wreck_ends_.begin(), wreck_ends_.end(), sequence,
+            [](std::uint64_t at, const WreckEnd& item) { return at < item.sequence; });
+        return {wreck_ends_.data() + (first - wreck_ends_.begin()), static_cast<std::size_t>(wreck_ends_.end() - first)};
     }
     [[nodiscard]] std::span<const LandClipSpan> land_clip_spans_after(sim::EntityId entity, std::uint64_t tick) const noexcept {
         const auto row = land_playback_.find(entity);
@@ -957,6 +1006,11 @@ public:
     }
     // This frame's unit poses, ascending by entity, for a caller that walks them in step with the ascending instances.
     [[nodiscard]] const std::map<sim::EntityId, BattleEffects::UnitFrame>& unit_frames() const noexcept { return unit_frames_; }
+    // The light scale this frame draws the unit with (its flashes, pulses and tints).
+    [[nodiscard]] std::array<float, 3> unit_light(const sim::EntityId entity) const noexcept {
+        for (const auto& [unit, light] : lit_units_) if (unit == entity) return light;
+        return {1.0F, 1.0F, 1.0F};
+    }
     [[nodiscard]] std::optional<std::size_t> composed_ship(sim::EntityId entity) const noexcept {
         if (const auto found = ship_of_entity_.find(entity); found != ship_of_entity_.end()) return found->second;
         if (const auto found = launched_ship_of_entity_.find(entity); found != launched_ship_of_entity_.end()) return found->second;
@@ -987,6 +1041,12 @@ public:
     // order, so they reach the simulation at a tick boundary and enter the replay.
     [[nodiscard]] const sim::tactical::EconomyRules& economy() const noexcept { return economy_; }
     [[nodiscard]] const sim::tactical::VictoryRules& victory() const noexcept { return victory_; }
+    // The nested handler a land heal_pulse names by slot, or null.
+    [[nodiscard]] const sim::tactical::SpecialAbilityProfile* land_special_handler(const sim::tactical::TypeId type,
+                                                                                 const std::uint32_t slot) const noexcept {
+        const auto* profile = land_content_ ? land_content_->abilities.find(type) : nullptr;
+        return profile && slot < profile->special.size() ? &profile->special[slot] : nullptr;
+    }
     [[nodiscard]] const sim::tactical::EconomyView* local_economy() const;
     [[nodiscard]] ui::PoolPopulation pool_population(const sim::tactical::EconomyView& ledger) const {
         if (!standalone_land_session_ || !battle_frame_.latest || !land_content_)
@@ -995,6 +1055,14 @@ public:
         const auto reserved = standalone_land_session_->land_reserved_population_at(
             battle_frame_.latest->completed_tick(), player_, land_content_->land);
         return ui::land_pool_population(ledger, reserved, rules.cap(player_), rules.allow_fraction);
+    }
+    // SND-39: no room is left for the local player's reinforcements. On land the room follows the points held in `at`.
+    [[nodiscard]] bool population_full(const sim::tactical::EconomyView& ledger, const sim::tactical::TacticalSnapshot& at) const {
+        const auto* rules = land_content_ ? &land_content_->land.reinforcement : nullptr;
+        const auto curve = rules ? rules->cap(player_) : std::nullopt;
+        if (!curve) return ledger.population >= ledger.population_cap;
+        return static_cast<std::int64_t>(pool_population(ledger).displayed) >= ui::land_population_ceiling(*rules, at.instances(), *curve,
+            [&](const sim::tactical::PlayerId owner) { return owner == player_ || (rules->multiplayer && is_ally_of_local(owner)); });
     }
     [[nodiscard]] bool command_pending(const ui::TacticalIntent& intent) const { return scheduler_ && scheduler_->consumed(intent); }
     [[nodiscard]] std::uint64_t pending_revision() const { return scheduler_ ? scheduler_->reservation_revision() : 0; }
@@ -1037,8 +1105,12 @@ public:
     [[nodiscard]] std::size_t pending_reinforcements() const;
     // #7190: a land battle's drop ground, the allied reinforcement points at their enabling radius, from the last published
     // snapshot; empty in space. Presentation input only.
-    struct LandDeployRing { double x{}, y{}, radius{}; };
+    struct LandDeployRing { double x{}, y{}, radius{}; sim::tactical::TypeId type{}; };
     [[nodiscard]] std::vector<LandDeployRing> land_deploy_rings() const;
+    // The object types that enable landing (positive Reinforcement_Enabling_Radius), with their names; empty in space.
+    [[nodiscard]] std::vector<std::pair<sim::tactical::TypeId, std::string>> land_deploy_types() const;
+    // LDZ-01: the local player's own retreat is counting down or under way.
+    [[nodiscard]] bool local_player_retreating() const;
     // #7251: the land members bound to a drawn ship after tick zero (a landed reinforcement company), for the rig report.
     [[nodiscard]] std::size_t land_landed_bound() const noexcept { return land_landed_bound_; }
     // Owner status at the presented whole tick. A slot is a visual only and never binds a unit.
@@ -1327,6 +1399,7 @@ private:
         animation::LandBlend blend;
         float facing{}, roll{}, rate{1}, outgoing_rate{1};
         bool initialized{}, turning{}, loop{true}, outgoing_loop{true}, returned_to_idle{};
+        std::optional<std::uint64_t> cast; // WLAB-42/67/68: the first service of the cast whose clip plays
         units::LandLocomotionData data;
         std::optional<std::array<float, 3>> rope_position;
         bool troop_deployment{};
@@ -1335,10 +1408,8 @@ private:
         struct Flight {
             std::uint64_t tick{};
             std::vector<std::uint64_t> starts;
-            float course{};
             sim::math::Fixed facing{};
-            sim::math::Vec2 position{};
-            bool sampled{}, path{}, returning{};
+            bool sampled{}, path{};
         } flight;
         InfantryAim aim;
         std::vector<LandClipSpan> clip_spans; // bounded by the motion catch-up window
@@ -1352,6 +1423,22 @@ private:
     // #7251: the clip data a member of this type plays (the start roster and a landed company share it).
     void bind_duel_clips(BattleScene::PlacedUnit& ship) const;
     void init_land_playback(LandPlayback&, sim::tactical::TypeId) const;
+    // WLAN-20..26: each HOLSTER_WEAPON member's weapon (view state, never saved).
+    struct LandHolster {
+        const animation::HolsterType* type{};
+        animation::HolsterState state;
+        bool bone{};
+        std::uint64_t tick{};
+        std::vector<animation::HolsterCue> cues; // the recent ones, ascending tick
+    };
+    std::map<sim::EntityId, LandHolster> land_holster_;
+    std::map<std::string, animation::HolsterType, std::less<>> land_holster_types_;
+    std::map<sim::tactical::TypeId, const animation::HolsterType*> land_holster_type_ids_;
+    const animation::HolsterType* land_holster_type(sim::tactical::TypeId id);
+    void advance_land_holster(const BattleScene&, const platform::LiveLandMotion&);
+    // The bone and translation a member's clip pose takes; none without HOLSTER_WEAPON or the bone.
+    void land_holster_pose(const BattleScene&, std::size_t ship, sim::EntityId, sim::tactical::TypeId,
+                           BattleScene::LiveClipPose&);
     // #7251: a member that exists after tick zero (a reinforcement company that landed) gets a drawn ship, its squad entry and its
     // playback state, exactly as the start roster's members do. False: not bound yet (no slot composed); tried again next frame.
     bool bind_landed_member(const platform::LiveLandMemberMotion&);
@@ -1359,6 +1446,21 @@ private:
     std::size_t land_landed_bound_{};
     std::map<sim::EntityId, std::uint64_t> land_last_shot_;
     std::uint64_t land_playback_tick_{};
+    // WLAN-14..19: presence-induced idle clips (view state, never saved).
+    std::map<std::string, animation::PresenceType, std::less<>> land_presence_types_;
+    std::map<sim::tactical::TypeId, const animation::PresenceType*> land_presence_type_ids_;
+    std::map<sim::EntityId, animation::PresenceMemory> land_presence_;
+    std::map<sim::EntityId, std::size_t> land_presence_wanted_;
+    std::set<sim::EntityId> land_presence_held_;
+    std::map<sim::EntityId, std::size_t> land_presence_playing_;
+    std::optional<std::uint64_t> land_presence_tick_;
+    double land_presence_relaxation_{};
+    const animation::PresenceType* land_presence_type(const std::string& name);
+    const animation::PresenceType* land_presence_type(sim::tactical::TypeId id);
+    void advance_land_presence(const platform::LiveLandMotion&, const sim::tactical::TacticalSnapshot*);
+    void bind_presence_owner(live_session::ActiveClone&) const;
+    [[nodiscard]] bool land_presence_idle(const BattleScene&, std::size_t ship, sim::EntityId, LandPlayback&,
+        animation::LandClipChoice&, std::size_t& selected, bool finished, bool idle_wrapped);
     std::vector<platform::LiveLandMotion> land_motion_buffer_;
     std::vector<platform::LiveLandTransport> land_transports_;
     std::vector<LandTransportSlot> land_transport_slots_;
@@ -1439,6 +1541,7 @@ private:
     std::map<sim::EntityId, sim::tactical::Squadron> squadrons_;  // by container, as first registered
     std::map<sim::EntityId, std::uint64_t> squadron_seen_;       // the tick of the snapshot that first listed it
     std::map<sim::EntityId, BattleEffects::UnitFrame> unit_frames_;
+    std::vector<std::pair<sim::EntityId, std::array<float, 3>>> lit_units_; // this frame's units whose light scale is not one
     std::map<sim::tactical::TypeId, std::optional<std::uint32_t>> damage_stage_highest_; // WBS-03
     ScriptSoundSilence script_sound_silence_; // TL-14, TL-17, WR-37
     std::map<std::pair<sim::EntityId, std::string>, platform::LiveSubObjectHideRequest> pending_sub_object_hides_;
@@ -1484,6 +1587,12 @@ private:
     };
     std::map<sim::EntityId, SelfDestructLight> self_destruct_lights_;
     std::map<sim::EntityId, light_effect::State> healing_lights_;
+    live::LandCastStarts land_cast_lights_;
+    std::map<live::LandCastKey, sim::tactical::AbilityLook> land_cast_looks_; // filled at the first cast
+    audio::LandAbilityCues land_ability_lights_; // WLAB-86
+    // WLAB-87: the light of a cast on a victim it killed, by the unit whose death clone shows it.
+    std::map<sim::EntityId, light_effect::State> clone_lights_;
+    std::uint64_t clone_light_samples_{};
     struct HealingLightSample final {
         sim::EntityId entity{};
         double frame{}, birth{};
@@ -1593,9 +1702,14 @@ private:
     struct SentSilhouette {
         sim::EntityId entity;
         ui::OcclusionSilhouetteStyle style;
+        bool shown{true}; // OS-08: what the renderer was last told
     };
     std::map<std::size_t, SentSilhouette> silhouette_sent_;
     std::vector<std::pair<sim::tactical::PlayerId, std::optional<ui::OcclusionSilhouetteStyle>>> silhouette_frame_styles_;
+    ui::OcclusionGate silhouette_gate_;
+    std::optional<ui::Vec3f> silhouette_eye_;
+    // Read when a live unit of the type is first seen; null for a type that carries silhouettes or has no collidable mesh.
+    std::map<sim::tactical::TypeId, std::shared_ptr<const ui::PickMesh>> silhouette_blockers_;
     std::map<sim::tactical::TypeId, std::vector<animation::BonePose>> neutral_fog_poses_;
     std::map<sim::tactical::TypeId, std::pair<bool, bool>> fog_memory_types_;
     std::vector<sim::RenderInstance> fog_ghost_instances_;
@@ -1649,6 +1763,9 @@ private:
     void prepare_console_names(const vfs::Vfs& filesystem, const data::Catalog& catalog);
     // OS-01: the types whose Occlusion_Silhouette_Enabled tag is on (empty while the game constant is off).
     void prepare_occlusion_silhouettes(const data::Catalog& catalog, const ui::MinimapSettings& settings);
+    // OS-07, OS-08: this frame's live units that can hide others.
+    void begin_silhouette_frame(const BattleScene& population, const std::vector<live::LiveUnitPose>& poses);
+    [[nodiscard]] const std::shared_ptr<const ui::PickMesh>& silhouette_blocker(sim::tactical::TypeId type);
     std::size_t next_capture_{};
     std::size_t next_capture_frame_{};
     bool finished_{};
@@ -1716,13 +1833,15 @@ private:
     void prepare_clips(const vfs::Vfs& filesystem, const data::Catalog& catalog);
     // The death clone of placed ship `source` (a unit of type `unit_type`), its clip variant drawn
     // from `variant_key`: its report row, and its own placed ship appended when it is drawn.
-    // Nullopt when the type has no Death_Clone, or the clone is not drawn.
+    // Nullopt when the type has no Death_Clone, or the clone is not drawn. Without `clone_draw` (before the death) a land
+    // battle spreads the alternatives over `variant_key`, so several are composed at load; space takes the first.
     [[nodiscard]] std::optional<DeathClone> prepare_death_clone(const vfs::Vfs& filesystem, const data::Catalog& catalog,
                                                                 std::size_t source, std::uint64_t variant_key,
-        sim::tactical::DamageKind kind = sim::tactical::DamageKind::unspecified);
-    // UA-07: the clone of `unit` (placed ship `source`) for a killing blow of a known kind, in place of the prepared one
-    // when the type's Death_Clone entries name another. Composed at the first such death; later ones reuse or copy it.
-    void bind_damage_clone(sim::EntityId unit, std::size_t source, sim::tactical::DamageKind kind);
+        sim::tactical::DamageKind kind = sim::tactical::DamageKind::unspecified, std::optional<std::uint64_t> clone_draw = std::nullopt);
+    // UA-07: the clone of `unit` (placed ship `source`) for its killing blow, in place of the prepared one when the kind
+    // names another entry or the draw picks another alternative. Composed at the first such death; later ones reuse or
+    // copy it.
+    void bind_death_clone(sim::EntityId unit, std::size_t source, sim::tactical::DamageKind kind, std::uint64_t death_tick);
     // A battle restored from a save re-simulates to its saved tick, so the rosters its carriers hold are only known from
     // the first snapshot. Before the loading screen's Begin, extend the launch plan with every authored tier up to each
     // owner's current tech for the carriers present, then add the missing recipes and warm copies through the same path.
@@ -1869,12 +1988,23 @@ private:
     std::uint64_t laser_clip_poses_before_fire_{}; // ... of which before the fire stage
     // #458: the launch slots' death clones, handed to death_clones_ when a craft binds its slot.
     std::vector<DeathClone> launch_clones_;
-    std::vector<std::size_t> damage_clone_ships_; // UA-07: the placed ships bind_damage_clone made, parked between deaths
+    std::vector<std::size_t> damage_clone_ships_; // UA-07: the placed ships bind_death_clone made, parked between deaths
     // The clones shown now; one leaves (its ship retired) when it is removed or has faded out.
     std::vector<ActiveClone> active_clones_;
     void record_death_sounds(ActiveClone& active, const std::string& clip, const animation::ClipPosition& position);
     std::vector<DeathClipSpan> death_clip_spans_; // newest last, bounded
+    void record_transport_sounds(const platform::LiveLandMotion& motion);
+    live::LandTransportClips transport_clips_;
+    std::vector<platform::LiveLandTransport> transport_clip_rows_; // scratch
+    std::vector<TransportClipSpan> transport_clip_spans_; // newest last, bounded
+    std::uint64_t transport_clip_sequence_{};
     std::uint64_t death_clip_sequence_{};
+    // UA-17: notes the end of a wreck that has end effects, or of one its type removes the moment it appears.
+    void record_wreck_end(const BattleScene& population, const ActiveClone& active);
+    void record_instant_wreck(const sim::tactical::Event& event, std::uint64_t tick, const BattleScene::LivePose& pose);
+    void push_wreck_end(sim::EntityId unit, const std::string& type, double presented_tick, const BattleScene::LivePose& pose);
+    std::vector<WreckEnd> wreck_ends_; // newest last, bounded
+    std::uint64_t wreck_end_sequence_{};
     std::set<std::string> death_clip_stems_; // node-stable
     // Clones frame() stopped drawing this frame; their ships are retired by retire_clones().
     std::vector<ActiveClone> retiring_clones_;

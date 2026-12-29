@@ -20,6 +20,10 @@ struct SessionStoreRules {
     };
     std::vector<OwnerProfiles> owner_profiles;
     MotionTable motion;
+    std::map<TypeId, math::Vec2> initial_sensor_boxes;
+    SpaceMovementRules initial_movement{};
+    SpaceMovementRules movement_rules{};
+    void apply_movement_rules(const SpaceMovementRules& rules);
     const bool prediction_paths; // PL-01: bound once from immutable loaded constants.
     CombatTable combat;
     std::map<std::pair<TypeId, std::uint32_t>, std::shared_ptr<const WeaponProfile>> manual_admission_profiles;

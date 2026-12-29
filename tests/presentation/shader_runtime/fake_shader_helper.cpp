@@ -6,7 +6,7 @@
 #endif
 #include <windows.h>
 
-#include "../../../src/presentation/shader_stage/helper_protocol.hpp"
+#include "../../../src/presentation/shader_stage/helper_role.hpp"
 
 #include <cstring>
 #include <string>
@@ -43,8 +43,19 @@ bool confined() {
     return true;
 }
 } // namespace
+// It offers the role like EAWR.exe, for a build with this name (helper_tests.cpp).
+extern const helper::RoleRecord fake_role_record;
+constinit const helper::RoleRecord fake_role_record = helper::role_record("0.3.16+1111111111111111111111111111111111111111+gcsync1");
 int wmain(int argc, wchar_t** argv) {
     SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+    const volatile std::uint32_t& offered = fake_role_record.role;
+    if (argc == 8 && helper::role_switch == argv[1] && helper::role_number == argv[2] && helper::role_shader == argv[3]
+        && offered == helper::role_version && variable(helper::role_variable) == L"1") {
+        argv += 3;
+        argc -= 3;
+    } else if (!variable(helper::role_variable).empty()) {
+        return 2;
+    }
     if (argc != 5) return 2;
     const auto mode = variable(L"EAWR_FAKE_HELPER");
     auto* const memory = static_cast<std::byte*>(MapViewOfFile(handle(argv[1]), FILE_MAP_READ | FILE_MAP_WRITE, 0, 0, 0));

@@ -1509,7 +1509,18 @@ std::optional<Real> Engine::evaluate(std::string_view equation, tactical::Player
     return run_equation(*found, context);
 }
 
-// PE-06: Self is the AI player; Enemy the first enemy player (by ID) that is not neutral;
+std::optional<Real> Engine::evaluate_profile(std::string_view equation, tactical::PlayerId player, const Target* target) const {
+    const Equation* found = data_.equations.find(equation);
+    const auto* enemy = kept_enemy(player);
+    if (found == nullptr || enemy == nullptr) return std::nullopt;
+    PlayerAi seat;
+    seat.player = player;
+    seat.enemy = *enemy;
+    seat.enemy_chosen = true;
+    return run_equation(*found, context_of(seat, target));
+}
+
+// PE-06: Self is the AI player; Enemy, in a tactical battle, the player chosen on the AI's first service (first_enemy);
 // Human the first human player.
 Context Engine::context_of(const PlayerAi& player, const Target* target) const {
     return host_->ai_world->goal_context(player, target);

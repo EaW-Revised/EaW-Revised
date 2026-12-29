@@ -109,6 +109,13 @@ class GalacticModeStructure(unittest.TestCase):
         save = (GALACTIC / "galactic_save.cpp").read_text(encoding="utf-8")
         self.assertIn("state_.jump_sound.clear();", save)
 
+    def test_neutralization_sounds_are_wired(self):
+        # WGCH-134 (#12966): galactic_audio_contracts checks who hears which sound and galactic_scene_contracts where it is
+        # authored; this checks the viewer plays the result of both.
+        mode = mode_source("galactic_mode")
+        self.assertIn("audio::galactic_type_sound(*published.feedback, state.galaxy->local.player)", mode)
+        self.assertIn("state.audio->ability_sound(galactic_view::load_type_sound(*state.audio_catalog, *sound,", mode)
+
     def test_my_seat_and_my_faction_stay_separate(self):
         # ADR-020: colours and relations come from the faction, the camera from the seat.
         mode = mode_source("galactic_mode")

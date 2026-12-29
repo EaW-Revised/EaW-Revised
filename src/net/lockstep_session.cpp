@@ -145,6 +145,30 @@ core::Result<void> LockstepSession::receive_abort(const Received& received) {
     return core::Result<void>::failure(std::move(error));
 }
 
+// A seat that is lost while others are ahead of this one (#12827): they can have won already and then answer no departure vote.
+// Every input held here stays below any cutoff that a vote can agree, because the cutoff is the highest receive frontier of all
+// voters, this one included. So playing those ticks first changes nothing for anybody, and it reaches the end the others reached.
+// Without a hash vote from ahead only the last opponent's rejection lets this seat go on: nobody else is left to vote then.
+bool LockstepSession::plays_held_input() const {
+    if (!monitor_ || !encode_departure_ || monitor_->frozen() || resync_ || held_ || checkpoint_ || departed_[self_]
+        || (options_.reconnect && options_.reconnect->rejoin_source)) return false;
+    const auto tick = adapter_->completed_tick();
+    const auto held = ready_.find(tick);
+    if (tick == options_.final_tick_count || held == ready_.end()) return false;
+    bool trouble = agreement_ || !deferred_departures_.empty() || !mesh_pending_.empty() || (mesh_ && mesh_->running());
+    bool alone = true;
+    for (PeerIndex peer = 0; peer < seats_.size(); ++peer) {
+        if (departed_[peer]) continue;
+        const auto agreed = agreed_departures_.find(peer);
+        if (agreed != agreed_departures_.end() && tick >= agreed->second.key.tick) continue;
+        if (!held->second.contains(peer)) return false;
+        if (peer == self_ || agreed != agreed_departures_.end()) continue;
+        trouble = trouble || stream_closed(peer);
+        alone = alone && rejected_[peer];
+    }
+    return trouble && (tick < monitor_->peers_ahead() || (alone && !keeps_campaign()));
+}
+
 core::Result<PumpResult> LockstepSession::pump(const std::uint64_t now_ms) {
     const auto poll_at = std::chrono::steady_clock::now();
     if (!poll_window_at_ || poll_at - *poll_window_at_ >= std::chrono::seconds(1)) {
@@ -177,7 +201,8 @@ core::Result<PumpResult> LockstepSession::pump(const std::uint64_t now_ms) {
         if (!galactic_recovery_input_.empty()) {
             frame = std::move(galactic_recovery_input_.front());
             galactic_recovery_input_.pop_front();
-            galactic_recovery_input_bytes_ -= frame->frame.size();
+            auto& usage = galactic_recovery_usage_[frame->from];
+            --usage.frames; usage.bytes -= frame->frame.size();
         } else frame = transport_->poll();
         if (!frame) { receive_drained = true; break; }
         const auto from = frame->from;
@@ -185,12 +210,23 @@ core::Result<PumpResult> LockstepSession::pump(const std::uint64_t now_ms) {
         // A receive refusal is never evidence that our simulation failed (#12404).
         if (!accepted) return fail(accepted.error(), from < seats_.size() && !rejected_[from]);
     }
-    if (monitor_) for (const auto peer : monitor_->false_match_ends()) {
-        if (rejected_[peer]) continue;
-        if (auto rejected = reject_frame(peer, "EAWR-NET-0401", "desync summary contradicts the agreed match end"); !rejected)
-            return fail(rejected.error(), false);
+    if (monitor_) {
+        if (auto settled = monitor_->settle_match_ends(lost_voters_); !settled) return fail(settled.error());
+        for (const auto peer : monitor_->false_match_ends()) {
+            if (rejected_[peer]) continue;
+            if (auto rejected = reject_frame(peer, "EAWR-NET-0401", "desync summary contradicts the agreed match end"); !rejected)
+                return fail(rejected.error(), false);
+        }
     }
-    observe_guest_stream(); // before the save barrier, which would otherwise hold a lost guest's departure back
+    const bool catching_up = plays_held_input();
+    std::vector<PeerIndex> lost;
+    for (PeerIndex peer = 0; catching_up && peer < seats_.size(); ++peer)
+        if (peer != self_ && !departed_[peer] && stream_closed(peer)) lost.push_back(peer);
+    if (lost != lost_voters_) {
+        lost_voters_ = std::move(lost);
+        if (auto settled = monitor_->settle_match_ends(lost_voters_); !settled) return fail(settled.error());
+    }
+    observe_pair_stream(); // before the save barrier, which would otherwise hold a lost guest's departure back
     if (checkpoint_) {
         auto saved = service_checkpoint();
         if (!saved) return fail(saved.error());
@@ -247,8 +283,10 @@ core::Result<PumpResult> LockstepSession::pump(const std::uint64_t now_ms) {
     // The opt-in policy also resolves a closed peer while a hash gate is waiting
     // on it. Drain delivered batches first, then recover/ack the common frontier;
     // legacy sessions still diagnose closure only for a missing tick batch.
-    if (auto serviced = service_departures(receive_drained); !serviced) return fail(serviced.error());
-    if (agreement_) return core::Result<PumpResult>::success({});
+    if (!catching_up) {
+        if (auto serviced = service_departures(receive_drained); !serviced) return fail(serviced.error());
+        if (agreement_) return core::Result<PumpResult>::success({});
+    }
     if (held_ && tick >= held_->cutoff) return core::Result<PumpResult>::success({});
     if (!held_ && std::find(recovered_control_ticks_.begin(), recovered_control_ticks_.end(), tick) != recovered_control_ticks_.end()) {
         for (const auto& control : reconnect_controls_.at(tick)) {
@@ -273,17 +311,24 @@ core::Result<PumpResult> LockstepSession::pump(const std::uint64_t now_ms) {
             if (expired && mesh_ && mesh_->running())
                 monitor_wait_->since_ms = now_ms; // a pair-loss incident has its own deadlines
             else if (expired) {
-                if (auto lost = lose_peer(quietest(monitor_wait_->peers), "Required hash voter timed out"); !lost) return fail(lost.error());
+                const auto silent = quietest(monitor_wait_->peers);
+                // It claimed another match end and never proved it: a false message, not a lost connection.
+                if (monitor_->unproven_match_end(silent)) {
+                    if (auto rejected = reject_frame(silent, "EAWR-NET-0401", "a different match end was never proved"); !rejected)
+                        return fail(rejected.error(), false);
+                } else if (auto lost = lose_peer(silent, "Required hash voter timed out"); !lost) return fail(lost.error());
                 return core::Result<PumpResult>::success({});
             }
         }
     } else monitor_wait_.reset();
     // Before the vote clock is read: a leave is settled by the departure rules, never ended by an expired delay vote.
-    drop_orphaned_timing(receive_drained);
-    if (auto timing = advance_timing(); !timing) return fail(timing.error());
-    if (auto serviced = service_departures(receive_drained); !serviced) return fail(serviced.error());
-    if (agreement_ || (held_ && tick >= held_->cutoff)) return core::Result<PumpResult>::success({});
-    if (timing_ && !timing_->retained) {
+    if (!catching_up) drop_orphaned_timing(receive_drained);
+    if (!catching_up || timing_) if (auto timing = advance_timing(); !timing) return fail(timing.error());
+    if (!catching_up) {
+        if (auto serviced = service_departures(receive_drained); !serviced) return fail(serviced.error());
+        if (agreement_ || (held_ && tick >= held_->cutoff)) return core::Result<PumpResult>::success({});
+    }
+    if (timing_ && !timing_->retained && !catching_up) {
         const bool closed = encode_departure_ && receive_drained && [&] {
             for (PeerIndex peer = 0; peer < seats_.size(); ++peer)
                 if (peer != self_ && timing_voter(peer) && transport_->link(peer) == LinkState::closed) return true;
@@ -336,11 +381,11 @@ core::Result<PumpResult> LockstepSession::pump(const std::uint64_t now_ms) {
     }
     waiting_.reset();
     if (galactic_recovery_gate_ && !galactic_recovery_gate_()) return core::Result<PumpResult>::success({});
-    if (monitor_ && !monitor_->may_step() && !held_) return core::Result<PumpResult>::success({});
+    if (monitor_ && (!monitor_->may_advance() || (!monitor_->may_step() && !held_))) return core::Result<PumpResult>::success({});
     // Repaired streams can fill the old gap before the decision arrives. Only
     // the shared confirmation permits continuation; ordinary convergence and
     // confirmed departures above still run while this gate holds the sim.
-    if (mesh_ && mesh_->running() && mesh_->state() != MeshLossState::settling)
+    if (!catching_up && mesh_ && mesh_->running() && mesh_->state() != MeshLossState::settling)
         return core::Result<PumpResult>::success({});
     std::vector<SeatInput> canonical;
     for (const auto& [peer, batch] : batches) {

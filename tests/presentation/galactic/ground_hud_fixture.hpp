@@ -187,4 +187,13 @@ inline void configure_ground_fixture(sim::galactic::GalacticSetup& setup,
     for (auto& player : setup.observer->players) player.default_intelligence = mask;
     for (auto& row : setup.observer->records) row.mask = mask;
 }
+// The pending battle choice over a galaxy whose planet 101 belongs to the local player and has a surface to reach: only
+// such a planet opens its detail view (planet_detail_access). "battle-choice" itself has no owner and no surface.
+inline constexpr std::string_view battle_choice_surface = "battle-choice-surface";
+inline void configure_battle_choice_surface(sim::galactic::GalacticSetup& setup, sim::galactic::PlayerId local,
+    std::vector<sim::galactic::FleetDisplayType>& traits,
+    std::vector<sim::galactic::FleetDisplayVisibility>& visibility,
+    std::map<sim::galactic::TypeId,std::string>& names) {
+    configure_ground_fixture(setup, local, "ground-contents", traits, visibility, names);
+}
 } // namespace eawr::viewer::galactic

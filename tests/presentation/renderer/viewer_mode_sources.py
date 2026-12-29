@@ -145,6 +145,7 @@ SOURCE_BUNDLES = {
         "apps/viewer/src/live_session_config.cpp",
         "apps/viewer/src/live_session_prepare.cpp",
         "apps/viewer/src/live_session_land.cpp",
+        "apps/viewer/src/live_session_presence.cpp",
         "apps/viewer/src/battle_source.cpp",
         "apps/viewer/src/battle_source_local.cpp",
         "apps/viewer/src/battle_source_replay.cpp",

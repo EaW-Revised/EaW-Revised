@@ -15,6 +15,8 @@ struct DestructionHudState {
     std::map<sim::galactic::PlanetId, RaidSlot> raid_slots, ability_slots;
     std::vector<viewer::galactic::AbilityDrop> abilities;
     std::vector<viewer::galactic::DropIntent> raids;
+    // WST-145: the slots a story forces on a planet's display at rest and during any drag (none: the raid slot).
+    std::map<sim::galactic::PlanetId, std::optional<sim::galactic::AbilityKind>> forced;
     std::uint64_t raid_accepts{};
     EawrHudButton* slot{};
     godot::Label* text{};

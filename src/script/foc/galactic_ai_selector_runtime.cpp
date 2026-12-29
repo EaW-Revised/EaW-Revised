@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <set>
 #include <stdexcept>
 #include <tuple>
 #include <unordered_set>
@@ -154,6 +155,30 @@ bool Engine::galactic_fundable(const PlayerAi& player, const Goal& goal, bool ac
     if (!galactic_estimate(player, goal, *goal.potential, false).feasible) return false;
     return required(player.galactic_funding->feasible({player.player, galactic_funding_request(player, goal), activation}));
 }
+bool Engine::galactic_budgetable(const PlayerAi& player, const Goal& goal) const {
+    if (!player.galactic_funding || !goal.potential) return true;
+    if (goal.plan) {
+        const auto ledger = player.galactic_funding->ledger(player.player);
+        if (!ledger || !ledger->goals.contains(goal.id)) return true; // its own budget check ends such a goal
+        return required(player.galactic_funding->feasible({player.player, galactic_funding_request(player, goal), true}));
+    }
+    const auto& definition = *player.functions.at(goal.function).goal;
+    const auto category = data_.goal_categories.find(definition.category);
+    if (category == data_.goal_categories.end()) throw std::runtime_error("galactic goal category is not registered");
+    gc::funding::GoalRequest request; request.id = goal.id; request.category = category->second;
+    request.cost = request.proposal_budget = required(numeric::to_fixed(goal.potential->cost));
+    if (definition.time_limit != real(-1)) request.time_limit = required(numeric::to_fixed(definition.time_limit));
+    const auto affordable = [&](math::Fixed seconds) {
+        request.estimated_seconds = seconds;
+        return required(player.galactic_funding->feasible({player.player, request, true}));
+    };
+    // The money counted rises or falls steadily with the build time, so equal answers at both ends hold for any estimate and
+    // the production estimate is read only when it decides.
+    const bool at_once = affordable({});
+    if (request.time_limit && affordable(*request.time_limit) == at_once) return at_once;
+    const auto estimate = galactic_estimate(player, goal, *goal.potential, false);
+    return estimate.feasible ? affordable(required(numeric::to_fixed(estimate.seconds))) : at_once;
+}
 void Engine::begin_galactic_maintenance(PlayerAi& player) {
     auto* owner = dynamic_cast<GalacticFunding*>(player.galactic_funding.get());
     if (!owner) throw std::runtime_error("galactic maintenance requires the retained funding owner");
@@ -207,9 +232,13 @@ bool Engine::select_galactic_units(PlayerAi& player, const Goal& goal, Potential
         }
         return count ? sum / real(count) : matched ? real(1) : Real{};
     };
-    potential.units.clear(); potential.freestore.clear(); potential.sources.clear();
-    potential.producers.clear(); potential.pool_tokens.clear(); potential.taskforce_of_unit.clear(); potential.team_of_unit.clear();
-    potential.cost = {};
+    const auto clear_roster = [&] {
+        potential.units.clear(); potential.freestore.clear(); potential.sources.clear();
+        potential.producers.clear(); potential.pool_tokens.clear(); potential.taskforce_of_unit.clear(); potential.team_of_unit.clear();
+        potential.places.emplace(); // none filled yet, which is not the same as a plan without this record
+        potential.cost = {};
+    };
+    clear_roster();
     potential.target_contrast.clear();
     const auto history = player.plan_outcomes.find({potential.plan, goal.target});
     const Real adjustment = to_single(real(recent_failures(history == player.plan_outcomes.end() ? nullptr : &history->second)) * plan.per_failure_contrast_adjust);
@@ -225,43 +254,45 @@ bool Engine::select_galactic_units(PlayerAi& player, const Goal& goal, Potential
     potential.current_contrast = potential.target_contrast;
     struct Slot { std::size_t force{}, team{}; std::int32_t count{}; Real cost{}; };
     std::vector<Slot> slots;
-    std::vector<std::vector<gc::TypeId>> slot_types;
     std::vector<gc::TypeId> proposals;
     const auto proposal_type = [&](gc::TypeId type) {
         const auto found = input->proposal_substitutions.find(type);
         return found == input->proposal_substitutions.end() ? type : found->second;
     };
+    std::vector<std::set<gc::TypeId>> slot_named; // WGA-443: the types a team names itself, without their carriers
+    std::vector<std::unordered_set<gc::TypeId>> slot_type_sets; // the proposals each team can take, their carriers among them
+    // WGA-510: a type is proposed once, and has one team entry for each team type that proposes it, in the order they are met: the
+    // type itself, and each type it carries. Two types of one team that share a carrier give that ship the team twice.
+    std::vector<std::vector<std::size_t>> teams; // per proposal
     std::unordered_set<gc::TypeId> proposed;
-    std::vector<std::unordered_set<gc::TypeId>> slot_type_sets;
+    const auto propose_for = [&](gc::TypeId type, std::size_t slot) {
+        if (!input->types.contains(type)) return;
+        if (proposed.insert(type).second) { proposals.push_back(type); teams.emplace_back(); }
+        slot_type_sets[slot].insert(type);
+        teams[static_cast<std::size_t>(std::find(proposals.begin(), proposals.end(), type) - proposals.begin())].push_back(slot);
+    };
     for (std::size_t f = 0; f < plan.taskforces.size(); ++f) for (std::size_t t = 0; t < plan.taskforces[f].teams.size(); ++t) {
+        const auto slot = slots.size();
         slots.push_back({f, t, 0});
-        auto& types = slot_types.emplace_back();
-        auto& type_set = slot_type_sets.emplace_back();
+        slot_type_sets.emplace_back();
+        auto& named = slot_named.emplace_back();
         for (const auto authored : plan.taskforces[f].teams[t].types) {
             const auto type = proposal_type(authored);
-            types.push_back(type);
-            type_set.insert(type);
-            if (input->types.contains(type) && proposed.insert(type).second) proposals.push_back(type);
-            // WGA-510: the ships that carry this type join the same team, in load order. A ship that is proposed already keeps the
-            // team that proposed it first: a later team that would pull it in too gets no binding, and no team choice is drawn for it.
-            const auto carriers = input->proposal_carriers.find(authored);
-            if (carriers == input->proposal_carriers.end()) continue;
-            for (const auto carrier : carriers->second) {
-                if (!input->types.contains(carrier) || !proposed.insert(carrier).second) continue;
-                type_set.insert(carrier);
-                types.push_back(carrier);
-                proposals.push_back(carrier);
-            }
+            named.insert(type);
+            propose_for(type, slot);
+            // The ships that carry this type, in load order.
+            if (const auto carriers = input->proposal_carriers.find(authored); carriers != input->proposal_carriers.end())
+                for (const auto carrier : carriers->second) propose_for(carrier, slot);
         }
     }
-    std::vector<std::vector<std::size_t>> teams(proposals.size());
+    // WGA-60: one start per proposal, a position in its entries. It holds for every pick and for the units a pick brings.
     std::vector<std::size_t> starts(proposals.size());
-    for (std::size_t i = 0; i < proposals.size(); ++i) {
-        for (std::size_t s = 0; s < slots.size(); ++s) {
-            if (slot_type_sets[s].contains(proposals[i])) teams[i].push_back(s);
-        }
+    for (std::size_t i = 0; i < proposals.size(); ++i)
         if (teams[i].size() > 1) starts[i] = static_cast<std::size_t>(stream(player).range(0, static_cast<std::int32_t>(teams[i].size()) - 1));
-    }
+    // The sides a proposal can join, [0] main and [1] escort: those of all its teams, with or without room (PL-34).
+    std::vector<std::array<bool, 2>> joins(proposals.size());
+    for (std::size_t i = 0; i < proposals.size(); ++i) for (std::size_t s = 0; s < slots.size(); ++s)
+        if (slot_type_sets[s].contains(proposals[i])) joins[i][plan.taskforces[slots[s].force].escort ? 1 : 0] = true;
     std::vector<std::int32_t> force_size(plan.taskforces.size());
     std::vector<Real> force_power(plan.taskforces.size());
     std::vector<std::uint64_t> force_categories(plan.taskforces.size());
@@ -291,24 +322,38 @@ bool Engine::select_galactic_units(PlayerAi& player, const Goal& goal, Potential
         }
         return !(potential.threshold < unmatched);
     };
-    // WGA-508 (plan validity): a domain counts as attempted once any evaluated unit has a positive
-    // effectiveness against one of its target rows. For an attempted domain the plan is also refused when the total
-    // force left over the total force of the target exceeds the contrast threshold (main and escort totals), besides
-    // the classified breakdown test above.
+    // WGA-508 (plan validity): a domain counts as attempted once a proposal has a positive effectiveness against a
+    // classified target row of a side it can join. An attempted domain refuses the plan when its classified breakdown (above) is
+    // unmet, or when the total force left over the total force of the target exceeds the contrast threshold (main and escort
+    // totals). A domain that nothing attempted is left out of both tests.
     std::array<bool, 2> attempted{};
     const auto domain_unmet = [&](bool escort, gc::ProductionDomain channel) {
         const bool classified_met = breakdown_met(escort, channel);
+        const auto unmet = [&](Real target_total, Real unmatched_total) {
+            return gg::contrast_domain_unmet(classified_met, attempted[static_cast<std::size_t>(channel)],
+                target_total, unmatched_total, potential.threshold);
+        };
         for (std::size_t row = 0; row < input->contrast.size(); ++row) {
             if (input->contrast[row].category || input->contrast[row].escort != escort || input->contrast[row].channel != channel) continue;
-            if (gg::contrast_domain_unmet(classified_met, attempted[static_cast<std::size_t>(channel)], potential.target_contrast[row].force, potential.current_contrast[row].force, potential.threshold)) return true;
+            if (unmet(potential.target_contrast[row].force, potential.current_contrast[row].force)) return true;
         }
-        return !classified_met;
+        return unmet({}, {}); // a target without a total row still has its classified test
     };
     const auto deficits = [&] {
         for (const bool escort : {false, true}) for (const auto channel : {gc::ProductionDomain::ground, gc::ProductionDomain::space})
             if (domain_unmet(escort, channel)) return true;
         return false;
     };
+    // Whether a side (main or escort) has the strength it needs: its classified breakdown in every attempted domain.
+    const auto side_met = [&](bool escort) {
+        for (const auto channel : {gc::ProductionDomain::ground, gc::ProductionDomain::space})
+            if (attempted[static_cast<std::size_t>(channel)] && !breakdown_met(escort, channel)) return false;
+        return true;
+    };
+    const auto has_side = [&](bool escort) {
+        return std::any_of(plan.taskforces.begin(), plan.taskforces.end(), [&](const auto& force) { return force.escort == escort; });
+    };
+    const bool two_sides = !potential.target_contrast.empty() && has_side(false) && has_side(true);
     std::set<sim::EntityId> used;
     std::vector<bool> erased(proposals.size());
     Real remaining = input->remaining_population;
@@ -367,22 +412,65 @@ bool Engine::select_galactic_units(PlayerAi& player, const Goal& goal, Potential
             goal.target && (facts.base || facts.instance_allowed) && facts.target_build_seconds.has_value(),
             goal.target && (facts.structure || facts.base) ? facts.target_build_seconds.value_or(Real{}) : facts.build_seconds};
     };
-    // Enumeration of the proposals (before any budget, team or production filter) marks the attempted domains.
-    // Original order unverified: whether the retail enumeration precedes its budget and production filters is not established (WGA-508).
-    if (potential.target_contrast.size() == input->contrast.size()) for (const auto proposal : proposals) {
-        const auto* info = host_->type(proposal);
+    // WGA-508: the proposals mark the attempted domains before any budget, team or production filter. Total force (category zero)
+    // and the rows of a side the proposal cannot join mark nothing.
+    if (potential.target_contrast.size() == input->contrast.size()) for (std::size_t i = 0; i < proposals.size(); ++i) {
+        const auto* info = host_->type(proposals[i]);
         if (!info) continue;
-        const auto& facts = input->types.at(proposal);
+        const auto& facts = input->types.at(proposals[i]);
         for (std::size_t row = 0; row < input->contrast.size(); ++row) {
-            if (!(Real{} < potential.target_contrast[row].force)) continue;
+            if (!input->contrast[row].category || !joins[i][input->contrast[row].escort ? 1 : 0]
+                || !(Real{} < potential.target_contrast[row].force)) continue;
             const auto factor = to_single(contrast_factor(*info, input->contrast[row].category)
                 * (input->contrast[row].channel == gc::ProductionDomain::ground ? facts.terrain_effectiveness : real(1)));
             if (Real{} < factor) attempted[static_cast<std::size_t>(input->contrast[row].channel)] = true;
         }
     }
+    // #13232: a selection the hang guard stopped is not run again while everything the loop below reads is as it was. What a run
+    // draws before the loop (the team starts) is drawn already, so the player's random stream moves as with a new run.
+    const auto loop_reads = [&] {
+        GalacticStoppedSelection::Reads reads;
+        reads.cash = cash; reads.income = income; reads.time_limit = time_limit; reads.threshold = potential.threshold;
+        for (const auto& row : potential.target_contrast) reads.target_forces.push_back(row.force);
+        for (const auto& [type, cursor] : free_by_type) {
+            static_cast<void>(type);
+            for (const auto* row : cursor.rows)
+                reads.units.push_back({row->object, host_->view->find(row->object)->health, !initial && player.reserved.contains(row->object)});
+        }
+        for (const auto proposal : proposals) {
+            const auto& facts = input->types.at(proposal);
+            reads.survival.push_back(facts.survival_type.empty() ? facts.survival : learning::survival(player, facts.survival_type));
+        }
+        reads.starts = starts;
+        return reads;
+    };
+    const GalacticStoppedSelection::Key stopped_key{potential.plan, goal.function, goal.target};
+    auto& remembered = player.stopped_selections;
+    if (const auto stopped = std::find_if(remembered.begin(), remembered.end(), [&](const auto& row) { return row.first == stopped_key; });
+            stopped != remembered.end()) {
+        if (stopped->second->input == *input && stopped->second->reads == loop_reads()) {
+            potential.current_contrast = stopped->second->current_contrast;
+            return false;
+        }
+        remembered.erase(stopped);
+    }
+    const auto stream_before = stream(player).seed();
     std::vector<std::vector<std::size_t>> garrison_rows(proposals.size());
     for (std::size_t i = 0; i < proposals.size(); ++i) garrison_rows[i].resize(input->types.at(proposals[i]).garrisons.size());
+    GalacticSelectionHangGuard hang_guard{endless_selections_.limit};
+    std::optional<Real> longest_build; // read only once a pick changes nothing
     for (;;) {
+        // WGA-443: while only one side of a plan with an escort group lacks strength, its places are filled first. Read before the
+        // pick; it holds for the chosen unit and the units it brings, and plays no part in the choice itself.
+        std::optional<bool> short_side; // true: the escort side
+        if (two_sides) if (const bool main_met = side_met(false); main_met != side_met(true)) short_side = main_met;
+        // The first of a proposal's teams, from its drawn start, that `takes` accepts; slots.size() without one.
+        const auto first_team = [&](std::size_t proposal, const auto& takes) {
+            const auto& own = teams[proposal];
+            for (std::size_t step = 0; step < own.size(); ++step)
+                if (const auto s = own[(starts[proposal] + step) % own.size()]; takes(s)) return s;
+            return slots.size();
+        };
         std::vector<gg::SelectionCandidate> candidates(proposals.size());
         std::vector<sim::EntityId> objects(proposals.size()), factories(proposals.size());
         std::vector<std::size_t> allocations(proposals.size(), slots.size()), contrast_rows(proposals.size(), input->contrast.size());
@@ -432,25 +520,31 @@ bool Engine::select_galactic_units(PlayerAi& player, const Goal& goal, Potential
             stage(gg::SelectionStage::tech, !best && facts.tech > input->player_tech
                 ? gg::rejected_estimate() : to_single(real(2) * real(facts.tech) / real(5)), !best && facts.tech > input->player_tech);
             if (candidate.stages[static_cast<std::size_t>(gg::SelectionStage::tech)].weight == gg::rejected_estimate()) continue;
+            // WGA-60: the score and the team are two separate scans. The first of its teams in plan order that can still take
+            // the unit gives the score; the first with room from the drawn start is recorded for it.
+            const auto admits = [&](const Slot& slot) {
+                return !facts.special_weapon || slot.force >= input->attachment_allowed.size()
+                    || input->attachment_allowed[slot.force].second;
+            };
             Real team_weight = gg::rejected_estimate();
-            for (std::size_t step = 0; step < teams[i].size(); ++step) {
-                const auto s = teams[i][(starts[i] + step) % teams[i].size()];
+            for (const auto s : teams[i]) {
                 const auto& slot = slots[s]; const auto& team = plan.taskforces[slot.force].teams[slot.team];
-                if (slot.force < input->attachment_allowed.size()) {
-                    const auto allowed = input->attachment_allowed[slot.force];
-                    if (facts.special_weapon && !allowed.second) continue;
-                }
+                if (!admits(slot)) continue;
                 if (team.percentage_based) {
                     // WGA-60: ignored-target percentage teams use cost and the
                     // target budget; ordinary targeted teams contribute one.
                     if (plan.ignore_target && !(to_single(slot.cost + facts.cost)
                         < to_single(resources(Real{}) * real(team.percentage) / real(100)))) continue;
-                    team_weight = real(1); allocations[i] = s; break;
+                    team_weight = real(1); break;
                 }
-                if (slot.count < team.max_count && team.max_count > 0) {
-                    team_weight = to_single(real(1) - real(slot.count) / real(team.max_count)); allocations[i] = s; break;
+                if (slot.count < team.max_count) {
+                    team_weight = to_single(real(1) - real(slot.count) / real(team.max_count)); break;
                 }
             }
+            allocations[i] = first_team(i, [&](std::size_t s) {
+                const auto& slot = slots[s]; const auto& team = plan.taskforces[slot.force].teams[slot.team];
+                return admits(slot) && (team.percentage_based || slot.count < team.max_count);
+            });
             stage(gg::SelectionStage::team, team_weight);
             if (team_weight == gg::rejected_estimate()) continue;
             if (best) stage(gg::SelectionStage::production, real(1) / real(2));
@@ -494,9 +588,8 @@ bool Engine::select_galactic_units(PlayerAi& player, const Goal& goal, Potential
             else if (!hero_stage) {
                 const auto* unit = best ? host_->view->find(best->object) : nullptr;
                 const Real power = to_single(info->combat_power * (unit ? unit->health : real(1)));
-                for (std::size_t row = 0; row < potential.current_contrast.size(); ++row) {
-                    if (input->contrast[row].channel != facts.channel
-                        || input->contrast[row].escort != plan.taskforces[slots[allocations[i]].force].escort) continue;
+                for (const bool escort : {false, true}) if (joins[i][escort ? 1 : 0]) for (std::size_t row = 0; row < potential.current_contrast.size(); ++row) {
+                    if (input->contrast[row].channel != facts.channel || input->contrast[row].escort != escort) continue;
                     const Real deficit = potential.current_contrast[row].force;
                     if (!(Real{} < deficit) || (!best && !(potential.target_contrast[row].force * potential.threshold < deficit))) continue;
                     const auto effectiveness = contrast_factor(*info, input->contrast[row].category);
@@ -537,25 +630,27 @@ bool Engine::select_galactic_units(PlayerAi& player, const Goal& goal, Potential
                     contrast_weight = to_single(contrast_weight + preference);
                 }
                 if (!(Real{} < contrast_weight)) {
-                    const auto& allocated = slots[allocations[i]];
-                    const auto& force = plan.taskforces[allocated.force];
-                    const auto& team = force.teams[allocated.team];
-                    const auto eligible_unclassified = breakdown_met(force.escort, facts.channel)
-                        && std::any_of(input->contrast.begin(), input->contrast.end(), [&](const auto& row) {
-                            const auto index = static_cast<std::size_t>(&row - input->contrast.data());
-                            return !row.category && row.channel == facts.channel && row.escort == force.escort && Real{} < potential.current_contrast[index].force;
-                        });
                     const auto missing_category = std::any_of(plan.required_categories.begin(), plan.required_categories.end(), [&](auto category_bits) {
                         return (info->category_bits & category_bits) && std::none_of(force_categories.begin(), force_categories.end(), [&](auto present) { return (present & category_bits) != 0; });
                     });
-                    // Retail: the zero-weight escapes apply only once the classified breakdown of this force kind
-                    // is met in every attempted domain; otherwise the candidate is rejected outright.
-                    bool kind_breakdown_met = true;
-                    for (const auto channel : {gc::ProductionDomain::ground, gc::ProductionDomain::space})
-                        if (attempted[static_cast<std::size_t>(channel)] && !breakdown_met(force.escort, channel)) kind_breakdown_met = false;
-                    if (!kind_breakdown_met || (!(current_cost < input->minimum_cost) && !eligible_unclassified && !missing_category
-                        && !(!team.percentage_based && allocated.count < team.min_count)
-                        && !(force_size[allocated.force] < force.minimum_size) && !(force_power[allocated.force] < force.minimum_force)))
+                    // Retail: the zero-weight escapes apply only once a side the unit can join has its classified breakdown met in
+                    // every attempted domain. One such side is enough for a needed cost or category and for a minimum of any team or
+                    // TaskForce this unit can join, also on the side that is still short (PL-26). Unclassified force counts per side.
+                    const auto has_strength = [&](bool escort) { return joins[i][escort ? 1 : 0] && side_met(escort); };
+                    const auto unclassified_left = [&](bool escort) {
+                        if (!has_strength(escort) || !breakdown_met(escort, facts.channel)) return false;
+                        for (std::size_t row = 0; row < input->contrast.size(); ++row)
+                            if (!input->contrast[row].category && input->contrast[row].channel == facts.channel
+                                && input->contrast[row].escort == escort && Real{} < potential.current_contrast[row].force) return true;
+                        return false;
+                    };
+                    const auto below_minimum = [&](std::size_t s) {
+                        const auto& slot = slots[s]; const auto& force = plan.taskforces[slot.force]; const auto& team = force.teams[slot.team];
+                        return (!team.percentage_based && slot.count < team.min_count)
+                            || force_size[slot.force] < force.minimum_size || force_power[slot.force] < force.minimum_force;
+                    };
+                    if (!(has_strength(false) || has_strength(true)) || !(current_cost < input->minimum_cost || missing_category
+                            || unclassified_left(false) || unclassified_left(true) || std::any_of(teams[i].begin(), teams[i].end(), below_minimum)))
                         contrast_weight = gg::rejected_estimate();
                 }
             }
@@ -572,17 +667,63 @@ bool Engine::select_galactic_units(PlayerAi& player, const Goal& goal, Potential
         if (!scores.best) break;
         const auto chosen = *scores.best; const auto type = proposals[chosen]; const auto& facts = input->types.at(type);
         if (allocations[chosen] == slots.size()) break;
-        auto& slot = slots[allocations[chosen]]; ++slot.count; slot.cost = to_single(slot.cost + facts.cost);
+        const auto& slot = slots[allocations[chosen]];
+        // For the hang guard: whether this pick changes anything a later refusal reads, besides the money. A paid pick under a time
+        // limit counts as a change, since money always ends those.
+        const bool paid = !plan.magic && Real{} < facts.cost;
+        bool changed = objects[chosen] || facts.structure || (paid && !(time_limit < Real{}))
+            || (!plan.magic && input->population_check && Real{} < facts.population)
+            || (Real{} < facts.cost && (current_cost < input->minimum_cost || Real{} < facts.hero_maximum_cost));
+        const auto contrast_before = potential.current_contrast;
+        const auto categories_before = force_categories[slot.force];
+        const auto seconds_before = current_seconds;
         current_cost = to_single(current_cost + facts.cost);
         ++selected_counts[type];
         if (!objects[chosen] && !plan.magic) required(production_fold.commit(production_request(type), executor(perception_executor_)));
         potential.units.push_back(type); potential.freestore.push_back(objects[chosen]);
         potential.sources.push_back(objects[chosen] ? 0 : 2); potential.producers.push_back(factories[chosen]); potential.pool_tokens.push_back(0);
         potential.taskforce_of_unit.push_back(slot.force); potential.team_of_unit.push_back(slot.team);
-        ++force_size[slot.force]; const auto* info = host_->type(type);
+        const auto* info = host_->type(type);
         const auto* unit = objects[chosen] ? host_->view->find(objects[chosen]) : nullptr;
         const auto power = to_single(info->combat_power * (unit ? unit->health : real(1)));
-        force_power[slot.force] = to_single(force_power[slot.force] + power); force_categories[slot.force] |= info->category_bits;
+        // WGA-443: the unit, then each unit it brings, joins the first of its teams from the drawn start that names the type and
+        // has room, on the side that lacks strength before the other. That can be another team than the recorded one. A carrier
+        // proposed for its squadrons takes no place in their team; the squadrons do. Categories always match.
+        const auto fill = [&](std::size_t s) { potential.places->push_back({slots[s].force, slots[s].team, potential.units.size() - 1}); };
+        const auto join = [&](const gc::TypeId member, const Real cost, const Real force) {
+            const auto room = [&](std::size_t candidate) {
+                const auto& open = slots[candidate]; const auto& team = plan.taskforces[open.force].teams[open.team];
+                return slot_named[candidate].contains(member) && (team.percentage_based || open.count < team.max_count);
+            };
+            auto s = slots.size();
+            if (short_side) s = first_team(chosen, [&](std::size_t candidate) {
+                return plan.taskforces[slots[candidate].force].escort == *short_side && room(candidate);
+            });
+            if (s == slots.size()) s = first_team(chosen, room);
+            if (s == slots.size()) return false;
+            auto& own = slots[s]; const auto& joined = plan.taskforces[own.force]; const auto& team = joined.teams[own.team];
+            changed |= !team.percentage_based || force_size[own.force] < joined.minimum_size
+                || (Real{} < force && force_power[own.force] < joined.minimum_force)
+                || (plan.ignore_target && Real{} < cost
+                    && own.cost < to_single(resources(Real{}) * real(team.percentage) / real(100)));
+            ++own.count; own.cost = to_single(own.cost + cost);
+            ++force_size[own.force]; force_power[own.force] = to_single(force_power[own.force] + force);
+            fill(s);
+            return true;
+        };
+        force_categories[slot.force] |= info->category_bits;
+        // The minimum strength of a TaskForce asks for the unit's full combat power; only the target's strength counts its damage.
+        if (!join(type, facts.cost, to_single(info->combat_power)) && hero_attachment && (facts.hero || scripted_heroes.contains(type))) {
+            ++slots[allocations[chosen]].count; // an attached hero counts in its team, not in the force totals
+            fill(allocations[chosen]);
+            changed |= !plan.taskforces[slot.force].teams[slot.team].percentage_based;
+        }
+        for (const auto& spawned : facts.garrisons) {
+            if (const auto* brought = host_->type(spawned.type)) force_categories[slot.force] |= brought->category_bits;
+            join(spawned.type, spawned.cost, spawned.power);
+        }
+        // WGA-443: the chosen type stays a candidate, also when it fills no team. As in the original only a refusal ends the
+        // selection; for such a unit that is the money, whose income counts no further than the goal's time limit.
         if (objects[chosen]) used.insert(objects[chosen]);
         else if (!plan.magic) { potential.cost = to_single(potential.cost + facts.cost); remaining = to_single(remaining - facts.population); }
         if (!objects[chosen] && facts.structure) {
@@ -639,11 +780,57 @@ bool Engine::select_galactic_units(PlayerAi& player, const Goal& goal, Potential
                     potential.current_contrast[total].force = spawned.all_main_domains
                         ? potential.current_contrast[total].force - spawned.power : to_single(potential.current_contrast[total].force - spawned.power);
         }
+        changed |= force_categories[slot.force] != categories_before;
+        for (std::size_t row = 0; row < contrast_before.size(); ++row)
+            changed |= Real{} < contrast_before[row].force && potential.current_contrast[row].force < contrast_before[row].force;
+        if (!changed && !longest_build) {
+            longest_build = Real{};
+            for (const auto& row : input->producers) longest_build = std::max(*longest_build, numeric::from_fixed(row.build_seconds));
+        }
+        const bool jumped = !changed && to_single(real(2) * *longest_build) < to_single(current_seconds - seconds_before);
+        if (hang_guard.endless(changed, jumped, to_single(current_budget - potential.cost))) {
+            endless_selections_.note(plan.name);
+            clear_roster(); // the original never gets a plan out of this selection, so there is none to stand
+            // A run that drew at random is not remembered: another run could end differently and would move the stream.
+            if (stream(player).seed() == stream_before) {
+                if (remembered.size() == GalacticStoppedSelection::remembered) remembered.erase(remembered.begin());
+                remembered.emplace_back(stopped_key, std::make_shared<const GalacticStoppedSelection>(
+                    GalacticStoppedSelection{*input, loop_reads(), potential.current_contrast}));
+            }
+            return false;
+        }
     }
     potential.valid = !needs() && (plan.ignore_target || !deficits())
         && (!(Real{} < input->maximum_cost) || !(input->maximum_cost < current_cost))
         && (!potential.units.empty() || std::any_of(plan.taskforces.begin(), plan.taskforces.end(), [](const auto& force) { return force.required; }));
     return potential.valid;
+}
+
+Engine::GalacticPlanShips Engine::galactic_plan_ships(const PlayerAi& player, const Plan& running, tactical::TypeId type) const {
+    GalacticPlanShips out;
+    const auto goal = std::find_if(player.active.begin(), player.active.end(), [&](const Goal& row) { return row.id == running.goal; });
+    if (goal == player.active.end() || !goal->potential) return out;
+    const auto& potential = *goal->potential;
+    const auto* actions = dynamic_cast<const galactic_ai::NativeActions*>(host_->galactic_execution.get());
+    const auto* store = actions && actions->qualified_freestore_available() ? &actions->qualified_freestore() : nullptr;
+    const auto* held = store ? store->reservations(player.player) : nullptr;
+    std::set<sim::EntityId> given;
+    for (const auto& task : player.tasks) {
+        const auto* force = taskforce(task.taskforce);
+        if (force && force->plan == running.id && task.type == type && task.source == 0 && task.object) given.insert(task.object);
+    }
+    out.given = given.size();
+    for (std::size_t unit = 0; unit < potential.units.size(); ++unit) {
+        const auto ship = potential.freestore[unit];
+        if (potential.sources[unit] != 0 || potential.units[unit] != type || !ship || given.contains(ship) || player.assigned.contains(ship)) continue;
+        // A lost ship, or one with a new owner, has left the free store.
+        const auto* actor = store ? nullptr : host_->view->find(ship);
+        if (store ? !store->contains(player.player, ship) : !actor || actor->owner != player.player) { ++out.gone; continue; }
+        // WGA-164: only the plan's own reservation gives out a ship. One whose reservation was released is not lost.
+        if (store) if (const auto row = held->find(ship); row == held->end() || row->second != potential.id) continue;
+        ++out.present;
+    }
+    return out;
 }
 
 void Engine::service_galactic_execution(PlayerAi& player) {
@@ -672,11 +859,66 @@ void Engine::service_galactic_execution(PlayerAi& player) {
         task.state_entered = static_cast<std::uint64_t>(frame_);
         mark_native_state_changed();
         mark_galactic_tasks_changed();
+        if (task.failed) signal_production_failed(player, task);
+    };
+    // WGA-351: every purchase that fails on its own tells its TaskForce here, at once.
+    const auto fail = [&](BuildTask& task) {
+        task.finished = task.failed = true;
+        mark_galactic_tasks_changed();
+        signal_production_failed(player, task);
+    };
+    // A finished structure or base: it stands on its planet, in no fleet and on no surface.
+    const auto stands_on_planet = [](const galactic_ai::NativeActions& actions, sim::EntityId object) {
+        const auto snapshot = actions.snapshot();
+        return snapshot->production() && std::any_of(snapshot->production()->planets.begin(), snapshot->production()->planets.end(),
+            [&](const auto& planet) { return std::any_of(planet.objects.begin(), planet.objects.end(), [&](const auto& row) { return row.id == object; }); });
+    };
+    const auto waiting = service_galactic_build_queues(player);
+    // Another open request of the plan for this type has one chance less once a ship was given out (WGA-341).
+    const auto take_chances = [&](const BuildTask& task, const Plan& running) {
+        for (auto& other : player.tasks) {
+            if (&other == &task || other.type != task.type || other.source != 0 || other.finished || other.object
+                || !SharedShip::has_chances(other.pool_token) || other.pool_token == SharedShip::chances(0)) continue;
+            const auto* force = taskforce(other.taskforce);
+            if (force && force->plan == running.id) other.pool_token -= SharedShip::chances(1) - SharedShip::chances(0);
+        }
+    };
+    // Whether a look that found no ship goes on to buy one: the other requests of its plan got every ship that was there when it was
+    // registered. A ship that was lost since is no reason: the request waits.
+    const auto lost_race = [&](const BuildTask& task, const Plan& running) {
+        if (SharedShip::has_chances(task.pool_token)) return task.pool_token == SharedShip::chances(0);
+        // A task of a save made before the chances: as many looks buy as there are beyond the ships, once one ship was given out.
+        const auto extra = SharedShip::extra_looks(task.pool_token);
+        if (!extra) return false;
+        std::uint64_t bought{}; bool given{};
+        for (const auto& other : player.tasks) {
+            const auto* force = &other == &task ? nullptr : taskforce(other.taskforce);
+            if (!force || force->plan != running.id || other.type != task.type) continue;
+            if (other.source == 2) bought += other.pool_token == task.pool_token || other.pool_token == SharedShip::lost;
+            else if (other.object) given = true;
+        }
+        return given && bought < extra;
+    };
+    // Such a look was chosen without a producer. The planet queues find one (WGA-521..524); without them the best one is looked for when
+    // the order is placed, as in a selection.
+    const auto find_producer = [&](const BuildTask& task, const Plan& running) -> sim::EntityId {
+        const auto* goal = find_goal(player, running.goal);
+        if (!goal) return 0;
+        const auto input = galactic_selection(player, *goal, plans_[running.definition]);
+        if (!input) return 0;
+        const auto type = input->types.find(task.type);
+        if (type == input->types.end()) return 0;
+        if (type->second.structure || type->second.base) return running.target_object;
+        const gg::ProducerIndex producers(input->producers, player.player);
+        gg::ProductionRequest request; request.type = task.type; request.channel = type->second.channel;
+        const auto probe = required(gg::ProductionFold(producers).probe(request, executor(perception_executor_)));
+        return probe.feasible ? probe.producer : 0;
     };
     for (auto& task : player.tasks) {
-        touched[task.block].push_back(task_index++);
+        const auto index = task_index++;
+        touched[task.block].push_back(index);
         ++facts.work.indexed_tasks;
-        if (task.finished) continue;
+        if (task.finished || waiting.contains(index)) continue;
         // Native purchases and other task kinds may publish changed production
         // facts. Their ordered admission must precede the next preparation.
         if (task.source != 0) facts.stages.clear();
@@ -690,25 +932,10 @@ void Engine::service_galactic_execution(PlayerAi& player) {
         if (task.source == 2) {
             if (task.galactic_assembly != BuildTask::GalacticAssembly::none) continue;
             if (task.completion == 0) {
-                galactic_ai::ActionRequest request;
-                request.kind = plans_[running->definition].magic ? galactic_ai::ActionKind::magic : galactic_ai::ActionKind::produce;
-                request.player = player.player; request.plan = running->id;
-                request.taskforce = task.taskforce; request.block = task.block;
-                request.type = task.type; request.target = task.producer;
-                if (!request.target) request.target = running->target_object;
-                if (!request.target || !host_->galactic_execution->supports(request.kind)) { task.finished = task.failed = true; continue; }
-                const auto admitted = required(host_->galactic_execution->admit(request));
-                if (!admitted.admitted || !admitted.request) { task.finished = task.failed = true; continue; }
-                task.completion = admitted.request; task.issued = static_cast<std::uint64_t>(frame_);
-                task.state_entered = task.issued;
-                mark_galactic_tasks_changed();
-                if (auto* actions = dynamic_cast<galactic_ai::NativeActions*>(host_->galactic_execution.get()); actions && request.kind == galactic_ai::ActionKind::produce) {
-                    const auto purchase = actions->purchases().find(task.completion);
-                    if (purchase == actions->purchases().end()) throw std::runtime_error("accepted task has no producer association");
-                    task.associated_producer = purchase->second.producer;
-                }
-                task.acknowledged = true; // admission, never a completion signal
-                record(running, player.player, "build_admitted", std::to_string(admitted.request));
+                give_extra_price(player, task, *running);
+                const bool lost_look = SharedShip::extra_looks(task.pool_token) != 0 || task.pool_token == SharedShip::lost;
+                const auto producer = lost_look ? find_producer(task, *running) : task.producer ? task.producer : running->target_object;
+                if (!start_galactic_build(player, task, *running, producer)) { fail(task); continue; }
             }
             if (plans_[running->definition].magic) {
                 task.object = task.completion; task.finished = true;
@@ -729,7 +956,9 @@ void Engine::service_galactic_execution(PlayerAi& player) {
                 if (!task.failed && task.object && task.staging) {
                     auto* actions = dynamic_cast<galactic_ai::NativeActions*>(host_->galactic_execution.get());
                     if (actions && actions->assembly_location(player.player, task.object)) begin_assembly(task, *actions);
+                    else if (actions && !stands_on_planet(*actions, task.object)) task.failed = true; // the built unit is gone already
                 }
+                if (task.failed && task.galactic_assembly == BuildTask::GalacticAssembly::none) signal_production_failed(player, task);
             }
         } else if (task.source == 0) {
             if (task.galactic_assembly != BuildTask::GalacticAssembly::none) continue;
@@ -766,12 +995,25 @@ void Engine::service_galactic_execution(PlayerAi& player) {
                 if (assigned == galactic_ai::FreestoreAssignment::waiting) { task.object = 0; continue; }
                 if (assigned == galactic_ai::FreestoreAssignment::failed) task.object = 0;
             }
-            task.finished = true; task.failed = task.object == 0;
-            if (task.object && task.staging) {
+            if (!task.object) {
+                // WGA-341: a ship was lost after the request was registered. The request stays open: it buys nothing, takes no money
+                // and does not fail. It ends with its plan.
+                if (!lost_race(task, *running) && galactic_plan_ships(player, *running, task.type).gone) continue;
+                // WGA-164/341: every ship went to another request or refused this one (its reservation was released, or another plan
+                // holds it). The look ends here without a failure; from the next service on it waits for a planet like any purchase.
+                if (!SharedShip::extra_looks(task.pool_token)) task.pool_token = SharedShip::lost;
+                task.source = 2; task.allocated = false; task.state_entered = static_cast<std::uint64_t>(frame_);
+                give_extra_price(player, task, *running);
+                continue;
+            }
+            if (goal->potential && std::find(goal->potential->freestore.begin(), goal->potential->freestore.end(), task.object)
+                    != goal->potential->freestore.end()) take_chances(task, *running);
+            task.finished = true; task.failed = false;
+            if (task.staging) {
                 if (!actions) throw std::runtime_error("staged freestore assignment requires its native assembly owner");
                 begin_assembly(task, *actions);
             }
-        } else { task.finished = task.failed = true; }
+        } else fail(task);
         if ((task.finished || task.galactic_assembly == BuildTask::GalacticAssembly::assigned) && !task.failed && task.object) {
             if (player.assigned.contains(task.object) && player.assigned.at(task.object) != task.taskforce)
                 throw std::runtime_error("galactic completion object belongs to another taskforce");
@@ -791,17 +1033,7 @@ void Engine::service_galactic_execution(PlayerAi& player) {
             done = done && task.finished; failed = failed || task.failed;
         }
         if (done) {
-            const bool newly_failed = failed && !block->second.finished;
             block->second.finished = true; block->second.result = !failed;
-            if (newly_failed) for (const auto index : tasks) {
-                const auto& task = player.tasks[index];
-                ++facts.work.failure_tasks;
-                if (task.galactic_assembly != BuildTask::GalacticAssembly::failed) continue;
-                const auto* force = taskforce(task.taskforce);
-                const auto* running = force ? plan(force->plan) : nullptr;
-                if (running) emit_call(*running, *force, "Production_Failed", {Value{authoritative::Handle{handle_type, task.type}}});
-                break;
-            }
         }
     }
 }

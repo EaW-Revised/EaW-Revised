@@ -179,6 +179,9 @@ public:
     core::Result<void> on_departure(net::PeerIndex peer, std::uint64_t tick) override { return monitor->on_departure(peer, tick); }
     std::vector<net::PeerIndex> waiting_for_peers() const override { return monitor->waiting_for_peers(); }
     std::vector<net::PeerIndex> false_match_ends() const override { return monitor->false_match_ends(); }
+    core::Result<void> settle_match_ends(std::span<const net::PeerIndex> lost = {}) override { return monitor->settle_match_ends(lost); }
+    bool unproven_match_end(net::PeerIndex peer) const override { return monitor->unproven_match_end(peer); }
+    std::uint64_t peers_ahead() const override { return monitor->peers_ahead(); }
     bool frozen() const override { return monitor->frozen(); }
     bool ready_for_resync() const override { return monitor->ready_for_resync(); }
     std::optional<std::uint64_t> deferred_resync_frontier() const override { return monitor->deferred_resync_frontier(); }
@@ -187,6 +190,7 @@ public:
         return monitor->on_link_repair(peer, std::move(ownership));
     }
     bool may_step() const override { return advance_allowed && monitor->may_step(); }
+    bool may_advance() const override { return advance_allowed; }
     core::Result<void> on_reconnect(std::uint64_t tick, std::string_view hash, std::span<const net::PeerIndex> inactive) override {
         return monitor->on_reconnect(tick, hash, inactive);
     }
@@ -255,6 +259,7 @@ public:
         const std::lock_guard lock(mutex_);
         if (!session_ended_ && remove_pressed_.size() < net::max_match_seats) remove_pressed_.push_back(seat);
     }
+    [[nodiscard]] bool is_host() const { return transport_.self() == 0; }
     [[nodiscard]] sim::SeatId local_seat() const {
         return transport_.self() < options_.seats.size() ? options_.seats[transport_.self()].seat : sim::SeatId{};
     }
@@ -301,7 +306,10 @@ public:
         const bool private_candidate = recovery_incident_ && (transport_.self() == recovery_incident_->target
             || recovery_incident_->local_published || recovery_incident_->commit_seen);
         const bool published = recovery_incident_ && recovery_incident_->local_published;
-        if (!session_->pump_galactic_recovery(private_candidate, published)) {
+        // Only a player on the way back gives up over what somebody sends, and only over its source.
+        const auto needed = recovery_incident_ && transport_.self() == recovery_incident_->target
+            ? std::optional{recovery_incident_->source} : std::nullopt;
+        if (!session_->pump_galactic_recovery(private_candidate, published, needed)) {
             quarantine_live_recovery(net::GalacticRecoveryRefusal::limit);
             refuse_all("recovery_quarantined");
             return Tick::success(std::nullopt);
@@ -385,7 +393,7 @@ public:
                 auto boundary = capture.frontier.tick == game->completed_tick()
                     ? core::Result<campaign::HistoryBoundary>::success(capture.frontier) : game->history_frontier();
                 const bool writer = active_save_ && active_save_->producer == local_seat();
-                finished_ = FinishedCapture{capture.timings, writer, game->completed_tick(), {}};
+                current_save_line_.report.capture = capture.timings;
                 auto shared = std::make_shared<const std::vector<std::uint8_t>>(std::move(capture.bytes));
                 // Scheduled before the base is retained: the base records that its returner rebases like the survivors.
                 if (boundary) game->schedule_history_rebase(boundary.value());
@@ -393,17 +401,21 @@ public:
                 if (!boundary) return core::Result<void>::failure(boundary.error());
                 const bool copy = !writer && active_save_ && keeps_copy(*active_save_);
                 if (writer || copy) {
-                    finished_.times = std::make_shared<platform::SaveWriteTimes>();
+                    current_save_line_.times = std::make_shared<platform::SaveWriteTimes>();
                     agreed_save_ = platform::AgreedGameSave{*active_save_, game->completed_tick(),
                         writer ? *shared : std::vector<std::uint8_t>{}, {}, false,
-                        std::make_shared<checkpoint::Checkpoint>(std::move(capture.container)), finished_.times,
+                        std::make_shared<checkpoint::Checkpoint>(std::move(capture.container)), current_save_line_.times,
                         copy ? std::optional{local_seat()} : std::nullopt};
                 }
                 active_save_.reset();
                 committed_save_tick_ = game->completed_tick();   // #8828 D: every peer commits at the same agreed tick
                 return core::Result<void>::success();
             };
-            callbacks.report = [this](const net::CheckpointReport& report) { on_save_report(report); };
+            callbacks.report = [this](const net::CheckpointReport& report) {
+                // A timing transition can refuse the barrier inside the pump that produces its request event.
+                if (diagnostics_.sink && !report.agreed && !active_save_) early_save_refusal_ = report;
+                else on_save_report(report);
+            };
             callbacks.refused = [this, game](core::Diagnostic error) {
                 if (active_save_ && active_save_->producer == local_seat()) {
                     const bool busy = error.code == net::session_errors::capture_busy;
@@ -488,6 +500,19 @@ public:
                 if (event.kind != galactic::GalacticEventKind::save_requested) continue;
                 // Any human seat may request a save. One barrier runs at a time: a request that lands while another is
                 // in flight is the same on every peer, and only its own producer retries it.
+                if (diagnostics_.sink && !active_save_ && (session_->checkpoint_pending() || early_save_refusal_)) {
+                    current_save_line_ = {};
+                    auto& row = current_save_line_.report;
+                    row.requester = event.producer;
+                    row.writer = event.producer == local_seat();
+                    if (context.save_filename && (row.writer || keeps_copy(event))) {
+                        try { row.filename = context.save_filename(event, !row.writer); } catch (...) {} // Logging cannot block a save.
+                    }
+                    if (early_save_refusal_) {
+                        on_save_report(*early_save_refusal_);
+                        early_save_refusal_.reset();
+                    }
+                }
                 if (session_->checkpoint_pending() && !active_save_) active_save_ = event;
                 else if (event.producer == local_seat()) publish_failed_save(platform::AgreedGameSave{event, context.game.completed_tick(), {},
                     make_diagnostic(net::session_errors::capture_busy, "Save failed: a roster or timing agreement overlaps capture."), true});
@@ -592,8 +617,10 @@ public:
     }
     [[nodiscard]] std::optional<platform::AgreedGameSave> take_agreed_save() {
         if (pending_save_line_ && pending_save_line_->times && pending_save_line_->times->done.load(std::memory_order_acquire)) flush_save_line();
-        // A busy refusal is retried once the transition that caused it has settled, not on every tick of a long one.
-        if (!held_retries_.empty() && !agreed_save_ && !session_->transition_pending()) {
+        // A busy refusal is retried once the transition that caused it has settled, not on every tick of a long one. A return whose
+        // fence is named is one too (#11426): a request given at the fence, or before the new core applied the rejoin, is refused for good.
+        const bool returning = (recovery_incident_ && recovery_incident_->barrier) || (session_ && session_->recovery_rejoin_pending());
+        if (!held_retries_.empty() && !agreed_save_ && !returning && !session_->transition_pending()) {
             agreed_save_ = std::move(held_retries_.front()); held_retries_.pop_front();
         }
         return std::exchange(agreed_save_, {});
@@ -602,18 +629,14 @@ public:
     // state. A refusal prints at once; an agreed save prints at the commit, except on a peer that writes a file (the requester, and
     // every peer for a prebattle autosave), where it waits for that disk write.
     void on_save_report(const net::CheckpointReport& report) {
-        if (!diagnostics_.sink) { finished_ = {}; return; }
-        platform::SaveAgreementReport row;
+        auto line = std::exchange(current_save_line_, {});
+        if (!diagnostics_.sink) return;
+        auto& row = line.report;
         row.barrier = report; row.tick = adapter_->completed_tick();
-        if (report.agreed) { row.capture = finished_.timings; row.writer = finished_.writer; }
-        else {
-            if (capture_) row.capture = capture_->timings;
-            row.writer = active_save_ && active_save_->producer == local_seat();
-        }
+        if (!report.agreed && capture_) row.capture = capture_->timings;
         diagnostics_.tick = row.tick;
-        if (report.agreed && finished_.times) { flush_save_line(); pending_save_line_ = PendingSaveLine{std::move(row), finished_.times}; }
+        if (report.agreed && line.times) { flush_save_line(); pending_save_line_ = std::move(line); }
         else emit_save_line(row, nullptr);
-        finished_ = {};
     }
     void emit_save_line(const platform::SaveAgreementReport& row, const platform::SaveWriteTimes* times) {
         if (!diagnostics_.sink) return;
@@ -1499,16 +1522,10 @@ private:
     std::vector<platform::LiveGameOrder> deferred_orders_; // orders given while a save barrier was open (#8802), driver thread only
     // The agreed capture between the barrier's capture and its commit or refusal (#8828), simulation thread only.
     std::optional<checkpoint::GameCapture> capture_;
-    // What the commit hands the per-save log line: the capture phase times, the role, and the disk times of a file.
-    struct FinishedCapture {
-        checkpoint::GameCaptureTimings timings;
-        bool writer{};
-        std::uint64_t tick{};
-        std::shared_ptr<platform::SaveWriteTimes> times;
-    };
-    FinishedCapture finished_;
-    // The line of a peer that writes a file waits for the disk; every other line goes out at once.
+    // Keep the request identity through commit (which clears active_save_) and any asynchronous disk write.
     struct PendingSaveLine { platform::SaveAgreementReport report; std::shared_ptr<platform::SaveWriteTimes> times; };
+    PendingSaveLine current_save_line_;
+    std::optional<net::CheckpointReport> early_save_refusal_;
     std::optional<PendingSaveLine> pending_save_line_;
     std::optional<platform::AgreedGameSave> agreed_save_;
     std::atomic<bool> save_barrier_open_{}; // #8954: written by the simulation thread at the start of a drive and after its pump
@@ -1638,6 +1655,7 @@ std::future<net::GalacticRecoveryRefusal> GalacticLanMatch::publish_recovery(net
 GalacticLanView GalacticLanMatch::view() const { return state_->view(); }
 std::uint64_t GalacticLanMatch::clock_events() const noexcept { return state_->clock_events(); }
 std::uint64_t GalacticLanMatch::pause_notice_revision() const noexcept { return state_->pause_notice_revision(); }
+bool GalacticLanMatch::is_host() const { return state_->is_host(); }
 sim::SeatId GalacticLanMatch::local_seat() const { return state_->local_seat(); }
 std::shared_ptr<net::MatchChatHub> GalacticLanMatch::chat_hub() const { return state_->chat_hub(); }
 void GalacticLanMatch::configure_recovery_restore(net::GalacticRecoveryWorker::Restore restore) {

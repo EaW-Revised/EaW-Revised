@@ -48,6 +48,10 @@ include("${EAWR_ROOT}/cmake/EawrReserveGuard.cmake")
 include("${EAWR_ROOT}/cmake/EawrMsvcGuard.cmake")
 # Land skirmish (#3776 L3): the skirmish setup and LAN lobby list land maps and start a land battle. OFF in
 # release builds, so the shipped setup screen stays byte-identical; ON only in the dev-land preset or with -D.
+option(EAWR_ENABLE_KIT_FLEET_GROUPING "Default Keep fleets together on in owner kits" OFF)
+if(EAWR_ENABLE_KIT_FLEET_GROUPING)
+    add_compile_definitions(EAWR_KIT_FLEET_GROUPING=1)
+endif()
 option(EAWR_ENABLE_LAND_SKIRMISH "Offer land maps in the skirmish setup and LAN lobby" OFF)
 if(EAWR_ENABLE_LAND_SKIRMISH)
     add_compile_definitions(EAWR_LAND_SKIRMISH=1)
@@ -270,19 +274,27 @@ if(EAWR_VIEWER_OUTPUT_DIR)
 endif()
 set(PROJECT_BIN "${PROJECT_OUTPUT}/bin")
 file(MAKE_DIRECTORY "${PROJECT_OUTPUT}/common")
+# The film player's and the shader translator's own processes (docs/behaviour/shader-helper.md) in a source tree and on the graphics
+# hosts. An installed game uses EAWR.exe for both, and the packager leaves these programs out.
 if(WIN32)
-    add_executable(eawr_bink_helper bink_helper/main.cpp "${EAWR_ROOT}/src/presentation/godot/ui/bink_movie.cpp")
+    add_executable(eawr_bink_helper bink_helper/main.cpp bink_helper/serve.cpp "${EAWR_ROOT}/src/presentation/godot/ui/bink_movie.cpp")
     target_compile_features(eawr_bink_helper PRIVATE cxx_std_20)
     target_link_libraries(eawr_bink_helper PRIVATE Threads::Threads)
     set_target_properties(eawr_bink_helper PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "$<1:${PROJECT_OUTPUT}/common>")
     add_dependencies(eawr_viewer eawr_bink_helper)
-    # The shader translator's own process (docs/behaviour/shader-helper.md).
-    add_executable(eawr_shader_helper shader_helper/main.cpp)
+    add_executable(eawr_shader_helper shader_helper/main.cpp shader_helper/serve.cpp)
     target_compile_features(eawr_shader_helper PRIVATE cxx_std_20)
     target_link_libraries(eawr_shader_helper PRIVATE eawr_viewer_core)
     set_target_properties(eawr_shader_helper PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "$<1:${PROJECT_OUTPUT}/common>")
+    # They are started with DETACHED_PROCESS into a job that allows one process, so they get no
+    # console at all. A console subsystem program would still need a conhost.exe the job may
+    # not be allowed to start, which may hang it before wmain; the helpers talk only through
+    # shared memory and need no console. Build them GUI subsystem, keeping wmain as the entry point.
+    foreach(helper IN ITEMS eawr_bink_helper eawr_shader_helper)
+        target_link_options(${helper} PRIVATE /SUBSYSTEM:WINDOWS /ENTRY:wmainCRTStartup)
+    endforeach()
     add_dependencies(eawr_viewer eawr_shader_helper)
 endif()
 configure_file("${EAWR_ROOT}/prototypes/common/scene.json"

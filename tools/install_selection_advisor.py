@@ -29,6 +29,7 @@ REPO_LAYER_FILES = {
     "Data/XML/RevisedMpRoster.xml": "revised_build_tray/RevisedMpRoster.xml",
     "Data/XML/RevisedTweaks.xml": "revised_tweaks/RevisedTweaks.xml",
     "Data/XML/RevisedFeatures.xml": "revised_features/RevisedFeatures.xml",
+    "Data/XML/RevisedFixes.xml": "revised_fixes/RevisedFixes.xml",
     "Data/XML/RevisedIncomeBreakdown.xml": "revised_income_breakdown/RevisedIncomeBreakdown.xml",
     "Data/XML/RevisedLightScale.xml": "revised_light_scale/RevisedLightScale.xml",
     # The Revised logo the launcher shows for the built-in Revised row (Revised/ is the first folder it looks in, an .ico
@@ -55,7 +56,8 @@ KNOWN_TEMPLATES = {
     "RevisedMpChat.xml": frozenset(),
     "RevisedMpRoster.xml": frozenset(),
     "RevisedTweaks.xml": frozenset(),
-    "RevisedFeatures.xml": frozenset(),
+    "RevisedFeatures.xml": frozenset({"f78aeba9ff901904b364d8ef85852b5c76a71c5e3e8080dfce1adf6db956a98d"}),
+    "RevisedFixes.xml": frozenset(),
     "RevisedIncomeBreakdown.xml": frozenset(),
     "RevisedLightScale.xml": frozenset(),
     "revised.ico": frozenset(),

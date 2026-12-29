@@ -88,12 +88,27 @@ void neutralization() {
     w = fixture(); a = neutral_ability();
     for (bool actor_named : {false, true}) for (bool target_named : {false, true})
         for (bool ability_flag : {false, true}) for (bool permission : {false, true}) {
-            w.objects[0].named = actor_named; w.objects[2].named = target_named;
+            w.objects[0].named = actor_named; w.objects[2].named = target_named; w.objects[2].generic = !target_named;
             a.major = target_named ? ability_flag : true; a.minor = target_named ? true : ability_flag;
             w.objects[2].major_allowed = actor_named ? permission : true;
             w.objects[2].minor_allowed = actor_named ? true : permission;
             check(prepare(w, a).choices[0].valid == (ability_flag && permission), "two-sided major/minor matrix");
         }
+    // #13400: a target with neither mark has no class gate and no class factor; the permission stays.
+    w = fixture(); a = neutral_ability(); a.major = a.minor = false; a.major_modifier = f("3"); a.minor_modifier = f("2");
+    w.objects[2].named = false; w.planets[0].current_allegiance = 3; w.planets[0].model.transition.current = {};
+    check(prepare(w, a).choices[0].valid && prepare(w, a).choices[0].price == f("100"), "an unmarked target needs no capability and has no class factor");
+    w.objects[2].major_allowed = false; check(!prepare(w, a).choices[0].valid, "an unmarked target still has to permit the actor");
+    w.objects[2].generic = true; w.objects[2].major_allowed = true;
+    check(!prepare(w, a).choices[0].valid && prepare(w, a).choices[0].price == f("200"), "a generic target needs the minor capability");
+    // A target with both marks needs both capabilities; its price is that of a named one.
+    w.objects[2].named = true;
+    for (bool major : {false, true}) for (bool minor : {false, true}) {
+        a.major = major; a.minor = minor;
+        w.objects[2].generic = false; const auto named_price = prepare(w, a).choices[0].price;
+        w.objects[2].generic = true; const auto both = prepare(w, a).choices[0];
+        check(both.valid == (major && minor) && both.price == named_price, "a target with both marks needs both capabilities at the named price");
+    }
     w = fixture(); a = neutral_ability(); a.actor_absence.low = {}; a.target_absence.high = f("-1");
     auto defaults = prepare(w, a).choices[0];
     check(defaults.actor_absence == f("360") && defaults.target_absence == f("360"), "nonpositive range endpoint defaults");
@@ -108,7 +123,7 @@ void neutralization() {
     check(event(r, Effect::attribution).type == 250 && event(r, Effect::schedule).bypass_parent, "current victim attribution and target scheduling bypass");
     check(!w.objects[0].present && !w.objects[1].present && !w.objects[2].present && !w.objects[3].present && w.objects[4].present, "immediate transports removed, enclosing fleet retained");
     check(position(r, Effect::neutralized) < position(r, Effect::debit) && w.neutralizations[{202, 3}] == 1, "scoring before debit and current attacker history");
-    w = fixture(); c = prepare(w).choices[0]; w.objects[0].named = false; w.planets[0].auto_capture_minor = true;
+    w = fixture(); c = prepare(w).choices[0]; w.objects[0].named = false; w.objects[0].generic = true; w.planets[0].auto_capture_minor = true;
     r = h::neutralize(w, c).value(); check(!r.success && r.refusal == Refusal::captured && w.objects[2].present && w.objects[1].present && !has(r, Effect::debit), "generic capture false, direct actor removal only");
     for (auto reason : {Refusal::actor, Refusal::planet, Refusal::target, Refusal::invalid_option, Refusal::credits}) {
         w = fixture(); c = prepare(w).choices[0];
@@ -127,6 +142,8 @@ void neutralization() {
     w = fixture(); w.planets[0].orbit.clear(); auto& s = w.planets[0].siphon;
     s.fiscal = {true, 2, f("0.5"), 100}; s.source_type = 201; s.company_type = 202; s.neutralization_cost = f("100");
     c = prepare(w).choices[0]; check(c.siphon, "active siphon target outlives deployment hero");
+    s.neutralization_cost = {}; c = prepare(w).choices[0]; check(c.siphon && c.valid && c.price == h::one, "an unpriced siphon costs the floor");
+    s.neutralization_cost = f("100"); c = prepare(w).choices[0];
     s.source_type = 300; s.company_type = 301; s.fiscal.recipient = 3;
     r = h::neutralize(w, c).value();
     check(r.success && event(r, Effect::neutralized).type == 202 && event(r, Effect::end_siphon).type == 300 && !s.fiscal.active, "replacement siphon allowed, prepared score/company and current source feedback");
@@ -176,7 +193,7 @@ void sabotage() {
     r = h::sabotage_ai(w, 10, 30, f("2"), 0).value();
     check(r.success && !w.planets[0].ground[0].present && w.accounts[0].base.player.credits == Fixed{}, "the direct route takes a structure without a price, even with no credits");
     h::consume_success(w, 10, true, f("360"), r); check(r.consumed && !w.objects[0].present && w.objects[1].present, "generic host consumes only actor after AI success");
-    w = fixture(); w.objects[0].named = false; w.planets[0].auto_capture_minor = true;
+    w = fixture(); w.objects[0].named = false; w.objects[0].generic = true; w.planets[0].auto_capture_minor = true;
     r = h::sabotage_ai(w, 10, 30, f("2"), 0).value(); check(r.success && r.refusal == Refusal::captured && w.planets[0].ground[0].present, "legacy sabotage auto-capture returns true");
 }
 h::TheftAbility theft_ability() {
@@ -236,7 +253,7 @@ void theft() {
             && w.accounts[0].base.player.credits == f("99900") && !has(r, Effect::advance_tech),
             "WGEP-148 at/above maximum still debits, unlocks and consumes without tech increment");
     }
-    w = fixture(); w.objects[0].named = false; w.planets[0].auto_capture_minor = true;
+    w = fixture(); w.objects[0].named = false; w.objects[0].generic = true; w.planets[0].auto_capture_minor = true;
     r = h::steal(w, c, {}, 1).value(); check(!r.success && !has(r, Effect::debit) && event(r, Effect::schedule).value == Fixed{}, "slicer capture zero default request without purchase");
     w = fixture(); a = theft_ability(); p = h::prepare_theft(w, 10, 30, std::span<const h::Technology>(types.data(), 1), a, {}).value();
     check(p.choices[0].advance && h::select_theft_ai(w, p, 0)->advance, "whole prepared list one-item advance flag");
@@ -249,13 +266,13 @@ void theft() {
 }
 void siphon_and_spy() {
     auto w = fixture(); h::SiphonAbility a{{f("0.5"), f("0.5")}, 5};
-    w.objects[0].neutralization_cost = f("100"); w.objects[0].major_allowed = false;
+    w.objects[0].neutralization_cost = f("100"); w.objects[0].major_allowed = false; w.objects[0].generic = true;
     w.planets[0].siphon.neutralization_cost = f("999");
     auto r = h::deploy_siphon(w, 10, 30, a, {}, 100, 1350).value();
     check(r.success && w.objects[0].present && !has(r, Effect::debit), "stock smuggler five-cycle deployment no action debit");
     auto& s = w.planets[0].siphon;
     check(s.fiscal.end == 6850 && s.fiscal.recipient == 1 && s.fiscal.fraction == f("0.5") && s.source_type == 100 && s.company_type == 101 && s.accumulated == Fixed{} && !s.discovered, "copied source/transport/fiscal metadata");
-    check(s.neutralization_cost == f("100") && s.named && !s.major_allowed, "deployment replaces prior neutralization source metadata");
+    check(s.neutralization_cost == f("100") && s.named && s.generic && !s.major_allowed, "deployment replaces prior neutralization source metadata");
     h::consume_success(w, 10, true, f("300"), r); check(r.consumed && s.fiscal.active && s.company_type == 101, "siphon identity outlives consumption");
     w = fixture(); a = {{f("0.45"), f("0.65")}, 2};
     r = h::deploy_siphon(w, 10, 30, a, f("0.5"), 100, 1350).value();
@@ -265,8 +282,10 @@ void siphon_and_spy() {
     check(!r.success && w.planets[0].siphon.fiscal.active && has(r, Effect::deregister_target), "owner mismatch deregisters without terminating");
     w.objects[0].owner = 1; check(h::remove_siphon(w, 10, 30).success && !w.planets[0].siphon.fiscal.active, "recipient identity removal");
     w = fixture(); w.objects[0].named = false; w.planets[0].prevent_minor_siphon = true;
+    check(h::deploy_siphon(w, 10, 30, a, f("0.5"), 0, 1).value().success, "minor prevention lets a hero with neither mark go on");
+    w = fixture(); w.objects[0].generic = true; w.planets[0].prevent_minor_siphon = true;
     check(h::deploy_siphon(w, 10, 30, a, f("2"), 0, 1).value().refusal == Refusal::prevented, "minor prevention before sampling");
-    w.planets[0].prevent_minor_siphon = false; w.planets[0].auto_capture_minor = true;
+    w.planets[0].prevent_minor_siphon = false; w.objects[0].generic = true; w.planets[0].auto_capture_minor = true;
     r = h::deploy_siphon(w, 10, 30, a, f("2"), 0, 1).value(); check(r.refusal == Refusal::captured && !has(r, Effect::register_target), "ground siphon capture precedes sample/helper");
     w = fixture(); w.objects[0].parent = 0;
     r = h::deploy_siphon(w, 10, 30, a, {}, 0, 1).value();
@@ -345,10 +364,30 @@ void hacking_and_destruction() {
     check(h::political_protection(w, 10, 30, false, 700).success && w.planets[0].political_sources.contains(701), "ability source removal preserves sibling");
     check(!h::political_protection(w, 10, 30, true, 702, false).success, "host appropriation refusal");
 }
+// WGCH-25/31/39: only the generic mark lets a planet with the flag capture the acting hero, whatever the action.
+void capture_marks() {
+    const std::vector<h::Technology> types{{50, 1, 3, true, true, false, f("100")}};
+    const h::SiphonAbility siphon{{f("0.5"), f("0.5")}, 5};
+    for (const bool named : {false, true}) for (const bool generic : {false, true}) for (const bool flag : {false, true}) {
+        const auto world = [&] {
+            auto w = fixture(); w.objects[0].named = named; w.objects[0].generic = generic; w.planets[0].auto_capture_minor = flag; return w;
+        };
+        const auto as_expected = [&](const h::Outcome& r) { return (r.refusal == Refusal::captured) == (generic && flag); };
+        auto w = world(); const auto hunt = prepare(w).choices[0];
+        check(as_expected(h::neutralize(w, hunt).value()) && w.objects[2].present == (generic && flag), "neutralization capture follows the generic mark");
+        w = world(); check(as_expected(h::sabotage_ai(w, 10, 30, f("2"), 0).value())
+            && w.planets[0].ground[0].present == (generic && flag), "sabotage capture follows the generic mark");
+        w = world(); check(as_expected(h::legacy_sabotage_capture(w, 10, 30)) && w.objects[0].present == !(generic && flag), "legacy capture follows the generic mark");
+        w = world(); const auto choice = h::prepare_theft(w, 10, 30, types, theft_ability(), {}).value().choices[0];
+        check(as_expected(h::steal(w, choice, {}, 1).value()) && w.accounts[0].unlocked.contains(50) != (generic && flag), "theft capture follows the generic mark");
+        w = world(); check(as_expected(h::deploy_siphon(w, 10, 30, siphon, {}, 100, 1350).value())
+            && w.planets[0].siphon.fiscal.active != (generic && flag), "siphon capture follows the generic mark");
+    }
+}
 } // namespace
 int case_galactic_hero_actions_tests() {
     try {
-        neutralization(); sabotage(); theft(); siphon_and_spy(); hacking_and_destruction();
+        neutralization(); sabotage(); theft(); siphon_and_spy(); capture_marks(); hacking_and_destruction();
         std::cout << "galactic hero action contracts passed (stock-derived WGCH fixtures)\n";
         return 0;
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

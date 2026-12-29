@@ -53,6 +53,10 @@ EXCLUDED = {
             "derived from the saved contact rows and Fleeing_Infantry_Speed_Bonus: restore_land calls "
             "LandMovement::bind_fleeing before LandMovement::from_checkpoint checks velocity (LC-112)."
         ),
+        "deployed_walk_speed": (
+            "derived in each tick from the order, the saved deployment phase and the type's deployment policy before motion, "
+            "and cleared again at the end of the motion pass, so it is always zero in a saved state (LDA-02)."
+        ),
     },
     "eawr::sim::tactical::LandLocomotionProfile": {
         "occupation_width": "restore_land resolves immutable member locomotion by company wrapper type, member type and source name in the live or hidden roster",
@@ -98,10 +102,13 @@ EXCLUDED = {
 }
 # Every owner omission is explicit, so newly added state still fails the gate.
 OWNER_EXCLUSIONS = {
+    "eawr::sim::galactic::NativeInvasion": {
+        "packed into the one origin byte the field list writes (invasion_origin_byte)": "reader_released origin taken",
+    },
     "eawr::sim::galactic::GalacticSession::Impl": {
         "immutable setup encoded by the recording codec": "setup",
         "registry objects encoded by the world object sections": "registry planets routes fleets",
-        "runtime callbacks rebound by the caller": "ability_consumption_handler ability_story_handler construct_story_handler fleet_story_handler landing_story_handler loss_story_handler ground_ability_story_handler conflict_tail control_handler corruption_completion_handler corruption_mission_handler corruption_mission_probe corruption_result_handler credit_notification_handler hasher movement_access_provider native_actor_changes_handler native_movement_listener native_owner_listener neutralization_handler native_production_handler native_production_outcome_handler native_replayers planet_ruins_story_handler pre_mode_service scoring_notice_handler script_kill_handler technology_notice_handler timeline_service",
+        "runtime callbacks rebound by the caller": "ability_consumption_handler ability_story_handler construct_story_handler fleet_story_handler landing_story_handler loss_story_handler ground_ability_story_handler conflict_tail control_handler corruption_completion_handler corruption_mission_handler corruption_mission_probe corruption_result_handler credit_notification_handler faction_taken_handler hasher movement_access_provider native_actor_changes_handler native_movement_listener native_owner_listener neutralization_handler native_production_handler native_production_outcome_handler native_replayers script_technology_rule planet_ruins_story_handler pre_mode_service scoring_notice_handler script_kill_handler technology_notice_handler timeline_service",
         "synchronous consumption guard, zero at every checkpoint barrier": "consuming_spy native_rewound_next native_rewound_invasion script_kill",
         "orbit links and reward constructions waiting for the story: the step that collects them delivers them, and a reward takes its own while it runs; empty at every save barrier (WST-31/33)": "orbit_links reward_orbit_links orbit_links_held",
         "running count of the notices told to the story, compared only around one reward; process-local, never saved (WST-20)": "noted_story_notices",
@@ -122,8 +129,11 @@ OWNER_EXCLUSIONS = {
         "runtime callbacks rebound by the caller (feedback)": "feedback_notice_handler",
         "admitted History service owner rebound by the scripted adapter": "history_service_deferred",
         "unhealthy or in-flight state cannot reach a save barrier": "failed native_applying",
+        "the first cause of a failed step, for its message only; a failed session is never saved (#13514)": "failure_cause failure_mutex",
+        "console instant build switches: hashed by the campaign and saved only as version 2 of the optional debug-console section (id 23), while a faction holds one; never in the owner codec (#13445)": "instant_build_players",
         "the running step's replay flag, set and cleared by the session that owns the step; false at every save barrier": "repeated_step",
         "where the running step began and the last journaled landing a replayed script ordered again; read against applied journal entries only, which a load does not bring back (WST-57)": "repeated_frontier repeated_order",
+        "what the replayed script entries of the completed frontier changed and which of them its scripts have repeated, for the replayed scripts of that frontier only; never written by a live game (#12995, #13295)": "repeated_changes repeated_passed repeated_revision repeated_rows repeated_rows_frontier repeated_view",
         "transient nested surface-launch admission guard, active only while native_applying forbids saves": "launch_leg",
         "set only while one refused readmission reports its corrections, inside the ordered commit; false at every save barrier": "correcting_refused_intent",
         "set only around one world launch or fleet admission inside the ordered script commit; false at every save barrier (WST-98)": "hold_script_delivery",
@@ -131,6 +141,7 @@ OWNER_EXCLUSIONS = {
         "applied native journal history is carried by the recording section; the owner keeps only its length (#4058)": "native_effects",
         "prebattle autosave admission window derived by the conflict owner each step, never saved (#2524)": "prebattle_autosave_window",
         "host-set command-journal capacity, applied after construction or load by the host and never saved or hashed (#6703)": "journal_bound",
+        "the limit of live objects that a creation meets, a constant of the build that only a test lowers, after construction or load; never saved or hashed (#13341)": "live_object_bound",
         "journal room kept for a script's landing between its batch and the ordered commit that writes it; zero at every save barrier (WST-57)": "journal_reserved",
     },
     "eawr::campaign::GameSession::Impl": {
@@ -149,6 +160,7 @@ OWNER_EXCLUSIONS = {
         "host-side diagnostic oracle trace session id": "native_oracle_session",
         "LOAD_CAMPAIGN request and its refusal warnings (WST-95): host state for the next frame, never saved or hashed; a save refuses while the request is pending": "campaign_switch campaign_switch_fresh script_warnings",
         "history rebase scheduled by a save or load and applied at the next step; a recapture before it sees the saved window (#4058)": "scheduled_base",
+        "runtime stand-in a battle prepared before the campaign's GlobalValue link publishes to; a restored battle publishes again at its restore, never saved (#13067)": "late_globals",
         "unhealthy or reconstruction-only state cannot reach a save barrier": "failure reconstructing_native_notices restoring_child",
         "the running step's executor, set only inside a step (#683)": "executor",
         "the recorded story tellings the running step of a replay consumes; reset with the executor when the step ends (WST-33)": "story_step_journal",

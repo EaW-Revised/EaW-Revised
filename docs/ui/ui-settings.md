@@ -324,11 +324,18 @@ Defaults returns to the untouched state. The layer default is never saved. The r
 without the `migrate.build_tray_choices` stamp comes from the old check box: its 1 (on) is read once as
 Replace bar ([spec](galactic-build-tray.md)).
 
-**Developer console** (DC-2) is a default-on checkbox in Options > Tweaks, stored as
-`gameplay.developer_console`; Options > Controls binds its key (`key.CONSOLE_TOGGLE`, default `QuoteLeft`, the
-physical key below Esc). Apply/Accept saves, Cancel discards, Defaults restores. The key and the switch apply at the
-next key press without a restart. The launcher can switch the console off for one run
-(`--eawr-debug-console=off`), which beats the checkbox. See [the console](../debug-console.md).
+**The Tweaks page's order** (owner decision 2026-12-28): the check boxes first, then the lists. Check boxes: energy bars,
+owner names, reinforcement areas, Space pauses, fit radar, the battle prompt's Retreat button, animated loading
+background. Lists: selection hotkeys, unit icon colours, galactic battle colours, galactic build tray, cursor size. In both
+groups the battle rows come first, then the galaxy rows, then the row for everything else. `RevisedTweaks.xml` moves the
+galactic battle colours row and the lists under it away from their places: 278 (the list) and 280 (its label) mean no move.
+
+**Developer console** (DC-2): always available, without a setting (owner decision 2026-12-28; before that a default-on
+checkbox here). Options > Controls binds its key (`key.CONSOLE_TOGGLE`, default `QuoteLeft`, the physical key below Esc);
+a new key applies at the next key press without a restart. A settings file that still holds the old switch
+(`gameplay.developer_console`, or `developer_console` in `tweaks.chosen`) loads as before, whatever the value; the console
+is on and the next save leaves the switch out. Only a run started with `--eawr-debug-console=off` goes without the
+console. See [the console](../debug-console.md).
 The console's bottom edge can be dragged between 25% and 80% of the window height. These limits are our presentation
 choices, not retail values; 25% was the original height. The fraction is saved as
 `gameplay.developer_console_height_permille` (default 250).
@@ -365,7 +372,7 @@ the same path in its own `Data/XML` with only the entries it changes:
 | RF-05 | A stored value other than the project's default is the player's choice. A choice equal to it is recorded in the `tweaks.chosen` line, so it still outranks a mod's `Default`. Selection hotkeys and the build tray keep their own untouched markers; a `Default` a mod names for them outranks `SelectionControls.xml` and the tray's layout file. |
 | RF-06 | On the Tweaks page a hidden row's space closes up; a fixed row is shown disabled with the tooltip "Set by the mod." |
 | RF-07 | Multiplayer galactic games take the host's value through the room setup. A new room opens with the retreat entry's value (the lobby's check stays; a mod hides or locks it) and with the story-event entry's value (no control anywhere). A loaded save keeps the values it was played with; a save or replay that carries no story-event flag reads as off, only a new room takes the file's value. |
-| RF-08 | An unknown id, element, attribute or value, or a file that is not XML, logs `EAWR-UI-FEATURES` and is skipped; the rest applies and the mod loads. |
+| RF-08 | An unknown id, element, attribute or value, or a file that is not XML, logs `EAWR-UI-FEATURES` and is skipped; the rest applies and the mod loads. The retired id `developer_console` is skipped without a log line: a mod can no longer hide or lock the console. |
 
 | `Id` | Values | Project default | When not offered |
 |---|---|---|---|
@@ -376,12 +383,12 @@ the same path in its own `Data/XML` with only the entries it changes:
 | `fit_radar_to_galaxy` | Yes, No | Yes | No |
 | `space_pauses_galactic` | Yes, No | Yes | No |
 | `galactic_build_tray` | off, tray, replace_bar | replace_bar | off |
-| `developer_console` | Yes, No | Yes | No |
 | `energy_bars` | Yes, No | No | No |
 | `pending_battle_retreat` | Yes, No | Yes | No |
 | `gc_battle_colours` | faction, player | faction | faction |
 | `unit_icon_colours` | tinted, frame_only | tinted | tinted |
 | `cursor_size` | 1, 2, 3 | 1 | 1 |
+| `space_fleet_grouping` (Keep fleets together) | Yes, No | No in ordinary builds, Yes in owner kits. The shipped entry leaves Default unset. Multiplayer uses the host choice. | No (DEV-66) |
 | `untagged_story_events_mp` (no setting) | Yes, No | Yes in the shipped file (owner 2026-12-11); No when no file is read | No (WST-14, WST-D1) |
 
 ### Tweaks defaults (owner decision 2026-11-17)

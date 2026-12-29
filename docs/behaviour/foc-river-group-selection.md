@@ -8,7 +8,7 @@ used by Bespin and Utapau station-light ribbons and the other family-zero
 effect groups. The renderer keeps both as decoded geometry and submits both
 mode 4 and mode 5 even when the header's water-family mini `0x16` is zero.
 A family-zero header still produces no map-wide water plane. Every group is
-drawn by the track rules TT-01 to TT-09 below, whatever its draw mode.
+drawn by the track rules TT-01 to TT-10 below, whatever its draw mode.
 
 Retail classification, from the FoC debug build
 ([audit](debug-build-audit.md#river-groups), debug-build behaviour audit): each group is a terrain track.
@@ -113,9 +113,12 @@ picture comparison yet.
 | TT-07 | Colour: twice the texel times the light on the ground's normal (all three map lights and the ambient light, held to 0..1), plus a highlight of the sun: its specular colour times 0.15 times the 16th power of the cosine between the normal and the half vector. Light and highlight are made per vertex. 0.15 is the default of the effect file's own parameter, which the engine does not set. |
 | TT-08 | Tracks do not write depth. The track pass moves the camera's near and far planes 0.3 units outward, which pulls the strips in front of the ground they lie in. The water-decoration pass does not. The track pass comes before the map's objects, so a boulder in a river covers the water. |
 | TT-09 | The distance fog is switched off while a track is drawn, and the effect does not read the map's cloud layer. |
+| TT-10 | The texture's turns per second (TT-01) count the clock of all moving surfaces: 0.03 s for each admitted frame, so a track stands still in a pause and follows the game speed (FD-74 in [frame-service-schedule.md](frame-service-schedule.md)). |
 
 Project policy:
 
+- For TT-10 the viewer uses the clock of the open water (LWD-08 in [land-water-draw.md](land-water-draw.md)). That the tracks
+  follow the common clock is read, not compared with pictures of the original in a pause.
 - The viewer uses a built-in program for TT-07, so a mod's own `PrimDiffuseAlpha` file is not read here.
 - The viewer draws tracks after the map's objects. A strip is therefore pulled forward only until it clears the ground
   around it, and never farther than TT-08 allows. Boulders then cover the water as in the original.

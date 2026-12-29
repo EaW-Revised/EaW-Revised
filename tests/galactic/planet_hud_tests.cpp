@@ -70,6 +70,7 @@ int case_galactic_planet_hud_tests() {
         const std::string layer = "<CommandBarComponents>"
             "<CommandBarComponent Name='b_play_pause'><Type>Button</Type><Swap_Texture>False</Swap_Texture></CommandBarComponent>"
             "<CommandBarComponent Name='b_droid_help'><Type>Button</Type></CommandBarComponent>"
+            "<CommandBarComponent Name='b_scaled'><Type>Button</Type><Scale>0.5</Scale></CommandBarComponent>"
             "<CommandBarComponent Name='b_swaps'><Type>Button</Type><Swap_Texture>True</Swap_Texture></CommandBarComponent>"
             "<CommandBarComponent Name='B_CREATE_17'><Type>Button</Type><Group>Hero Buttons</Group></CommandBarComponent>"
             "<CommandBarComponent Name='b_Create_x'><Type>Button</Type><Group>Filter_Units</Group><Swap_Texture>False</Swap_Texture></CommandBarComponent>"
@@ -97,6 +98,21 @@ int case_galactic_planet_hud_tests() {
         assert(is_command_filter(*catalog.find("b_Create_x")) && is_command_filter(*catalog.find("b_Create_16")));
         const auto play = command_layer_rect(1.5F, 1.5F, 36.0F, 37.0F, 1.5F); // the icon over a 1 x 1 blank at shell scale 1.5
         assert(play.width == 54.0F && play.height == 55.5F && play.x == -26.25F && play.y == -27.0F);
+        // #13029: a flash with a picture of its own has that picture's size at the shell scale; Scale (0.5) is not applied.
+        const auto& scaled = *catalog.find("b_scaled");
+        const auto small = command_flash_rect(scaled, slots, 60.0F, 40.0F, true, 8.0F, 4.0F, 2.0F);
+        assert(small && small->width == 16.0F && small->height == 8.0F && small->x == 22.0F && small->y == 16.0F);
+        const auto large = command_flash_rect(scaled, slots, 36.0F, 20.0F, true, 56.0F, 56.0F, 2.0F);
+        assert(large && large->width == 112.0F && large->height == 112.0F && large->x == -38.0F && large->y == -46.0F);
+        // Without one it is the selected art or the icon, at that layer's size: Scale applies.
+        const auto layered = command_flash_rect(scaled, slots, 36.0F, 20.0F, false, 56.0F, 56.0F, 2.0F);
+        assert(layered && layered->width == 56.0F && layered->height == 56.0F && layered->x == -10.0F && layered->y == -18.0F);
+        // A button that swaps its textures: only a flash of its own has a size of its own, any other covers the button.
+        const auto& swaps = *catalog.find("b_swaps");
+        assert(!command_flash_rect(swaps, slots, 36.0F, 20.0F, false, 56.0F, 56.0F, 2.0F));
+        const auto swapped = command_flash_rect(swaps, slots, 36.0F, 20.0F, true, 56.0F, 56.0F, 2.0F);
+        assert(swapped && *swapped == *large);
+        assert(!command_flash_rect(scaled, slots, 36.0F, 20.0F, true, 0.0F, 0.0F, 2.0F)); // no picture at all
     }
     {
         // GHUD-S91: the numbered production slots count whatever group the layer files them under (a mod files the slots past

@@ -18,8 +18,9 @@ namespace {
 using Bytes = std::vector<std::uint8_t>;
 constexpr std::string_view domain = "eawr-galactic-goals-v4";
 // The battle AI record. Raise it with every change of the fields it saves (tools/ci/save_record_guard.py); v14 adds the
-// pending first goal budget of a side the plot can switch to an AI player (WGS-136).
-constexpr std::string_view tactical_domain = "eawr-tactical-ai-v14";
+// pending first goal budget of a side the plot can switch to an AI player (WGS-136), v15 each tactical player's chosen
+// enemy (PE-06), v16 the enemy choice of a human player with an AI player type, only in a battle that has one (PE-06).
+constexpr std::string_view tactical_domain = "eawr-tactical-ai-v16";
 constexpr std::uint64_t max_rows = galactic_ai::native_state_max_rows;
 template<class T> inline constexpr bool node_leaf = std::is_arithmetic_v<T> || std::is_enum_v<T>
     || std::is_same_v<T, Real> || std::is_same_v<T, math::Fixed> || std::is_same_v<T, std::string>;
@@ -174,7 +175,9 @@ struct Archive {
     void item(Target& v) { fields(v.id, v.object, v.cell_x, v.cell_y, v.region, v.x, v.y, v.name); }
     void item(Contrast& v) { fields(v.category, v.force); }
     void item(PotentialPlan& v) { fields(v.id, v.plan, v.valid, v.reserved, v.funded, v.units, v.freestore, v.sources, v.producers, v.pool_tokens, v.cost, v.taskforce_of_unit, v.team_of_unit, v.target_contrast, v.current_contrast, v.threshold, v.contrast_indices, v.target_contrast_disabled); }
-    void item(Goal& v) { fields(v.id, v.function, v.target, v.desire, v.active, v.finished, v.potential, v.plan, v.exclusions_registered); }
+    void item(Goal& v) { fields(v.id, v.function, v.target, v.desire, v.active, v.finished, v.potential, v.plan, v.exclusions_registered);
+        if (galactic_tasks) fields(v.proposal_frame, v.time_estimate);
+        else check(!v.proposal_frame && v.time_estimate == Real{}); }
     void item(History& v) { item(v.entries); }
     void item(Difficulty& v) { fields(v.space_contrast_multiplier, v.space_goal_cycle_sleep, v.galactic_contrast_multiplier, v.galactic_build_time_multiplier, v.galactic_goal_cycle_sleep, v.credit_multiplier); }
     void item(TeamDef& v) { fields(v.min_count, v.max_count, v.percentage, v.percentage_based, v.types); }
@@ -201,7 +204,8 @@ struct Archive {
         v.plan_types_on, v.plan_types_off, v.plan_names_on, v.plan_names_off); }
     void item(Constants& v) { fields(v.region_size, v.fog_cell_size, v.fog_cells_per_threat_cell, v.threat_look_ahead,
         v.threat_range_cap, v.area_threat_scale, v.threat_decay_step, v.low_threat_tolerance,
-        v.medium_threat_tolerance, v.high_threat_tolerance, v.health_low_threshold); }
+        v.medium_threat_tolerance, v.high_threat_tolerance, v.health_low_threshold);
+        if (galactic_tasks) fields(v.build_reservation_seconds); }
     void item(ThreatEntry& v) { fields(v.weapon, v.power, v.x, v.y, v.radius, v.x0, v.x1, v.y0, v.y1); }
     void item(AiWeapon& v) { fields(v.hardpoint, v.combat_power, v.range, v.targetable, v.destroyable, v.offset); }
     void item(AiType& v) { fields(v.type_id, v.name, v.category_bits, v.property_bits, v.abilities,
@@ -219,9 +223,11 @@ struct Archive {
         }
         // WNO-45: bound only for the types fog never hides, keeping other configuration bytes.
         if (v.never_fogged) { std::string tag{"ai-never-fogged-v1"}; fields(tag, v.never_fogged); }
-        // HA-03: bind a hero candidate's refusal only for types that are one.
+        // HA-03: bind a hero candidate's refusal only for types that can be one, and the script of the type only where it has one.
+        bool hero = v.hero_candidate || v.hero_object_script, weapon = v.special_weapon_candidate || v.special_weapon_object_script;
+        if (hero || weapon) { std::string tag{"ai-hero-candidate-v1"}; fields(tag, hero, weapon); }
         if (v.hero_candidate || v.special_weapon_candidate) {
-            std::string tag{"ai-hero-candidate-v1"}; fields(tag, v.hero_candidate, v.special_weapon_candidate);
+            std::string tag{"ai-hero-type-script-v1"}; fields(tag, v.hero_candidate, v.special_weapon_candidate);
         }
     }
     void item(GoalFunction& v) { fields(v.goal, v.function); }
@@ -230,8 +236,10 @@ struct Archive {
     void item(Equation& v) { fields(v.name, v.program, v.lookups); }
     void item(BuildTask& v) {
         fields(v.taskforce, v.block, v.type, v.object, v.source, v.producer, v.completion, v.issued, v.child_floor, v.pool_token, v.pad_build, v.direct_pad, v.prepaid, v.acknowledged, v.generic_cost, v.finished, v.failed, v.staging, v.associated_producer, v.state_entered, v.salvage, v.allocated, v.joined, v.synchronized_staging);
-        if (galactic_tasks) fields(v.galactic_assembly, v.galactic_assembly_request, v.galactic_stage_seconds, v.galactic_stage_remaining, v.galactic_stage_tick);
-        else check(v.galactic_assembly == BuildTask::GalacticAssembly::none && !v.galactic_assembly_request);
+        if (galactic_tasks) fields(v.galactic_assembly, v.galactic_assembly_request, v.galactic_stage_seconds, v.galactic_stage_remaining, v.galactic_stage_tick,
+            v.request_planet, v.request_score, v.request_until, v.request_order, v.request_frame);
+        else check(v.galactic_assembly == BuildTask::GalacticAssembly::none && !v.galactic_assembly_request
+            && !v.request_planet && !v.request_until && !v.request_order && !v.request_frame);
     }
     void item(DesireRequest& v) { fields(v.player, v.goal_type, v.target, v.bonus, v.expiry); }
     void item(Block& v) { fields(v.kind, v.id, v.instance, v.taskforce, v.order, v.attack, v.destination_object, v.destination, v.movers, v.ordered_tick, v.side, v.distance, v.tolerance, v.last_update, v.ready, v.finished, v.result, v.reinforcing, v.entity_floor, v.issued, v.reinforcement_attempt, v.pool_token, v.waiting_on, v.galactic_request, v.galactic_actor, v.held_owner, v.members);
@@ -358,6 +366,7 @@ struct GoalStateCodec {
         if (v.galactic) {
             ar.fields(v.slot, v.next_target_local, v.next_taskforce_local, v.next_plan_local, v.next_instance_local);
         }
+        if (!v.galactic) ar.fields(v.enemy_chosen, v.enemy); // PE-06
         // Positive admission maps and the sides the plot can switch to an AI player (WGS-136)
         // retain the pending first refresh in both the canonical player bytes and the
         // incremental player-header record. Every other side keeps its bytes.
@@ -786,6 +795,20 @@ struct GoalStateCodec {
     }
     // WTA-24: the locked units of each player, beside the positioning rows. A lock changes the free store, so it is part
     // of the saved and hashed state; the owner is chosen as for positioning.
+    // PE-06: the human seats whose enemy choice the battle keeps; a battle without one writes no byte for it.
+    static std::vector<tactical::PlayerId> enemy_seats(const Engine& v) {
+        std::vector<tactical::PlayerId> seats;
+        for (const auto& seat : v.host_->setup.players) if (seat.profile && !seat.ai) seats.push_back(seat.player);
+        std::sort(seats.begin(), seats.end());
+        return seats;
+    }
+    static bool seat_enemies_match(const Engine& v, const std::vector<tactical::PlayerId>& seats) {
+        if (v.seat_enemies_.size() != (v.initialized_ ? seats.size() : 0)) return false;
+        return std::all_of(v.seat_enemies_.begin(), v.seat_enemies_.end(), [&](const auto& row) {
+            return std::binary_search(seats.begin(), seats.end(), row.first)
+                && (!row.second || (*row.second != row.first && v.host_->players.contains(*row.second)));
+        });
+    }
     static void order_locks(Archive& ar, Engine& v) {
         rows<OrderLock>(ar, v, &PlayerAi::order_locks,
             [&](auto unit, const auto&) { return v.positioning_owner(unit); });
@@ -1165,6 +1188,12 @@ core::Result<void> GoalStateContributor::validate(const Engine& e, const detail:
                     const auto* world = dynamic_cast<const GalacticWorld*>(e.host_->ai_world.get()); check(world);
                     check(!task.associated_producer || (task.source == 2 && task.completion && world->containing_planet(task.associated_producer) == task.associated_producer));
                     check(!task.staging || world->containing_planet(task.staging) == task.staging);
+                    // WGA-521..523: only a purchase that is not placed yet has a planet or a place in its queue; a place in a queue names
+                    // its planet. A place on the waiting list is given with the request and ends with the order.
+                    check((!task.request_planet && !task.request_until) || (task.source == 2 && !task.completion && !task.finished));
+                    check(!task.request_order || !task.completion);
+                    check(!task.request_planet || world->containing_planet(task.request_planet) == task.request_planet);
+                    check((!task.request_until || (task.request_planet && task.request_order)) && task.request_frame <= static_cast<std::uint64_t>(e.frame_));
                     check(task.state_entered <= static_cast<std::uint64_t>(e.frame_));
                     using Phase = BuildTask::GalacticAssembly;
                     check(task.galactic_assembly <= Phase::countdown);
@@ -1369,7 +1398,7 @@ core::Result<Bytes> GoalStateContributor::encode(Engine& engine) const {
         Archive ar; ar.galactic_tasks = true;
         // The saved identity is the digest, then (when this load knows them) the digests of the groups it is made of, so a
         // later load that refuses can say which group changed. Only the digest decides; the groups only word the refusal.
-        std::string tag(domain), identity(content_identity_ + (identity_detail_.empty() ? std::string() : " " + identity_detail_)), configuration = GoalStateCodec::configuration(engine); std::uint32_t version{22};
+        std::string tag(domain), identity(content_identity_ + (identity_detail_.empty() ? std::string() : " " + identity_detail_)), configuration = GoalStateCodec::configuration(engine); std::uint32_t version{23};
         ar.fields(tag, version, identity, configuration);
         auto credits = engine.host_->credit_changes;
         GoalStateCodec::runtime(ar, engine, credits);
@@ -1436,7 +1465,7 @@ core::Result<void> GoalStateContributor::restore(const galactic_ai::NativeState&
         std::string tag, identity, configuration; std::uint32_t version{};
         ar.fields(tag, version, identity, configuration);
         // Four separate causes, each named: they used to share one check that reported only an encoding line number.
-        if (tag != domain || version != 22)
+        if (tag != domain || version != 23)
             return fail<void>("the saved AI goal state is a different record (tag or version " + std::to_string(version)
                 + "): it was written by another EAWR version than the one that loads it");
         const auto split = identity.find(' ');
@@ -1486,6 +1515,7 @@ core::Result<Bytes> Engine::save_tactical_native(std::string_view identity,
         GoalStateCodec::grid(ar, source.grid_, source.data_.constants);
         GoalStateCodec::positioning(ar, source);
         GoalStateCodec::order_locks(ar, source);
+        if (!GoalStateCodec::enemy_seats(source).empty()) ar.item(source.seat_enemies_);
         global_scalar_tail(ar, source.globals_);
         return core::Result<Bytes>::success(std::move(ar.bytes));
     } catch (const std::exception& error) { return fail<Bytes>(error.what()); }
@@ -1519,6 +1549,17 @@ core::Result<void> Engine::restore_tactical_native(std::span<const std::uint8_t>
         GoalStateCodec::runtime(ar, staged, credits); GoalStateCodec::grid(ar, staged.grid_, data_.constants);
         GoalStateCodec::positioning(ar, staged);
         GoalStateCodec::order_locks(ar, staged);
+        if (const auto seats = GoalStateCodec::enemy_seats(staged); !seats.empty()) {
+            // The assigned types are not part of the settings compared above. A battle saved without such a player has no rows: its
+            // record ends here or goes on with the tail, whose first word is no row count of ours.
+            Archive ahead(ar.input); std::uint64_t rows{};
+            if (!ahead.input.empty()) ahead.item(rows);
+            if (ar.input.empty() || rows != (staged.initialized_ ? seats.size() : 0))
+                return fail<void>("the saved battle AI holds the enemy choices of other human players than those the campaign now assigns"
+                    " an AI player type (game files or mods)");
+            ar.item(staged.seat_enemies_);
+            ar.check(GoalStateCodec::seat_enemies_match(staged, seats));
+        }
         global_scalar_tail(ar, staged.globals_);
         ar.check(ar.input.empty() && (!staged.initialized_ || staged.frame_ == static_cast<std::int64_t>(barrier)));
         // PE-25: the stamps are per session player; a world with another player count cannot own them.
@@ -1535,7 +1576,9 @@ core::Result<void> Engine::restore_tactical_native(std::span<const std::uint8_t>
             ar.check(plan.exited ? !present : present);
         }
         for (const auto& [player, amount] : credits) { static_cast<void>(amount); ar.check(host_->players.contains(player)); }
+        auto seat_enemies = std::move(staged.seat_enemies_);
         GoalStateCodec::publish(*this, staged, true);
+        seat_enemies_ = std::move(seat_enemies);
         mark_native_state_changed();
         grid_ = std::move(staged.grid_);
         grid_.baseline_fog(*host_); // the completed tick's fog is the next sweep's reference
@@ -1556,6 +1599,8 @@ core::Result<std::string> native_configuration(const AiSetup& setup) {
         ar.fields(content.types, content.projectile_categories, content.categories, content.properties,
             seed, schedule.mode, schedule.attach_per_tick, special, perception.campaign_game,
             perception.defender, perception.base_level, perception.campaign_defender);
+        // PE-06: only a conflict with an attacker adds it, so a skirmish configuration keeps its bytes.
+        if (auto attacker = perception.campaign_attacker) ar.item(attacker);
         auto local = setup.local_player;
         ar.item(local);
         for (auto player : setup.players) ar.fields(player.player, player.faction, player.neutral,

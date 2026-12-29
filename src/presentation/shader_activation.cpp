@@ -88,7 +88,32 @@ void Job::advance() {
     std::vector<std::byte>().swap(generation_->effects[order_[effect_]].input.bytes);
     generation_->effects[order_[effect_]].input.context.reset();
     prepared_ = {}; preparing_ = true; variant_ = 0; ++effect_;
-    if (effect_ == generation_->effects.size()) progress_.state = State::complete;
+    end_when_done();
+}
+void Job::end_when_done() {
+    if (effect_ == generation_->effects.size() && begun_.empty()) progress_.state = State::complete;
+}
+bool Job::confirms_next() const noexcept {
+    return !begun_.empty() && (confirm_one_ || begun_.size() >= std::max<std::size_t>(operations_.together, 1U) || effect_ == generation_->effects.size());
+}
+void Job::confirm() {
+    confirm_one_ = false;
+    const auto begun = begun_.front();
+    auto& effect = generation_->effects[order_[begun.place]];
+    auto& result = effect.variants[begun.variant];
+    auto diagnostics = operations_.confirm(effect.input, *result.artifact, cancellation_);
+    if (cancellation_.cancelled() || std::any_of(diagnostics.begin(), diagnostics.end(), [](const Diagnostic& item) {
+        return item.reason == report::Reason::cancelled;
+    })) { progress_.state = State::cancelled; return; }
+    begun_.pop_front();
+    if (diagnostics.empty()) { result.route = report::Route::translated; ++progress_.admitted; }
+    else {
+        if (!retain(diagnostics.size())) return;
+        ++progress_.failed_variants;
+        result.artifact.reset();
+        result.diagnostics.insert(result.diagnostics.end(), diagnostics.begin(), diagnostics.end());
+    }
+    end_when_done();
 }
 Operations background_prepare(Operations operations, const std::chrono::milliseconds wait) {
     struct Work {
@@ -120,9 +145,14 @@ void Job::step(std::size_t work_budget) {
     if (cancellation_.cancelled()) { progress_.state = State::cancelled; return; }
     while (work_budget != 0 && progress_.state == State::running) {
         --work_budget;
-        auto& effect = generation_->effects[order_[effect_]];
         ++progress_.work;
         try {
+            if (confirms_next()) {
+                confirm();
+                if (cancellation_.cancelled()) progress_.state = State::cancelled;
+                continue;
+            }
+            auto& effect = generation_->effects[order_[effect_]];
             if (preparing_) {
                 ++progress_.prepared;
                 if (effect.input.form == report::SelectedForm::absent || effect.input.policy != Policy::allowed) {
@@ -169,9 +199,12 @@ void Job::step(std::size_t work_budget) {
                 if (std::any_of(admitted.diagnostics.begin(), admitted.diagnostics.end(), [](const Diagnostic& item) {
                     return item.reason == report::Reason::cancelled;
                 })) { progress_.state = State::cancelled; return; }
+                // A begun variant that does not draw gives its room back, so this one is asked again after each confirmation.
+                if (!admitted.artifact && admitted.no_room && !begun_.empty()) { confirm_one_ = true; continue; }
                 if (!retain(admitted.diagnostics.size())) return;
                 VariantResult result{prepared_.variants[variant_], effect.fallback, std::move(admitted.artifact), std::move(admitted.diagnostics)};
-                if (result.artifact) { result.route = report::Route::translated; ++progress_.admitted; }
+                if (result.artifact && operations_.confirm) begun_.push_back({effect_, effect.variants.size()});
+                else if (result.artifact) { result.route = report::Route::translated; ++progress_.admitted; }
                 else {
                     ++progress_.failed_variants;
                     if (result.diagnostics.empty()) {

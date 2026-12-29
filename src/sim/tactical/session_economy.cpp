@@ -493,6 +493,12 @@ core::Result<void> TacticalSession::Impl::apply_command_bonuses(std::vector<Live
     return core::Result<void>::success();
 }
 
+void TacticalSession::Impl::lose_tech(PlayerEconomy& account, const CompletedBuild& held) const {
+    if (setup.campaign) return; // WPR-87: only a standalone battle lowers tech
+    const auto* upgrade = economy.upgrade(held.type);
+    if (upgrade != nullptr && upgrade->loss_lowers_tech && account.tech_level > 0) --account.tech_level;
+}
+
 bool TacticalSession::Impl::prune_upgrade_holders(std::vector<PlayerEconomy>& accounts,
     const std::vector<LiveUnit>& live) const {
         bool changed = false;
@@ -503,14 +509,15 @@ bool TacticalSession::Impl::prune_upgrade_holders(std::vector<PlayerEconomy>& ac
                     [](const LiveUnit& unit, const EntityId id) { return unit.state.entity_id < id; });
                 const bool standalone_land = !setup.campaign && setup.domain == BattleDomain::land;
                 // U-R4-06: provisionally treat a holder becoming hostile like a lost holder.
-                if (current != live.end() && current->state.entity_id == held.station
-                    && (!standalone_land || allied(account.player, current->state.owner))) return false;
-                // LR4-24 / WPR-57: only a completed object may move. Search on holder loss,
-                // using the research owner's faction, in stable entity order (retail ties unknown).
+                const bool standing = current != live.end() && current->state.entity_id == held.station;
+                if (standing && (!standalone_land || allied(account.player, current->state.owner))) return false;
+                // LR4-24 / WPR-57: only a completed object may move. Search on holder loss, using the research
+                // owner's faction: the allied players in setup order, then each one's units in entity order.
                 if (standalone_land) {
                     const auto* owner = player_of(account.player);
-                    if (owner != nullptr) for (const auto& candidate : live) {
-                        if (candidate.state.entity_id == held.station || !allied(account.player, candidate.state.owner)
+                    if (owner != nullptr) for (const auto& player : setup.players) for (const auto& candidate : live) {
+                        if (candidate.state.owner != player.player_id || candidate.state.entity_id == held.station
+                            || !allied(account.player, candidate.state.owner)
                             || !economy.player(candidate.state.owner) || economy.pads.child(candidate.state.type_id)) continue;
                         const auto* pad = economy.pads.point(candidate.state.type_id);
                         if (pad && pad->build_pad) continue;
@@ -524,6 +531,8 @@ bool TacticalSession::Impl::prune_upgrade_holders(std::vector<PlayerEconomy>& ac
                         changed = true;
                         return false;
                     }
+                    // WPR-87: only a destroyed card costs tech. A holder that changed hands is not known to destroy its cards.
+                    if (!standing) lose_tech(account, held);
                     changed = true;
                     return true;
                 }
@@ -546,11 +555,12 @@ bool TacticalSession::Impl::prune_upgrade_holders(std::vector<PlayerEconomy>& ac
                 // U-BP-6: mine-host loss does not establish deletion of a modifier object.
                 if (upgrade != nullptr && !upgrade->income_modifiers.empty()) return false;
                 // WPR-57: the skirmish search, over the allied holders' lists for the upgrade owner's faction. Several stations
-                // per side come from custom maps; stable entity order stands in for the unverified search order. Losing a pending
-                // level-up with its station is a project choice.
+                // per side come from custom maps. The players go in setup order, and each one's units in entity order. Losing a
+                // pending level-up with its station is a project choice.
                 const auto* owner = upgrade != nullptr && upgrade->level_up ? nullptr : player_of(account.player);
-                if (owner != nullptr) for (const auto& candidate : live) {
-                    if (candidate.state.entity_id == held.station || !allied(account.player, candidate.state.owner)
+                if (owner != nullptr) for (const auto& player : setup.players) for (const auto& candidate : live) {
+                    if (candidate.state.owner != player.player_id || candidate.state.entity_id == held.station
+                        || !allied(account.player, candidate.state.owner)
                         || economy.player(candidate.state.owner) == nullptr // WPR-57: allied playable players only
                         || (candidate.durability && candidate.durability->hull.raw() <= 0)) continue;
                     const auto* menu = economy.menu(candidate.state.type_id, owner->faction_id);
@@ -560,6 +570,7 @@ bool TacticalSession::Impl::prune_upgrade_holders(std::vector<PlayerEconomy>& ac
                     changed = true;
                     return false;
                 }
+                lose_tech(account, held);
                 changed = true;
                 return true;
             });
@@ -1205,10 +1216,11 @@ core::Result<bool> TacticalSession::Impl::placement_valid(const PlayerId player,
         if (squadron != nullptr && layer == SpaceLayer::none) {
             // WR-26: independent rectangular formation extents, in authored axes.
             for (std::size_t member = 0; member < squadron->members.size(); ++member) {
-                const auto* craft = motion.footprint(squadron->members[member]);
+                const auto* craft = motion.squadrons.find_craft(squadron->members[member]);
+                const auto half = craft ? craft->arrival_extents : math::Vec2{};
                 const auto& offset = squadron->offsets[member];
-                x_extent = std::max(x_extent, math::Fixed::from_raw(std::abs(offset.x.raw()) + (craft ? craft->x_extent.raw() : 0)));
-                y_extent = std::max(y_extent, math::Fixed::from_raw(std::abs(offset.y.raw()) + (craft ? craft->y_extent.raw() : 0)));
+                x_extent = std::max(x_extent, math::Fixed::from_raw(std::abs(offset.x.raw()) + half.x.raw()));
+                y_extent = std::max(y_extent, math::Fixed::from_raw(std::abs(offset.y.raw()) + half.y.raw()));
             }
         }
         // Preview queries build a private prediction view; authoritative commands reuse the
@@ -1231,7 +1243,7 @@ core::Result<bool> TacticalSession::Impl::placement_valid(const PlayerId player,
                 preview.suspended.insert(id);
             }
             for (const auto& [id, unit] : staged) {
-                const auto* footprint = tracked_footprint(motion, unit.state.type_id);
+                const auto* footprint = held_footprint(motion, unit.state.type_id);
                 if (!unit.motion || arrivals.contains(id) || footprint == nullptr
                     || dynamic_layer_index(footprint->layer) != selected) continue;
                 auto yaw = yaw_degrees(unit.state.rotation);
@@ -1709,12 +1721,14 @@ std::optional<core::Result<void>> execute_economy_production(auto& impl, const P
             const auto* menu = impl.economy.menu(source.type_id, builder->faction_id);
             const auto* option = menu ? menu->find(build->type) : nullptr;
             child = impl.economy.pads.child(build->type);
-            if (!profile || !profile->build_pad || state == stage.pads.end() || !option || !option->available || !child)
+            // WBP-48: the computer player's order names its structure itself and needs no entry in this pad's menu. An entry that is
+            // there but cannot be bought refuses it as it does a human's order.
+            if (!profile || !profile->build_pad || state == stage.pads.end() || !child || (option ? !option->available : !player->ai))
                 return finish(RejectReason::cannot_produce);
             if (!executing_pad && impl.fog && !impl.fog->revealed(
                     static_cast<std::size_t>(builder - impl.setup.players.data()), source.position))
                 return finish(RejectReason::cannot_produce);
-            price = impl.setup.campaign ? option->price : child->price;
+            price = impl.setup.campaign && option ? option->price : child->price;
         }
         if (!player->ai && ledger->credits < price) return finish(RejectReason::insufficient_credits);
         if (!player->ai && !executing_pad) {
@@ -1963,8 +1977,8 @@ bool TacticalSession::build_allowed(const PlayerId player, const EntityId produc
 
 // #9996: only make the paid queue fronts and existing pad sites due. The normal services still
 // check production rules, start the next timer, publish the finished child or add a unit to the pool.
-void TacticalSession::Impl::complete_builds(const PlayerId player, const std::uint64_t tick, UnitStage& staged,
-    std::vector<PlayerEconomy>& accounts) {
+void TacticalSession::Impl::complete_builds(const PlayerId player, const std::uint64_t tick,
+    const std::function<LiveUnit*(EntityId)>& unit_of, std::vector<PlayerEconomy>& accounts) {
     if (auto* ledger = ledger_of(accounts, player)) {
         for (auto& queue : ledger->queues)
             if (!queue.empty() && queue.front().complete_frame > tick) queue.front().complete_frame = tick;
@@ -1972,14 +1986,24 @@ void TacticalSession::Impl::complete_builds(const PlayerId player, const std::ui
     for (auto& [id, building] : construction_stage.values) {
         if (!building.parent || building.builder != player || building.finish_frame <= tick) continue;
         // The finished object inherits the unfinished one's hull fraction.
-        const auto found = staged.find(id);
-        if (found == staged.end() || !found->second.durability) continue;
-        const auto* profile = base_profile(found->second.state.owner, found->second.state.type_id);
+        auto* site = unit_of(id);
+        if (site == nullptr || !site->durability) continue;
+        const auto* profile = base_profile(site->state.owner, site->state.type_id);
         if (profile == nullptr) continue;
         construction_stage.touch(id);
         building.finish_frame = tick;
-        found->second.durability->hull = profile->max_hull;
+        site->durability->hull = profile->max_hull;
     }
+}
+
+std::vector<PlayerId> TacticalSession::Impl::console_switch_players(std::vector<PlayerId> on, const std::uint64_t tick) const {
+    std::erase_if(on, [&](const PlayerId player) {
+        if (setup.controllers) for (const auto& faction : setup.controllers->factions)
+            if (faction.player == player) return faction.mode != FactionController::humans;
+        const auto account = economy.player_at(player, tick);
+        return account && account->ai;
+    });
+    return on;
 }
 
 core::Result<void> TacticalSession::Impl::execute_economy(const PlayerCommand& command, const std::uint64_t tick,
@@ -2287,7 +2311,10 @@ core::Result<void> TacticalSession::Impl::execute_economy(const PlayerCommand& c
         }
         if (const auto* cheat = std::get_if<BattleCheatPayload>(&command.payload)) {
             if (cheat->kind == BattleCheatKind::complete) {
-                complete_builds(static_cast<PlayerId>(cheat->value), tick, staged, stage.ledgers);
+                complete_builds(static_cast<PlayerId>(cheat->value), tick, [&staged](const EntityId id) -> LiveUnit* {
+                    const auto found = staged.find(id);
+                    return found == staged.end() ? nullptr : &found->second;
+                }, stage.ledgers);
                 return finish(RejectReason::none);
             }
             if (cheat->kind != BattleCheatKind::grant_credits) return finish(RejectReason::cannot_produce);

@@ -26,6 +26,23 @@ enum class GalacticSlotOrder { deploy_here, move, launch };
 [[nodiscard]] bool galactic_departure_ready(const sim::galactic::GalacticSnapshot&,
     const sim::galactic::Fleet&) noexcept;
 
+// WST-109: who holds the galaxy, as far as it matters to a speech or a command-bar movie that plays in it.
+struct GalacticSpeechPause {
+    std::uint32_t depth{}; // the galaxy's pause counter
+    std::uint32_t story{}; // the levels of it that a story took (PAUSE_GALACTIC)
+    bool mission_page{};   // the open mission page's own level (WST-137)
+    bool menu{};           // the Escape menu, or the options opened from it, holds the galaxy
+};
+// The player's pause, a menu and a battle hold both; that a battle does is this viewer's choice, the original's battle prompt and
+// report do not by their pause level alone. A story's own pause and an open mission page hold neither, so a plot that
+// pauses and waits for its line goes on by itself. In a match one shared level can stand for several seats: there a menu
+// over a story's pause takes no level of its own, and holds this seat's speech all the same.
+[[nodiscard]] constexpr bool galactic_speech_held(const GalacticSpeechPause& pause) noexcept {
+    if (pause.depth == 0) return false;
+    const std::uint32_t others = pause.depth - (pause.story < pause.depth ? pause.story : pause.depth);
+    return pause.menu || others > (pause.mission_page ? 1U : 0U);
+}
+
 // HCB-73 / WST-96: what the pause button and the "Game Paused" banner show in a solo game. The mission log and the Escape
 // menu hold the galaxy with a pause level of their own, which is not the player's pause: opening one neither lights the
 // button nor shows the banner, and closing it leaves both as they were. The level comes and goes a few ticks after the

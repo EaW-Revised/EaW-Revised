@@ -22,6 +22,7 @@ constexpr std::uint8_t op_credits = 1; // uint32 player, int64 Q24 raw amount
 constexpr std::uint8_t op_complete = 3;
 constexpr std::uint8_t op_victory = 4;
 constexpr std::uint8_t op_spawn = 2;   // uint32 player, uint64 planet, uint64 type (one entry per object)
+constexpr std::uint8_t op_instant_build = 5; // uint32 player, uint8 the resulting state (a flip is decided live, never by a replay)
 
 template<class T> core::Result<T> refused(std::string message) {
     core::Diagnostic d; d.code = std::string(gc::diagnostic_codes::invalid_command);
@@ -91,6 +92,15 @@ struct Executor {
             std::vector<std::uint8_t> bytes{op_complete}; put(bytes, complete->player, 4);
             if (auto recorded = world.append_native_effect(gc::NativeEffectKind::debug_console, std::move(bytes)); !recorded) return recorded;
             return world.debug_complete_production(complete->player);
+        }
+        if (const auto build = gc::decode_debug_instant_build(command)) {
+            if (!has_account(*world.snapshot(), build->player) || !world.snapshot()->production()) return refused<void>("unknown player or no production");
+            const auto& held = world.instant_build_players();
+            const bool on = build->mode == gc::debug_switch_flip ? !std::binary_search(held.begin(), held.end(), build->player) : build->mode != 0;
+            std::vector<std::uint8_t> bytes{op_instant_build}; put(bytes, build->player, 4); put(bytes, on ? 1U : 0U, 1);
+            if (auto recorded = world.append_native_effect(gc::NativeEffectKind::debug_console, std::move(bytes)); !recorded) return recorded;
+            world.set_instant_build(build->player, on);
+            return core::Result<void>::success();
         }
         if (const auto victory = gc::decode_debug_victory(command)) {
             const auto snapshot = world.snapshot();
@@ -175,6 +185,11 @@ struct Executor {
         std::uint64_t op{}, player{}, a{}, b{};
         if (!in.read(op, 1) || !in.read(player, 4)) return malformed<void>("truncated entry");
         if (op == op_complete && in.done()) return world.debug_complete_production(static_cast<gc::PlayerId>(player));
+        if (op == op_instant_build) {
+            if (!in.read(a, 1) || a > 1 || !in.done()) return malformed<void>("invalid instant build entry");
+            world.set_instant_build(static_cast<gc::PlayerId>(player), a != 0);
+            return core::Result<void>::success();
+        }
         if (op == op_victory && in.done()) {
             auto applied = world.debug_story_victory(static_cast<gc::PlayerId>(player), executor);
             return applied ? core::Result<void>::success() : core::Result<void>::failure(applied.error());

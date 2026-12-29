@@ -185,6 +185,8 @@ const std::vector<Command>& galaxy_commands() {
         {"selected", {}, {}, "TEXT_EAWR_CONSOLE_GC_SELECTED", galaxy_context, CommandKind::local, {}},
         {"complete", {}, {{"player", ArgumentType::faction, false, ""}},
             "TEXT_EAWR_CONSOLE_GC_COMPLETE", galaxy_context, CommandKind::simulation, gc::debug_verbs::complete},
+        {"instantbuild", {}, {{"shown", ArgumentType::boolean, true, ""}},
+            "TEXT_EAWR_CONSOLE_GC_INSTANTBUILD", galaxy_context, CommandKind::simulation, gc::debug_verbs::instant_build},
         {"victory", {}, {{"faction", ArgumentType::faction, false, ""}},
             "TEXT_EAWR_CONSOLE_GC_VICTORY", galaxy_context, CommandKind::simulation, gc::debug_verbs::victory},
         // The shared speed order the clock bar sends (not a cheat: the session applies its own limits).
@@ -261,6 +263,13 @@ GalaxyResult execute_galaxy_line(const std::string_view line, const GalaxyFacts&
         const auto payload = command->name == "complete" ? gc::encode_debug_verb(gc::DebugCompleteArgs{player})
                                                           : gc::encode_debug_verb(gc::DebugVictoryArgs{player});
         return queued(command->help_key, command->name + " " + player_name(facts, player), {payload});
+    }
+    if (command->name == "instantbuild") {
+        // #13445: always the typist's own faction. With no word the session flips its own state, in command order.
+        const auto word = parsed.values[0].boolean;
+        const auto mode = word ? static_cast<std::uint8_t>(*word ? 1 : 0) : gc::debug_switch_flip;
+        return queued(command->help_key, std::string("instantbuild ") + (!word ? "toggled" : *word ? "on" : "off"),
+            {gc::encode_debug_verb(gc::DebugInstantBuildArgs{facts.me, mode})});
     }
     if (command->name == "balance") return facts.permitted ? run_balance(parsed, facts) : refuse("TEXT_EAWR_CONSOLE_ERROR_CONTEXT");
     if (command->name == "selected") return run_selected(facts);

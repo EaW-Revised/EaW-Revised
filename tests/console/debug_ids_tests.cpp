@@ -1,5 +1,5 @@
 // #10014: the debug ID viewer's gate and text format. The viewer shows an id only once `debug_ids on` was typed in the console
-// (#10137: off by default) and only where the console could run a command on it: the developer console switched on, the agreed
+// (#10137: off by default) and only where the console could run a command on it: the agreed
 // setup permitting debug commands (single human, or a multiplayer room that allows cheats), a live session, and an object the
 // local player can see.
 #include "eawr/presentation/console/battle.hpp"
@@ -37,8 +37,8 @@ struct Link final : BattleLink {
     bool set_speed(std::uint32_t) override { return false; }
     bool cheats_used() const override { return false; }
     bool set_debug_ids(const bool value) override { shown = value; return true; }
-    // What the viewer draws for a hovered, visible unit of a live battle with the developer console on.
-    [[nodiscard]] bool id_shown() const { return debug_id_shown({shown, true, permitted, true, true}); }
+    // What the viewer draws for a hovered, visible unit of a live battle.
+    [[nodiscard]] bool id_shown() const { return debug_id_shown({shown, permitted, true, true}); }
 };
 
 struct Host final : ConsoleHost {
@@ -101,15 +101,13 @@ void console_switch() {
 int main() {
     console_switch();
 
-    const DebugIdContext allowed{true, true, true, true, true};
+    const DebugIdContext allowed{true, true, true, true};
 
     // The gate: every missing condition shows nothing.
     check(debug_id_shown(allowed), "all conditions: shown");
     DebugIdContext untoggled = allowed; untoggled.toggled = false;
     check(!debug_id_shown(untoggled), "debug_ids not switched on: nothing");
     equal(debug_id_line(untoggled, 4012, "Fleet", "Rebel"), "", "line with the switch off is empty");
-    DebugIdContext off = allowed; off.console_enabled = false;
-    check(!debug_id_shown(off), "console switched off: nothing");
     DebugIdContext refused = allowed; refused.permitted = false;
     check(!debug_id_shown(refused), "console not permitted (multiplayer without cheats): nothing");
     DebugIdContext replay = allowed; replay.live = false;
@@ -117,7 +115,6 @@ int main() {
     DebugIdContext unseen = allowed; unseen.visible = false;
     check(!debug_id_shown(unseen), "an object the player cannot see: nothing");
     check(!debug_id_shown({}), "default context: nothing");
-    equal(debug_id_line(off, 4012, "Fleet", "Rebel"), "", "line with the console off is empty");
     equal(debug_id_line(refused, 4012, "Fleet", "Rebel"), "", "line without permission is empty");
     equal(debug_id_line(unseen, 4012, "Fleet", "Rebel"), "", "line for an unseen object is empty");
     const std::vector<DebugIdEntry> two{{1, "Fleet", "A"}, {2, "Fleet", "A"}};

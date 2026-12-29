@@ -519,12 +519,14 @@ core::Result<void> session_detail::Tick::economy() {
         ++account->pool_additions;
         account->pool_addition_frame = tick;
     }
-    const auto increase_tech = [&](const PlayerId owner, const bool same_faction) {
+    // WPR-22 step 5: every allied player of the buyer's faction is set to the buyer's level plus one, capped per
+    // account. After a loss (WPR-87) allies can stand at different levels, so this is not one step up for each.
+    const auto increase_tech = [&](const PlayerEconomy& buyer) {
+        const auto level = buyer.tech_level + 1;
         for (auto& account : ledgers) {
-            if (!impl_->allied(owner, account.player)) continue;
-            if (same_faction && impl_->player_of(owner)->faction_id != impl_->player_of(account.player)->faction_id) continue;
-            const auto maximum = impl_->economy.player(account.player)->max_tech;
-            if (account.tech_level < maximum) ++account.tech_level;
+            if (!impl_->allied(buyer.player, account.player)
+                || impl_->player_of(buyer.player)->faction_id != impl_->player_of(account.player)->faction_id) continue;
+            account.tech_level = std::min(level, impl_->economy.player(account.player)->max_tech);
         }
     };
     bool upgrade_ids_exhausted = false;
@@ -700,11 +702,12 @@ core::Result<void> session_detail::Tick::economy() {
                         std::erase_if(account.completed, [&](const CompletedBuild& held) {
                             if (held.type != upgrade->removes_previous) return false;
                             impl_->retire_income_modifier(account, held);
+                            impl_->lose_tech(account, held); // WPR-87: the replaced card is destroyed first
                             return true;
                         });
                     }
                 }
-                if (upgrade->increments_tech) increase_tech(ledger.player, true);
+                if (upgrade->increments_tech) increase_tech(ledger);
             },
             // PU-15: a human's entries are billed as they build; an AI's reservation already paid (WAS-26).
             [&](const QueueEntry& entry) -> std::optional<math::Fixed> {

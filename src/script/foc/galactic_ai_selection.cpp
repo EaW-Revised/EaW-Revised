@@ -76,7 +76,7 @@ bool total_force_unmet(Real target_total, Real unmatched_total, Real threshold) 
 }
 
 bool contrast_domain_unmet(bool classified_met, bool attempted, Real target_total, Real unmatched_total, Real threshold) {
-    return !classified_met || (attempted && total_force_unmet(target_total, unmatched_total, threshold));
+    return attempted && (!classified_met || total_force_unmet(target_total, unmatched_total, threshold));
 }
 
 } // namespace eawr::script::foc::ai::galactic_goals

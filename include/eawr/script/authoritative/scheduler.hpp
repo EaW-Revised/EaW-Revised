@@ -578,7 +578,11 @@ public:
     // calls the binding with the handle as its first argument (the retail
     // wrapper objects are called with '.', not ':'). Reading a name no
     // method has gives nil. Before the first instance, like bindings.
-    [[nodiscard]] core::Result<void> register_method(std::uint32_t handle_kind, std::string_view method, Binding binding);
+    // `object_only`: the method ignores what a script passes after the handle. It is dropped before the arguments are
+    // converted, so a value that cannot cross (a keyed table, a function) raises nothing either.
+    enum class MethodArguments : std::uint8_t { all, object_only };
+    [[nodiscard]] core::Result<void> register_method(std::uint32_t handle_kind, std::string_view method, Binding binding,
+        MethodArguments arguments = MethodArguments::all);
     // Registered before the first instance, like the bindings. A host whose objects can be named by more than one handle
     // (a script creation's reference and the object it became) maps every handle it hands to a script to the one handle
     // the script knows the object by, so one object is one Lua value and compares equal to itself (SSU-12).

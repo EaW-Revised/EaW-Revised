@@ -1,4 +1,5 @@
 #include "galactic_ai_intent_commit.hpp"
+#include "ai_engine.hpp"
 #include "galactic_ai_economic_replay.hpp"
 
 #include "eawr/script/foc/tactical_ai.hpp"
@@ -190,9 +191,22 @@ bool orders_world(const IntentRecord& record) noexcept {
     }
 }
 bool stood_down(const PlayerIntent& intent, const IntentCommitOptions& options) {
-    return std::find(options.stood_down.begin(), options.stood_down.end(), intent.player) != options.stood_down.end() && orders_world(intent.record);
+    return orders_world(intent.record)
+        && std::find(options.stood_down.begin(), options.stood_down.end(), ordering_player(intent)) != options.stood_down.end();
 }
 } // namespace
+
+sim::galactic::PlayerId ordering_player(const PlayerIntent& intent) noexcept {
+    const auto& request = intent.record.request;
+    if (const auto* fleet = std::get_if<Shadow::FleetRequest>(&request)) return fleet->player;
+    if (const auto* control = std::get_if<Shadow::ControlRequest>(&request)) return control->player;
+    if (const auto* invasion = std::get_if<Shadow::InvasionRequest>(&request); invasion && !invasion->retire) return invasion->player;
+    if (const auto* production = std::get_if<Shadow::ProductionRequest>(&request)) return production->request.player;
+    if (const auto* force = std::get_if<Shadow::ForceRequest>(&request); force && force->force) return force->force->request.player;
+    if (const auto* cash = std::get_if<Shadow::CashRequest>(&request)) return cash->player;
+    if (const auto* recheck = std::get_if<Shadow::OrbitRecheckRequest>(&request)) return recheck->player;
+    return intent.player;
+}
 
 bool slice_step_refused(const sim::galactic::GalacticSession& session, const PlayerIntent& intent, const IntentCommitOptions& options) {
     return stood_down(intent, options) || slice_step_stale(session, intent.record, options);
@@ -383,6 +397,20 @@ core::Result<IntentCommitReport> commit_ordered_intents(sim::galactic::GalacticS
         if (auto settled = done(std::move(outcome)); !settled) return failed(settled.error());
     }
     return Report::success(std::move(report));
+}
+
+void drop_stood_down_commands(std::vector<authoritative::ScriptCommand>& commands, const std::span<const sim::galactic::PlayerId> stood_down,
+    const std::span<const sim::galactic::PlayerId> slots) {
+    if (stood_down.empty()) return;
+    std::erase_if(commands, [&](const authoritative::ScriptCommand& command) {
+        std::uint64_t player = command.issuer; // a free-store instance carries its player's identity
+        if (command.issuer >= ai::first_plan_instance) {
+            const auto slot = static_cast<std::size_t>(ai::galactic_instance_slot(command.issuer));
+            if (slot >= slots.size()) return false;
+            player = slots[slot];
+        }
+        return std::find(stood_down.begin(), stood_down.end(), player) != stood_down.end();
+    });
 }
 
 core::Result<void> apply_script_despawns(sim::galactic::GalacticSession& session, const std::span<const authoritative::ScriptCommand> commands) {

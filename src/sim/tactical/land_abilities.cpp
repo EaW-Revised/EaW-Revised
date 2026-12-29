@@ -287,6 +287,14 @@ AbilityRange land_ability_range(const AbilityRangeContext& context, const bool h
     return AbilityRange::in_range;
 }
 
+math::Fixed land_mark_reach(const LandPayloadProfile& payload, const math::Fixed dx, const math::Fixed distance) noexcept {
+    // 0.7071, the engine's split between a target's X and Y extent (AT-10).
+    math::Fixed split;
+    const auto along = math::Fixed::from_raw(dx.raw() < 0 ? -dx.raw() : dx.raw());
+    return math::try_multiply(distance, math::Fixed::from_raw(math::Fixed::scale * 7071 / 10000), split) && along > split
+        ? payload.mark_front : payload.mark_side;
+}
+
 const LandAbilityEffect* LandAbilityEffects::find(const AbilityKind kind) const noexcept {
     const auto found = std::lower_bound(rows.begin(), rows.end(), kind,
         [](const auto& row, const AbilityKind key) { return row.first < key; });

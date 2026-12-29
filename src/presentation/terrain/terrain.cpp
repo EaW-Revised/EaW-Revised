@@ -576,6 +576,61 @@ core::Result<BlendMap> blend_map(const assets::Map& map) {
     return core::Result<BlendMap>::success(std::move(result));
 }
 
+GroundHeights ground_heights(const assets::Map& map) {
+    GroundHeights result;
+    if (!map.terrain || map.terrain->samples.size() != static_cast<std::size_t>(map.terrain->width) * map.terrain->height) return result;
+    const assets::Terrain& source = *map.terrain;
+    result.width = source.width;
+    result.height = source.height;
+    result.cell_spacing = static_cast<float>(source.cell_spacing);
+    result.samples.reserve(source.samples.size());
+    for (const auto& sample : source.samples)
+        result.samples.push_back(static_cast<float>(static_cast<double>(sample.height_sample) * source.height_scale));
+    return result;
+}
+
+std::optional<assets::Vec3f> shadow_landing(const GroundHeights& ground, const assets::Vec3f& from, const assets::Vec3f& toward_light) {
+    const double spacing = ground.cell_spacing, columns = ground.width, rows = ground.height;
+    const std::array<double, 3> start{from.x, from.y, from.z}, way{-toward_light.x, -toward_light.y, -toward_light.z};
+    if (columns < 2 || rows < 2 || !(spacing > 0.0) || !(way[2] < 0.0) || !std::isfinite(way[0]) || !std::isfinite(way[1])
+        || !(start[0] >= 0.0) || !(start[1] >= 0.0) || start[0] > (columns - 1) * spacing || start[1] > (rows - 1) * spacing) return std::nullopt;
+    double column = std::min(std::floor(start[0] / spacing), columns - 2), row = std::min(std::floor(start[1] / spacing), rows - 2);
+    // The height of the ray above the ground of the present cell, between that cell's four samples.
+    const auto above = [&](const double at) {
+        const auto sample = [&](const double dx, const double dy) {
+            return static_cast<double>(ground.samples[static_cast<std::size_t>(row + dy) * ground.width + static_cast<std::size_t>(column + dx)]);
+        };
+        const double u = (start[0] + way[0] * at) / spacing - column, v = (start[1] + way[1] * at) / spacing - row;
+        return start[2] + way[2] * at - ((sample(0, 0) * (1 - u) + sample(1, 0) * u) * (1 - v) + (sample(0, 1) * (1 - u) + sample(1, 1) * u) * v);
+    };
+    const auto point = [&](const double at) {
+        return assets::Vec3f{static_cast<float>(start[0] + way[0] * at), static_cast<float>(start[1] + way[1] * at), static_cast<float>(start[2] + way[2] * at)};
+    };
+    if (above(0.0) < 0.0) return std::nullopt;
+    if (way[0] == 0.0 && way[1] == 0.0) return point(above(0.0) / -way[2]);
+    // Cell by cell. Inside one, the height above the ground is a quadratic of the way, so no crest is stepped over.
+    const auto leaves = [&](const std::size_t axis, const double cell) {
+        return way[axis] == 0.0 ? std::numeric_limits<double>::infinity() : ((cell + (way[axis] > 0.0 ? 1.0 : 0.0)) * spacing - start[axis]) / way[axis];
+    };
+    double entered = 0.0;
+    while (column >= 0.0 && row >= 0.0 && column <= columns - 2 && row <= rows - 2) {
+        const double by_column = leaves(0, column), by_row = leaves(1, row), left = std::max(entered, std::min(by_column, by_row));
+        const double first = above(entered), last = above(left), bend = 2.0 * (first + last - 2.0 * above((entered + left) * 0.5)), slope = last - first - bend;
+        if (first <= 0.0) return point(entered);
+        double meets = last <= 0.0 ? 1.0 : std::numeric_limits<double>::infinity();
+        if (const double inner = slope * slope - 4.0 * bend * first; inner >= 0.0) {
+            const double half = -0.5 * (slope + std::copysign(std::sqrt(inner), slope));
+            if (half != 0.0 && first / half >= 0.0) meets = std::min(meets, first / half);
+            if (bend != 0.0 && half / bend >= 0.0) meets = std::min(meets, half / bend);
+        }
+        if (meets <= 1.0) return point(entered + (left - entered) * meets);
+        if (by_column <= by_row) column += way[0] > 0.0 ? 1.0 : -1.0;
+        else row += way[1] > 0.0 ? 1.0 : -1.0;
+        entered = left;
+    }
+    return std::nullopt;
+}
+
 std::vector<assets::Vec3f> corner_normals(const assets::Map& map) {
     std::vector<assets::Vec3f> normals;
     if (!map.terrain || map.terrain->samples.size() != static_cast<std::size_t>(map.terrain->width) * map.terrain->height) {

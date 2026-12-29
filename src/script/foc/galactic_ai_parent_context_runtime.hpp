@@ -8,7 +8,7 @@ namespace eawr::script::foc::galactic_ai {
 inline auto galactic_parent_evaluator(std::shared_ptr<const ai::Engine> manager,
     std::shared_ptr<const ai::GalacticWorld> world, sim::galactic::PlanetId conflict_planet) {
     return [manager = std::move(manager), world = std::move(world), conflict_planet]
-        (std::string_view equation, sim::tactical::PlayerId player) -> std::optional<numeric::LuaNumber> {
+        (std::string_view equation, sim::tactical::PlayerId player) -> GalacticContextAnswer {
         return ai::evaluate_in_galactic_context({manager.get(), world.get(), conflict_planet, true}, equation, player);
     };
 }

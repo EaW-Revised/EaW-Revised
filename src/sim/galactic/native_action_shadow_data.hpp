@@ -154,7 +154,7 @@ struct GalacticSession::NativeActionShadow::Data {
     // Async lane barrier: players may take turns in any order, over and over, because nothing of it is committed
     // as layers; its requests leave through the intent sink and are readmitted in (virtual tick, player) order.
     bool free_players{};
-    std::size_t live_objects{}, max_requests{};
+    std::size_t live_objects{}, live_object_bound{galactic_max_objects}, max_requests{};
     bool can_create{};
     std::map<PlayerId, math::Fixed> accounts;
     std::vector<PlayerId> human_takeovers; // factions the AI began with that a human plays: credit_factor

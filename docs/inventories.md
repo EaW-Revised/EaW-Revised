@@ -179,10 +179,8 @@ players are most likely to notice.
 | Tags | Objects | Remake |
 |---|---|---|
 | `Base_Shield_Penetration_Particle`, `Base_Shield_Speed_Modifier`, `Base_Shield_Vulnerability_Modifier`, `Base_Shield_Delay_Time` | 34 / 35 / 155 / 27 / 67 / 75 / 72 (particle) | No base shield effect on units (legacy EAWR-11892) |
-| `Explosion_Scorch_Mark`; the `Decal` and `DynamicTrack` classes | 37 / 38 / 87 / 85 / 49 / 59 / 69 (scorch mark) | No ground marks (legacy EAWR-11893) |
-| `Death_Explosions_End`, `Death_SFXEvent_End_Die` | 20 / 89 / 61 / 48 / 53 / 52 / 53 (explosion) | Only the start of a death has effects (legacy EAWR-11894) |
-| `Holster_*`, `SFXEvent_Draw_Weapon`, `SFXEvent_Holster_Weapon` | 7 / 9 / 2 / 10 / 15 / 15 / 9 | Weapons are never drawn or holstered (legacy EAWR-11895) |
-| `Presence_Induced_Animations`, `Presence_Range` | 5 / 5 / 27 / 22 / 12 / 43 / 11 (animations) | No reaction to nearby heroes or wrecks (legacy EAWR-11896) |
+| `Explosion_Scorch_Mark`; the `Decal` and `DynamicTrack` classes | 37 / 38 / 87 / 85 / 49 / 59 / 69 (scorch mark) | Read, and the live marks are kept (LGM-01 to LGM-16), but nothing draws them yet (legacy EAWR-11893) |
+| `Death_Explosions_End`, `Death_SFXEvent_End_Die` | 20 / 89 / 61 / 48 / 53 / 52 / 53 (explosion) | Land battles play both when the wreck leaves (UA-17); space battles do not (legacy EAWR-11894) |
 | `Bombardment_*`, `Skirmish_Land_Bomber` | 3 / 25 / 17 / 7 / 2 / 3 / 3 factions (bombardment) | No orbital support (legacy EAWR-1459) |
 | `Land_Retreat_*` | 3 / 24 / 17 / 7 / 3 / 3 / 3 factions | Not read (legacy EAWR-1460) |
 | `Spawned_Indigenous_Units_*`, `Spawn_Indigenous_Units_*` | 54 / 8 / 3 / 13 / 69 / 63 / 56 | Houses and caves spawn nobody (legacy EAWR-3231) |

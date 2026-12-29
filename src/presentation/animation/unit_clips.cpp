@@ -111,7 +111,8 @@ bool clone_attached_art_shown(const bool death_clone, const std::optional<std::u
     return pose[*attach_bone].visible;
 }
 
-std::optional<std::string> death_clone_type(const std::span<const std::string> entries, const std::string_view kind) {
+std::vector<std::string> death_clone_types(const std::span<const std::string> entries, const std::string_view kind) {
+    std::vector<std::string> types;
     const std::string_view first = kind.empty() ? std::string_view("Damage_Normal") : kind;
     for (const std::string_view damage : {first, std::string_view("Damage_Misc")}) {
         for (const std::string& entry : entries) {
@@ -119,17 +120,26 @@ std::optional<std::string> death_clone_type(const std::span<const std::string> e
             if (comma == std::string::npos) continue;
             const std::string_view key = trimmed(std::string_view(entry).substr(0, comma));
             const std::string_view type = trimmed(std::string_view(entry).substr(comma + 1));
-            if (equals_ignoring_case(key, damage) && !type.empty()) return std::string(type);
+            if (equals_ignoring_case(key, damage) && !type.empty()) types.emplace_back(type);
         }
+        if (!types.empty()) break;
     }
-    return std::nullopt;
+    return types;
+}
+
+std::optional<std::string> death_clone_type(const std::span<const std::string> entries, const std::string_view kind,
+                                            const std::uint64_t draw) {
+    auto types = death_clone_types(entries, kind);
+    if (types.empty()) return std::nullopt;
+    return std::move(types[static_cast<std::size_t>(draw % types.size())]);
 }
 
 std::optional<std::string> death_leftover_type(const std::span<const std::string> entries,
                                                const std::string_view own_type, const bool infantry,
                                                const bool remove_upon_death, const bool has_model,
-                                               const bool super_weapon, const std::string_view damage) {
-    if (auto clone = death_clone_type(entries, damage)) return clone;
+                                               const bool super_weapon, const std::string_view damage,
+                                               const std::uint64_t draw) {
+    if (auto clone = death_clone_type(entries, damage, draw)) return clone;
     if (infantry || (!remove_upon_death && has_model && !super_weapon)) return std::string(own_type);
     return std::nullopt;
 }
@@ -143,11 +153,22 @@ std::optional<std::uint64_t> seconds_to_ticks(const double seconds, const std::u
     return static_cast<std::uint64_t>(rounded);
 }
 
+std::optional<std::uint64_t> death_end_tick(const DeathPlayback& playback, const std::uint32_t playable_frames,
+                                            const std::uint32_t frames_per_second,
+                                            const std::uint32_t ticks_per_second) noexcept {
+    if (frames_per_second == 0 || ticks_per_second == 0 || !playback.persistence_ticks) return std::nullopt;
+    constexpr std::uint64_t most = std::numeric_limits<std::uint64_t>::max();
+    const std::uint64_t end = static_cast<std::uint64_t>(playable_frames) * ticks_per_second;
+    const std::uint64_t end_tick = end / frames_per_second + (end % frames_per_second != 0 ? 1U : 0U);
+    if (*playback.persistence_ticks > most - end_tick
+        || playback.fade_ticks > most - end_tick - *playback.persistence_ticks) return std::nullopt;
+    return end_tick + *playback.persistence_ticks + playback.fade_ticks;
+}
+
 std::optional<DeathFrame> death_frame(const DeathPlayback& playback, const std::uint32_t playable_frames,
                                       const std::uint32_t frames_per_second, const std::uint64_t tick,
                                       const std::uint32_t ticks_per_second) noexcept {
     if (frames_per_second == 0 || ticks_per_second == 0) return std::nullopt;
-    constexpr std::uint64_t most = std::numeric_limits<std::uint64_t>::max();
     DeathFrame frame;
     frame.position.subdivisions = ticks_per_second;
     // One frame is ticks_per_second positions; a tick moves the clip by fps.
@@ -158,11 +179,9 @@ std::optional<DeathFrame> death_frame(const DeathPlayback& playback, const std::
         ? 0.0F
         : 1.0F - static_cast<float>(static_cast<double>(tick) / static_cast<double>(playback.blend_ticks));
     if (playback.persistence_ticks) {
-        if (*playback.persistence_ticks > most - end_tick
-            || playback.fade_ticks > most - end_tick - *playback.persistence_ticks) {
-            return std::nullopt;
-        }
-        frame.shown = tick < end_tick + *playback.persistence_ticks + playback.fade_ticks;
+        const auto gone = death_end_tick(playback, playable_frames, frames_per_second, ticks_per_second);
+        if (!gone) return std::nullopt;
+        frame.shown = tick < *gone;
     }
     return frame;
 }

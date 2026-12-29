@@ -49,6 +49,7 @@ std::shared_ptr<const GalacticSnapshot> GalacticSnapshot::native_view(
     if (view->native_changes_->observer_generation) view->native_columns_[static_cast<std::size_t>(NativeColumn::observer_generation)] = view->native_changes_;
     if (view->native_changes_->economy_generation) view->native_columns_[static_cast<std::size_t>(NativeColumn::economy_generation)] = view->native_changes_;
     if (view->native_changes_->ability_services) view->native_columns_[static_cast<std::size_t>(NativeColumn::ability_services)] = view->native_changes_;
+    if (view->native_changes_->planets) view->native_columns_[static_cast<std::size_t>(NativeColumn::planets)] = view->native_changes_;
     return view;
 }
 
@@ -235,7 +236,10 @@ std::span<const GalacticPlayer> GalacticSnapshot::players() const noexcept {
     return *players_;
 }
 std::span<const Planet> GalacticSnapshot::planets() const noexcept {
-    if (native_base_) return native_base_->planets();
+    if (native_base_) {
+        if (const auto* changes = native_column(NativeColumn::planets)) return std::span<const Planet>(*changes->planets);
+        return native_base_->planets();
+    }
     return *planets_;
 }
 std::span<const Route> GalacticSnapshot::routes() const noexcept {

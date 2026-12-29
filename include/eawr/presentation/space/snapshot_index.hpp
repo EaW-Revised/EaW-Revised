@@ -69,7 +69,8 @@ public:
             ++work_.instance_rows;
             alive_.push_back(instance.entity_id);
             if (instance.script_hidden) script_hidden_.push_back(instance.entity_id);
-            if (instance.script_unselectable) script_unselectable_.push_back(instance.entity_id);
+            // LR5-14: a unit of an unloading company leaves the selection and refuses it like one a script made unselectable.
+            if (instance.script_unselectable || instance.unloading) script_unselectable_.push_back(instance.entity_id);
             // WST-13 (WSU-03): a stealth-invisible enemy is out of the viewer's sight for draw, fade,
             // selection, minimap and economy alike; the owner and allies keep seeing it.
             const bool stealth_hidden = instance.stealth_invisible

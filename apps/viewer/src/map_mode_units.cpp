@@ -179,7 +179,7 @@ void MapMode::State::advance_wind(const std::uint32_t sample) {
 }
 
 void MapMode::State::advance_clouds() {
-    if (!cloud_layer && !water.clock_asset) return;
+    if (!cloud_layer && !water.clock_asset && water.track_clock_assets.empty()) return;
     if (live_session && !options.attract) {
         // MCL-11: a battle's admitted frames (FD-74), so the clouds stand still in pause; at most 1 s per drawn frame.
         const std::uint64_t admitted = live_session->render_clock().admitted_frames();
@@ -190,10 +190,10 @@ void MapMode::State::advance_clouds() {
         cloud_clock_seconds = wind_clock_seconds;
     }
     if (cloud_layer) renderer->set_cloud_coordinates(lighting::cloud_coordinates(*cloud_layer, cloud_clock_seconds));
-    // LWD-08: the open water moves by the same clock.
-    if (water.clock_asset) {
-        (void)renderer->set_material_scalar(*water.clock_asset, "eawr_water_time", water_capture_time + cloud_clock_seconds);
-    }
+    // LWD-08, TT-10: the open water, rivers, moving roads and shore waves move by the same clock.
+    const float water_time = water_capture_time + cloud_clock_seconds;
+    if (water.clock_asset) (void)renderer->set_material_scalar(*water.clock_asset, "eawr_water_time", water_time);
+    for (const sim::AssetId track : water.track_clock_assets) (void)renderer->set_material_scalar(track, "eawr_track_time", water_time);
 }
 
 } // namespace eawr::presentation::godot_backend

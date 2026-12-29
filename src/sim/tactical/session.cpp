@@ -256,6 +256,9 @@ core::Result<void> TacticalSession::admit(const PlayerCommand& command) const {
         || std::holds_alternative<LandUnloadPayload>(command.payload)))
         return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_command,
             "land garrison commands need a land session"));
+    if (!impl_->land && std::holds_alternative<LandStrikePayload>(command.payload))
+        return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_command,
+            "land strike commands need a land session"));
     if (!impl_->land && std::holds_alternative<ScriptForceWeatherPayload>(command.payload))
         return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_command,
             "a weather change needs a land session"));
@@ -267,9 +270,10 @@ core::Result<void> TacticalSession::admit(const PlayerCommand& command) const {
                 "a land reservation debit requires an AI account and a non-debug engine command"));
     }
     if (impl_->land && session_detail::land_object_route(command.payload)
-        && (command.origin == CommandOrigin::seat || (command.debug && !std::holds_alternative<DamagePayload>(command.payload))))
+        && (command.origin == CommandOrigin::seat || (command.debug && !std::holds_alternative<DamagePayload>(command.payload)
+                && !battle_heal(command.payload))))
         return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_command,
-            "land object script orders cannot come from a seat, and the debug console gives only kill"));
+            "land object script orders cannot come from a seat, and the debug console gives only kill and heal"));
     const bool local_land_quit = impl_->land && std::holds_alternative<QuitPayload>(command.payload)
         && !command.debug && command.origin == CommandOrigin::ordinary && command.issuing_seat.value == 0
         && session_detail::land_quit_enemy(impl_->setup, impl_->victory, impl_->economy, command.key.player_id);
@@ -288,10 +292,11 @@ core::Result<void> TacticalSession::admit(const PlayerCommand& command) const {
         && !std::holds_alternative<BeaconPayload>(command.payload)
         && !std::holds_alternative<LandGarrisonPayload>(command.payload)
         && !std::holds_alternative<LandUnloadPayload>(command.payload)
+        && !std::holds_alternative<LandStrikePayload>(command.payload)
         && !std::holds_alternative<AbilityPayload>(command.payload)
         && !std::holds_alternative<AreaAbilityPayload>(command.payload)))
         return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_command,
-            "land sessions accept move, stop, attack, garrison, unload, reveal-all, script fog reveal, beacon, local human quit, ability, buy, cancel, pad, reinforce and debug money, complete, damage, ceasefire, endbattle, kill and spawn only; attack-move and guard are not supported"));
+            "land sessions accept move, stop, attack, garrison, unload, strike, reveal-all, script fog reveal, beacon, local human quit, ability, buy, cancel, pad, reinforce and debug money, complete, damage, ceasefire, recharge, instantbuild, endbattle, kill, heal and spawn only; attack-move and guard are not supported"));
     if (impl_->land) if (const auto* move = std::get_if<MovePayload>(&command.payload); move && (move->append || move->through_hazards || move->final_yaw))
         return core::Result<void>::failure(detail::diagnostic(diagnostic_codes::invalid_command,
             "land move does not support waypoints, hazard overrides or a final facing"));
@@ -399,9 +404,13 @@ std::vector<DebugUseRecord> TacticalSession::debug_use_records(const std::uint64
             case BattleCheatKind::cease_fire: verb = "ceasefire"; break;
             case BattleCheatKind::victory: verb = "victory"; break;
             case BattleCheatKind::end_battle: verb = "endbattle"; break;
+            case BattleCheatKind::movement: verb = "movement"; break;
             case BattleCheatKind::remove_type: verb = "remove"; break;
             case BattleCheatKind::complete: verb = "complete"; break;
             case BattleCheatKind::grant_credits: verb = "money"; break;
+            case BattleCheatKind::instant_recharge: verb = "recharge"; break;
+            case BattleCheatKind::instant_build: verb = "instantbuild"; break;
+            case BattleCheatKind::heal: verb = "heal"; break;
             }
         }
         records.push_back({ordinal - 1, command.key.tick, command.key.player_id, command.key.sequence, verb, impl_->debug_applied.contains(command.key)});
@@ -541,6 +550,14 @@ std::optional<UnitState> TacticalSession::unit_state(const EntityId unit) const 
         identity.barrage_source, identity.garrison_enabled, identity.controller_seat, identity.control};
 }
 
+std::vector<StandingPadChild> TacticalSession::pad_children() const {
+    std::vector<StandingPadChild> children;
+    for (const auto& [pad, state] : impl_->pads)
+        if (state.constructed != invalid_entity_id)
+            if (auto child = unit_state(state.constructed)) children.push_back({pad, std::move(*child)});
+    return children;
+}
+
 TacticalSession::UnitComponents TacticalSession::unit_components(const EntityId unit) const noexcept {
     const auto found = impl_->handles.find(unit);
     if (found == impl_->handles.end()) return {};
@@ -632,6 +649,7 @@ std::optional<TacticalSession::ScriptedDamagePreview> TacticalSession::preview_s
             hit.take_damage_multiplier = live.take_damage_mode;
             hit.ability_armor = live.ability_armor;
             hit.target_cannot_be_killed = cannot_be_killed;
+            if (impl_->land) hit.shield_stowed = impl_->land->shield_stowed(live.state);
             if (!apply_hit(preview.profile, *rules, preview.state, hit, impl_->completed_tick)) return std::nullopt;
         } else {
             const auto hull_before = preview.state.hull;

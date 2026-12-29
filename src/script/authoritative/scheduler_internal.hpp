@@ -207,6 +207,7 @@ struct BindingEntry {
     std::string name;   // "Global", "Global.member", or "#kind.Method" for a handle method
     Binding binding;
     bool stub{};        // a stand-in create() added, which a host may replace once (replace_stub_binding)
+    bool object_only{}; // a handle method that ignores what follows its handle (MethodArguments::object_only)
     mutable const ::std::string* profile_name{}; // #10939: interned `name`, set on the first profiled call
 };
 

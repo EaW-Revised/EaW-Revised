@@ -426,6 +426,63 @@ core::Result<std::pair<Fixed, Fixed>> offer_price_and_seconds(const Prepared& p,
         *quantities.value().corruption_price_multiplier), *seconds});
 }
 #endif
+// #12847: whether planets whose offers take equal inputs share one table. The test-only reference works every planet out by itself.
+#if defined(EAWR_TEST_LEGACY_OFFER)
+constexpr bool share_equal_planets = false;
+#else
+constexpr bool share_equal_planets = true;
+#endif
+// Everything that the offers of one planet take from it. A new use of the planet in offer(), offer_quantities() or
+// complete_production() belongs here too: planets that are equal in all of these share their rows.
+struct OfferInputs {
+    gc::PlayerId owner{};                 // affiliation, corruption factors and the human's or the AI's build time
+    std::int64_t space_level{};           // the starbase level against a type's tech level
+    std::vector<gc::TypeId> factories;    // ascending: each structure whose type a factory count reads
+    std::vector<gc::TypeId> named_by;     // ascending: the types whose Required_Planets names the planet
+    std::vector<gc::TypeId> placed;       // ascending: the types with an initial placement here
+    auto operator<=>(const OfferInputs&) const = default;
+};
+// Which structure types and which planet names the types of this campaign read. It reports nothing: what is wrong with a type is
+// refused or noted when its first offer is worked out.
+class OfferInputReader {
+public:
+    OfferInputReader(const Prepared& p, OfferMemo& memo) {
+        for (const auto& binding : p.starting.bindings) {
+            const auto* type = memo.type(p, binding);
+            if (!type) continue;
+            for (const auto& name : type->required_planets) named_by_[key(name)].insert(binding.id);
+            if (!type->build_time_reduced_by_multiple_factories.value_or(false)) continue;
+            const auto structures = resolve_structure_requirements(type->required_special_structures,
+                [&](const std::string_view name) { return p.identity(name); });
+            if (structures) for (const auto& group : structures.value().groups) counted_.insert(group.begin(), group.end());
+        }
+    }
+    // The inputs of the price and the time alone; nothing for an unbound planet, whose offers are refused one by one.
+    std::optional<OfferInputs> quantities(const Prepared& p, const CampaignSetupPlan& plan, const gc::PlanetProduction& location,
+        OfferMemo& memo) const {
+        if (!memo.planet(p, plan, location.planet)) return std::nullopt;
+        OfferInputs result; result.owner = location.target_owner; result.space_level = location.space_level;
+        for (const auto& object : location.objects)
+            if (object.kind == gc::ProductionKind::structure && counted_.contains(object.type)) result.factories.push_back(object.type);
+        std::sort(result.factories.begin(), result.factories.end());
+        return result;
+    }
+    // `marked`: the planet's rows from before, of which the first of each type says whether it was initially placed.
+    std::optional<OfferInputs> rows(const Prepared& p, const CampaignSetupPlan& plan, const gc::PlanetProduction& location,
+        const std::vector<gc::ProductionOffer>& marked, OfferMemo& memo) const {
+        auto result = quantities(p, plan, location, memo);
+        if (!result) return result;
+        if (const auto at = named_by_.find(key(memo.planet(p, plan, location.planet)->name)); at != named_by_.end())
+            result->named_by.assign(at->second.begin(), at->second.end());
+        std::set<gc::TypeId> seen;
+        for (const auto& row : marked) if (seen.insert(row.type).second && row.initially_placed) result->placed.push_back(row.type);
+        std::sort(result->placed.begin(), result->placed.end());
+        return result;
+    }
+private:
+    std::set<gc::TypeId> counted_;
+    std::map<std::string, std::set<gc::TypeId>> named_by_;
+};
 core::Result<bool> fleet_skips(const Prepared& p, const gc::GalacticSetup& setup, const gc::Fleet& fleet) {
     if (!setup.movement) return refuse<bool>("missing movement contents");
     std::vector<gc::FleetMember> pending(fleet.members.rbegin(), fleet.members.rend());
@@ -452,7 +509,7 @@ core::Result<bool> fleet_skips(const Prepared& p, const gc::GalacticSetup& setup
     return core::Result<bool>::success(any);
 }
 core::Result<gc::ProductionSetup> complete_production(const Prepared& p, const CampaignSetupPlan& plan,
-    const gc::GalacticSetup& setup) {
+    const gc::GalacticSetup& setup, const bool share = share_equal_planets) {
     if (!setup.production || !setup.control || !setup.player_economy) return refuse<gc::ProductionSetup>("missing post-placement production state");
     auto production = *setup.production;
     production.technology_types.clear();
@@ -489,6 +546,8 @@ core::Result<gc::ProductionSetup> complete_production(const Prepared& p, const C
     }
     OfferMemo memo;
     std::map<gc::TypeId, RowBlock> rows_built; // from the type alone: Required_Planets also closes a row, but only on the other planets
+    std::optional<OfferInputReader> reader; if (share) reader.emplace(p, memo);
+    std::map<OfferInputs, std::size_t> tables; // the planet whose rows were worked out for these inputs
     for (std::size_t i = 0; i < production.planets.size(); ++i) {
         auto& location = production.planets[i]; const auto& control = setup.control->planets[i]; const auto& state = setup.control->state[i];
         location.target_owner = state.target_player; location.starbase_owner = control.starbase.owner;
@@ -496,6 +555,10 @@ core::Result<gc::ProductionSetup> complete_production(const Prepared& p, const C
         location.ground_level = control.ground_base.level; location.space_level = control.starbase.level;
         location.landed_transports = static_cast<std::int64_t>(control.landed.size());
         const auto marked = location.offers; location.offers.clear();
+        if (reader) if (auto inputs = reader->rows(p, plan, location, marked, memo)) {
+            const auto [at, first] = tables.try_emplace(std::move(*inputs), i);
+            if (!first) { location.offers = production.planets[at->second].offers; continue; }
+        }
         for (const auto& binding : p.starting.bindings) {
             const auto* type = memo.type(p, binding);
             if (!type) return refuse<gc::ProductionSetup>("missing production original type");
@@ -711,8 +774,14 @@ core::Result<CampaignPlacementContext> prepare_context(const vfs::Vfs& filesyste
     if (!ground) return core::Result<CampaignPlacementContext>::failure(ground.error());
     context.control.ground_capability_types = std::move(ground).value();
     OfferMemo memo;
+    std::optional<OfferInputReader> reader; if (share_equal_planets) reader.emplace(p, memo);
+    std::map<OfferInputs, const gc::PlanetProduction*> tables;
     for (auto& planet : context.production.planets) {
         planet.maximum_ground_forces = context.control.max_ground_forces;
+        if (reader) if (auto inputs = reader->rows(p, plan, planet, {}, memo)) {
+            const auto [at, first] = tables.try_emplace(std::move(*inputs), &planet);
+            if (!first) { planet.offers = at->second->offers; continue; }
+        }
         for (const auto& binding : p.starting.bindings) {
             const auto* type = memo.type(p, binding);
             if (!type) return refuse<CampaignPlacementContext>("missing original offer type");
@@ -1131,6 +1200,8 @@ void install_live_ability_services(CampaignSetupServices& services,
         };
 #endif
         for (const auto& binding : input.type_bindings()) {
+            if (const auto* type = input.original_type(binding.id); type && type->generic_hero.value_or(false))
+                result.generic_hero_types.push_back(binding.id);
 #if defined(EAWR_TEST_LEGACY_OFFER)
             const auto original = layers(owned->catalog, binding.original_type, data::Category::game_object);
 #else
@@ -1153,7 +1224,7 @@ void install_live_ability_services(CampaignSetupServices& services,
                 campaign_load_note(&owned->load_buffer, "EAWR-LOAD-1233", cost_node, binding.original_type,
                     "Neutralization_Cost", cost_node->raw_text, "negative cost retained",
                     core::LoadCategory::retail_accepts, core::LoadAction::accepted);
-            if (cost.raw() == 0) continue;
+            if (cost.raw() == 0) continue; // no target on the map; a siphon bearer's permissions follow with its profile below
             gc::NeutralizationTarget row; row.type = binding.id; row.cost = cost;
             row.major_allowed = row.minor_allowed = false;
             for (const auto& [name, flag] : {std::pair{"Can_Be_Neutralized_By_Major_Heroes", &row.major_allowed},
@@ -1169,6 +1240,8 @@ void install_live_ability_services(CampaignSetupServices& services,
         const auto by_type = [](const auto& a, const auto& b) { return a.type < b.type; };
         std::sort(result.sabotage_costs.begin(), result.sabotage_costs.end(), by_type);
         std::sort(result.neutralization_targets.begin(), result.neutralization_targets.end(), by_type);
+        std::sort(result.generic_hero_types.begin(), result.generic_hero_types.end());
+        result.generic_hero_types.erase(std::unique(result.generic_hero_types.begin(), result.generic_hero_types.end()), result.generic_hero_types.end());
         const auto same_type = [](const auto& a, const auto& b) { return a.type == b.type; };
         result.sabotage_costs.erase(std::unique(result.sabotage_costs.begin(), result.sabotage_costs.end(), same_type), result.sabotage_costs.end());
         result.neutralization_targets.erase(std::unique(result.neutralization_targets.begin(), result.neutralization_targets.end(), same_type), result.neutralization_targets.end());
@@ -1231,24 +1304,27 @@ void install_live_ability_services(CampaignSetupServices& services,
                     if (key(attr.name) == "NAME" && key(attr.value) == name) { listed = ability; break; }
                 if (listed) { remover = listed; removal_name = name; break; }
             }
-            const data::XmlNode* hacker = nullptr; std::string hack_name;
-            for (const auto& name : result.activated_hack_abilities) {
-                for (const auto* ability : hackers) for (const auto& attr : ability->attributes)
-                    if (key(attr.name) == "NAME" && key(attr.value) == name) { hacker = ability; hack_name = name; break; }
-                if (hacker) break;
-            }
+            // One profile per kind. Keep menu priority, but retain the first named ability for computer
+            // landings when none of this type's abilities appear in the menu list.
+            const auto landing_ability = [](const auto& abilities, const auto& names) -> std::pair<const data::XmlNode*, std::string> {
+                for (const auto& name : names) {
+                    const data::XmlNode* listed = nullptr;
+                    for (const auto* ability : abilities) for (const auto& attr : ability->attributes)
+                        if (key(attr.name) == "NAME" && key(attr.value) == name) { listed = ability; break; }
+                    if (listed) return {listed, name};
+                }
+                for (const auto* ability : abilities) for (const auto& attr : ability->attributes)
+                    if (key(attr.name) == "NAME" && !attr.value.empty()) return {ability, key(attr.value)};
+                return {};
+            };
+            const auto [hacker, hack_name] = landing_ability(hackers, result.activated_hack_abilities);
             const data::XmlNode* destroyer = nullptr; std::string destroy_name;
             for (const auto& name : result.activated_destruction_abilities) {
                 for (const auto* ability : destroyers) for (const auto& attr : ability->attributes)
                     if (key(attr.name) == "NAME" && key(attr.value) == name) { destroyer = ability; destroy_name = name; break; }
                 if (destroyer) break;
             }
-            const data::XmlNode* saboteur = nullptr; std::string sabotage_name;
-            for (const auto& name : result.activated_sabotage_abilities) {
-                for (const auto* ability : saboteurs) for (const auto& attr : ability->attributes)
-                    if (key(attr.name) == "NAME" && key(attr.value) == name) { saboteur = ability; sabotage_name = name; break; }
-                if (saboteur) break;
-            }
+            const auto [saboteur, sabotage_name] = landing_ability(saboteurs, result.activated_sabotage_abilities);
             const data::XmlNode* neutralizer = nullptr; std::string neutralize_name;
             for (const auto& name : result.activated_neutralize_abilities) {
                 for (const auto* ability : neutralizers) for (const auto& attr : ability->attributes)
@@ -1260,6 +1336,21 @@ void install_live_ability_services(CampaignSetupServices& services,
                 for (const auto* ability : siphoners) for (const auto& attr : ability->attributes)
                     if (key(attr.name) == "NAME" && key(attr.value) == name) { siphoner = ability; siphon_name = name; break; }
                 if (siphoner) break;
+            }
+            // WGCH-20/52: an active siphon is a target without a cost too, so its source type keeps its permissions with the cost 0.
+            // An omitted or empty flag stays false.
+            if (siphoner) {
+                auto& targets = result.neutralization_targets;
+                const auto at = std::lower_bound(targets.begin(), targets.end(), binding.id, [](const auto& row, auto id) { return row.type < id; });
+                if (at == targets.end() || at->type != binding.id) {
+                    const auto permitted = [&](const char* name) {
+                        const auto* node = data::retail::single(original, name);
+                        if (node) data::tag_trace::used(node);
+                        return node && data::retail::boolean(node->raw_text).value_or(false);
+                    };
+                    targets.insert(at, gc::NeutralizationTarget{binding.id, Fixed{},
+                        permitted("Can_Be_Neutralized_By_Major_Heroes"), permitted("Can_Be_Neutralized_By_Minor_Heroes")});
+                }
             }
             const auto* original_metadata = input.original_type(binding.id);
             const auto* original_type = owned->starting.types.find(binding.original_type);
@@ -1340,7 +1431,7 @@ void install_live_ability_services(CampaignSetupServices& services,
                             if (cycles < 0 || cycles > std::numeric_limits<std::uint32_t>::max()) return refuse<gc::GalacticAbilitySetup>("invalid siphon duration");
                             siphon.cycles = static_cast<std::uint32_t>(cycles);
                         } else (tag == "MIN_SIPHON_PERCENTAGE" ? siphon.minimum : siphon.maximum) = parsed.value();
-                    } else if (tag == "ACTIVATION_STYLE" || tag == "SFXEVENT_ACTIVATE") data::tag_trace::used(&value); // style routes the group above; the cue is presentation
+                    } else if (tag == "ACTIVATION_STYLE") data::tag_trace::used(&value); // the style routes the group above; the viewer reads SFXEvent_Activate when it plays it
                 }
                 if (siphon.minimum > siphon.maximum) return refuse<gc::GalacticAbilitySetup>("siphon percentage range is inverted");
                 // An authored absence with only one endpoint, or an inverted pair, reads as the default hero absence.
@@ -1612,6 +1703,63 @@ void install_live_ability_services(CampaignSetupServices& services,
     };
 }
 
+// The unrounded price and the time of every production row. Planets that agree in the inputs of both and list the same types
+// (#12847) differ in the planet alone, so the rows of the first are copied for the others.
+core::Result<std::vector<gc::IncomeSetup::OfferBasis>> income_offers(const Prepared& p, const CampaignSetupPlan& plan,
+    const gc::GalacticSetup& setup, const bool share = share_equal_planets) {
+    using Rows = std::vector<gc::IncomeSetup::OfferBasis>;
+    Rows result;
+    OfferMemo memo;
+#if !defined(EAWR_TEST_LEGACY_OFFER)
+    std::map<gc::TypeId, const FleetTypeBinding*> offer_bindings;
+    for (const auto& binding : p.starting.bindings) offer_bindings.try_emplace(binding.id, &binding);
+#endif
+    std::size_t total{};
+    for (const auto& planet : setup.production->planets) total += planet.offers.size();
+    result.reserve(total);
+    std::optional<OfferInputReader> reader; if (share) reader.emplace(p, memo);
+    struct Table { const gc::PlanetProduction* planet{}; std::size_t first_row{}; };
+    std::map<OfferInputs, Table> tables;
+    for (const auto& planet : setup.production->planets) {
+        if (reader) if (auto inputs = reader->quantities(p, plan, planet, memo)) {
+            const auto [at, first] = tables.try_emplace(std::move(*inputs), Table{&planet, result.size()});
+            const auto& same = *at->second.planet;
+            if (!first && (planet.offers.shares_storage_with(same.offers) || std::equal(planet.offers.begin(), planet.offers.end(),
+                    same.offers.begin(), same.offers.end(), [](const auto& a, const auto& b) { return a.type == b.type; }))) {
+                for (std::size_t i = 0; i < planet.offers.size(); ++i) {
+                    auto row = result[at->second.first_row + i];
+                    row.planet = planet.planet; result.push_back(row);
+                }
+                continue;
+            }
+        }
+        for (const auto& value : planet.offers) {
+#if defined(EAWR_TEST_LEGACY_OFFER)
+            const auto found = std::find_if(p.starting.bindings.begin(), p.starting.bindings.end(),
+                [&](const auto& binding) { return binding.id == value.type; });
+            if (found == p.starting.bindings.end()) return refuse<Rows>("unbound income offer");
+            const auto* binding = &*found;
+#else
+            const auto found = offer_bindings.find(value.type);
+            if (found == offer_bindings.end()) return refuse<Rows>("unbound income offer");
+            const auto* binding = found->second;
+#endif
+            const auto* type = memo.type(p, *binding);
+#if defined(EAWR_TEST_LEGACY_OFFER)
+            Fixed price;
+            auto basis = offer(p, plan, setup, planet, *binding, *type, memo, &price);
+            if (!basis) return core::Result<Rows>::failure(basis.error());
+            result.push_back({planet.planet, value.type, price, basis.value().seconds});
+#else
+            const auto basis = offer_price_and_seconds(p, plan, setup, planet, *binding, *type, memo);
+            if (!basis) return core::Result<Rows>::failure(basis.error());
+            result.push_back({planet.planet, value.type, basis.value().first, basis.value().second});
+#endif
+        }
+    }
+    return core::Result<Rows>::success(std::move(result));
+}
+
 void install_live_income_service(CampaignSetupServices& services,
     const std::shared_ptr<const Prepared>& owned) {
     services.income = [owned](const CampaignSetupPlan& input, const gc::GalacticSetup& setup) {
@@ -1673,34 +1821,9 @@ void install_live_income_service(CampaignSetupServices& services,
         }
         for (const auto& object : setup.census->objects) if (profiles.contains(object.current_type))
             result.sources.push_back({object.id, object.current_type, object.planet, object.owner, object.id == object.planet, true});
-        OfferMemo memo;
-#if !defined(EAWR_TEST_LEGACY_OFFER)
-        std::map<gc::TypeId, const FleetTypeBinding*> offer_bindings;
-        for (const auto& binding : owned->starting.bindings) offer_bindings.try_emplace(binding.id, &binding);
-#endif
-        for (const auto& planet : setup.production->planets) for (const auto& value : planet.offers) {
-#if defined(EAWR_TEST_LEGACY_OFFER)
-            const auto found = std::find_if(owned->starting.bindings.begin(), owned->starting.bindings.end(),
-                [&](const auto& binding) { return binding.id == value.type; });
-            if (found == owned->starting.bindings.end()) return refuse<gc::IncomeSetup>("unbound income offer");
-            const auto* binding = &*found;
-#else
-            const auto found = offer_bindings.find(value.type);
-            if (found == offer_bindings.end()) return refuse<gc::IncomeSetup>("unbound income offer");
-            const auto* binding = found->second;
-#endif
-            const auto* type = memo.type(*owned, *binding);
-#if defined(EAWR_TEST_LEGACY_OFFER)
-            Fixed price;
-            auto basis = offer(*owned, input, setup, planet, *binding, *type, memo, &price);
-            if (!basis) return core::Result<gc::IncomeSetup>::failure(basis.error());
-            result.offers.push_back({planet.planet, value.type, price, basis.value().seconds});
-#else
-            const auto basis = offer_price_and_seconds(*owned, input, setup, planet, *binding, *type, memo);
-            if (!basis) return core::Result<gc::IncomeSetup>::failure(basis.error());
-            result.offers.push_back({planet.planet, value.type, basis.value().first, basis.value().second});
-#endif
-        }
+        auto offers = income_offers(*owned, input, setup);
+        if (!offers) return core::Result<gc::IncomeSetup>::failure(offers.error());
+        result.offers = std::move(offers).value();
         return core::Result<gc::IncomeSetup>::success(std::move(result));
     };
 }

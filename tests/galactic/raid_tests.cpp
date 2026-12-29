@@ -5,6 +5,7 @@
 #include "eawr/campaign/tactical_return.hpp"
 #include "eawr/campaign/auto_resolve_outcome.hpp"
 #include "eawr/checkpoint/game.hpp"
+#include "eawr/platform/sim_workers.hpp"
 #include "eawr/sim/galactic/raid.hpp"
 #include "../../apps/viewer/src/galactic/raid_input.hpp"
 #include <iostream>
@@ -275,14 +276,23 @@ void remote_raid_target_does_not_hold_the_orbit_fleets() {
             auto planet = setup.control->planets.front(); planet.planet = 4; planet.type = 104;
             setup.control->planets.push_back(planet);
         }
-        auto world = take(gc::GalacticSession::create(setup));
-        const gc::GameCommand order{{0, {1}, 1}, gc::MoveFleet{10, {1, 2}, {}, true}};
+        auto game = take(campaign::GameSession::create(setup));
+        gc::GalacticSession* owner{};
+        check(game.configure_native_replay_owners([&](auto& galaxy) {
+            owner = &galaxy;
+            return eawr::core::Result<void>::success();
+        }));
+        auto& world = *owner;
         if (parked) expect(take(world.admit_native_fleet(1, gc::MoveFleet{10, {1, 4, 2}, {}, true})).admitted, name + "first hop is accepted");
-        else check(world.submit(order));
-        for (unsigned tick = 0; tick < (parked ? 48U : 1U); ++tick) static_cast<void>(take(world.step(executor)));
+        else check(game.submit({{0, {1}, 1}, gc::MoveFleet{10, {1, 2}, {}, true}}));
+        std::vector<std::string> hashes;
+        for (unsigned tick = 0; tick < (parked ? 48U : 1U); ++tick)
+            hashes.push_back(take(game.step(executor)).state_hash.get());
         const auto snapshot = world.snapshot();
         const auto find = [](const gc::GalacticSnapshot& from, gc::FleetId id) {
-            return *std::find_if(from.fleets().begin(), from.fleets().end(), [&](const auto& fleet) { return fleet.id == id; });
+            const auto at = std::find_if(from.fleets().begin(), from.fleets().end(), [&](const auto& fleet) { return fleet.id == id; });
+            if (at == from.fleets().end()) throw std::runtime_error("missing raid fixture fleet");
+            return *at;
         };
         const auto remote = find(*snapshot, 10);
         expect(remote.raid_destination == 2 && (parked ? remote.orbit == 4 && !remote.motion.transit : remote.motion.transit.has_value()),
@@ -293,14 +303,26 @@ void remote_raid_target_does_not_hold_the_orbit_fleets() {
         campaign::BattleResult result; result.conflict = 90; result.winner = 2;
         const auto plan = take(campaign::plan_tactical_return(conflict, result, *snapshot));
         expect(plan.retreat_fleets == std::vector<gc::FleetId>{13}, name + "the ordinary orbit fleet retreats");
-        if (!parked) {
-            auto game = take(campaign::GameSession::create(setup));
-            check(game.submit(order)); static_cast<void>(take(game.step(executor)));
-            const auto ids = cp::game_identities(setup);
-            const auto saved = take(cp::save_game_checkpoint(game, ids));
-            const auto restored = take(cp::load_game_checkpoint(saved, ids, {}, executor));
-            const auto again = take(campaign::plan_tactical_return(conflict, result, *restored.session.galaxy().snapshot()));
-            expect(again.retreat_fleets == plan.retreat_fleets, name + "a restored save plans the same retreat");
+        // The parked first hop is a native effect, so replay the full journal as well as seat commands.
+        const auto replay = take(gc::parse_replay(take(gc::write_replay(game.record()))));
+        const auto ids = cp::game_identities(setup);
+        const auto saved = take(cp::save_game_checkpoint(game, ids));
+        const auto check_return = [&](const campaign::GameSession& session, const std::string& context) {
+            const auto snap = session.galaxy().snapshot();
+            expect(find(*snap, 10) == remote, context + "preserves the remote raid and its target");
+            const auto again = take(campaign::plan_tactical_return(conflict, result, *snap));
+            expect(again.retreat_fleets == std::vector<gc::FleetId>{13}, context + "only the ordinary orbit fleet retreats");
+        };
+        for (const auto workers : {1U, 2U, 4U, 8U}) {
+            const eawr::platform::ThreadWorkerAdapter pool(workers);
+            const auto context = name + std::to_string(workers) + " workers: ";
+            const auto restored = take(cp::load_game_checkpoint(saved, ids, {}, pool));
+            expect(restored.session.state_sha256() == hashes.back(), context + "checkpoint preserves the game hash");
+            check_return(restored.session, context + "checkpoint: ");
+            auto replayed = take(campaign::GameSession::from_replay(replay));
+            for (const auto& hash : hashes)
+                expect(take(replayed.step(pool)).state_hash.get() == hash, context + "replay matches each tick");
+            check_return(replayed, context + "replay: ");
         }
         campaign::TacticalReturnState state;
         check(campaign::apply_tactical_return(world, conflict, plan, state, executor));

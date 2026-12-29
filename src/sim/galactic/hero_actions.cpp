@@ -61,6 +61,8 @@ void remove(Fixture& w, Object& o, Outcome& r, bool parent) {
         transport->present = false; emit(r, Effect::remove_transport, transport->id, transport->owner, transport->original_type);
     }
 }
+// WGCH-25/31/39: only the generic mark of the current type decides. A named hero without it, or a hero without a mark, goes on.
+bool captures(const Planet& p, const Object& actor) { return p.auto_capture_minor && actor.generic; }
 void capture(Fixture& w, Object& o, Outcome& r, bool shared_removal) {
     schedule(r, o, {}, shared_removal); remove(w, o, r, shared_removal); r.refusal = Refusal::captured;
 }
@@ -138,18 +140,19 @@ core::Result<NeutralizationPreparation> prepare_neutralization(const Fixture& w,
         std::vector<const Object*> heroes; candidates(w, id, heroes, visited);
         for (const auto* hero : heroes) list.emplace_back(hero, false);
     }
-    struct Target { Id id, owner, company; bool siphon, named, orbit, major, minor; Fixed cost; };
+    struct Target { Id id, owner, company; bool siphon, named, generic, orbit, major, minor; Fixed cost; };
     std::vector<Target> targets;
     for (const auto& [hero, orbit] : list) {
         if (allied(w, actor->owner, hero->owner) || !hero->visible || hero->hidden_details || hero->neutralization_cost <= Fixed{}) continue;
         const auto* parent = find(w.objects, hero->parent);
         const auto company = parent && parent->transport ? parent->original_type : hero->original_type;
         if (hero->current_type && company) targets.push_back({hero->id, hero->owner, company, false,
-            hero->named, orbit, hero->major_allowed, hero->minor_allowed, hero->neutralization_cost});
+            hero->named, hero->generic, orbit, hero->major_allowed, hero->minor_allowed, hero->neutralization_cost});
     }
-    if (p->siphon.fiscal.active && p->siphon.company_type && p->siphon.source_type && p->siphon.neutralization_cost > Fixed{}
+    // WGCH-20: a siphon needs no positive cost, unlike a hero on the map.
+    if (p->siphon.fiscal.active && p->siphon.company_type && p->siphon.source_type
         && !allied(w, actor->owner, p->siphon.fiscal.recipient))
-        targets.push_back({0, p->siphon.fiscal.recipient, p->siphon.company_type, true, p->siphon.named, false,
+        targets.push_back({0, p->siphon.fiscal.recipient, p->siphon.company_type, true, p->siphon.named, p->siphon.generic, false,
             p->siphon.major_allowed, p->siphon.minor_allowed, p->siphon.neutralization_cost});
     if (draws.size() != targets.size()) return core::Result<NeutralizationPreparation>::failure(invalid("neutralization requires one draw pair per candidate"));
     for (std::size_t i = 0; i < targets.size(); ++i) {
@@ -159,7 +162,7 @@ core::Result<NeutralizationPreparation> prepare_neutralization(const Fixture& w,
         if (!at) return core::Result<NeutralizationPreparation>::failure(at.error());
         if (!tt) return core::Result<NeutralizationPreparation>::failure(tt.error());
         Arithmetic a;
-        const auto base = a.mul(t.cost, t.named ? ability.major_modifier : ability.minor_modifier);
+        const auto base = a.mul(t.cost, t.named ? ability.major_modifier : t.generic ? ability.minor_modifier : one);
         std::map<Id, Fixed> categories;
         for (const auto& m : p->protection) if (m.source != t.id || t.siphon) {
             auto [it, inserted] = categories.emplace(m.category, m.multiplier);
@@ -171,10 +174,10 @@ core::Result<NeutralizationPreparation> prepare_neutralization(const Fixture& w,
         const auto count = history == w.neutralizations.end() ? 0 : history->second;
         auto price = a.add(base, a.mul(base, ability.base_curve(level)));
         price = a.add(price, a.mul(base, a.sub(product, one)));
-        if (t.named) price = a.add(price, a.mul(base, ability.history_curve(count)));
+        if (t.named && !t.siphon) price = a.add(price, a.mul(base, ability.history_curve(count))); // WGCH-22
         price = a.sub(price, a.mul(base, ability.corruption_curve(p->model.transition.current != corruption_fixture::Type::none ? 1U : 0U)));
         if (!a.ok) return core::Result<NeutralizationPreparation>::failure(invalid("neutralization price overflow"));
-        const bool valid = (t.named ? ability.major : ability.minor) && (actor->named ? t.major : t.minor);
+        const bool valid = (!t.named || ability.major) && (!t.generic || ability.minor) && (actor->named ? t.major : t.minor);
         result.choices.push_back({actor_id, planet_id, t.id, t.company, t.siphon, valid,
             std::max(one, price), at.value(), tt.value()});
     }
@@ -193,7 +196,7 @@ core::Result<Outcome> neutralize(Fixture& w, const Neutralization& choice) {
     if (player->base.player.credits < price) return core::Result<Outcome>::success(refused(Refusal::credits));
     auto balance = math::subtract(player->base.player.credits, price); if (!balance) return core::Result<Outcome>::failure(balance.error());
     Outcome r;
-    if (!actor->named && p->auto_capture_minor) { capture(w, *actor, r, false); return core::Result<Outcome>::success(r); }
+    if (captures(*p, *actor)) { capture(w, *actor, r, false); return core::Result<Outcome>::success(r); }
     const auto* target_parent = target ? find(w.objects, target->parent) : nullptr;
     const auto score_type = choice.siphon ? choice.company_type
         : target_parent && target_parent->transport ? target_parent->original_type : target->current_type;
@@ -303,7 +306,7 @@ Outcome legacy_sabotage_capture(Fixture& w, Id actor_id, Id planet_id) {
     if (!actor) return refused(Refusal::actor);
     if (!p || !p->planetary) return refused(Refusal::planet);
     Outcome r;
-    if (!actor->named && p->auto_capture_minor) { capture(w, *actor, r, false); r.success = true; }
+    if (captures(*p, *actor)) { capture(w, *actor, r, false); r.success = true; }
     return r; // U-07: mod-only legacy activity effects not implemented.
 }
 core::Result<Outcome> sabotage_ai(Fixture& w, Id actor_id, Id planet_id, Fixed factor, unsigned index) {
@@ -316,7 +319,7 @@ core::Result<Outcome> sabotage_ai(Fixture& w, Id actor_id, Id planet_id, Fixed f
     if (!std::any_of(p->ground.begin(), p->ground.end(), present) && !std::any_of(p->space.begin(), p->space.end(), present))
         return core::Result<Outcome>::success(refused(Refusal::no_choices));
     const auto* player = account(w, actor->owner); if (!player) return core::Result<Outcome>::success(refused(Refusal::owner));
-    if (!actor->named && p->auto_capture_minor)
+    if (captures(*p, *actor))
         return core::Result<Outcome>::success(legacy_sabotage_capture(w, actor_id, planet_id));
     std::vector<Sabotage> options;
     for (const auto* layer : {&p->ground, &p->space}) for (const auto& s : *layer) {
@@ -371,7 +374,7 @@ core::Result<Outcome> steal(Fixture& w, const Theft& choice, Fixed draw, unsigne
         return core::Result<Outcome>::failure(invalid("invalid prepared theft"));
     if (player->base.player.credits < choice.price) return core::Result<Outcome>::success(refused(Refusal::credits));
     Outcome r;
-    if (!actor->named && p->auto_capture_minor) { capture(w, *actor, r, true); return core::Result<Outcome>::success(r); }
+    if (captures(*p, *actor)) { capture(w, *actor, r, true); return core::Result<Outcome>::success(r); }
     const bool success = draw < choice.chance;
     if (draw < Fixed{} || draw > Fixed::from_decimal("0.999").value() || (!success && (failure < 1 || failure > 3)))
         return core::Result<Outcome>::failure(invalid("invalid synchronized theft draw"));
@@ -407,10 +410,10 @@ core::Result<Outcome> deploy_siphon(Fixture& w, Id actor_id, Id planet_id,
     const auto gate = opposing(w, actor, p, true);
     if (gate != Refusal::none) return core::Result<Outcome>::success(refused(gate));
     if (!account(w, actor->owner)) return core::Result<Outcome>::success(refused(Refusal::owner));
-    if (!actor->named && p->prevent_minor_siphon) return core::Result<Outcome>::success(refused(Refusal::prevented));
+    if (actor->generic && p->prevent_minor_siphon) return core::Result<Outcome>::success(refused(Refusal::prevented));
     if (p->siphon.fiscal.active) return core::Result<Outcome>::success(refused(Refusal::siphon));
     Outcome r;
-    if (!actor->named && p->auto_capture_minor) { capture(w, *actor, r, false); return core::Result<Outcome>::success(r); }
+    if (captures(*p, *actor)) { capture(w, *actor, r, false); return core::Result<Outcome>::success(r); }
     auto fraction = sample(ability.percentage, draw); if (!fraction) return core::Result<Outcome>::failure(fraction.error());
     const auto* transport = find(w.objects, actor->parent);
     if (ability.cycles && fiscal_frames > (std::numeric_limits<Frame>::max() - now) / ability.cycles)
@@ -420,7 +423,7 @@ core::Result<Outcome> deploy_siphon(Fixture& w, Id actor_id, Id planet_id,
     else {
         p->siphon.fiscal = {true, actor->owner, fraction.value(), now + fiscal_frames * ability.cycles};
         p->siphon.source_type = actor->current_type; p->siphon.company_type = transport->original_type;
-        p->siphon.named = actor->named;
+        p->siphon.named = actor->named; p->siphon.generic = actor->generic;
         // WGCH-20/52/105: target metadata is for this copied source type,
         // never an expired/replaced siphon's previous source type.
         p->siphon.neutralization_cost = actor->neutralization_cost;

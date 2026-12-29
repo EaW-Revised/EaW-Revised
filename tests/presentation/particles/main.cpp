@@ -10,6 +10,8 @@
 #include <fstream>
 #include <iostream>
 #include <limits>
+#include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -70,7 +72,7 @@ void test_catalog_and_parser(){
     expect(particles::plugin_catalog().size()==63,"all stable plugin IDs are catalogued");
     expect(particles::find_plugin(34)->support==particles::Support::cpu,"shape creator is CPU supported");
     expect(particles::find_plugin(22)->support==particles::Support::metadata_only,"renderers are explicit metadata-only families");
-    expect(particles::find_plugin(51)->support==particles::Support::unsupported,"reference-unimplemented terrain bounce is explicit");
+    expect(particles::find_plugin(51)->support==particles::Support::cpu,"ground bounce is CPU supported");
     const auto fixture=legacy_fixture();const auto loaded=particles::load_alo(fixture,"synthetic.alo");expect(bool(loaded),"synthetic legacy ALO parses");
     expect(loaded.value().emitters.size()==1,"one emitter parsed");const auto& emitter=loaded.value().emitters[0];
     expect(emitter.name=="fixture"&&emitter.creator_id==34&&emitter.killer_id==19,"legacy emitter converts to stable plugin IDs");
@@ -947,6 +949,66 @@ void test_walk_shapes(){
         "known V1 selector loads cylinder geometry and retains native default pinch fraction");
 }
 
+// PS-48: bounce and stop against the scene's ground.
+void test_ground_contact(){
+    const auto advance=[](particles::CpuSystem& cpu,const float seconds){static_cast<void>(cpu.advance(seconds));};
+    class Plane final:public particles::GroundTrace{
+    public:
+        explicit Plane(const particles::Vec3 normal):normal_(normal){}
+        std::optional<particles::GroundContact> contact(const particles::Vec3&,const particles::Vec3& to) const override{
+            if(to.z>=0)return std::nullopt;
+            return particles::GroundContact{{to.x,to.y,0},normal_};
+        }
+    private:
+        particles::Vec3 normal_;
+    };
+    auto emitter=base_emitter();emitter.position.point={0,0,0.5F};emitter.velocity.point={3,0,-10};
+    emitter.ground=particles::GroundMode::bounce;emitter.terrain_elasticity=0.2F;
+    const auto start=[&](const particles::Vec3 normal){
+        auto cpu=system_with(emitter);cpu.set_ground(std::make_shared<const Plane>(normal));
+        advance(cpu,std::numeric_limits<float>::min());return cpu;
+    };
+    auto cpu=start({0,0,1});advance(cpu,0.1F);
+    expect(close(cpu.particles()[0].velocity.z,2)&&close(cpu.particles()[0].velocity.x,3)
+        &&close(cpu.particles()[0].position.z,0.7F)&&close(cpu.particles()[0].position.x,0.3F),
+        "a bounce turns the speed into the ground around by one plus the elasticity, then the step goes on");
+    // 1.1 steps ahead: a step of 0.049 s ends at 0.01 and still bounces, one of 0.045 s looks no further than 0.005.
+    cpu=start({0,0,1});advance(cpu,0.049F);
+    expect(close(cpu.particles()[0].velocity.z,2),"the test looks 1.1 steps ahead");
+    cpu=start({0,0,1});advance(cpu,0.045F);
+    expect(close(cpu.particles()[0].velocity.z,-10)&&close(cpu.particles()[0].position.z,0.05F),
+        "a step whose look-ahead stays above the ground is ordinary motion");
+    emitter.velocity.point={0,0,-10};cpu=start({0.6F,0,0.8F});advance(cpu,0.1F);
+    expect(close(cpu.particles()[0].velocity.x,5.76F)&&close(cpu.particles()[0].velocity.z,-2.32F),
+        "a slope sends the particle off along its own normal");
+    cpu=start({0,0,-1});advance(cpu,0.1F);
+    expect(close(cpu.particles()[0].velocity.z,-10),"a particle that already leaves the ground keeps its way");
+    cpu=start({0,0,1});expect(bool(cpu.set_detail({1,0.7F,true})),"local detail is accepted");advance(cpu,0.1F);
+    expect(close(cpu.particles()[0].position.z,-0.5F),"local detail 0.7 and below has no ground contact");
+    cpu=system_with(emitter);advance(cpu,std::numeric_limits<float>::min());advance(cpu,0.1F);
+    expect(close(cpu.particles()[0].position.z,-0.5F),"without a ground a bouncing particle just moves");
+    cpu=start({0,0,1});cpu.reset(7);advance(cpu,std::numeric_limits<float>::min());advance(cpu,0.1F);
+    expect(close(cpu.particles()[0].velocity.z,2),"a reused system keeps the scene's ground");
+
+    emitter.ground=particles::GroundMode::stop;emitter.lifetime=1;cpu=start({0,0,1});advance(cpu,0.1F);
+    const float rest=cpu.particles()[0].size;
+    expect(cpu.particles()[0].stopped&&close(cpu.particles()[0].position.z,rest),"a stopped particle rests on the ground");
+    advance(cpu,0.5F);
+    expect(close(cpu.particles()[0].position.z,rest)&&close(cpu.particles()[0].position.x,0),"it never moves again");
+    advance(cpu,0.5F);expect(cpu.particles().empty(),"and dies at its normal age");
+
+    // The file: 0x2f picks the mode and 0x30 the elasticity, and the whole effect is admitted.
+    for(const std::uint32_t mode:{0U,1U,2U,3U}){
+        Bytes ground;append(ground,mini(0x2f,integer(mode)));append(ground,mini(0x30,scalar(0.3F)));
+        const auto loaded=particles::load_alo(legacy_fixture(scalar(2),scalar(4),vector3(1,0,0),ground),"ground.alo");
+        expect(bool(loaded),"ground fixture parses");
+        const auto& read=loaded.value().emitters[0];
+        expect(read.ground==(mode==2?particles::GroundMode::bounce:mode==3?particles::GroundMode::stop:particles::GroundMode::none)
+            &&read.killer_id==(mode==1?21U:19U)&&close(read.terrain_elasticity,mode==2?0.3F:0),"ground interaction decodes");
+        expect(read.cpu_ready&&bool(particles::authored_capacity(loaded.value())),"every ground mode is admitted");
+    }
+}
+
 void test_walk_motion(){
     // PS-24..PS-26: expected values follow semi-implicit motion, not snapshots.
     auto emitter=base_emitter();emitter.modifier_ids={10};emitter.acceleration={2,0,0};
@@ -984,6 +1046,29 @@ void test_walk_motion(){
     const auto loaded=particles::load_alo(legacy_fixture(scalar(2),scalar(4),vector3(0,0,2),props));
     expect(loaded&&loaded.value().emitters[0].gravity==3&&loaded.value().emitters[0].acceleration.z==2&&
         loaded.value().emitters[0].wind_response==0.5F,"loader retains independent gravity and native wind scaling");
+}
+
+// WLEN-44 (debug build): a WIND_DISTURBANCE object adds its disturbance at its current position, along its ground facing
+// scaled by its move from the frame before last to the last frame, with the authored strength and radius and the sphere
+// alpha limited to [-1, 1]; no move adds none.
+void test_object_wind_disturbance(){
+    const particles::WindDisturbanceSource bike{10,50,0.4F};
+    const auto moved=particles::object_wind_disturbance({7,8,1},{0,2,1},{3,4,0},{0,0,0},bike);
+    expect(moved&&close(moved->position.x,7)&&close(moved->position.y,8)&&close(moved->position.z,1)&&
+        close(moved->velocity.x,0)&&close(moved->velocity.y,5)&&close(moved->velocity.z,0)&&
+        close(moved->radius,50)&&close(moved->factor,10)&&close(moved->angular_limit,0.4F),
+        "WLEN-44 the disturbance follows the facing scaled by the last move, at the current position");
+    expect(!particles::object_wind_disturbance({7,8,1},{1,0,0},{3,4,0},{3,4,0},bike),
+        "WLEN-44 an object that did not move adds no disturbance");
+    const auto wide=particles::object_wind_disturbance({},{1,0,0},{1,0,0},{},{4,100,3});
+    const auto narrow=particles::object_wind_disturbance({},{1,0,0},{1,0,0},{},{4,100,-7});
+    expect(wide&&close(wide->angular_limit,1)&&narrow&&close(narrow->angular_limit,-1),
+        "WLEN-44 the sphere alpha is limited to [-1, 1]");
+    expect(!particles::object_wind_disturbance({},{1,0,0},{1,0,0},{},{4,0,0.5F}),
+        "WLEN-44 a radius that is not positive adds no disturbance");
+    const particles::WindDisturbanceSource defaults;
+    expect(close(defaults.strength,10)&&close(defaults.radius,50)&&close(defaults.sphere_alpha,0.5F),
+        "WLEN-44 unauthored values take the debug build's type defaults");
 }
 
 void test_modifier_families(){
@@ -1115,7 +1200,7 @@ void test_parent_inward_speed_uses_system_origin(){
 void test_parent_id_survives_live_compaction(){
     auto definition=parent_system();
     auto& root=definition.emitters[0];
-    root.lifetime=0.75F;root.spawn_interval=0.5F;root.stop_time=0.5F;
+    root.lifetime=0.75F;root.spawn_interval=0.5F;root.stop_time=2*0.5F;
     auto& birth=definition.emitters[1];
     birth.position.point={1,0,0};birth.spawn_interval=0.25F;birth.stop_time=0;
     particles::CpuSystem cpu(std::move(definition),21,64);
@@ -1593,13 +1678,13 @@ void test_burst_capacity() {
     particles::SystemDefinition explosion;
     const float counts[] = {1, 50, 2, 150, 1, 10, 20};
     const float intervals[] = {2, 2, 0.2F, 2, 2, 0.33F, 1};
-    const float stops[] = {2, 2, 0.6F, 2, 2, 1.98F, 1};
+    const float bursts[] = {2, 2, 4, 2, 2, 7, 2};
     const float ages[] = {2, 2, 2, 2, 2, 3, 4};
     const float variations[] = {0, 1, 0.5F, 0.5F, 0, 0.38F, 0.82F};
     for (std::size_t index = 0; index < 7; ++index) {
         auto emitter = base_emitter();
         emitter.bursting = true; emitter.particles_per_interval = counts[index];
-        emitter.spawn_interval = intervals[index]; emitter.stop_time = stops[index];
+        emitter.spawn_interval = intervals[index]; emitter.stop_time = bursts[index] * intervals[index];
         emitter.lifetime = ages[index]; emitter.lifetime_variation = variations[index];
         explosion.emitters.push_back(emitter);
     }
@@ -1834,22 +1919,22 @@ void test_needed_storage(){
         expect(same,message);
         return peak;
     };
-    // The shape of a ship fire: one burst of long-lived sparks, each with a trail. The full reserve is made for a burst
+    // The shape of a ship fire: two bursts of long-lived sparks, each with a trail. The full reserve is made for a burst
     // that repeats for ever, times the trail of every one.
     auto sparks=base_emitter();sparks.bursting=true;sparks.particles_per_interval=4;sparks.spawn_interval=0.05F;
-    sparks.stop_time=0.05F;sparks.lifetime=6;sparks.velocity.shape=particles::Shape::sphere;sparks.velocity.radius_max=5;
+    sparks.stop_time=2*0.05F;sparks.lifetime=6;sparks.velocity.shape=particles::Shape::sphere;sparks.velocity.radius_max=5;
     auto trail=base_emitter();trail.creator_id=39;trail.parent_emitter=0;trail.particles_per_interval=20;
     trail.spawn_interval=1;trail.stop_time=0;trail.lifetime=1;
     particles::SystemDefinition fire;fire.emitters={sparks,trail};
     auto fires=twins(fire,particles::authored_request(fire));
     for(auto* cpu:{&fires.first,&fires.second})expect(bool(cpu->set_detail({0.4F,1,true})),"the draw mask is on");
     const auto capacities=fires.second.emitter_capacities();
-    expect(capacities[0].reserved>400&&capacities[0].stored==12&&capacities[1].reserved>8000&&capacities[1].stored==12*22,
+    expect(capacities[0].reserved>400&&capacities[0].stored==16&&capacities[1].reserved>8000&&capacities[1].stored==16*22,
         "a limited number of bursts bounds the storage, not the reserve");
     const auto memory=fires.second.reserved_memory_bytes();
     expect(memory*10<fires.first.reserved_memory_bytes(),"the storage follows what can live at once");
     const auto peak=play(fires,300,"a fire keeps its particles, slots and draw mask");
-    expect(peak>30&&peak<=12+12*22&&fires.second.reserved_memory_bytes()==memory,"the storage is enough, nothing grows");
+    expect(peak>30&&peak<=16+16*22&&fires.second.reserved_memory_bytes()==memory,"the storage is enough, nothing grows");
 
     // Several bursts, also when the effect is prewarmed: every one of them fits, and nothing more is stored.
     for(const float skip:{0.0F,1.5F}){
@@ -1889,9 +1974,58 @@ void test_needed_storage(){
     expect(showers.second.reserved_memory_bytes()==grown,"the second generation finds its storage ready");
 }
 
+// PS-09: a bursting emitter emits exactly its authored number of bursts
+// (stop_time == count * interval); the scheduled event at index == count is the
+// (count+1)th and must not fire. The stop is tested before the event, by integer
+// index, so an awkward interval (0.0333, 0.07) whose running float sum lands just
+// under stop_time cannot leak an extra burst. A burst count of one is the stock
+// debris shape. One particle per burst, so the total spawned is the burst count.
+void test_burst_count_stops_before_the_extra_event(){
+    for(const float interval:{1.0F,0.1F,0.0333F,0.05F,0.07F,0.0166666F}){
+        for(int n=1;n<=10;++n){
+            auto e=base_emitter();e.bursting=true;e.particles_per_interval=1;
+            e.spawn_interval=interval;e.stop_time=static_cast<float>(n)*interval;
+            e.start_delay=0;e.lifetime=1000;
+            auto cpu=system_with(e,7,512);
+            const float big=static_cast<float>(n+5)*interval;
+            int total=static_cast<int>(cpu.advance(std::numeric_limits<float>::min()).spawned);
+            total+=static_cast<int>(cpu.advance(big).spawned);
+            total+=static_cast<int>(cpu.advance(big).spawned);
+            expect(total==n,"a bursting emitter emits exactly its authored burst count");
+        }
+    }
+    // The same count over several step sizes: the index is carried across updates, so exactly N come out
+    // whether the time arrives in one big step or in many small, uneven ones. next_spawn alone would drift.
+    for(const float interval:{1.0F,0.1F,0.0333F,0.05F,0.07F,0.0166666F}){
+        for(int n=1;n<=10;++n){
+            for(const float step:{interval/3.0F,interval*0.7F,interval*1.5F,interval*2.5F,0.001F}){
+                auto e=base_emitter();e.bursting=true;e.particles_per_interval=1;
+                e.spawn_interval=interval;e.stop_time=static_cast<float>(n)*interval;
+                e.start_delay=0;e.lifetime=1000;
+                auto cpu=system_with(e,7,512);
+                int total=static_cast<int>(cpu.advance(std::numeric_limits<float>::min()).spawned);
+                const float until=static_cast<float>(n+5)*interval;
+                for(float t=0;t<until;t+=step)total+=static_cast<int>(cpu.advance(step).spawned);
+                expect(total==n,"a bursting emitter emits exactly its count over any step size");
+            }
+        }
+    }
+    // A start delay is removed from the elapsed time, so it consumes no burst: a
+    // delayed count of three still emits three (the fix must not drop one).
+    auto delayed=base_emitter();delayed.bursting=true;delayed.particles_per_interval=1;
+    delayed.spawn_interval=1;delayed.stop_time=3;delayed.start_delay=5;delayed.lifetime=1000;
+    auto late=system_with(delayed,7,512);
+    int seen=static_cast<int>(late.advance(std::numeric_limits<float>::min()).spawned);
+    seen+=static_cast<int>(late.advance(20.0F).spawned);
+    seen+=static_cast<int>(late.advance(20.0F).spawned);
+    expect(seen==3,"a start delay before a burst count of three still emits three bursts");
+}
+
 } // namespace
 
 int main(const int argc,char** argv){
+    test_object_wind_disturbance();
+    test_burst_count_stops_before_the_extra_event();
     test_dynamic_corruption_inputs();
     test_walk_trails();
     test_walk_births();
@@ -1904,6 +2038,7 @@ int main(const int argc,char** argv){
     test_rgba_lookup_bytes();
     test_walk_shapes();
     test_walk_motion();
+    test_ground_contact();
     test_mixed_emitter_elapsed_clock();
     test_independent_emitter_capacity();
     test_needed_storage();

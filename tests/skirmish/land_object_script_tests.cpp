@@ -203,18 +203,30 @@ void check_payment(const TacticalSession& world, const auth::ScriptedTick& tick)
 
     auto campaign = replay.setup;
     campaign.campaign.emplace();
-    expect(!validate_command_provenance(*grant, campaign), "9238: direct campaign setup excludes a reward");
-    auto forged = *grant;
-    forged.origin = CommandOrigin::ordinary;
-    expect(!encode_command_body(forged, replay.setup), "9238: a plain grant cannot impersonate the point");
-    forged = *grant;
-    forged.debug = true;
-    auto console = replay.setup;
-    console.debug_permitted = true;
-    expect(!encode_command_body(forged, console), "9238: a debug grant cannot carry the point's provenance");
-    forged = *grant;
-    forged.payload = CreditGrantPayload{whole(battle_cheat_credit_cap + 1)};
-    expect(!encode_command_body(forged, replay.setup), "9238: the cap applies even to the point's grant");
+    // SOS-47: the point's grant is admitted in every battle mode; what no mode admits stays refused in each.
+    for (const auto& [mode, battle] : {std::pair{std::string("standalone"), replay.setup}, std::pair{std::string("campaign"), campaign}}) {
+        expect(validate_command_provenance(*grant, battle).has_value(), "9238: a " + mode + " battle admits the point's reward");
+        const auto body = encode_command_body(*grant, battle);
+        const auto carried = body ? decode_command_body(body.value(), battle) : core::Result<PlayerCommand>::failure(body.error());
+        expect(carried && carried.value() == *grant, "9238: a " + mode + " battle carries the point's reward unchanged");
+        auto forged = *grant;
+        forged.origin = CommandOrigin::ordinary;
+        expect(!validate_command_provenance(forged, battle) && !encode_command_body(forged, battle),
+            "9238: a plain grant cannot impersonate the point, " + mode);
+        forged = *grant;
+        forged.issuing_seat = {1};
+        expect(!validate_command_provenance(forged, battle) && !encode_command_body(forged, battle),
+            "9238: the point's grant names no seat, " + mode);
+        forged = *grant;
+        forged.debug = true;
+        auto console = battle;
+        console.debug_permitted = true;
+        expect(!validate_command_provenance(forged, console) && !encode_command_body(forged, console),
+            "9238: a debug grant cannot carry the point's provenance, " + mode);
+        forged = *grant;
+        forged.payload = CreditGrantPayload{whole(battle_cheat_credit_cap + 1)};
+        expect(!encode_command_body(forged, battle), "9238: the cap applies even to the point's grant, " + mode);
+    }
 }
 
 bool run(const sim::PartitionExecutor& executor, const unsigned frames, const unsigned restore_at, const bool with_script, Run& out) {
@@ -596,12 +608,107 @@ end
         expect(hashes == golden, "WLAB-80: land ability orders agree on " + std::to_string(workers) + " workers");
     }
 }
+
+// FH-25 (#11917), WLAB-19: Should_Switch_Weapons for a member and for its squad, before and after SWAP_WEAPONS. Projectile A
+// does 10 of a type that is halved by the target's shield armour, B does 6 of a type that is not. After the swap the member
+// compares A with B, but the squad object is still on A and only skips B, so it never asks to swap back.
+void weapon_switch() {
+    constexpr TypeId squad = member_type - 1;
+    auto rules = content();
+    auto health = rules.durability.profiles.front();
+    health.type_id = reward_member; health.max_hull = whole(1000); health.max_shields = whole(10);
+    rules.durability.profiles.insert(rules.durability.profiles.begin() + 1, health);
+    auto body = rules.combat.profiles.front();
+    body.type_id = reward_member;
+    rules.combat.profiles.push_back(body);
+    rules.combat.footprints.push_back({reward_member, whole(2), whole(2), whole(2)});
+    AbilityProfile swap;
+    swap.kind = AbilityKind::swap_weapons;
+    swap.effective_radius = whole(-1);
+    UnitAbilityProfile held;
+    held.type_id = member_type;
+    held.abilities = {swap};
+    rules.abilities.profiles = {held};
+    rules.land.ability_effects = make_land_ability_effects();
+    rules.land.weapon_swaps = {{member_type, std::nullopt}};
+    auto start = setup();
+    start.units[1].type_id = reward_company;
+    auto ai = ai_setup(false);
+    auto& shooter = ai.content.types.front();
+    shooter.lua_script = "ObjectScript_SwitchProbe";
+    shooter.abilities = {"SWAP_WEAPONS"};
+    shooter.switch_projectiles = {{whole(10), {}, "X", true, true}, {whole(6), {}, "Y", true, true}};
+    ai.content.armor_multipliers = {{{"X", "SHIELD"}, sim::math::Fixed::from_ratio(1, 2).value()}};
+    for (const auto& [type, name] : {std::pair{squad, "OWN_SQUAD"}, std::pair{reward_company, "ENEMY_SQUAD"},
+             std::pair{reward_member, "ENEMY_BODY"}}) {
+        foc::AiType row;
+        row.type_id = type; row.name = name;
+        if (type == reward_member) { row.armor_type = "HULL"; row.shield_armor_type = "SHIELD"; }
+        ai.content.types.push_back(row);
+    }
+    auto scripts = modules();
+    scripts["Data/Scripts/GameObject/OBJECTSCRIPT_SWITCHPROBE.lua"] = R"lua(
+function Base_Definitions() ServiceRate = 0 end
+function check(ok, what) if not ok then error("switch probe: " .. what) end end
+function pause() coroutine.yield(true) coroutine.yield(true) end
+function main()
+    local squad = Find_First_Object("OWN_SQUAD")
+    local enemy = Find_First_Object("ENEMY_SQUAD")
+    local body = Find_First_Object("ENEMY_BODY")
+    check(body.Get_Shield() == 1, "the target starts with its shield")
+    check(Object.Should_Switch_Weapons(body) == true, "A does 5 and B 6 against the shield")
+    check(Object.Should_Switch_Weapons(enemy) == true, "a squad target stands for its first member")
+    check(squad.Should_Switch_Weapons(enemy) == true, "the squad asks with its member's type")
+    check(body.Should_Switch_Weapons(Object) == false, "a type with fewer than two projectile types")
+    squad.Activate_Ability("SWAP_WEAPONS", true)
+    pause()
+    check(Object.Should_Switch_Weapons(enemy) == false, "on B the member stays")
+    check(squad.Should_Switch_Weapons(enemy) == false, "and so does the squad")
+    local hits = 0
+    while body.Get_Shield() > 0 do
+        hits = hits + 1
+        check(hits < 20, "the shield never fell")
+        body.Take_Damage(5)
+        pause()
+    end
+    check(Object.Should_Switch_Weapons(enemy) == true, "on B the member would do more with A against the hull")
+    check(squad.Should_Switch_Weapons(enemy) == false, "a squad does not ask to swap back")
+    Object.Cancel_Ability("SWAP_WEAPONS")
+    pause()
+    check(Object.Should_Switch_Weapons(enemy) == false, "back on A it does the most against the hull")
+    check(squad.Should_Switch_Weapons(enemy) == false, "for the squad too")
+    Object.Take_Damage(10001)
+    while true do coroutine.yield(true) end
+end
+)lua";
+    std::vector<std::string> golden;
+    for (const unsigned workers : {1U, 2U, 4U, 8U}) {
+        auto world = TacticalSession::create(start, rules);
+        if (!world) { expect(false, "switch world: " + world.error().message); return; }
+        auto session = foc::create_session(std::move(world).value(), ai, scripts);
+        if (!session) { expect(false, "switch host: " + session.error().message); return; }
+        const platform::ThreadWorkerAdapter executor(workers);
+        std::vector<std::string> hashes;
+        for (unsigned frame = 0; frame < frames; ++frame) {
+            const auto tick = session.value().step(executor);
+            if (!tick) { expect(false, tick.error().message); return; }
+            hashes.push_back(tick.value().state_sha256);
+            for (const auto& row : tick.value().world.diagnostics) expect(false, "FH-25: refused order: " + row.message);
+            for (const auto& row : tick.value().scripts.diagnostics) expect(false, "FH-25: script diagnostic: " + row.message);
+            expect(tick.value().scripts.thread_failures.empty(), "FH-25: the switch probe reads the right answers");
+        }
+        expect(!session.value().world().unit_state(1), "FH-25: the switch probe ran to its end");
+        if (golden.empty()) golden = hashes;
+        expect(hashes == golden, "FH-25: the weapon switch answers agree on " + std::to_string(workers) + " workers");
+    }
+}
 } // namespace
 
 int main() {
     try {
         lifecycle();
         ability_calls();
+        weapon_switch();
         direct_release_replay();
         faulty_attachment();
         force_weather();

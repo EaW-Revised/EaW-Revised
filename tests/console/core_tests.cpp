@@ -132,14 +132,21 @@ int main() {
     History history(2); history.add("one"); history.add("two"); history.add("three");
     check(history.previous() == "three" && history.previous() == "two" && !history.previous(), "history");
     check(history.next() == "three" && history.next() == "" && !history.next(), "history forward");
+    // #13446: a consecutive repeat is stored once and recall starts from the end again; the same line later is kept.
+    History repeats(3); repeats.add("a"); repeats.add("b"); repeats.add("b"); repeats.add("b");
+    check(repeats.lines().size() == 2, "a repeated command takes one place, so it pushes nothing out");
+    check(repeats.previous() == "b" && repeats.previous() == "a", "Up passes the repeated command once");
+    repeats.add("b");
+    check(repeats.previous() == "b", "a repeat puts recall back at the newest line");
+    repeats.add("a");
+    check(repeats.lines().size() == 3 && repeats.lines().back() == "a", "the same command after another one is stored again");
     Output output(1); output.append(Level::info, "x"); output.append(Level::info, "x"); output.append(Level::error, "y");
     check(output.dropped() == 2 && output.counts()[1] == 2 && output.lines().front().text == "y", "output ring");
     output.clear(); check(output.lines().empty() && output.dropped() == 0 && output.counts()[1] == 0, "clear output");
-    // DC-11: the launcher's off beats the Tweaks switch; on and no switch leave Tweaks in charge.
+    // The console is always available; only a run started with the off argument goes without it (DC-11).
     using eawr::viewer::debug_console_available;
     const std::vector<std::string> none{"--eawr-front-end"}, on{"--eawr-debug-console=on"}, off{"--eawr-front-end", "--eawr-debug-console=off"};
-    check(debug_console_available(none, true) && !debug_console_available(none, false), "no launcher switch: Tweaks decides");
-    check(debug_console_available(on, true) && !debug_console_available(on, false), "launcher on: Tweaks decides");
-    check(!debug_console_available(off, true) && !debug_console_available(off, false), "launcher off: no console");
+    check(debug_console_available(none) && debug_console_available(on), "the console is available");
+    check(!debug_console_available(off), "the off argument: no console in this run");
     return 0;
 }

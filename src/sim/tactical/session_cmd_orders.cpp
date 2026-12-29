@@ -116,7 +116,11 @@ core::Result<void> session_detail::Tick::CommandOrders::apply(
             || std::holds_alternative<AttackPayload>(command.payload)
             || std::holds_alternative<AttackMovePayload>(command.payload)
             || std::holds_alternative<GuardPayload>(command.payload)) {
-            live.waypoints.reset();
+            if (live.waypoints && live.waypoints->fleet && std::holds_alternative<MovePayload>(command.payload)) {
+                // Keep the old shape until the full accepted selection is known.
+                live.waypoints->points.clear();
+                live.waypoints->active = false;
+            } else live.waypoints.reset();
         }
         return false;
     }();
@@ -135,6 +139,7 @@ core::Result<void> session_detail::Tick::CommandOrders::apply(
     // WSQ-59 (#741): a move given to one craft of a squadron changes nothing on the
     // craft (its order, targets and flight stay); only the cancellations below apply.
     if (!member_move && !queued_wait) {
+        if (live.waypoints && !std::holds_alternative<MovePayload>(command.payload)) live.waypoints->fleet.reset();
         replace_order(live, command.payload, command_tick);
     }
     // WAB-40, AB-65: accepted move, attack and guard orders also cancel the
@@ -220,13 +225,38 @@ core::Result<void> session_detail::Tick::CommandOrders::apply(
     }
     // An attack order gives the unit and its hardpoints that target (#73); any other
     // order ends a previous attack order.
+    // A-01: a space unit with a locomotor takes it as A-02 says, unless its barrage or lucky shot is on.
+    const auto ordered_in_space = [&](const LiveUnit& unit) {
+        if (impl->setup.domain != BattleDomain::space || !table.space_locomotor(unit.state.type_id)
+            || table.squadrons.find_craft(unit.state.type_id) != nullptr) return false;
+        const auto* abilities = unit.abilities ? impl->abilities.find(unit.state.type_id) : nullptr;
+        const auto barrage = abilities ? ability_slot(*abilities, AbilityKind::barrage) : std::nullopt;
+        const auto* lucky = impl->lucky_slot(unit);
+        return !(barrage && unit.abilities->slots[*barrage].active) && !(lucky && lucky->active);
+    };
     if (live.combat) {
-        if (const auto* attack = std::get_if<AttackPayload>(&command.payload)) {
+        if (const auto* attack = std::get_if<AttackPayload>(&command.payload); attack != nullptr && ordered_in_space(live)) {
+            // A-01/A-02 (debug build): a ship's attack order in space unlocks its target and hands the order's
+            // target only to the weapon hardpoints without opportunity fire while targeting. The ship and its
+            // other hardpoints take it when its formation locks it in range (OR-12).
+            live.combat->direct = false;
+            const auto* profile = impl->combat.find(live.state.type_id);
+            if (profile != nullptr && std::any_of(profile->weapons.begin(), profile->weapons.end(), [](const auto& weapon) {
+                    return weapon.hardpoint != object_weapon && !weapon.opportunity_when_targeting;
+                })) {
+                live.combat->ordered_split = true;
+                live.combat->ordered_target = attack->target;
+                live.combat->ordered_hardpoint = attack->hardpoint;
+            }
+        } else if (attack != nullptr) {
             if (attack_assignment_allowed) {
                 live.combat->attack_target = attack->target;
                 live.combat->attack_hardpoint = attack->hardpoint;
                 live.combat->direct = true;
             }
+            live.combat->ordered_split = false;
+            live.combat->ordered_target = invalid_entity_id;
+            live.combat->ordered_hardpoint = no_hardpoint;
         } else if (live.combat->direct) {
             live.combat->attack_target = invalid_entity_id;
             live.combat->attack_hardpoint = no_hardpoint;

@@ -121,6 +121,24 @@ LandCreationRings land_creation_rings(const Fixed half_x, const Fixed half_y, co
     return rings;
 }
 
+namespace {
+// WLPA-25, LP-21, LP-24, LC-111: the rings every search of this file shares. The first is one unit wider than the start and
+// each increment is 0.8 larger than the one before, up to the smaller of 10 and 1.5 hard radii (5 for a zero radius).
+constexpr std::int64_t first_ring_increment = Fixed::scale;
+std::int64_t next_ring_increment(const std::int64_t increment, const Fixed radius) {
+    const std::int64_t unit = Fixed::scale;
+    const std::int64_t cap = radius.raw() > 0 ? std::min(10 * unit, radius.raw() * 3 / 2) : 5 * unit;
+    return std::min(cap, increment + unit * 4 / 5);
+}
+// The places on a ring: its circumference over the hard radius, plus one, and at least four, except on the first one.
+// 710 / 113 is a full turn in radians.
+std::int64_t ring_places(const std::int64_t ring, const Fixed radius, const bool first = false) {
+    if (radius.raw() <= 0) return 4;
+    const auto places = ring * 710 / 113 / radius.raw() + 1;
+    return first ? places : std::max<std::int64_t>(places, 4);
+}
+} // namespace
+
 LandPlacement land_find_open_position(const LandOccupancy& occupancy, const LandPlacementQuery& query) {
     const auto& terrain = occupancy.terrain();
     const auto spacing = terrain.spacing();
@@ -128,9 +146,8 @@ LandPlacement land_find_open_position(const LandOccupancy& occupancy, const Land
     LandPlacement placement;
     placement.position = query.desired;
 
-    Fixed tested_radius;
-    if (!math::try_add(query.radius, land_placement_padding(query.radius, query.formation_spacing), tested_radius)) return placement;
-    const auto footprint = land_footprint(tested_radius, spacing);
+    // WLPA-25: the ground is tested without any padding.
+    const auto footprint = land_terrain_footprint(query.occupation_width, query.footprint, spacing);
     std::uint32_t origin_zone = 0;
     if (query.zones != nullptr) {
         const auto column = land_cell_of(query.from.x, spacing, columns), row = land_cell_of(query.from.y, spacing, rows);
@@ -184,36 +201,35 @@ LandPlacement land_find_open_position(const LandOccupancy& occupancy, const Land
         return placement;
     }
 
-    // WLPA-25: the ring increment grows by 0.8 per try and is capped by the smaller of 10 and 1.5 hard radii
-    // (5 for a zero radius).
-    const std::int64_t unit = Fixed::scale;
-    const std::int64_t cap = query.radius.raw() > 0 ? std::min(10 * unit, query.radius.raw() * 3 / 2) : 5 * unit;
-    // The bias toward the mover, as the space planner's open-position search has it: the first sample of every
-    // ring lies on the mover's side and the rest alternate either side of it.
+    // WLPA-25: every ring is tried counter-clockwise from one direction.
     Fixed base_angle;
-    if (query.from != query.desired) {
+    if (query.facing) base_angle = *query.facing;
+    else if (query.from != query.desired) {
         Fixed dx, dy;
         if (math::try_subtract(query.from.x, query.desired.x, dx) && math::try_subtract(query.from.y, query.desired.y, dy)) {
             if (auto angle = math::atan2_turn(dy, dx)) base_angle = angle.value();
         }
     }
-    std::int64_t ring = 0;
+    std::int64_t ring = std::max<std::int64_t>(query.start_radius.raw(), 0), increment = first_ring_increment;
     for (std::uint32_t attempt = 0; attempt < land_placement_tries; ++attempt) {
         placement.tries = attempt + 1;
-        if (attempt == 0) {
+        if (attempt == 0 && ring == 0) {
             if (legal(query.desired)) {
                 placement.status = LandPlacementStatus::exact;
                 return placement;
             }
             continue;
         }
-        ring += std::min(cap, static_cast<std::int64_t>(attempt) * unit * 4 / 5);
-        const std::int64_t samples = 8 * (1 + ring / (2 * spacing.raw()));
-        for (std::int64_t sample = 0; sample < samples; ++sample) {
-            const std::int64_t offset = sample == 0 ? 0 : (sample & 1) != 0 ? (sample + 1) / 2 : -(sample / 2);
+        if (attempt != 0) {
+            ring += increment;
+            increment = next_ring_increment(increment, query.radius);
+        }
+        const auto places = ring_places(ring, query.radius, attempt == 0);
+        for (std::int64_t place = 0; place < places; ++place) {
+            if (query.sweep && place * Fixed::scale > query.sweep->raw() * places) break;
             Fixed angle;
-            if (!math::try_add(base_angle, Fixed::from_raw(offset * unit / samples), angle)) continue;
-            if (const auto at = at_ring(Fixed::from_raw(ring), angle)) {
+            if (!math::try_add(base_angle, Fixed::from_raw(place * Fixed::scale / places), angle)) continue;
+            if (const auto at = at_ring(Fixed::from_raw(ring), math::wrap_turn(angle))) {
                 placement.status = LandPlacementStatus::adjusted;
                 placement.position = *at;
                 return placement;
@@ -249,12 +265,9 @@ std::optional<math::Vec2> land_find_standoff_position(const LandOccupancy& occup
         away = angle.value();
     }
     const std::int64_t unit = Fixed::scale;
-    const std::int64_t cap = query.radius.raw() > 0 ? std::min(10 * unit, query.radius.raw() * 3 / 2) : 5 * unit;
-    std::int64_t ring = std::max<std::int64_t>(query.minimum.raw() - gap->raw(), 0), increment = unit;
+    std::int64_t ring = std::max<std::int64_t>(query.minimum.raw() - gap->raw(), 0), increment = first_ring_increment;
     for (std::uint32_t attempt = 0; attempt < land_placement_tries; ++attempt) {
-        // The circumference over the radius, plus one: 710 / 113 is a full turn in radians.
-        std::int64_t samples = query.radius.raw() > 0 ? ring * 710 / 113 / query.radius.raw() + 1 : 4;
-        if (attempt != 0) samples = std::max<std::int64_t>(samples, 4);
+        const auto samples = ring_places(ring, query.radius, attempt == 0);
         for (std::int64_t sample = 0; sample < samples; ++sample) {
             const auto direction = math::sin_cos_turn(math::wrap_turn(Fixed::from_raw(away.raw() + sample * unit / samples)));
             Fixed along_x, along_y;
@@ -271,7 +284,7 @@ std::optional<math::Vec2> land_find_standoff_position(const LandOccupancy& occup
             return at;
         }
         ring += increment;
-        increment = std::min(cap, increment + unit * 4 / 5);
+        increment = next_ring_increment(increment, query.radius);
     }
     return std::nullopt;
 }
@@ -307,16 +320,13 @@ LandPlacement land_find_flee_position(const LandOccupancy& occupancy, const Land
     const auto heading = math::atan2_turn(leg.y, leg.x);
     if (!heading || !valid) return placement;
     const std::int64_t unit = Fixed::scale;
-    const std::int64_t cap = query.radius.raw() > 0 ? std::min(10 * unit, query.radius.raw() * 3 / 2) : 5 * unit;
     const auto search = [&](const bool sweep) {
-        std::int64_t ring = 0, increment = unit;
+        std::int64_t ring = 0, increment = first_ring_increment;
         for (std::uint32_t attempt = 1; attempt < land_placement_tries; ++attempt) {
             ring += increment;
-            increment = std::min(cap, increment + unit * 4 / 5);
+            increment = next_ring_increment(increment, query.radius);
             ++placement.tries;
-            // The circumference over the radius, plus one: 710 / 113 is a full turn in radians.
-            const std::int64_t samples = query.radius.raw() > 0
-                ? std::max<std::int64_t>(ring * 710 / 113 / query.radius.raw() + 1, 4) : 4;
+            const auto samples = ring_places(ring, query.radius);
             for (std::int64_t sample = 0; sample == 0 || (sweep && 2 * sample <= samples); ++sample) {
                 const auto turn = math::wrap_turn(Fixed::from_raw(heading.value().raw() - unit / 8 + sample * unit / samples));
                 const auto direction = math::sin_cos_turn(turn);

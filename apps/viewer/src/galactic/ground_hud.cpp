@@ -38,7 +38,7 @@ galactic_view::PadLayout pad_layout(const GroundHudState& hud, const galactic_vi
 bool selectable(const GalacticMode::State& state) {
     const auto& gates = state.map_input.gates;
     return gates.galactic && gates.hud_enabled && gates.world_allowed() && !gates.tutorial_locked
-        && !gates.selection_locked && !gates.action_menu && !state.tactical && !state.loading
+        && !gates.action_menu && !state.tactical && !state.loading
         && !state.retreat_dialog_open && !state.battle_prompt_holds_orders();
 }
 std::string sale_caption(const GalacticMode::State& state, const galactic_view::GroundStructure& structure) {

@@ -12,7 +12,8 @@ random mesh emitters alongside continuous emitters. A burst reserves
 `trunc(B) * ceil((D + S) / I)`, capped at 5003 before summing emitters.
 `D` is the effective maximum sampled age, bounded by freeze with admitted
 prewarm as described in [particle lifetime](particle-lifetime.md).
-`S` is one ordinary 1/30-second or prewarm 0.1-second scheduling step.
+`S` is one ordinary scheduling step, counted as 1/30 second, or a prewarm step of 0.1 second. An ordinary step is
+0.03 second (PS-42 in [walks/particles.md](walks/particles.md)), so the reserve is a little larger than needed.
 Whole-batch rounding and this scheduling allowance are deliberate project
 policies for the current presentation scheduler, rather than native formulas.
 They keep a boundary event from borrowing another independent emitter's space.
@@ -116,11 +117,11 @@ builds nothing for the renderer. No distance rule was found in the original
 (PS-41, unverified), so distance alone changes nothing.
 
 The effects of a map all start in the same moment, so out of view they would all
-reach that limit in the same 30 Hz sample, one in three. In a view on the
+reach that limit in the same 30 Hz sample, one in four. In a view on the
 real-time clock the registry therefore spreads them (project rule, DEV-62): the
-first step of an effect out of view comes one, two or three samples in, by its
+first step of an effect out of view comes one to four samples in, by its
 handle, and every later one after the usual 0.1 seconds. Each sample then steps a
-third of the hidden effects. No effect saves more time than before, and one that
+quarter of the hidden effects. No effect saves more time than before, and one that
 comes into view still steps with all its saved time. Captures count frames
 instead of time and keep the unspread timing, as do the effects of units and of
 the battle.

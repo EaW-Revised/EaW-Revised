@@ -8,11 +8,21 @@
 #include <array>
 #include <map>
 #include <set>
+#include <span>
 
 namespace eawr::skirmish {
 
+// LC-64..68: a faction's orbital bombardment rows. Absent when its first Bombardment_Required_Orbital_Ships entry names no
+// object: the original's skirmish start then gives its players no bombardment.
+struct LandBombardmentFaction {
+    std::vector<std::string> projectiles; // Bombardment_Projectile; rows of LandStartInputs::strike_projectiles
+    std::uint32_t salvos{}, shots_per_salvo{};
+    sim::math::Fixed initial_delay, shot_delay, salvo_delay; // seconds
+    sim::math::Fixed blob_size;
+};
 struct LandFactionStart {
     std::string faction;
+    std::optional<LandBombardmentFaction> bombardment;
     std::vector<std::string> forces;
     bool forces_authored{true}; // false means the tag was absent, distinct from an authored empty list.
     // Vehicles-only start: the stock vehicle companies a human of this faction starts with instead of
@@ -45,17 +55,27 @@ struct LandStartInputs {
     // LC-45 candidates only. The start checks the actual structure offers, bodies and static overrides.
     std::map<sim::tactical::TypeId, sim::math::Fixed> pad_prevention_radii;
     std::optional<sim::math::Fixed> domination_seconds{}; // LC-71
+    // LC-64..68: the lobby factions' bombardment projectiles, decoded apart from the battle tables, and the GameConstants rows.
+    units::UnitTables strike_projectiles;
+    sim::math::Fixed bombard_interval_seconds; // Min_Bombard_Interval_Seconds
+    sim::math::Vec3 bombardment_offset;        // Bombardment_Offset
+    std::vector<std::int32_t> bombardment_distribution; // Bombardment_Distribution
     std::vector<sim::tactical::LandWeatherScenario> weather; // WLEN-06/07: the scenarios the map's environments name
     LandWeatherTables weather_tables;                        // WLEN-16
     std::vector<std::string> weather_notes;                  // what the weather data left out, carried into the start's notes
 };
 // R-SEL-03: the map's lights as the start's pick reads them, one row per decoded environment record in the map's order.
 [[nodiscard]] std::vector<sim::tactical::LandLight> land_lights(const assets::Map& map);
-// Decode isolated capture research from directly placed points.
-[[nodiscard]] core::Result<void> load_land_capture_menus(LandStartInputs& inputs, units::LoadInput load);
+// Decode isolated capture research from directly placed points. `bodies` names placed points that the pad load holds only as
+// destructible bodies (WLEN-42): they keep that body and sell the same isolated menu, not their full pad-load list.
+[[nodiscard]] core::Result<void> load_land_capture_menus(
+    LandStartInputs& inputs, units::LoadInput load, std::span<const std::string> bodies = {});
 // The pad types of `pads` that `tables` does not already hold, appended in `pads` order. Needed so the durability, combat and
 // sensor rows of pads, construction children and constructed structures reach the physical bindings.
 void merge_land_pad_types(units::UnitTables& tables, const units::UnitTables& pads);
+// LC-66: the Damage_To_Armor_Mod rows of the strike damage types (LandStartInputs::strike_projectiles) the battle's tables
+// lack, so the strike shots are indexed and meet the authored armor multipliers.
+void merge_land_strike_types(units::UnitTables& tables, const units::UnitTables& strikes);
 // LC-46/93: keep land player rows (cap, tech, credits, difficulty) and take pad rules, menus, sales,
 // income, queue capacity and supported upgrade profiles from the shared economy builder.
 void merge_land_pad_rules(sim::tactical::EconomyRules& land, sim::tactical::EconomyRules&& builder);
@@ -84,6 +104,7 @@ struct LandDeployedSeller {
     units::LandDeployment::Clip deploy, undeploy;
     sim::math::Fixed rate{};
     sim::math::Vec3 attachment{}; // held DEPLOY point in the member's local frame
+    bool auto_deploys{true}; // WLAB-90
     std::optional<sim::math::Fixed> blocking_radius;
     std::optional<bool> child_persists, visible_when_empty;
     std::vector<Offer> offers;
@@ -166,6 +187,10 @@ struct LandStart {
 [[nodiscard]] bool is_land_vehicle_company(const units::LandCompany& company) noexcept;
 // Turns the switch on: sets human_vehicles_only and fills every faction's vehicle_forces.
 void set_land_vehicles_only(LandStartInputs& inputs, bool enabled);
+// The unit tables of a start with these inputs: the starting companies of its factions, then their members. A mod can author
+// empty lists for every faction (WBF-07 then creates no company); the tables hold the shared rows only and the battle
+// starts with what the map places. `load` brings the mounted assets and leaves with the selection the tables were read with.
+[[nodiscard]] core::Result<units::UnitTables> load_land_start_tables(const LandStartInputs& inputs, units::LoadInput& load);
 // LC-86 (#6183): the sensor rows of the placed static types that are in the session (`session_types`, any order). A row exists
 // for a type that reveals (REVEAL with its authored range, 0 when absent) or samples the fog (Multisample_FOW_Check); a type
 // outside `session_types` (census-only: never a session object) gets none. Sorted strictly ascending by type id.
@@ -175,6 +200,10 @@ void set_land_vehicles_only(LandStartInputs& inputs, bool enabled);
 // through L2 plans and L4. Unbound scene objects remain census-only, with named notes.
 [[nodiscard]] core::Result<LandStart> build_land_start(
     const Fixture&, const LandStartInputs&, const LandStartBindings&);
+// LC-64..68: each lobby player's bombardment into `bindings`, its shots indexed by `tables` (the tables the bindings came
+// from, after merge_land_strike_types). The authored build does this; an explicit-bindings caller that wants the same
+// content does it too.
+void bind_land_bombardment(const Fixture&, const LandStartInputs&, const units::UnitTables& tables, LandStartBindings& bindings);
 
 struct LandContentInputs;
 // #6993: the companies the structures' menus sell (decoded with the pad types) that `selected` does not name, in the pad load's order.

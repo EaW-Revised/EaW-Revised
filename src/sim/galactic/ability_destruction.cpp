@@ -124,16 +124,16 @@ void GalacticSession::Impl::execute_destruction(const GameCommand& command, cons
                 if (relation.player == bearer->owner && relation.other == fleet.owner && relation.allied) allied = true;
             if (allied) continue;
             const auto skips = fleet_combat_skip(fleet, actor_inputs(), movement_inputs.get());
-            if (!skips) { failed = true; return; }
+            if (!skips) return stop(skips.error());
             if (!skips.value()) return settle(AbilityOutcome::refused);
         }
     }
     // WGCH-114: exact current-type match inside landed transport contents, read at the CURRENT controller.
     const auto landed_types = landed_current_types(index);
     auto leader_kill = planet_destruction_victory(bearer->owner, control->state[index].current_player, landed_types);
-    if (!leader_kill) { failed = true; return; }
+    if (!leader_kill) return stop(leader_kill.error());
     auto cleaned = execute_planet_ruins(*ruins);
-    if (!cleaned) { failed = true; return; }
+    if (!cleaned) return stop(cleaned.error());
     // WGCH-115: no debit, actor consumption, weapon lock, orbit destruction, starbase clear or ownership change.
     // WGP-193: transient presentation after committed ruins; no saved or hashed state.
     if (feedback_notice_handler && observer) for (const auto local : observer->human_observers)

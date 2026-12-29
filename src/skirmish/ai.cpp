@@ -182,6 +182,10 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
         else if (upper(projectile.category) == "MPTL_ROCKET") bits = script::foc::ai_projectile_mptl_rocket;
         if (bits != 0) setup.content.projectile_categories.emplace(type_id(projectile.id), bits);
     }
+    // FH-25: as the damage rules read the table (DG-12): a negative entry is 1, and the later of two equal rows counts.
+    for (const auto& row : tables.constants.damage_to_armor)
+        setup.content.armor_multipliers.insert_or_assign({upper(row.damage_type), upper(row.armor_type)},
+            row.multiplier.raw() < 0 ? sim::math::Fixed::from_raw(sim::math::Fixed::scale) : row.multiplier);
     // PL-20: content.types is the type table in load order; a category team enumerates it in that
     // order, so equal weights pick the type the original lists first. Equal positions keep roster order.
     std::vector<const units::UnitType*> table;
@@ -223,6 +227,19 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
             if (roster_ability_reason(unit.id, ability.type).empty()) type.abilities.push_back(upper(ability.type));
         }
         type.projectile_types = unit.weapon ? 1U : 0U;
+        // FH-25: the projectile types SWAP_WEAPONS switches between. Only a land type keeps its second one (WLAB-19).
+        type.armor_type = upper(unit.armor_type);
+        type.shield_armor_type = upper(unit.shield_armor_type);
+        if (unit.weapon && unit.projectile_type_count > 1) {
+            for (const auto index : {unit.weapon->projectile_index, unit.alternate_projectile_index}) {
+                if (index >= tables.projectiles.size()) continue;
+                const auto& projectile = tables.projectiles[index];
+                type.switch_projectiles.push_back({projectile.damage.value_or(sim::math::Fixed{}), projectile.blast.damage,
+                    projectile.damage_type.empty() ? std::string("DAMAGE_DEFAULT") : upper(projectile.damage_type),
+                    projectile.does_shield_damage, projectile.does_hitpoint_damage});
+            }
+            if (type.switch_projectiles.size() < 2) type.switch_projectiles.clear(); // an unresolved name leaves nothing to compare
+        }
         // WTA-34: the projectile types Get_All_Projectile_Types lists, hardpoints in order and then the object weapon.
         const auto projectile_id = [&](const units::Weapon& weapon) -> sim::tactical::TypeId {
             return weapon.projectile_index < tables.projectiles.size()
@@ -280,21 +297,24 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
         if (unit.targeting_min_attack_distance) type.min_attack_distance = lua(*unit.targeting_min_attack_distance);
         type.named_hero = unit.named_hero; // PE-39
         // WTA-36: the hero the type builds; a company member keeps its own authored hero flag.
-        // HA-03: the same unit type answers whether a plan treats the type as a hero candidate; it needs an object script.
+        // HA-03: the same unit type answers whether a plan treats the type as a hero candidate. The type has a script of its
+        // own only with Execute_Script_On_Type (SOS-34); the name alone gives one to each live object.
+        const auto candidate = [&](const units::UnitType& body, const bool hero) {
+            type.hero_object_script = !body.lua_script.empty() && hero;
+            type.special_weapon_object_script = !body.lua_script.empty() && body.special_weapon_in_space;
+            type.hero_candidate = type.hero_object_script && body.script_on_type;
+            type.special_weapon_candidate = type.special_weapon_object_script && body.script_on_type;
+        };
         if (!unit.company_members.empty()) {
             const auto& member = unit.company_members.front();
             const auto* body = tables.find(member.type);
             type.hero = member.named_hero || (body != nullptr && body->special_weapon_in_space);
-            const bool scripted = body != nullptr && !body->lua_script.empty();
-            type.hero_candidate = scripted && (member.named_hero || member.generic_hero);
-            type.special_weapon_candidate = scripted && body->special_weapon_in_space;
+            if (body != nullptr) candidate(*body, member.named_hero || member.generic_hero);
         } else {
             const auto* body = unit.members.empty() || unit.members.front().craft_index >= tables.units.size()
                 ? &unit : &tables.units[unit.members.front().craft_index];
             type.hero = body->named_hero || body->special_weapon_in_space;
-            const bool scripted = !body->lua_script.empty();
-            type.hero_candidate = scripted && (body->named_hero || body->generic_hero);
-            type.special_weapon_candidate = scripted && body->special_weapon_in_space;
+            candidate(*body, body->named_hero || body->generic_hero);
         }
         if (unit.movement.max_speed) type.max_speed = lua(*unit.movement.max_speed);
         if (unit.footprint.custom_soft_radius) type.soft_radius = lua(*unit.footprint.custom_soft_radius);
@@ -394,6 +414,7 @@ script::foc::AiSetup ai_setup(const SkirmishStart& start, const StartInputs& inp
         const bool named = !player.ai_player_type.empty();
         entry.ai = (player.lobby && !player.human) || named;
         entry.human = player.lobby && player.human;
+        entry.profile = entry.ai; // SOS-48: it stays when a human takes the side over
         entry.difficulty = entry.ai && player.lobby ? player.difficulty : sim::tactical::AiLevel::normal;
         for (const auto& faction : inputs.factions) {
             if (upper(faction.name) != entry.faction) continue;

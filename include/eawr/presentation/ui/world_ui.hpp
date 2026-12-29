@@ -140,66 +140,60 @@ struct WorldAbilityRect final {
 // Select_Box_Scale x Scale_Factor world units; none when Select_Box_Scale is not positive.
 [[nodiscard]] std::optional<float> selection_circle_side(float select_box_scale, float scale_factor) noexcept;
 
-// #7191: on land the flat circle is cut by ground that rises above its plane, and the cut changes
-// with the camera. The land circle is the same square blob draped on the ground instead: a
-// segments x segments grid of quads around the unit, every vertex lifted `lift` above the ground
-// height `ground` reports at that source (x, y) (a point off the sampled ground uses the unit's own
-// height). `centre` is the unit's source position (x, y, z). Output positions are in the render
-// basis (x, height, -y) in absolute world units; uv spans 0..1 over the square, the same mapping
-// the flat quad had.
-struct DrapedCircle final {
+// A sheet laid on the land ground. Positions are in the render basis (x, height, -y) in absolute world units.
+struct GroundSheet final {
     std::vector<std::array<float, 3>> positions;
     std::vector<std::array<float, 2>> uvs;
     std::vector<std::uint32_t> indices; // clockwise seen from above (+render y): Godot's front face
 };
-// `ground(x, y)` returns std::optional<float>.
-template <class GroundHeight>
-[[nodiscard]] DrapedCircle draped_selection_circle(const std::array<float, 3> centre, const float side,
-    const std::size_t segments, const GroundHeight& ground, const float lift) {
-    DrapedCircle circle;
-    const std::size_t cells = segments < 1 ? 1 : segments;
-    const std::size_t stride = cells + 1;
-    circle.positions.reserve(stride * stride);
-    circle.uvs.reserve(stride * stride);
-    circle.indices.reserve(cells * cells * 6);
-    for (std::size_t row = 0; row <= cells; ++row) {
-        // v runs along source y, from the far edge (v 0) to the near edge (v 1), like the flat quad's.
-        const float v = static_cast<float>(row) / static_cast<float>(cells);
-        const float y = centre[1] + (0.5F - v) * side;
-        for (std::size_t column = 0; column <= cells; ++column) {
-            const float u = static_cast<float>(column) / static_cast<float>(cells);
-            const float x = centre[0] + (u - 0.5F) * side;
-            const std::optional<float> height = ground(x, y);
-            circle.positions.push_back({x, height.value_or(centre[2]) + lift, -y});
-            circle.uvs.push_back({u, v});
-        }
-    }
-    for (std::size_t row = 0; row < cells; ++row) {
-        for (std::size_t column = 0; column < cells; ++column) {
-            const auto a = static_cast<std::uint32_t>(row * stride + column);
-            const auto b = a + 1;
-            const auto c = static_cast<std::uint32_t>((row + 1) * stride + column);
-            const auto d = c + 1;
-            // Render x grows with the column and render z (= -source y) with the row, so a, b, c
-            // is clockwise seen from above: the front face for Godot, facing up.
-            circle.indices.insert(circle.indices.end(), {a, b, c, b, d, c});
-        }
-    }
-    return circle;
-}
-// The grid resolution for a circle of `side` over ground sampled every `spacing`: two segments per
-// ground cell, within [4, 64].
-[[nodiscard]] std::size_t draped_circle_segments(float side, float spacing) noexcept;
-
-// A reusable terrain sample anchor: motion within half a terrain cell only translates the mesh.
-[[nodiscard]] std::array<float, 2> draped_sample_anchor(float x, float y, float spacing) noexcept;
-struct DrapedSampleCache final {
-    std::array<float, 2> anchor{};
-    float side{};
-    bool valid{};
-    [[nodiscard]] bool update(float x, float y, float side, float spacing) noexcept;
-    void reset() noexcept { valid = false; }
+// LDZ-02 (docs/land-live-view.md): a ground overlay of `side` world units around `centre`, laid on the ground's own vertices
+// rather than on samples between them, so it is part of the ground: a cliff bends it and whatever stands in front hides it.
+// It covers every ground cell the square touches, two triangles per cell on the ground's own diagonal, `lift` above it. The art
+// is projected straight down: uv 0..1 spans the square, v along source +y, and runs past that range at the outer vertices.
+struct GroundGrid final {
+    std::uint32_t width{};  // vertices along source x
+    std::uint32_t height{}; // vertices along source y
+    float spacing{};
 };
+// The ground vertices a square overlay needs: first and last column and row, both inclusive. Two squares with equal cells lie on
+// the same ground, so a sheet built for one also fits the other; only where the art sits on it differs (WU-02a).
+struct GroundCells final {
+    std::array<std::uint32_t, 2> columns{};
+    std::array<std::uint32_t, 2> rows{};
+    friend bool operator==(const GroundCells&, const GroundCells&) = default;
+};
+// Nothing when the square has no size or lies off the ground.
+[[nodiscard]] std::optional<GroundCells> ground_overlay_cells(std::array<float, 2> centre, float side, const GroundGrid& grid) noexcept;
+// `vertex_height(column, row)` returns the ground's height at that vertex as a float.
+template <class VertexHeight>
+[[nodiscard]] GroundSheet ground_overlay_sheet(const std::array<float, 2> centre, const float side, const GroundGrid& grid,
+    const VertexHeight& vertex_height, const float lift) {
+    GroundSheet sheet;
+    const auto covered = ground_overlay_cells(centre, side, grid);
+    if (!covered) return sheet;
+    const auto& [columns, rows] = *covered;
+    const std::uint32_t stride = columns[1] - columns[0] + 1;
+    const std::size_t cells = static_cast<std::size_t>(columns[1] - columns[0]) * (rows[1] - rows[0]);
+    const std::size_t vertices = static_cast<std::size_t>(stride) * (rows[1] - rows[0] + 1);
+    sheet.positions.reserve(vertices);
+    sheet.uvs.reserve(vertices);
+    sheet.indices.reserve(cells * 6);
+    for (std::uint32_t row = rows[0]; row <= rows[1]; ++row) {
+        for (std::uint32_t column = columns[0]; column <= columns[1]; ++column) {
+            const float x = static_cast<float>(column) * grid.spacing;
+            const float y = static_cast<float>(row) * grid.spacing;
+            sheet.positions.push_back({x, vertex_height(column, row) + lift, -y});
+            sheet.uvs.push_back({(x - centre[0]) / side + 0.5F, (y - centre[1]) / side + 0.5F});
+            if (row == rows[1] || column == columns[1]) continue;
+            // The ground's cell: (0,0)-(1,0)-(1,1) and (0,0)-(1,1)-(0,1), wound clockwise seen from above for Godot.
+            const std::uint32_t a = (row - rows[0]) * stride + column - columns[0];
+            const std::uint32_t b = a + 1, c = a + stride + 1, d = a + stride;
+            sheet.indices.insert(sheet.indices.end(), {a, c, b, a, d, c});
+        }
+    }
+    return sheet;
+}
+
 // Resolve the visible second texture of a named ShadowBlobMaterials material through the VFS.
 [[nodiscard]] std::optional<std::string> selection_blob_texture(const vfs::Vfs& filesystem, std::string_view material,
     std::string_view texture_tag = "Texture_Name_2");
@@ -355,7 +349,9 @@ enum class UnitIconSurface : std::uint8_t { battle_world, hero_tray, land_tray }
 // squadron's icon (WSU-32) show: the hull percent; for a type that dies when all its hardpoints
 // are destroyed and has destroyable hardpoints, the lesser of that and the combined destroyable
 // hardpoint percent (the S/T of HS-02, as the targeting's "damaged" test reads it, WCC-16).
-// `profile` is the type's durability profile, or null when the session binds none (hull only).
+// Every maximum is the instance's own (WTA-46: an AI's difficulty scales it; WPR-51: so do health bonuses).
+// `profile` is the type's durability profile, or null when the session binds none (hull only); it only says which
+// hardpoints count.
 [[nodiscard]] float display_health(const sim::tactical::InstanceDurability& durability,
     const sim::tactical::DurabilityProfile* profile) noexcept;
 // WSU-32 (WU-22): the squadron icon's health is the mean display health of the squadron's craft

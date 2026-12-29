@@ -13,8 +13,8 @@
 // WGCH-20..26/52/63/91..95/131..134: live hero neutralization on the shared ability host. Preparation enumerates the
 // visible hostile heroes at the planet, prices each (WGCH-22/23) and samples its two absence times (WGCH-21/93);
 // execution resolves actor and victim again and applies WGCH-24..26/92/94.
-// Named gaps: the planet protection ledger (empty), the active credit siphon target (its company/source metadata is
-// not live), generic-hero visibility from sensors, final-blow scoring attribution, and local-player feedback text.
+// The planet's active credit siphon is the last option and has no victim identity (WGCH-20).
+// Named gaps: the planet protection ledger (empty), generic-hero visibility from sensors, and final-blow scoring attribution.
 namespace eawr::sim::galactic {
 namespace {
 using math::Fixed;
@@ -80,8 +80,9 @@ void GalacticSession::Impl::prepare_neutralization(const GameCommand& command, c
         return movement_inputs ? find(movement_inputs->contents, id, [](const auto& r) { return r.container; }) : nullptr;
     };
     const auto is_hero = [&](TypeId type) {
-        return find(setup.ability_host->profiles, type, [](const auto& r) { return r.type; })
-            || find(setup.ability_host->neutralization_targets, type, [](const auto& r) { return r.type; });
+        // A row without a cost only holds the permissions for a siphon (WGCH-20); it makes no hero of an object on the map.
+        const auto* row = find(setup.ability_host->neutralization_targets, type, [](const auto& r) { return r.type; });
+        return find(setup.ability_host->profiles, type, [](const auto& r) { return r.type; }) || (row && row->cost.raw() != 0);
     };
     const auto live = [&](EntityId id) -> const CensusObject* {
         const auto at = actor_records.find(id);
@@ -118,61 +119,93 @@ void GalacticSession::Impl::prepare_neutralization(const GameCommand& command, c
     AbilityPreparation prepared; prepared.actor = actor.id; prepared.planet = planet;
     prepared.kind = AbilityKind::hero_neutralization; prepared.open = true;
     const auto corrupted = economic->corruption != corruption_fixture::Type::none ? 1 : 0;
-    const auto actor_original = find(setup.ability_host->profiles, actor.original_type, [](const auto& r) { return r.type; });
-    const bool actor_named = actor_original && actor_original->named;
+    const bool actor_named = profile->named; // WGCH-52: the hunter's current type chooses between the target's two permissions
     // #6120: what stood there, so a refusal can say whether the planet held no hero, only an ally's, or none to buy.
     std::size_t foreign_heroes = 0, allied_heroes = 0;
+    // Prices and appends one option; `id` 0 is the siphon. A failure is an exhausted random stream, never a price.
+    // The two hero marks of the target are checked separately (WGCH-22/52): a type with neither has no class gate and no class
+    // factor. With both it has the named factor and needs both capabilities.
+    const auto offer = [&](const EntityId id, const NeutralizationTarget* target, const TypeId company, const TypeId named_type,
+        const PlayerId owner, const bool orbit) -> core::Result<void> {
+        const auto victim_profile = find(setup.ability_host->profiles, named_type, [](const auto& r) { return r.type; });
+        const bool named = victim_profile && victim_profile->named;
+        const bool generic = generic_hero(named_type);
+        // WGCH-93: both absence samples are taken for every resolvable option, before any validity or price filter.
+        auto mine = absence_sample(*economy_corruption, setup.seed, ability.actor_absence_min, ability.actor_absence_max,
+            setup.ability_host->default_hero_absence);
+        if (!mine) return core::Result<void>::failure(mine.error());
+        auto theirs = absence_sample(*economy_corruption, setup.seed, ability.target_absence_min, ability.target_absence_max,
+            setup.ability_host->default_hero_absence);
+        if (!theirs) return core::Result<void>::failure(theirs.error());
+        dirty[static_cast<std::size_t>(StateSection::economy_corruption)] = true;
+        // WGCH-22/23: base cost, base-level and history and corruption curves; the protection ledger is empty (named gap).
+        // #13514: a price too large for our numbers disables its row, and the other rows stay. Both draws are already taken.
+        const auto price_of = [&]() -> std::optional<Fixed> {
+            auto base = math::multiply(target->cost, named ? ability.major_modifier : generic ? ability.minor_modifier : corruption_fixture::one);
+            if (!base) return {};
+            const auto level = allied(owner, controller)
+                ? static_cast<std::uint32_t>(orbit ? surface->starbase.level : surface->ground_base.level) : 0U;
+            auto level_value = Fixed::from_integer(level);
+            if (!level_value) return {};
+            auto from_base = evaluate_income_curve(ability.base_curve, level_value.value());
+            auto from_corruption = evaluate_income_curve(ability.corruption_curve, Fixed::from_integer(corrupted).value());
+            if (!from_base || !from_corruption) return {};
+            auto by_level = math::multiply(base.value(), from_base.value());
+            auto by_corruption = math::multiply(base.value(), from_corruption.value());
+            if (!by_level || !by_corruption) return {};
+            auto sum = math::add(base.value(), by_level.value());
+            if (!sum) return {};
+            Fixed total = sum.value();
+            if (named && id) { // WGCH-22: only a living named hero costs more after earlier neutralizations, a siphon never does
+                const auto* history = find(ability_host->neutralization_history, std::pair{company, actor.owner},
+                    [](const auto& r) { return std::pair{r.company, r.attacker}; });
+                auto count_value = Fixed::from_integer(history ? history->count : 0U);
+                if (!count_value) return {};
+                auto from_history = evaluate_income_curve(ability.history_curve, count_value.value());
+                if (!from_history) return {};
+                auto by_history = math::multiply(base.value(), from_history.value());
+                if (!by_history) return {};
+                auto added = math::add(total, by_history.value());
+                if (!added) return {};
+                total = added.value();
+            }
+            auto reduced = math::subtract(total, by_corruption.value());
+            if (!reduced) return {};
+            return std::max(corruption_fixture::one, reduced.value());
+        };
+        const auto price = price_of();
+        const bool valid = (!named || ability.can_major) && (!generic || ability.can_minor)
+            && (actor_named ? target->major_allowed : target->minor_allowed)
+            && price && *price != unworkable_price;
+        prepared.target_choices.push_back({id, company, price.value_or(unworkable_price), mine.value(), theirs.value(), valid});
+        return core::Result<void>::success();
+    };
+    const auto target_row = [&](TypeId type) {
+        return find(setup.ability_host->neutralization_targets, type, [](const auto& r) { return r.type; });
+    };
     for (const auto& candidate : candidates) {
         const auto* hero = live(candidate.id);
         if (!hero || hero->owner == actor.owner) continue;
         ++foreign_heroes;
         if (allied(actor.owner, hero->owner)) { ++allied_heroes; continue; }
-        const auto* target = find(setup.ability_host->neutralization_targets, hero->current_type, [](const auto& r) { return r.type; });
+        const auto* target = target_row(hero->current_type);
         if (!target || target->cost.raw() <= 0 || !hero->current_type) continue;
         const auto* container = hero->container ? live(hero->container) : nullptr;
         const auto company = container && is_transport(container->current_type) ? container->original_type : hero->original_type;
         if (!company) continue;
-        const auto victim_profile = find(setup.ability_host->profiles, hero->original_type, [](const auto& r) { return r.type; });
-        const bool named = victim_profile && victim_profile->named;
-        // WGCH-93: both absence samples are taken for every resolvable option, before any validity or price filter.
-        auto mine = absence_sample(*economy_corruption, setup.seed, ability.actor_absence_min, ability.actor_absence_max,
-            setup.ability_host->default_hero_absence);
-        if (!mine) { failed = true; return; }
-        auto theirs = absence_sample(*economy_corruption, setup.seed, ability.target_absence_min, ability.target_absence_max,
-            setup.ability_host->default_hero_absence);
-        if (!theirs) { failed = true; return; }
-        dirty[static_cast<std::size_t>(StateSection::economy_corruption)] = true;
-        // WGCH-22/23: base cost, base-level and history and corruption curves; the protection ledger is empty (named gap).
-        auto base = math::multiply(target->cost, named ? ability.major_modifier : ability.minor_modifier);
-        if (!base) { failed = true; return; }
-        const auto level = allied(hero->owner, controller)
-            ? static_cast<std::uint32_t>(candidate.orbit ? surface->starbase.level : surface->ground_base.level) : 0U;
-        const auto* history = find(ability_host->neutralization_history, std::pair{company, actor.owner},
-            [](const auto& r) { return std::pair{r.company, r.attacker}; });
-        const auto count = history ? history->count : 0U;
-        auto level_value = Fixed::from_integer(level), count_value = Fixed::from_integer(count);
-        if (!level_value || !count_value) { failed = true; return; }
-        auto from_base = evaluate_income_curve(ability.base_curve, level_value.value());
-        auto from_history = evaluate_income_curve(ability.history_curve, count_value.value());
-        auto from_corruption = evaluate_income_curve(ability.corruption_curve, Fixed::from_integer(corrupted).value());
-        if (!from_base || !from_history || !from_corruption) { failed = true; return; }
-        auto by_level = math::multiply(base.value(), from_base.value());
-        auto by_history = math::multiply(base.value(), from_history.value());
-        auto by_corruption = math::multiply(base.value(), from_corruption.value());
-        if (!by_level || !by_history || !by_corruption) { failed = true; return; }
-        auto sum = math::add(base.value(), by_level.value());
-        if (!sum) { failed = true; return; }
-        Fixed total = sum.value();
-        if (named) {
-            auto added = math::add(total, by_history.value());
-            if (!added) { failed = true; return; }
-            total = added.value();
+        if (auto offered = offer(hero->id, target, company, hero->current_type, hero->owner, candidate.orbit); !offered) return stop(offered.error());
+    }
+    // WGCH-20/105: the active siphon stays a target after its source left; its recipient is the owner to compare, and the
+    // copied source type carries the price and the permissions. Unlike a hero on the map it needs no positive cost: it is
+    // listed for at least 1 credit, and a source type without a row has no permission. It counts as a hero for the refusal below.
+    if (const auto& siphon = economic->siphon; siphon.active && siphon.recipient != actor.owner) {
+        ++foreign_heroes;
+        if (allied(actor.owner, siphon.recipient)) ++allied_heroes;
+        else if (siphon.source_type && siphon.company_type) {
+            const NeutralizationTarget unlisted{siphon.source_type, {}, false, false};
+            const auto* target = target_row(siphon.source_type);
+            if (auto offered = offer(0, target ? target : &unlisted, siphon.company_type, siphon.source_type, siphon.recipient, false); !offered) return stop(offered.error());
         }
-        auto reduced = math::subtract(total, by_corruption.value());
-        if (!reduced) { failed = true; return; }
-        const bool valid = (named ? ability.can_major : ability.can_minor) && (actor_named ? target->major_allowed : target->minor_allowed);
-        prepared.target_choices.push_back({hero->id, company, std::max(corruption_fixture::one, reduced.value()),
-            mine.value(), theirs.value(), valid});
     }
     if (prepared.target_choices.empty())
         return refuse(!foreign_heroes ? GalacticRejectReason::neutralize_no_hero
@@ -192,7 +225,7 @@ void GalacticSession::Impl::prepare_neutralization(const GameCommand& command, c
             if (prepared.target_choices[i].valid && account->credits >= prepared.target_choices[i].price) admissible.push_back(i);
         if (admissible.empty()) return;
         auto draw = economy_draw(*economy_corruption, setup.seed);
-        if (!draw) { failed = true; return; }
+        if (!draw) return stop(draw.error());
         dirty[static_cast<std::size_t>(StateSection::economy_corruption)] = true;
         const auto pick = std::min<std::size_t>(admissible.size() - 1,
             static_cast<std::size_t>(draw.value().raw() * static_cast<std::int64_t>(admissible.size()) / Fixed::scale));
@@ -222,63 +255,68 @@ void GalacticSession::Impl::execute_neutralization(const GameCommand& command, c
     if (!economy || !ability_consumption_handler || !planets.contains(prepared.planet)) return reject();
     auto* account = find(economy->players, actor.owner, [](const auto& p) { return p.player; });
     const auto* original = find(setup.ability_host->profiles, actor.original_type, [](const auto& r) { return r.type; });
-    const auto* content = find(setup.ability_host->theft_planets, prepared.planet, [](const auto& r) { return r.planet; });
     if (!account || !original) return reject();
-    // WGCH-91/92: the stored planet resolves; the actor is the current owner's; the victim is resolved again by id.
+    // WGCH-91/92: the stored planet resolves; the actor is the current owner's; the victim is resolved again by id. The siphon
+    // is whichever one is active now (WGCH-63): its current source type and recipient name the victim, whatever side it is on
+    // by then (WGCH-92 repeats no hostility test, for a hero neither).
+    auto* economic = find(economy_corruption->planets, prepared.planet, [](const auto& r) { return r.planet; });
+    const bool siphon = !prepared.target;
+    if (siphon && (!economic || !economic->siphon.active)) return refuse(GalacticRejectReason::neutralize_no_hero);
     const auto victim_at = actor_records.find(prepared.target);
-    if (victim_at == actor_records.end() || victim_at->second.dead || victim_at->second.delete_pending) return refuse(GalacticRejectReason::neutralize_no_hero);
-    const auto victim = victim_at->second;
+    if (!siphon && (victim_at == actor_records.end() || victim_at->second.dead || victim_at->second.delete_pending))
+        return refuse(GalacticRejectReason::neutralize_no_hero);
+    const auto victim = siphon ? CensusObject{} : victim_at->second;
+    const TypeId victim_type = siphon ? economic->siphon.source_type : victim.current_type;
+    const PlayerId victim_owner = siphon ? economic->siphon.recipient : victim.owner;
     if (!prepared.valid) return refuse(GalacticRejectReason::neutralize_not_targetable);
     if (account->credits < prepared.price) return refuse(GalacticRejectReason::insufficient_credits);
-    bool captured = false;
-    if (!original->named) {
-        // WGCH-25: the planet flag intercepts a generic actor; a planet that does not author it captures nothing.
-        captured = content && content->auto_capture_minor.value_or(false);
-    }
-    if (captured) {
+    if (planet_captures(actor, prepared.planet)) { // WGCH-25
         auto defeat = prepare_ability_defeat(actor, Fixed{}, true);
         if (!defeat) return reject();
         auto consumed = ability_consumption_handler(*defeat);
-        if (!consumed) { failed = true; return; }
+        if (!consumed) return stop(consumed.error());
         if (auto* retained = find(ability_host->preparations, actor.id, [](const auto& p) { return p.actor; })) retained->open = false;
         AbilityResult result{ability_host->next_request++, prepared.preparation, actor.id, prepared.planet, actor.owner, 0, AbilityOutcome::refused};
         result.kind = AbilityKind::hero_neutralization;
         put(ability_host->results, std::move(result), [](const auto& p) { return p.actor; });
         touch_abilities();
-        advise_vigilance(AbilityKind::hero_neutralization, actor.owner, prepared.planet, events.size(), victim.owner); // WGUI-187-S8
+        advise_vigilance(AbilityKind::hero_neutralization, actor.owner, prepared.planet, events.size(), victim_owner); // WGUI-187-S8
         event.kind = GalacticEventKind::ability_settled; event.value = prepared.preparation; events.push_back(event); return;
     }
     if (neutralization_handler) {
-        auto told = neutralization_handler(victim.current_type, actor.owner, actor.current_type);
-        if (!told) { failed = true; return; }
+        auto told = neutralization_handler(siphon ? prepared.company : victim_type, actor.owner, actor.current_type);
+        if (!told) return stop(told.error());
     }
-    // WGCH-26/94: the victim's company for the history is its immediate transport's original type, else its current type.
+    // WGCH-26/94: the victim's company for the history is its immediate transport's original type, else its current type; the
+    // siphon's is the prepared one.
     const auto container = victim.container ? actor_records.find(victim.container) : actor_records.end();
     const auto* traits = container != actor_records.end() && movement_inputs
         ? find(movement_inputs->types, container->second.current_type, [](const auto& r) { return r.type; }) : nullptr;
-    const auto company = traits && traits->transport ? container->second.original_type : victim.current_type;
+    const auto company = siphon ? prepared.company : traits && traits->transport ? container->second.original_type : victim.current_type;
     const auto* history = find(ability_host->neutralization_history, std::pair{company, actor.owner},
         [](const auto& r) { return std::pair{r.company, r.attacker}; });
     if (history && history->count == std::numeric_limits<std::uint32_t>::max()) return reject();
-    auto victim_defeat = prepare_ability_defeat(victim, prepared.target_absence, true);
+    // Nothing is left of the siphon's source to remove or to schedule, so its prepared absence is not used (WGCH-26).
+    auto victim_defeat = siphon ? std::nullopt : prepare_ability_defeat(victim, prepared.target_absence, true);
     auto actor_defeat = prepare_ability_defeat(actor, prepared.absence, true);
-    if (!victim_defeat || !actor_defeat) return reject();
+    if ((!siphon && !victim_defeat) || !actor_defeat) return reject();
     auto balance = math::subtract(account->credits, prepared.price), delta = math::negate(prepared.price);
-    if (!balance || !delta) { failed = true; return; }
-    auto removed = ability_consumption_handler(*victim_defeat);
-    if (!removed) { failed = true; return; }
+    if (!balance || !delta) return stop(balance ? delta.error() : balance.error());
+    if (siphon) {
+        economic->siphon.active = false; dirty[static_cast<std::size_t>(StateSection::economy_corruption)] = true;
+    } else if (auto lost = ability_consumption_handler(*victim_defeat); !lost) return stop(lost.error());
     NeutralizationHistory updated{company, actor.owner, (history ? history->count : 0U) + 1U};
     put(ability_host->neutralization_history, updated, [](const auto& r) { return std::pair{r.company, r.attacker}; });
     if (credit_notification_handler) {
         auto notice = credit_notification_handler({CreditNotification::Kind::windfall, actor.owner, balance.value(), delta.value(), {}});
-        if (!notice) { failed = true; return; }
+        if (!notice) return stop(notice.error());
     }
     account->credits = balance.value(); dirty[static_cast<std::size_t>(StateSection::players)] = true;
     // WGCH-134: the story hears every player's neutralization here, before the hunter leaves in this same call.
     if (ability_story_handler)
-        if (auto told = ability_story_handler({AbilityStoryNotice::Kind::hero_neutralized, actor.owner, prepared.planet, actor.current_type, {}}); !told) { failed = true; return; }
+        if (auto told = ability_story_handler({AbilityStoryNotice::Kind::hero_neutralized, actor.owner, prepared.planet, actor.current_type, {}}); !told) return stop(told.error());
     auto consumed = ability_consumption_handler(*actor_defeat);
-    if (!consumed) { failed = true; return; }
+    if (!consumed) return stop(consumed.error());
     if (auto* retained = find(ability_host->preparations, actor.id, [](const auto& p) { return p.actor; })) retained->open = false;
     AbilityResult result{ability_host->next_request++, prepared.preparation, actor.id, prepared.planet, actor.owner, 0, AbilityOutcome::purchased};
     result.kind = AbilityKind::hero_neutralization;
@@ -286,11 +324,11 @@ void GalacticSession::Impl::execute_neutralization(const GameCommand& command, c
     touch_abilities();
     // WGUI-187-S8: the result line goes to the acting owner and to the neutralized hero's owner, in the acting owner's colour.
     GalacticFeedbackNotice line{}; line.planet = prepared.planet; line.ability = AbilityKind::hero_neutralization;
-    line.colour_player = actor.owner; line.actor_type = actor.current_type; line.target_type = victim.current_type;
+    line.colour_player = actor.owner; line.actor_type = actor.current_type; line.target_type = victim_type;
     line.advisor = GalacticFeedbackNotice::Advisor::neutralize_attacker;
     advise(line, actor.owner, events.size());
     line.advisor = GalacticFeedbackNotice::Advisor::neutralize_victim;
-    advise(line, victim.owner, events.size());
+    advise(line, victim_owner, events.size());
     event.kind = GalacticEventKind::ability_settled; event.value = prepared.preparation; events.push_back(event);
 }
 } // namespace eawr::sim::galactic

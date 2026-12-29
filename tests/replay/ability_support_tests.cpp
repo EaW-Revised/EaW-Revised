@@ -80,6 +80,8 @@ void test_corrupt_systems() {
         && static_cast<unsigned>(Kind::corrupt_systems) == 22U, "WHE-33: corrupt systems binds its reserved kind");
     auto health = durability();
     for (auto& profile : health.profiles) profile.shield_refresh = {};
+    health.damage->depleted_disable_seconds = decimal("0.5"); // 15 frames, shorter than the remaining drain
+    health.damage->shield_recharge_frames = 100000; // a recharge turn also sets the shield, so keep it out of the drain
     auto movement = motion();
     auto edge_motion = *movement.find(frigate_type);
     edge_motion.type_id = 14;
@@ -135,6 +137,7 @@ void test_corrupt_systems() {
     std::vector<tactical::PlayerCommand> commands{
         command(0, 1, 0, 7, minimum), command(0, 1, 1, 7, beyond),
         command(0, 2, 0, 3, tactical::AbilityPayload{Kind::turbo, tactical::AbilityAction::activate}),
+        command(0, 2, 1, 6, tactical::AbilityPayload{Kind::defend, tactical::AbilityAction::activate}),
         command(1, 1, 2, 1, payload),
         command(2, 1, 3, 1, payload),
         command(2, 2, 1, 3, tactical::AbilityPayload{Kind::defend, tactical::AbilityAction::activate}),
@@ -182,8 +185,21 @@ void test_corrupt_systems() {
             if (tick == 10) expect(recipient->corrupt && recipient->corrupt->started_tick == 10 && recipient->corrupt->expires_tick == 370,
                 "WHE-33: second source overwrites one recipient effect and refreshes its lifetime");
             if (tick == 11) expect(session.durability_state(3)->shields == units(680), "WHE-34: refresh never doubles the drain");
+            if (tick == 350) {
+                expect(session.durability_state(3)->shields == units(2) && !session.durability_state(3)->depleted_frame,
+                    "WHE-34: partial drain leaves the shield online");
+                expect(session.ability_state(6)->slots[1].active, "AB-17: defend lasts until the shield empties");
+            }
+            if (tick == 351 || tick == 365) {
+                const auto shield = session.durability_state(3);
+                expect(shield->shields == Fixed{} && shield->depleted_frame == 351 && !shield->last_hit_frame,
+                    "WHE-34: emptying starts depletion once without counting as a hit");
+                expect(!session.ability_state(6)->slots[1].active, "AB-17: emptying ends defend");
+            }
             if (tick == 369) expect(recipient->corrupt.has_value(), "WHE-34: effect survives until its final service");
             if (tick == 370) {
+                expect(session.durability_state(3)->depleted_frame == 351,
+                    "WHE-34: the drain skips an empty shield, so the wait does not start again");
                 expect(!recipient->corrupt && session.durability_state(3)->shields == Fixed{}, "WHE-34: drain clamps at zero and status expires");
                 const auto state = session.ability_state(3);
                 expect(state->slots[0].active && state->slots[0].ready_tick == 0 && state->slots[1].ready_tick == 2170,

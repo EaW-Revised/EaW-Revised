@@ -22,7 +22,10 @@ public:
         }
     }
     [[nodiscard]] const UnitType* find(const std::string_view name) const {
-        const auto at = winners_.find(assets::object_type_crc(name));
+        return find_by_id(assets::object_type_crc(name));
+    }
+    [[nodiscard]] const UnitType* find_by_id(std::uint32_t id) const {
+        const auto at = winners_.find(id);
         return at == winners_.end() ? nullptr : at->second;
     }
     [[nodiscard]] bool keeps(const UnitType& unit) const { return find(unit.id) == &unit; }

@@ -294,9 +294,12 @@ void test_same_target_share_cell() {
 // whatever the number of changes before it.
 void test_share_search_count() {
     std::vector<std::string> reference;
+    // The four craft take their first scans (FC-06) in one tick, under a seed whose draws give that; it is the tick checked.
+    const auto together = seed_scanning_together(seed, {11, 12, 13, 14});
+    const auto first = static_cast<int>(first_scan(together, 11));
     for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
         tactical::TacticalSetup setup;
-        setup.seed = seed;
+        setup.seed = together;
         setup.players = players();
         // Craft 14 reaches only the corvette. The frigate, which every craft prefers, is in reach of the others.
         setup.units = {unit(10, squadron_a, empire, at(0, 0)), unit(11, craft_type, empire, at(0, 0)),
@@ -317,15 +320,15 @@ void test_share_search_count() {
         const eawr::platform::ThreadWorkerAdapter executor(workers);
         std::vector<std::string> hashes;
         eawr::core::tick_profile::Recording recording;
-        for (int tick = 0; tick < 5; ++tick) {
+        for (int tick = 0; tick < first + 5; ++tick) {
             std::optional<eawr::core::tick_profile::JobCapture> capture;
-            if (tick == 0) capture.emplace(recording);
+            if (tick == first) capture.emplace(recording);
             const auto stepped = session.step(executor);
             capture.reset();
             expect(static_cast<bool>(stepped), "FD-69: share search steps");
             if (!stepped) return;
             hashes.push_back(stepped.value().state_sha256);
-            if (tick != 0) continue;
+            if (tick != first) continue;
             const auto team = session.squadron_state(10);
             expect(team && team->target == 21 && team->formation && team->formation->attack_target == 20,
                 "WSQ-43/46: the last-created craft's find is the team's; the next one's better find moves its destination");

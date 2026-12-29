@@ -25,6 +25,7 @@
 #include <vector>
 #include <utility>
 
+namespace eawr::units { struct GalacticTypeTable; }
 namespace eawr::campaign {
 class GalacticStoryLink;
 class CampaignSetupPlan;
@@ -141,10 +142,10 @@ struct GalacticObjectFilter {
 };
 // Build the query vocabulary from the mounted type data rather than from
 // mod-specific names. Missing loaded types keep their identity but their
-// category/property flags remain unavailable.
+// category/property flags remain unavailable. `types` answers Is_Hero (WTA-36); without it no type is a hero.
 [[nodiscard]] core::Result<GalacticObjectQueryCatalog> make_galactic_object_query_catalog(
     const units::UnitTables&, std::span<const std::pair<std::string, sim::galactic::TypeId>>,
-    std::span<const std::pair<std::string, sim::galactic::TypeId>> unplaced = {});
+    std::span<const std::pair<std::string, sim::galactic::TypeId>> unplaced = {}, const units::GalacticTypeTable* types = nullptr);
 // Give every active game-object type of the catalog that `players.types` does not name an identity above the placed ones
 // (sorted by upper-case name, so every peer derives the same table) and store it in `players.unplaced_types`.
 // `id_floor` is the highest type identity any source (plan bindings, planet types, selection content) has handed out; the

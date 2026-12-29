@@ -53,6 +53,16 @@ This is an EAWR cache policy, with no claim about the original game's cache.
   vendor, detail setting or version of our step: a change of those translates nothing again. Nor does it name the layer or
   archive a file came from: a layer is named by its place in the chain, so another mod order that supplies the same files
   finds the same entries.
+- **STC-09 — emptied on request.** `clear` takes every entry out of the directory under the writers' lock: files with an entry's
+  name only, never a link, never another file. Beside a writer at work it does nothing and says so, and it reports a directory that
+  has more files than the scan limit. Only a start that is asked to prepare everything again uses it (SAC-43 in
+  [shader-activation.md](shader-activation.md)).
+- **STC-10 — taking over an older directory.** `adopt` moves the entries of a directory an older version used into this one, under
+  the writers' locks of both, and then removes the lock file, an unfinished write and the old directory when it is empty. The rules of
+  STC-09 hold: files with an entry's name only, never through a link; anything else stays. The limits of this directory hold too: an
+  entry that is there already, or finds no room, is deleted instead of moved, and the ones used last move first. Reading the two
+  directories counts towards the given time; when it is over the next call goes on. No failure is reported: an
+  entry that did not come over is translated again. Every entry is checked at its first use as always (STC-02).
 
 The compile/reflect payload format and finite capability/variant vocabulary
 belong to their producers. This helper does not define another effect descriptor

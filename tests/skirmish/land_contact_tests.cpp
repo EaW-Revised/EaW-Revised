@@ -25,6 +25,7 @@ const auto dt = Fixed::from_ratio(1, 30).value();
 // member-level fixtures used before the squad became the collision body (WLPA-95).
 const auto box_half = Fixed::from_ratio(4243, 1000).value();
 const auto no_gap = land_contact_no_gap;
+double real(Fixed value) { return static_cast<double>(value.raw()) / static_cast<double>(Fixed::scale); }
 
 LandMovement::Checkpoint seed(const Field& field, bool stopped = false, std::size_t count = 2) {
     LandMovement::Checkpoint saved;
@@ -112,9 +113,9 @@ void quota_and_states() {
     }
     auto replaced = LandMovement::from_checkpoint(after).value();
     LandPath replacement{LandPathStatus::found, {replaced.squads()[1].position, centre(12, 3)}, whole(100)};
-    expect(replaced.install_path(1, replacement, 0) && !replaced.squads()[0].temporary_first,
-        "WLPA-45 counterpart replacement immediately invalidates the other actor's temporary route");
-    expect(!replaced.members()[0].collision_lock, "replacement releases every affected route lock");
+    expect(replaced.install_path(1, replacement, 0) && replaced.squads()[0].temporary_first
+        && replaced.members()[0].collision_lock && replaced.contacts()[0].restart_tick == 0,
+        "WLPA-105 a new path for the stopped body of a moving/stopped row keeps the mover's route, its lock and its row");
 
     // A hard counterpart seals a one-cell corridor; both attempts fail and both charge.
     auto corridor = make_field({"###############", "###############", "###############", "...............",
@@ -2142,6 +2143,37 @@ LandMovement::Checkpoint idle_overlap(const sim::PartitionExecutor& executor, bo
     return movement.checkpoint();
 }
 
+// A walker under way keeps its whole route clear; one that stands (speed zero, as seeded) only its own place (WLPA-57).
+void under_way(LandMovement::Checkpoint& saved, std::size_t squad) {
+    saved.squads[squad].speed = whole(20);
+    for (auto& member : saved.members) if (member.squad == squad) member.speed = whole(20);
+}
+
+// WLPA-57: a walking body pushes an idle one off its way: 45 degrees off its heading or more on the left, at most 45 on the right.
+// The place is clear of the way ahead by the walker's half width, the pushed body's hard radius and four units.
+void push_steps_off_the_way() {
+    sim::InlineExecutor serial;
+    auto field = make_field(std::vector<std::string>(9, std::string(15, '.')));
+    const auto pushed_to = [&](const std::int64_t y) {
+        auto saved = seed(field, true);
+        under_way(saved, 0);
+        saved.squads[1].position = saved.members[1].position = at(80, y);
+        saved.squads[1].path = {}; saved.squads[1].next_node = 0;
+        saved.members[0].collision_lock = 99; // the mover may not go round, so it pushes
+        saved.contacts.push_back(retained(LandContactKind::moving_stopped));
+        auto movement = LandMovement::from_checkpoint(saved).value(); publish(field, movement);
+        expect(static_cast<bool>(movement.service_contacts(field.occupancy, serial, 1)), "push off the way service");
+        const auto& route = movement.squads()[1].temporary_path.nodes;
+        expect(!movement.contacts().empty() && movement.contacts()[0].installed && !route.empty(), "the idle body is pushed");
+        return route.empty() ? at(80, y) : route.back();
+    };
+    // The mover walks east along y = 60.
+    const auto left = pushed_to(62), right = pushed_to(58);
+    expect(left.y > whole(74) && left.x.raw() <= whole(80).raw() + left.y.raw() - whole(62).raw() + Fixed::scale / 100
+        && left.x >= whole(79), "a body on the left steps to the left, between straight sideways and 45 degrees ahead");
+    expect(right.y < whole(46) && right.x > whole(80), "a body on the right steps to the right and ahead");
+}
+
 void add_line_squad(LandMovement::Checkpoint& saved, sim::EntityId object, sim::math::Vec2 position, bool north,
     std::vector<sim::math::Vec2> nodes) {
     const auto index = saved.squads.size();
@@ -2455,13 +2487,17 @@ void refused_escape_charges_nothing() {
 
 // Review #4840 F1: a lock refusal known before the search says nothing about a route, so the push still runs, as on main when
 // the search found no route. A hard mover whose squad is locked meets an idle squad in a one-wide corridor: no path round,
-// but the idle squad can be pushed to an open spot.
+// but the idle squad can be pushed into a pocket beside the corridor.
+Field corridor_with_pocket() {
+    return make_field({"###############", "###############", "######.########", "...............",
+        "###############", "###############", "###############", "###############", "###############"});
+}
 void lock_refused_mover_still_pushes() {
     sim::InlineExecutor serial;
-    auto corridor = make_field({"###############", "###############", "###############", "...............",
-        "###############", "###############", "###############", "###############", "###############"});
+    auto corridor = corridor_with_pocket();
     auto saved = seed(corridor, true);
-    saved.squads[1].position = at(148, 60); saved.members[1].position = at(148, 60);
+    under_way(saved, 0);
+    saved.squads[1].position = at(100, 60); saved.members[1].position = at(100, 60);
     saved.squads[1].path = {}; saved.squads[1].next_node = 0;
     saved.members[0].collision_lock = 99;
     saved.contacts.push_back(retained(LandContactKind::moving_stopped));
@@ -2477,7 +2513,8 @@ void lock_refused_mover_still_pushes() {
 LandMovement::Checkpoint lock_refused_route_exists(const sim::PartitionExecutor& executor) {
     auto field = make_field(std::vector<std::string>(9, std::string(15, '.')));
     auto saved = seed(field, true);
-    saved.squads[1].position = at(148, 60); saved.members[1].position = at(148, 60);
+    under_way(saved, 0);
+    saved.squads[1].position = at(100, 60); saved.members[1].position = at(100, 60);
     saved.squads[1].path = {}; saved.squads[1].next_node = 0;
     saved.members[0].collision_lock = 99;
     saved.contacts.push_back(retained(LandContactKind::moving_stopped));
@@ -2489,14 +2526,81 @@ LandMovement::Checkpoint lock_refused_route_exists(const sim::PartitionExecutor&
     return movement.checkpoint();
 }
 
+// A 13-unit radius reaches one cell on either side at pitch 20. The parked vehicle
+// occupies column 6, so columns 4..8 and rows 3..7 are closed to the mover's centre.
+// From (5,5) every adjacent cell fails, even though a straight step south is clear.
+// With `beside_goal` the other parked contact stands 20 from the goal, nearer than the summed radii of 26. It does not block the way,
+// so the detour still goes to the goal and passes it no closer than the goal itself lies.
+LandMovement::Checkpoint retry_from_closed_start(const sim::PartitionExecutor& executor, bool sealed, bool beside_goal = false) {
+    auto picture = std::vector<std::string>(11, std::string(16, '.'));
+    if (sealed) {
+        picture[4].assign(16, '#');
+        picture[6].assign(16, '#');
+    }
+    auto field = make_field(picture);
+    const sim::math::Vec2 starts[]{at(100, 100), at(126, 100), at(100, 60), beside_goal ? at(280, 100) : at(140, 160)};
+    auto saved = seed(field, true, 4);
+    for (std::size_t i = 0; i < saved.squads.size(); ++i) {
+        auto& squad = saved.squads[i];
+        auto& member = saved.members[i];
+        squad.has_formation = false;
+        squad.occupation_width = member.profile.occupation_width = 1;
+        member.profile.collision_class = units::LandCollisionGroup::vehicle;
+        member.collision_class = static_cast<std::uint32_t>(member.profile.collision_class);
+        member.profile.radius = whole(13);
+        member.position = squad.position = starts[i];
+        squad.order = i == 0 ? LandMoveOrder::following : LandMoveOrder::idle;
+        squad.path = {};
+        squad.next_node = 0;
+    }
+    auto& mover = saved.squads[0];
+    mover.path = {LandPathStatus::found, {mover.position, at(260, 100)}, whole(160)};
+    mover.next_node = 1;
+    auto row = retained(LandContactKind::moving_stopped);
+    row.state = LandContactState::unresolvable;
+    row.retry_failed = true;
+    row.retry_remaining = 1;
+    row.first_stopped = row.second_stopped = true;
+    row.terrain_target = {whole(160), no_gap};
+    saved.contacts.push_back(row);
+    // The fourth vehicle is clear of the exit leg but occupies the direct
+    // continuation. Its row is still present when the nearer pair retries.
+    auto parked = retained(LandContactKind::moving_stopped);
+    parked.second = saved.squads[3].object;
+    saved.contacts.push_back(parked);
+    auto movement = LandMovement::from_checkpoint(saved).value();
+    publish(field, movement);
+    expect(static_cast<bool>(movement.service_contacts(field.occupancy, executor, 1)), "service the closed-start retry");
+    const auto& route = movement.squads()[0].temporary_path.nodes;
+    if (sealed) {
+        expect(route.empty(), "the first step cannot jump a wall to escape the occupation");
+    } else {
+        expect(route.size() > 2, "a vehicle can leave a closed start on the relaxed retry");
+        if (route.size() > 2) {
+            expect(route.front() == mover.position && route.back() == mover.path.nodes.back(), "keep the original endpoints");
+            expect(route[1].y > whole(140) && route[1].x <= whole(100), "leave on the side clear of both parked bodies");
+            for (const auto& point : route)
+                expect(distance(point, starts[3]) >= whole(beside_goal ? 20 : 26), "the relaxed continuation avoids the other parked contact");
+        }
+        expect(movement.checkpoint().contact_complexity == 2 * field.occupancy.cells().size(),
+            "leaving the closed start uses the existing two passes");
+    }
+    return movement.checkpoint();
+}
+
 void lock_refused_route_exists_contracts() {
     sim::InlineExecutor serial;
     const auto reference = lock_refused_route_exists(serial);
+    const auto exit_checkpoint = retry_from_closed_start(serial, false);
+    static_cast<void>(retry_from_closed_start(serial, true));
+    const auto beside_goal = retry_from_closed_start(serial, false, true);
     for (const std::size_t workers : {1U, 8U}) {
         platform::ThreadWorkerAdapter executor(workers);
         expect(lock_refused_route_exists(executor) == reference, "R2-2 equals at 1 and 8 workers");
         test_support::ReverseOrderExecutor reverse(workers);
         expect(lock_refused_route_exists(reverse) == reference, "R2-2 equals with reverse partitions");
+        expect(retry_from_closed_start(reverse, false) == exit_checkpoint && retry_from_closed_start(reverse, false, true) == beside_goal,
+            "closed-start exits agree across partitions");
     }
 }
 
@@ -2580,6 +2684,114 @@ void generic_route_released() {
     }
 }
 
+// WLPA-96 (#6083): a lone walker that turns in place on its contact route takes no step, but it is making progress: each such
+// visit restarts the retry count. The same walker, standing, counts down and loses the route.
+LandMovement::Checkpoint lone_walker_turns_on_route(const sim::PartitionExecutor& executor) {
+    auto field = make_field(std::vector<std::string>(9, std::string(15, '.')));
+    auto saved = seed(field, true);
+    saved.squads[0].generic_team = true; saved.squads[0].collision_class = units::LandCollisionGroup::none;
+    auto& walker_body = saved.members[0];
+    walker_body.next_node = 1;
+    walker_body.source.locomotor = "WALK_LOCOMOTOR";
+    walker_body.profile.collision_class = units::LandCollisionGroup::vehicle;
+    auto row = retained(LandContactKind::moving_stopped); row.first = 1; row.second = 1001;
+    saved.contacts.push_back(row);
+    auto movement = LandMovement::from_checkpoint(saved).value(); publish(field, movement);
+    expect(static_cast<bool>(movement.service_contacts(field.occupancy, executor, 1)), "lone walker route installation");
+    const auto on_route = [](const LandMovement& moving, std::uint32_t remaining) {
+        const auto& rows = moving.contacts();
+        return rows.size() == 1 && rows[0].installed && rows[0].route_actor == 1 && rows[0].retry_remaining == remaining
+            && moving.squads()[0].temporary_first == 1;
+    };
+    expect(on_route(movement, land_contact_retry_visits), "the lone walker's contact installs its route");
+    // One visit before the release, standing: only the walk state differs between the two runs.
+    auto last_visit = movement.checkpoint();
+    last_visit.contacts[0].retry_remaining = 1;
+    expect(last_visit.members[0].collision_speed == Fixed{} && last_visit.members[0].state != LandWalkState::turning,
+        "the walker stands on its route");
+    auto standing = LandMovement::from_checkpoint(last_visit).value();
+    expect(static_cast<bool>(standing.service_contacts(field.occupancy, executor, 2)), "standing walker visit");
+    expect(standing.squads()[0].temporary_first == 0 && standing.members()[0].collision_lock == 0,
+        "WLPA-96 a lone walker that stands on its route loses it at the end of the count");
+    last_visit.members[0].state = LandWalkState::turning;
+    auto turning = LandMovement::from_checkpoint(last_visit).value();
+    for (std::uint64_t frame = 2; frame <= 2 * land_contact_retry_visits; ++frame) {
+        expect(static_cast<bool>(turning.service_contacts(field.occupancy, executor, frame)), "turning walker visit");
+        expect(on_route(turning, land_contact_retry_visits), "WLPA-96 a lone walker turning in place restarts the retry count");
+    }
+    expect(turning.contacts()[0].motion_observed && turning.members()[0].position == last_visit.members[0].position,
+        "the turn in place is observed as progress without a step");
+    return turning.checkpoint();
+}
+
+// The same in ordinary motion for a lone walker with a container of its own. It faces away from its route round infantry and
+// turns on the spot for far longer than the retry count, while its container creeps ahead: the route stays.
+LandMovement::Checkpoint container_walker_turns_on_route(const sim::PartitionExecutor& executor) {
+    auto field = make_field(std::vector<std::string>(15, std::string(20, '.')));
+    auto saved = seed(field, true);
+    auto& squad = saved.squads[0];
+    auto& body = saved.members[0];
+    squad.has_formation = false;
+    squad.maximum_speed = whole(15);
+    squad.position = body.position = at(140, 120);
+    squad.facing = body.facing = Fixed::from_ratio(1, 2).value(); // the route leads the other way
+    body.source.locomotor = "WALK_LOCOMOTOR";
+    body.profile = {whole(15), whole(30), whole(30), Fixed::from_ratio(1, 20).value(), whole(16), true,
+        units::LandCollisionGroup::giant_vehicle};
+    body.profile.close_enough_angle = Fixed::from_ratio(30, 360).value();
+    body.profile.start_clock = true;
+    body.profile.start_clip_ticks = 30;
+    body.walker.pivot_rate = Fixed::from_ratio(1, 20).value();
+    body.walker.frames = {30, 30, 30, 30, 0};
+    body.walker.steps = {whole(1), whole(1), whole(1), whole(1), {}};
+    body.hard_x = body.hard_y = whole(12);
+    saved.squads[1].collision_class = units::LandCollisionGroup::infantry;
+    saved.squads[1].position = saved.members[1].position = at(100, 60);
+    squad.path = LandPath{LandPathStatus::found, {squad.position, at(240, 120)}, whole(100)};
+    squad.temporary_path = squad.path;
+    squad.temporary_next = 1;
+    squad.temporary_first = 1000;
+    squad.temporary_second = 1001;
+    body.collision_lock = 1001;
+    auto row = retained(LandContactKind::moving_stopped);
+    row.installed = row.search_succeeded = true;
+    row.search = LandContactSearch::installed;
+    row.route_actor = 1000;
+    row.state = LandContactState::unresolvable;
+    saved.contacts.push_back(row);
+    const auto start = body.position;
+    auto movement = LandMovement::from_checkpoint(saved).value(); publish(field, movement);
+    std::uint64_t turned = 0;
+    bool kept = true;
+    for (std::uint64_t tick = 1; tick <= 290; ++tick) {
+        expect(static_cast<bool>(movement.step(field.occupancy, executor, dt)), "turning walker on a route: motion");
+        expect(static_cast<bool>(movement.service_contacts(field.occupancy, executor, tick)), "turning walker on a route: contacts");
+        const auto& member = movement.members()[0];
+        if (member.state != LandWalkState::turning || member.position != start) continue;
+        ++turned;
+        kept = kept && movement.squads()[0].temporary_first == 1000 && movement.contacts().size() == 1
+            && movement.contacts()[0].installed && movement.contacts()[0].retry_remaining == land_contact_retry_visits;
+    }
+    expect(turned > 2 * land_contact_retry_visits, "the lone walker turns in place well past the retry count");
+    expect(kept, "WLPA-96 the route of a lone walker turning in place is kept with a full retry count");
+    expect(movement.members()[0].position.x > start.x && movement.squads()[0].temporary_first == 1000,
+        "after its turn the walker walks its route");
+    return movement.checkpoint();
+}
+
+void lone_walker_turns_on_route_contracts() {
+    sim::InlineExecutor serial;
+    const auto reference = lone_walker_turns_on_route(serial), moving = container_walker_turns_on_route(serial);
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        platform::ThreadWorkerAdapter executor(workers);
+        expect(lone_walker_turns_on_route(executor) == reference && container_walker_turns_on_route(executor) == moving,
+            "the turning walker's route equals at 1/2/4/8 workers");
+        test_support::ReverseOrderExecutor reverse(workers);
+        expect(lone_walker_turns_on_route(reverse) == reference && container_walker_turns_on_route(reverse) == moving,
+            "the turning walker's route equals with reverse partitions");
+    }
+}
+
 // #4840 liveness C1 (#5995): a primary deadlocked against two counterparts has no escape (LR3-12/13). WLPA-97 counts each
 // retry count without progress as a failed attempt; the second one takes no_action, so the stopped counterparts are released
 // and the primary is no longer held against them.
@@ -2608,6 +2820,87 @@ void multi_source_deadlock_ends() {
     for (std::size_t i = 0; i < 3; ++i)
         expect(distance(start[i], movement.squads()[i].position) > whole(10),
             "C1: the primary and both stopped counterparts move again (#5995)");
+}
+
+// WLPA-96 (#12893): a lone walker with a container of its own turns on the spot towards its contact route. Its container
+// walks ahead until the lag holds it (WLPA-30), so for the rest of the turn only the walker itself makes progress. That turn
+// keeps the route; the same walker, standing behind its held container, still loses it. The values are synthetic.
+LandMovement::Checkpoint slow_turn_keeps_route(const sim::PartitionExecutor& executor) {
+    auto field = make_field(std::vector<std::string>(15, std::string(20, '.')));
+    auto saved = seed(field, true);
+    auto& squad = saved.squads[0];
+    auto& body = saved.members[0];
+    squad.has_formation = false;
+    squad.maximum_speed = whole(11);
+    squad.position = body.position = at(140, 120);
+    squad.facing = body.facing = Fixed::from_ratio(1, 2).value(); // the route leads the other way
+    body.source.locomotor = "WALK_LOCOMOTOR";
+    body.profile = {whole(11), whole(90), whole(30), Fixed::from_ratio(1, 20).value(), whole(16), true,
+        units::LandCollisionGroup::giant_vehicle};
+    body.profile.close_enough_angle = Fixed::from_ratio(30, 360).value();
+    body.profile.start_clock = true;
+    body.profile.start_clip_ticks = 30;
+    body.walker.pivot_rate = Fixed::from_ratio(1, 20).value();
+    body.walker.frames = {30, 30, 30, 30, 0};
+    body.walker.steps = {whole(1), whole(1), whole(1), whole(1), {}};
+    body.hard_x = body.hard_y = whole(12);
+    saved.squads[1].collision_class = units::LandCollisionGroup::infantry;
+    saved.squads[1].position = saved.members[1].position = at(100, 60);
+    squad.path = LandPath{LandPathStatus::found, {squad.position, at(240, 120)}, whole(100)};
+    squad.temporary_path = squad.path;
+    squad.temporary_next = 1;
+    squad.temporary_first = 1000;
+    squad.temporary_second = 1001;
+    body.collision_lock = 1001;
+    auto row = retained(LandContactKind::moving_stopped);
+    row.installed = row.search_succeeded = true;
+    row.search = LandContactSearch::installed;
+    row.route_actor = 1000;
+    row.state = LandContactState::unresolvable;
+    saved.contacts.push_back(row);
+    const auto start = body.position;
+    auto movement = LandMovement::from_checkpoint(saved).value(); publish(field, movement);
+    std::optional<LandMovement::Checkpoint> held;
+    std::uint32_t held_visits = 0;
+    bool kept = true;
+    for (std::uint64_t tick = 1; tick <= 330; ++tick) {
+        const auto progress = movement.squads()[0].progress;
+        expect(static_cast<bool>(movement.step(field.occupancy, executor, dt)), "slow turn on a route: motion");
+        const bool turning = movement.members()[0].state == LandWalkState::turning && movement.members()[0].position == start;
+        const bool container_held = movement.squads()[0].progress == progress;
+        if (turning && container_held) {
+            ++held_visits;
+            if (!held) held = movement.checkpoint();
+        }
+        expect(static_cast<bool>(movement.service_contacts(field.occupancy, executor, tick)), "slow turn on a route: contacts");
+        if (turning) kept = kept && movement.squads()[0].temporary_first == 1000 && movement.contacts().size() == 1
+            && movement.contacts()[0].installed && !movement.contacts()[0].retry_failed;
+    }
+    expect(held_visits > land_contact_retry_visits, "the walker turns behind its held container for longer than the retry count");
+    expect(kept, "WLPA-96 a lone walker keeps its contact route while it turns towards it (#12893)");
+    expect(movement.members()[0].position.x > start.x && movement.squads()[0].temporary_first == 1000,
+        "after its slow turn the walker walks its route");
+    // The turn is what keeps the route: with the same held container and a standing walker the count runs out.
+    if (held) {
+        held->members[0].state = LandWalkState::stopped;
+        auto standing = LandMovement::from_checkpoint(*held).value();
+        for (std::uint64_t visit = 0; visit <= land_contact_retry_visits; ++visit)
+            expect(static_cast<bool>(standing.service_contacts(field.occupancy, executor, 1000 + visit)), "standing walker visit");
+        expect(standing.squads()[0].temporary_first == 0,
+            "WLPA-96 a lone walker that stands behind its held container still loses its route");
+    }
+    return movement.checkpoint();
+}
+
+void slow_turn_keeps_route_contracts() {
+    sim::InlineExecutor serial;
+    const auto reference = slow_turn_keeps_route(serial);
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        platform::ThreadWorkerAdapter executor(workers);
+        expect(slow_turn_keeps_route(executor) == reference, "the slow turner's route equals at 1/2/4/8 workers");
+        test_support::ReverseOrderExecutor reverse(workers);
+        expect(slow_turn_keeps_route(reverse) == reference, "the slow turner's route equals with reverse partitions");
+    }
 }
 
 // #4840 liveness C5: a route released by WLPA-96 keeps its row as a failed attempt, so the same route chosen again and
@@ -3002,14 +3295,14 @@ void contact_liveness_sweep() {
 }
 
 // #6062 (WLPA-57): a moving body never pushes a hostile idle body aside. A hard mover in a one-wide corridor meets an idle
-// squad it cannot path round: a friendly or neutral one is pushed to an open spot, a hostile one is not, and after the
-// second failed attempt (WLPA-97) the mover's move ends in front of it instead of passing through.
+// squad it cannot path round: a friendly or neutral one is pushed into a pocket beside the corridor, a hostile one is not, and
+// after the second failed attempt (WLPA-97) the mover's move ends in front of it instead of passing through.
 void hostile_idle_is_not_pushed() {
     sim::InlineExecutor serial;
-    auto corridor = make_field({"###############", "###############", "###############", "...............",
-        "###############", "###############", "###############", "###############", "###############"});
+    auto corridor = corridor_with_pocket();
     auto saved = seed(corridor, true);
-    saved.squads[1].position = at(148, 60); saved.members[1].position = at(148, 60);
+    under_way(saved, 0);
+    saved.squads[1].position = at(100, 60); saved.members[1].position = at(100, 60);
     saved.squads[1].path = {}; saved.squads[1].next_node = 0;
     saved.contacts.push_back(retained(LandContactKind::moving_stopped));
     const auto first_service = [&](const std::vector<std::int64_t>& sides) {
@@ -3019,7 +3312,7 @@ void hostile_idle_is_not_pushed() {
     };
     auto friendly = first_service({1, 1});
     expect(friendly.contacts()[0].state == LandContactState::infantry_push && friendly.contacts()[0].installed,
-        "a friendly idle squad that blocks the corridor is pushed to an open spot");
+        "a friendly idle squad that blocks the corridor is pushed into the pocket");
     // Keep both bodies still, as when another contact prevents the pushed squad from walking.
     // Its temporary recovery must not turn a failed push into a new moving pair with a fresh budget.
     for (std::uint64_t frame = 2; frame <= 1 + 3 * land_contact_retry_visits; ++frame) {
@@ -3040,12 +3333,92 @@ void hostile_idle_is_not_pushed() {
     for (std::uint64_t frame = 2; frame <= 40; ++frame)
         expect(static_cast<bool>(hostile.service_contacts(corridor.occupancy, serial, frame, std::vector<std::int64_t>{0, 1})),
             "hostile corridor retry service");
-    expect(hostile.squads()[0].order == LandMoveOrder::reached && hostile.squads()[1].position == at(148, 60)
+    expect(hostile.squads()[0].order == LandMoveOrder::reached && hostile.squads()[1].position == at(100, 60)
         && hostile.squads()[1].order == LandMoveOrder::idle,
         "#6062 / WLPA-97: after the second failed attempt the mover's move ends in front of the hostile body");
     auto mismatch = LandMovement::from_checkpoint(saved).value();
     expect(!mismatch.service_contacts(corridor.occupancy, serial, 1, std::vector<std::int64_t>{0}),
         "contact sides that do not match the squads are refused");
+}
+
+// WLPA-57: a friendly idle squad in a corridor without a pocket that closes behind it. Before a mover under way every place it could
+// take lies on the mover's way ahead: it stays, and after the second attempt the mover's move ends (WLPA-97). A mover that stands
+// close behind it keeps only its own place clear, here 8 + 11.3 + 4 = 23.3 around it. From 23 behind, the squad's own place is
+// refused and the first ring has one open: a unit out, 45 degrees to the right of the mover's heading, 23.7 from the mover.
+void idle_in_a_closed_corridor() {
+    sim::InlineExecutor serial;
+    auto corridor = make_field({"###############", "###############", "###############", ".........######",
+        "###############", "###############", "###############", "###############", "###############"});
+    const std::vector<std::int64_t> friends{1, 1};
+    const auto meet = [&](const std::int64_t mover_x, const bool walks, const bool locked = false) {
+        auto saved = seed(corridor, true);
+        saved.squads[0].position = saved.members[0].position = at(mover_x, 60);
+        saved.squads[0].path = {LandPathStatus::found, {at(mover_x, 60), centre(8, 3)}, whole(160 - mover_x)};
+        if (walks) under_way(saved, 0);
+        saved.squads[1].position = at(100, 60); saved.members[1].position = at(100, 60);
+        saved.squads[1].path = {}; saved.squads[1].next_node = 0;
+        if (locked) saved.members[1].collision_lock = 99;
+        for (auto& member : saved.members) member.hard_x = member.hard_y = whole(8);
+        saved.contacts.push_back(retained(LandContactKind::moving_stopped));
+        auto movement = LandMovement::from_checkpoint(saved).value(); publish(corridor, movement);
+        expect(static_cast<bool>(movement.service_contacts(corridor.occupancy, serial, 1, friends)), "closed corridor service");
+        return movement;
+    };
+    for (const std::int64_t mover_x : {40, 77}) {
+        auto movement = meet(mover_x, true);
+        expect(!movement.contacts().empty() && movement.contacts()[0].state == LandContactState::unresolvable && !movement.contacts()[0].installed
+            && movement.squads()[1].temporary_first == 0, "WLPA-57: a friendly idle squad with no place off the way ahead is not pushed");
+        for (std::uint64_t frame = 2; frame <= 40; ++frame)
+            expect(static_cast<bool>(movement.service_contacts(corridor.occupancy, serial, frame, friends)), "closed corridor retry service");
+        expect(movement.squads()[0].order == LandMoveOrder::reached && movement.squads()[1].position == at(100, 60),
+            "WLPA-97: the mover's move ends in front of it");
+    }
+    const auto close = meet(77, false);
+    const auto& pushed = close.squads()[1];
+    const sim::math::Vec2 step{Fixed::from_ratio(100707, 1000).value(), Fixed::from_ratio(59293, 1000).value()};
+    expect(!close.contacts().empty() && close.contacts()[0].state == LandContactState::infantry_push && close.contacts()[0].installed
+        && !pushed.temporary_path.nodes.empty() && distance(pushed.temporary_path.nodes.back(), step) < Fixed::from_ratio(1, 100).value(),
+        "WLPA-57: before a mover that stands close behind it the idle squad takes the first open place along the corridor");
+    const auto distant = meet(40, false);
+    // A new prediction can already have rediscovered the pair in the same service.
+    expect(distant.squads()[0].order == LandMoveOrder::following && distant.squads()[1].temporary_first == 0
+        && distant.squads()[1].position == at(100, 60) && std::all_of(distant.contacts().begin(), distant.contacts().end(),
+            [](const LandContact& row) {
+                return row.state == LandContactState::initial && !row.retry_failed && !row.installed && row.search_passes == 0
+                    && !row.first_stopped && !row.second_stopped && !row.first_speed_limit && !row.second_speed_limit;
+            }), "WLPA-57: a clear place releases both bodies without a failure and the mover keeps its order");
+    const auto locked = meet(40, false, true);
+    expect(!locked.contacts().empty() && locked.contacts()[0].search == LandContactSearch::install_rejected
+        && locked.contacts()[0].retry_failed, "WLPA-57: a clear place still needs the idle unit's lock");
+}
+
+// WLPA-57: the half width of a standing mover grows to its larger half extent with a quarter turn left to its next heading. Boxes of
+// 12 by 4 and a hard radius of 6: 14 in all while it faces its route, 22 across it. The squad stands 19 ahead. The mover's lock
+// keeps the way round out of it.
+void standing_mover_widens_with_its_turn() {
+    sim::InlineExecutor serial;
+    auto field = make_field(std::vector<std::string>(9, std::string(15, '.')));
+    const auto meet = [&](const Fixed facing) {
+        auto saved = seed(field, true);
+        saved.squads[0].position = saved.members[0].position = at(81, 60);
+        saved.squads[0].facing = saved.members[0].facing = facing;
+        saved.squads[0].path = {LandPathStatus::found, {at(81, 60), centre(12, 3)}, whole(159)};
+        saved.members[0].hard_x = whole(12); saved.members[0].hard_y = whole(4);
+        saved.members[0].collision_lock = 99;
+        saved.squads[1].position = at(100, 60); saved.members[1].position = at(100, 60);
+        saved.squads[1].path = {}; saved.squads[1].next_node = 0;
+        saved.contacts.push_back(retained(LandContactKind::moving_stopped));
+        auto movement = LandMovement::from_checkpoint(saved).value(); publish(field, movement);
+        expect(static_cast<bool>(movement.service_contacts(field.occupancy, serial, 1)), "standing mover service");
+        return movement;
+    };
+    expect(meet({}).squads()[1].temporary_first == 0, "WLPA-57: a standing mover that faces its route is as wide as its half width");
+    const auto across = meet(Fixed::from_ratio(1, 4).value());
+    const auto& pushed = across.squads()[1];
+    const sim::math::Vec2 spot{Fixed::from_ratio(103818, 1000).value(), Fixed::from_ratio(56182, 1000).value()};
+    expect(!across.contacts().empty() && across.contacts()[0].installed && !pushed.temporary_path.nodes.empty()
+        && distance(pushed.temporary_path.nodes.back(), spot) < Fixed::from_ratio(1, 100).value(),
+        "WLPA-57: with a quarter turn left it is as wide as its larger half extent and pushes to the right of its route");
 }
 
 // Review #6856: a hostile soft pair (two infantry bodies) whose move ends on the idle enemy, with no truncate (a generic
@@ -3388,6 +3761,227 @@ void second_failed_push_ends() {
     }
 }
 
+// An idle walker as a contact body (single object, hard box of half extent 24, radius 29) and an idle squad of nine soldiers
+// (container box of half extent about 16), lined up along their facing. Each replaces squad `i` of a seeded state.
+void idle_walker(LandMovement::Checkpoint& saved, std::size_t i, sim::math::Vec2 spot, std::int64_t speed) {
+    auto& squad = saved.squads[i];
+    auto& body = saved.members[i];
+    squad.order = LandMoveOrder::idle; squad.path = {}; squad.next_node = 0; squad.facing = body.facing = Fixed{};
+    squad.has_formation = false;
+    squad.collision_class = units::LandCollisionGroup::large_vehicle;
+    squad.position = body.position = spot;
+    squad.maximum_speed = body.profile.maximum_speed = whole(speed);
+    body.source.locomotor = "WALK_LOCOMOTOR";
+    body.profile.collision_class = units::LandCollisionGroup::large_vehicle;
+    body.profile.close_enough_angle = Fixed::from_ratio(45, 360).value();
+    body.profile.radius = whole(29);
+    body.hard_x = body.hard_y = whole(24);
+}
+void idle_infantry(LandMovement::Checkpoint& saved, std::size_t i, sim::math::Vec2 spot) {
+    auto& squad = saved.squads[i];
+    squad.order = LandMoveOrder::idle; squad.path = {}; squad.next_node = 0; squad.facing = saved.members[i].facing = Fixed{};
+    squad.collision_class = units::LandCollisionGroup::infantry;
+    squad.position = saved.members[i].position = spot;
+    squad.maximum_speed = whole(40);
+    squad.has_mapped = true; squad.mapped_axis = squad.facing; squad.rear_extent = whole(24);
+    saved.members[i].profile = {whole(40), whole(80), whole(80), Fixed::from_ratio(1, 2).value(), whole(4), false,
+        units::LandCollisionGroup::infantry};
+    for (std::int64_t k = 1; k < 9; ++k) {
+        auto soldier = saved.members[i];
+        soldier.object = static_cast<sim::EntityId>(100 * (i + 1) + static_cast<std::size_t>(k));
+        soldier.slot = {whole(-12 * (k / 3)), whole(12 * (k % 3 == 0 ? 0 : k % 3 == 1 ? 1 : -1))};
+        soldier.position = {Fixed::from_raw(spot.x.raw() + soldier.slot.x.raw()),
+            Fixed::from_raw(spot.y.raw() + soldier.slot.y.raw())};
+        saved.members.push_back(soldier);
+    }
+}
+
+// #12317: an idle squad between two standing walkers. The push away from the one must not lead into the other: the pair sweep
+// held the squad there, the same push ran again until its budget was spent, and the soldiers walked about all that time.
+struct IdleSquadRun {
+    LandMovement::Checkpoint state;
+    double longest_walk{};
+    int last_motion{};
+    bool operator==(const IdleSquadRun&) const = default;
+};
+IdleSquadRun idle_squad_between_walkers(const sim::PartitionExecutor& executor) {
+    auto field = make_field(std::vector<std::string>(21, std::string(25, '.')));
+    auto saved = seed(field, true, 3);
+    idle_walker(saved, 1, at(200, 200), 20);
+    idle_walker(saved, 2, at(265, 200), 20);
+    idle_infantry(saved, 0, at(235, 206));
+    auto movement = LandMovement::from_checkpoint(saved).value();
+    publish(field, movement);
+    IdleSquadRun run;
+    std::vector<double> walked(saved.members.size());
+    for (int tick = 0; tick < 900; ++tick) {
+        std::vector<sim::math::Vec2> before;
+        for (const auto& member : movement.members()) before.push_back(member.position);
+        expect(static_cast<bool>(movement.step(field.occupancy, executor, dt)), "idle squad between walkers steps");
+        expect(static_cast<bool>(movement.service_contacts(field.occupancy, executor, static_cast<std::uint64_t>(tick))),
+            "idle squad between walkers contacts");
+        for (std::size_t i = 0; i < before.size(); ++i) {
+            const auto step = real(distance(before[i], movement.members()[i].position));
+            walked[i] += step;
+            if (step > 0) run.last_motion = tick;
+        }
+    }
+    run.longest_walk = *std::max_element(walked.begin(), walked.end());
+    run.state = movement.checkpoint();
+    return run;
+}
+void idle_squad_leaves_two_walkers() {
+    sim::InlineExecutor serial;
+    const auto run = idle_squad_between_walkers(serial);
+    const auto& squads = run.state.squads;
+    std::cout << "idle squad between two walkers: longest soldier walk " << run.longest_walk << ", last motion at tick " << run.last_motion
+              << ", squad moved " << real(distance(squads[0].position, at(235, 206))) << '\n';
+    expect(squads[0].order == LandMoveOrder::reached && squads[0].temporary_first == 0 && run.state.contacts.empty()
+        && distance(squads[0].position, at(200, 200)) > whole(45) && distance(squads[0].position, at(265, 200)) > whole(45),
+        "the idle squad leaves both walkers and has nothing left to resolve");
+    // 405 units and no way out before #12317; 143 when only the soldiers of the standing container walk on their old heading.
+    expect(run.longest_walk < 100 && run.last_motion < 200, "the soldiers of the idle squad settle without walking about");
+    expect(squads[1].position == at(200, 200) && squads[2].position == at(265, 200), "the standing walkers keep their places");
+    for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+        platform::ThreadWorkerAdapter threads(workers);
+        test_support::ReverseOrderExecutor reverse(workers);
+        expect(idle_squad_between_walkers(threads) == run && idle_squad_between_walkers(reverse) == run,
+            "the idle squad equals at 1/2/4/8 workers and with reverse partitions");
+    }
+}
+
+// WLPA-25: the open spot of a push is clear of every other body, whatever its class and whether it walks. An idle body S
+// (1000) overlaps an idle walker W (1001) and is pushed off it. With nothing else there it backs straight away from W, to
+// (248, 200) for a squad and (260.4, 200) for a vehicle; each case puts a third body near that point.
+LandContact push_row(sim::EntityId second, LandContactKind kind, LandContactState state) {
+    auto row = retained(kind);
+    row.second = second; row.state = state;
+    return row;
+}
+sim::math::Vec2 pushed_spot(Field& field, const LandMovement::Checkpoint& saved, const std::vector<Fixed>& team_gaps = {}) {
+    auto movement = LandMovement::from_checkpoint(saved).value();
+    publish(field, movement);
+    sim::InlineExecutor serial;
+    expect(static_cast<bool>(movement.service_contacts(field.occupancy, serial, 1, {}, team_gaps)), "open spot push service");
+    const auto& squad = movement.squads()[0];
+    expect(squad.temporary_first == 1000 && squad.temporary_path.nodes.size() > 1, "the overlapping idle body is pushed");
+    return squad.temporary_path.nodes.empty() ? squad.position : squad.temporary_path.nodes.back();
+}
+void push_spot_is_clear_of_every_body() {
+    const auto open = std::vector<std::string>(21, std::string(25, '.'));
+    { // An idle squad on the point: a soft body covers it as a hard one does.
+        auto field = make_field(open);
+        auto saved = seed(field, true, 3);
+        idle_infantry(saved, 0, at(230, 200));
+        idle_walker(saved, 1, at(200, 200), 20);
+        idle_infantry(saved, 2, at(270, 200));
+        saved.contacts = {push_row(1001, LandContactKind::stopped_stopped, LandContactState::initial)};
+        const auto spot = pushed_spot(field, saved);
+        std::cout << "push beside an idle squad: spot " << real(spot.x) << ' ' << real(spot.y) << '\n';
+        expect(distance(spot, at(270, 200)) > whole(39) && distance(spot, at(200, 200)) > whole(46),
+            "WLPA-25: the spot is on neither the idle squad nor the walker");
+        // The rings go by the hard radius of the squad's box, 23: the ring of 37.8 has 11 places. The soft radius of one soldier
+        // is 4, which gives other rings and many more places, and (240.7, 227.8).
+        expect(distance(spot, {Fixed::from_ratio(24570, 100).value(), Fixed::from_ratio(23438, 100).value()}) < Fixed::from_ratio(1, 4).value(),
+            "LP-21: a pushed squad searches with the hard radius of its container");
+    }
+    { // The test is a distance, not a square: an idle squad diagonally beside the point is 45 from it, 32 along each axis. The
+        // two bodies need 39, so the point stays open.
+        auto field = make_field(open);
+        auto saved = seed(field, true, 3);
+        idle_infantry(saved, 0, at(230, 200));
+        idle_walker(saved, 1, at(200, 200), 20);
+        idle_infantry(saved, 2, at(280, 232));
+        saved.contacts = {push_row(1001, LandContactKind::stopped_stopped, LandContactState::initial)};
+        const auto spot = pushed_spot(field, saved);
+        std::cout << "push diagonally beside an idle squad: spot " << real(spot.x) << ' ' << real(spot.y) << '\n';
+        expect(distance(spot, at(248, 200)) < whole(1), "WLPA-25: a body diagonally beside the point does not cover it");
+    }
+    { // A team's padding comes from its container type: a quarter of its gap, 5 units here. The idle squad stands 41 from the
+        // point, clear of it without the padding (39) and covering it with it (44).
+        auto field = make_field(open);
+        auto saved = seed(field, true, 3);
+        idle_infantry(saved, 0, at(230, 200));
+        idle_walker(saved, 1, at(200, 200), 20);
+        idle_infantry(saved, 2, at(289, 200));
+        saved.contacts = {push_row(1001, LandContactKind::stopped_stopped, LandContactState::initial)};
+        const auto bare = pushed_spot(field, saved);
+        const auto padded = pushed_spot(field, saved, {whole(20), Fixed{}, whole(20)});
+        std::cout << "push with and without the team's padding: " << real(bare.x) << ' ' << real(bare.y) << " and "
+                  << real(padded.x) << ' ' << real(padded.y) << '\n';
+        expect(distance(bare, at(289, 200)) < whole(43) && distance(padded, at(289, 200)) > whole(43),
+            "WLPA-25: the team container's formation spacing pads the spot");
+    }
+    { // A vehicle is pushed under the same test.
+        auto field = make_field(open);
+        auto saved = seed(field, true, 3);
+        idle_walker(saved, 0, at(230, 200), 40);
+        idle_walker(saved, 1, at(200, 200), 20);
+        idle_walker(saved, 2, at(295, 200), 20);
+        saved.contacts = {push_row(1001, LandContactKind::stopped_stopped, LandContactState::initial)};
+        const auto spot = pushed_spot(field, saved);
+        std::cout << "push beside an idle vehicle: spot " << real(spot.x) << ' ' << real(spot.y) << '\n';
+        expect(distance(spot, at(295, 200)) > whole(57) && distance(spot, at(200, 200)) > whole(57),
+            "WLPA-25: a pushed vehicle takes no spot on a standing vehicle either");
+    }
+    { // A trooper that walks north past the squad and already meets it: its predicted path covers the point.
+        auto field = make_field(open);
+        auto saved = seed(field, true, 3);
+        idle_infantry(saved, 0, at(230, 200));
+        idle_walker(saved, 1, at(200, 200), 20);
+        auto& walk = saved.squads[2];
+        auto& body = saved.members[2];
+        walk.has_formation = false;
+        walk.collision_class = body.profile.collision_class = units::LandCollisionGroup::infantry;
+        walk.position = body.position = at(255, 120);
+        walk.facing = body.facing = Fixed::from_ratio(1, 4).value();
+        walk.path = {LandPathStatus::found, {at(255, 120), at(255, 320)}, whole(200)};
+        walk.next_node = 1; walk.order = LandMoveOrder::following;
+        under_way(saved, 2);
+        saved.contacts = {push_row(1001, LandContactKind::stopped_stopped, LandContactState::initial),
+            push_row(1002, LandContactKind::moving_stopped, LandContactState::repulsion)};
+        const auto spot = pushed_spot(field, saved);
+        std::cout << "push beside a walking trooper: spot " << real(spot.x) << ' ' << real(spot.y) << '\n';
+        const auto along = std::clamp(spot.y, whole(120), whole(240));
+        expect(distance(spot, {whole(255), along}) > whole(30) && distance(spot, at(200, 200)) > whole(46),
+            "WLPA-25: the spot is off the predicted path of the walking trooper");
+    }
+}
+
+// The settle rule of a push (WLPA-58) leaves a squad that runs from a crusher (LC-110) alone: its soldiers, facing away from
+// their slots while the container is held, walk off on their old heading as before, where pushed soldiers turn in place.
+double held_route_walk(LandContactState state) {
+    auto field = make_field(std::vector<std::string>(21, std::string(25, '.')));
+    auto saved = seed(field, true, 2);
+    idle_infantry(saved, 0, at(300, 200));
+    idle_walker(saved, 1, at(100, 100), 20);
+    for (auto& member : saved.members) if (member.squad == 0) member.position.x = Fixed::from_raw(member.position.x.raw() + whole(20).raw());
+    auto& squad = saved.squads[0];
+    squad.maximum_speed = Fixed{}; // held: the container stands on its route
+    squad.order = LandMoveOrder::recovering;
+    squad.temporary_path = {LandPathStatus::found, {at(300, 200), at(400, 200)}, whole(100)};
+    squad.temporary_next = 1; squad.temporary_first = 1000; squad.temporary_second = 1001;
+    auto row = push_row(1001, LandContactKind::moving_stopped, state);
+    row.installed = true; row.route_actor = 1000; row.search_succeeded = true; row.search = LandContactSearch::installed;
+    saved.contacts = {row};
+    auto movement = LandMovement::from_checkpoint(saved).value();
+    publish(field, movement);
+    sim::InlineExecutor serial;
+    for (int tick = 0; tick < 5; ++tick)
+        expect(static_cast<bool>(movement.step(field.occupancy, serial, dt)), "held route step");
+    double walked = 0;
+    for (std::size_t i = 0; i < saved.members.size(); ++i)
+        if (saved.members[i].squad == 0) walked += real(distance(saved.members[i].position, movement.members()[i].position));
+    return walked;
+}
+void settle_is_for_pushed_squads_only() {
+    const auto pushed = held_route_walk(LandContactState::infantry_push);
+    const auto fleeing = held_route_walk(LandContactState::fleeing);
+    std::cout << "held route, soldiers facing away: pushed walk " << pushed << ", fleeing walk " << fleeing << '\n';
+    expect(pushed == 0, "WLPA-58: the soldiers of a pushed squad turn in place");
+    expect(fleeing > 0, "a fleeing squad is not under the push settle rule");
+}
+
 // WLPA-97: a detour round closed ground on which another body stands. The squad stands before closed ground at (7, 3) and its
 // detour leads through the partner in front of it.
 LandMovement::Checkpoint before_closed_ground(const Field& field, std::int64_t passes) {
@@ -3557,32 +4151,60 @@ PushedAway pushed_away(const sim::PartitionExecutor& executor, bool serviced) {
 }
 
 // The same from the start, with every contact made by the service: a one-wide corridor, an idle vehicle in it and a faster one
-// that has to go through. It cannot drive round the idle one, so it pushes it on until that one stands on the goal, where the
-// faster one's move is cut short in front of it (WLPA-57).
-PushedAway pushed_down_a_corridor(const sim::PartitionExecutor& executor, std::int64_t idle_speed) {
+// that has to go through and cannot drive round it (WLPA-57). With a pocket beside the corridor the idle one is pushed into it.
+// Without a pocket the faster one stops and tries again standing. From far away it accepts the idle one's own place and
+// drives closer. From close behind it pushes the idle one a step along the corridor, follows and pushes again.
+PushedAway pushed_in_a_corridor(const sim::PartitionExecutor& executor, std::int64_t idle_speed, bool pocket, bool close = false) {
     const std::string wall(20, '#');
-    auto field = make_field({wall, wall, wall, std::string(20, '.'), wall, wall, wall});
+    auto beside = wall;
+    if (pocket) beside[6] = '.';
+    const auto corridor = pocket ? std::string(20, '.') : std::string(10, '.') + std::string(10, '#');
+    auto field = make_field({wall, wall, beside, corridor, wall, wall, wall});
     auto saved = seed(field, true);
-    saved.squads[0].path = {LandPathStatus::found, {centre(2, 3), centre(12, 3)}, whole(200)};
+    saved.squads[0].path = {LandPathStatus::found, {centre(2, 3), centre(pocket ? 12 : 9, 3)}, whole(pocket ? 200 : 140)};
     saved.squads[0].maximum_speed = saved.members[0].profile.maximum_speed = whole(40);
     auto& idle = saved.squads[1];
     idle.position = saved.members[1].position = centre(5, 3); idle.facing = saved.members[1].facing = Fixed{};
     idle.path = {}; idle.next_node = 0;
     idle.maximum_speed = saved.members[1].profile.maximum_speed = whole(idle_speed);
-    // The summed radii are 22.6, more than a cell, so the two never stand in one cell.
-    for (auto& member : saved.members) member.hard_x = member.hard_y = whole(8);
+    // Without the pocket the summed radii are 22.6, more than a cell, so the two never stand in one cell.
+    if (!pocket) for (auto& member : saved.members) member.hard_x = member.hard_y = whole(8);
+    if (close) {
+        saved.squads[0].position = saved.members[0].position = at(77, 60);
+        saved.squads[0].path = {LandPathStatus::found, {at(77, 60), centre(9, 3)}, whole(103)};
+    }
     auto movement = LandMovement::from_checkpoint(saved).value(); publish(field, movement);
     PushedAway result;
-    for (std::uint64_t tick = 1; tick <= 1500; ++tick) {
+    // From far away there may be only a few steps of acceleration between retry waits. Observe two pushes while
+    // there is still ample open ground ahead, well before the closed end can bring the order to a stop.
+    const std::uint64_t limit = pocket ? 1500 : 30000;
+    unsigned pushes = 0;
+    for (std::uint64_t tick = 1; tick <= limit; ++tick) {
         expect(static_cast<bool>(movement.step(field.occupancy, executor, dt)), "corridor push motion");
         const auto& body = movement.squads()[1];
-        if (body.temporary_first != 0 && body.temporary_next < body.temporary_path.nodes.size())
+        const bool pushing = body.temporary_first != 0;
+        if (pushing && body.temporary_next < body.temporary_path.nodes.size())
             result.held_open = result.held_open && body.order == LandMoveOrder::recovering;
         expect(static_cast<bool>(movement.service_contacts(field.occupancy, executor, tick)), "corridor push service");
         result.installed |= movement.squads()[1].temporary_first != 0;
         result.closest = std::min(result.closest, distance(movement.squads()[0].position, movement.squads()[1].position));
+        if (!pocket) {
+            if (!pushing && movement.squads()[1].temporary_first != 0) ++pushes;
+            const auto order = movement.squads()[0].order;
+            if (order != LandMoveOrder::following && order != LandMoveOrder::recovering) break;
+            if (pushes >= 2 && movement.squads()[1].position.x > whole(101)) break;
+        }
     }
-    result.left = distance(movement.squads()[1].position, centre(12, 3));
+    if (!pocket) {
+        const auto& mover = movement.squads()[0];
+        expect(pushes >= 2 && movement.squads()[1].position.x > whole(101) && mover.position.x > saved.squads[0].position.x,
+            "WLPA-57: the mover pushes the idle unit along the closed corridor, follows and pushes again");
+        expect(mover.order == LandMoveOrder::following || mover.order == LandMoveOrder::recovering,
+            "the order stays active while there is room to push");
+        const auto radius = distance({}, at(8, 8));
+        expect(result.closest >= Fixed::from_raw(2 * radius.raw()), "the two vehicles stay at least their summed radii apart");
+    }
+    result.left = distance(movement.squads()[1].position, centre(5, 3));
     result.end = movement.checkpoint();
     return result;
 }
@@ -3590,15 +4212,19 @@ PushedAway pushed_down_a_corridor(const sim::PartitionExecutor& executor, std::i
 void pushed_body_leaves_a_faster_pusher() {
     sim::InlineExecutor serial;
     for (const std::int64_t idle_speed : {10, 20}) {
-        const auto result = pushed_down_a_corridor(serial, idle_speed);
-        expect(result.installed && result.held_open, "a unit pushed down a corridor has not arrived while its push route is open");
-        expect(result.left < Fixed::from_ratio(226, 10).value(), "the pusher drives on until the unit it pushes stands on its goal");
-        expect(result.closest >= Fixed::from_ratio(225, 10).value(), "the pusher does not drive into the unit it pushes");
-        expect(result.end.squads[0].order == LandMoveOrder::reached && distance(result.end.squads[0].position,
-            result.end.squads[1].position) < whole(26), "the pusher's move ends right behind the unit it pushed");
+        const auto aside = pushed_in_a_corridor(serial, idle_speed, true);
+        expect(aside.installed && aside.held_open, "a unit pushed out of a corridor has not arrived while its push route is open");
+        expect(aside.end.squads[1].position.y < whole(50) && aside.left > whole(14), "the idle unit is pushed into the pocket");
+        expect(aside.end.squads[0].order == LandMoveOrder::reached && aside.end.squads[0].position.x > whole(230),
+            "the pusher drives past it to its goal");
+        expect(aside.closest >= Fixed::from_ratio(119, 10).value(), "the pusher does not drive into the unit it pushes");
+        const auto closed = pushed_in_a_corridor(serial, idle_speed, false);
+        const auto behind = pushed_in_a_corridor(serial, idle_speed, false, true);
         for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
             platform::ThreadWorkerAdapter threads(workers);
-            expect(pushed_down_a_corridor(threads, idle_speed) == result, "a corridor push equals at 1/2/4/8 workers");
+            expect(pushed_in_a_corridor(threads, idle_speed, true) == aside && pushed_in_a_corridor(threads, idle_speed, false) == closed
+                    && pushed_in_a_corridor(threads, idle_speed, false, true) == behind,
+                "a corridor push equals at 1/2/4/8 workers");
         }
     }
     for (const bool serviced : {false, true}) {
@@ -3764,6 +4390,80 @@ void early_release_resumes_ahead() {
     walled[4] = "...#####.......";
     expect(next_after_early_release(walled, centre(6, 5)) == 1,
         "a refused step to the nearest base segment keeps the old waypoint");
+}
+
+// WLPA-105: a new order path keeps what the debug build keeps. A squad its contact route holds keeps the route under a new
+// order to the same end. Any other squad keeps its rows; a moving pair whose route goes round it starts again two ticks
+// later, and a later change moves that on. A Stop still drops the routes at once.
+void replacement_keeps_contacts() {
+    sim::InlineExecutor serial;
+    auto field = make_field(std::vector<std::string>(9, std::string(15, '.')));
+    auto saved = seed(field);
+    saved.contact_settings.minimum_prediction_distance = whole(200);
+    saved.contacts.push_back(retained());
+    {
+        auto fresh = LandMovement::from_checkpoint(saved).value();
+        expect(fresh.drop_order(1, true) && fresh.contacts().size() == 1
+            && fresh.contacts()[0].state == LandContactState::initial,
+            "WLPA-105 a squad no route holds keeps an unserviced row when its order is replaced");
+        expect(fresh.drop_order(1) && fresh.contacts()[0].state == LandContactState::resolved,
+            "WLPA-45 a Stop still resolves the squad's rows at once");
+    }
+    auto movement = LandMovement::from_checkpoint(saved).value(); publish(field, movement);
+    expect(static_cast<bool>(movement.service_contacts(field.occupancy, serial, 1)), "replacement fixture service");
+    const auto routed = movement.checkpoint();
+    expect(routed.contacts.size() == 1 && routed.contacts[0].installed
+        && routed.contacts[0].state == LandContactState::path_around && routed.contacts[0].route_actor == 1000
+        && routed.squads[0].temporary_first == 1000 && routed.members[0].collision_lock == 1001,
+        "WLPA-105 fixture: squad 1000 walks a contact route round squad 1001");
+    {
+        auto held = LandMovement::from_checkpoint(routed).value();
+        const LandPath same{LandPathStatus::found, {routed.squads[0].position, routed.squads[0].path.nodes.back()}, whole(100)};
+        expect(held.held_by_contact(0) && !held.held_by_contact(1) && held.place_under_route(0, same),
+            "WLPA-105 a held squad takes its new order path under its route");
+        const auto after = held.checkpoint();
+        expect(after.contacts == routed.contacts && after.squads[0].temporary_path == routed.squads[0].temporary_path
+            && after.squads[0].temporary_first == 1000 && after.members[0].collision_lock == 1001
+            && after.squads[0].path == same && after.squads[0].next_node == 1 && after.squads[1] == routed.squads[1],
+            "WLPA-105 the route, its row and its lock stay; the new path is the order path below the route");
+        expect(!held.place_under_route(1, same), "a squad no route holds has no route to place a path under");
+        expect(held.drop_order(0, true) && !held.squads()[0].temporary_first && !held.members()[0].collision_lock,
+            "WLPA-105 a held squad whose order goes to another end gives its route up (it was planned to the old end)");
+    }
+    {
+        auto stopped = LandMovement::from_checkpoint(routed).value();
+        expect(stopped.drop_order(1) && !stopped.squads()[0].temporary_first,
+            "WLPA-45 a Stop of the body the route goes round drops that route at once");
+    }
+    auto changed = routed; changed.tick = 1;
+    auto other = LandMovement::from_checkpoint(changed).value(); publish(field, other);
+    const LandPath turn{LandPathStatus::found, {routed.squads[1].position, centre(12, 7)}, whole(100)};
+    expect(other.install_path(1, turn, 1) && other.contacts().size() == 1 && other.contacts()[0].restart_tick == 3
+        && other.contacts()[0].installed && other.squads()[0].temporary_first == 1000,
+        "WLPA-105 a new path for the body a moving pair routes round keeps the route; its restart is due two ticks on");
+    {
+        const auto saved_restart = other.checkpoint();
+        auto restored = LandMovement::from_checkpoint(saved_restart);
+        expect(restored && restored->checkpoint() == saved_restart, "WLPA-105 the restart tick survives a checkpoint");
+        auto late = saved_restart; late.contacts[0].restart_tick = 4;
+        expect(!LandMovement::from_checkpoint(late), "a restart more than two ticks after the saved tick is refused");
+    }
+    expect(static_cast<bool>(other.service_contacts(field.occupancy, serial, 2)) && other.contacts().size() == 1
+        && other.contacts()[0].installed && other.squads()[0].temporary_first == 1000,
+        "WLPA-105 the route stays until its restart is due");
+    auto later = other.checkpoint(); later.tick = 2;
+    other = LandMovement::from_checkpoint(later).value(); publish(field, other);
+    const LandPath again{LandPathStatus::found, {other.squads()[1].position, centre(12, 1)}, whole(100)};
+    expect(other.install_path(1, again, 2) && other.contacts()[0].restart_tick == 4,
+        "WLPA-105 a later new path moves the restart on");
+    expect(static_cast<bool>(other.service_contacts(field.occupancy, serial, 3)) && other.contacts()[0].installed
+        && other.squads()[0].temporary_first == 1000, "the moved restart is not due a tick early");
+    later = other.checkpoint(); later.contact_settings.complexity_quota = 0;
+    other = LandMovement::from_checkpoint(later).value(); publish(field, other);
+    expect(static_cast<bool>(other.service_contacts(field.occupancy, serial, 4)) && !other.squads()[0].temporary_first
+        && !other.members()[0].collision_lock
+        && std::all_of(other.contacts().begin(), other.contacts().end(), [](const auto& c) { return !c.installed && !c.restart_tick; }),
+        "WLPA-105 at its restart the row drops the route and its lock and starts its resolution again");
 }
 
 // LC-110..112. A crusher walks along a line; one infantry body of another side stands or walks near it. The boxes are those of
@@ -3984,14 +4684,15 @@ int main() {
     infantry_meets_idle_walker(units::LandCollisionGroup::large_vehicle, 45);
     infantry_meets_idle_walker(units::LandCollisionGroup::vehicle, 60);
     walker_after_push(); stopped_path_around(); squad_turning_state(); rotating_pair_is_not_deadlocked(); member_terrain_detours();
-    authored_class_eligibility(); peer_guard_reads_both_classes(); idle_peer_passes_without_a_row(); moving_pair_peer_classes(); same_direction_threshold_and_stalled(); held_same_direction_pair_escapes(); failed_row_outlives_a_turn(); second_failed_push_ends(); pushed_body_leaves_a_faster_pusher(); detour_held_by_a_body(); idle_bodies_do_not_renew_the_budget(); two_idle_vehicles_both_close_ground(); lone_vehicle_reaches_its_anchor(); soft_crossing_contracts(); soft_crowd_contracts();
-    rows_layout_contract(); rows_remap_contracts(); reached_on_parent_arrival(); squad_body_contracts(); stock_stormtrooper_push_contracts();
-    corner_leg_contracts(); lone_behind_corner_contracts(); classless_terrain_contracts(); refused_escape_charges_nothing(); lock_refused_mover_still_pushes(); generic_route_released();
+    authored_class_eligibility(); peer_guard_reads_both_classes(); idle_peer_passes_without_a_row(); moving_pair_peer_classes(); same_direction_threshold_and_stalled(); held_same_direction_pair_escapes(); failed_row_outlives_a_turn(); second_failed_push_ends(); pushed_body_leaves_a_faster_pusher(); idle_squad_leaves_two_walkers(); push_spot_is_clear_of_every_body(); settle_is_for_pushed_squads_only(); detour_held_by_a_body(); idle_bodies_do_not_renew_the_budget(); two_idle_vehicles_both_close_ground(); lone_vehicle_reaches_its_anchor(); soft_crossing_contracts(); soft_crowd_contracts();
+    rows_layout_contract(); rows_remap_contracts(); reached_on_parent_arrival(); squad_body_contracts(); push_steps_off_the_way(); stock_stormtrooper_push_contracts();
+    corner_leg_contracts(); lone_behind_corner_contracts(); classless_terrain_contracts(); refused_escape_charges_nothing(); lock_refused_mover_still_pushes(); generic_route_released(); lone_walker_turns_on_route_contracts();
     lock_refused_route_exists_contracts(); generic_leader_profile_walks_the_legs();
-    multi_source_deadlock_ends(); released_route_keeps_history(); immovable_on_goal_contracts(); corridor_head_on_contracts();
+    multi_source_deadlock_ends(); released_route_keeps_history(); slow_turn_keeps_route_contracts(); immovable_on_goal_contracts(); corridor_head_on_contracts();
     contact_liveness_sweep(); real_progress_clears_failure(); no_action_ends_when_partner_stops();
-    hostile_idle_is_not_pushed(); hostile_soft_pair_ends_in_front(); crusher_scatter();
+    hostile_idle_is_not_pushed(); idle_in_a_closed_corridor(); standing_mover_widens_with_its_turn(); hostile_soft_pair_ends_in_front(); crusher_scatter();
     move_end_contracts(); truncate_refused_beside_moving_pair(); escape_sidestep_contracts();
+    replacement_keeps_contacts();
     sim::InlineExecutor serial;
     const auto stragglers = straggler_contact(serial, false, true);
     const auto wedge = straggler_contact(serial, false, true, true);

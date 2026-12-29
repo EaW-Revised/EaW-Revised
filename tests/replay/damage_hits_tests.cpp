@@ -369,10 +369,65 @@ void test_adaptive_mesh_grid() {
         "DG-36: adaptive geometry uses the same local rotation and translation");
 }
 
+// LBS-05: a raised dome of a hostile base shield. The generator (2) stands at x = 200 with its dome a plate 50 units in
+// front of it; unit 3 stands inside at x = 170. A shot from x = 100 stepping 80 units meets the dome at 150, unit 3 at 165.
+void test_base_shield_dome() {
+    namespace d = tactical::detail;
+    tactical::CombatProfile generator;
+    generator.collision = tactical::CollisionBox{at(-5, -5, -5), at(5, 5, 5)};
+    generator.dome = tactical::collision_mesh(plate(-50, 30), tactical::no_hardpoint, tactical::no_hardpoint, true);
+    generator.dome_bounds = tactical::CollisionBox{at(-50, -30, -30), at(-50, 30, 30)};
+    tactical::CombatProfile body;
+    body.collision = tactical::CollisionBox{at(-5, -5, -5), at(5, 5, 5)};
+    std::vector<tactical::SnapshotPlayer> players{{1, 1, false}, {2, 2, false}};
+    d::CombatWorld world;
+    world.relationships = players;
+    for (const auto& [id, profile, x] : {std::tuple{2U, &generator, 200}, std::tuple{3U, &body, 170}}) {
+        d::CombatUnit unit;
+        unit.id = id;
+        unit.owner = 2;
+        unit.profile = profile;
+        unit.position = at(x, 0);
+        unit.transform = math::to_matrix(math::identity_quat(), unit.position).value();
+        world.units.push_back(unit);
+    }
+    d::CollectionTrees tree;
+    // The generator itself stays out of the ray collection: only its dome is under test here.
+    tree.update({{3, 2, {at(165, -5, -5), at(175, 5, 5)}}}, 0);
+    world.projectile_collection = &tree;
+    tactical::Projectile projectile;
+    projectile.owner = 1;
+    projectile.position = at(100, 0);
+    projectile.step = at(80, 0);
+    projectile.speed = units(80);
+    projectile.max_travel = units(400);
+    d::ProjectileScratch scratch;
+    const auto shot = [&](const bool shield_damage, const bool upgraded, const bool up) {
+        world.domes.clear();
+        if (up) world.domes.push_back({0, upgraded});
+        projectile.shield_damage = shield_damage;
+        return d::step_projectile(world, projectile, scratch);
+    };
+    const auto stopped = [](const auto& step) {
+        return step && step.value().hit == 2U && step.value().dome && step.value().contact.x == units(150);
+    };
+    const auto passed = [](const auto& step) {
+        return step && step.value().hit == 3U && !step.value().dome && step.value().contact.x == units(165);
+    };
+    expect(stopped(shot(true, false, true)), "LBS-05: a raised dome stops a hostile shield-damaging shot where it crosses");
+    expect(passed(shot(false, false, true)), "LBS-05: a plain dome lets a shot without shield damage through");
+    expect(stopped(shot(false, true, true)), "LBS-05: an upgraded dome stops every hostile shot");
+    expect(passed(shot(true, true, false)), "LBS-05: a lowered dome stops nothing");
+    projectile.owner = 2;
+    const auto own = shot(true, true, true);
+    expect(own && !own.value().hit, "LBS-05: the owner's own shots pass its dome");
+}
+
 void test_meshes() {
     test_adaptive_mesh_grid();
     test_projectile_mesh_budget();
     test_depleted_shield_mesh();
+    test_base_shield_dome();
     const auto all = [](std::size_t) { return true; };
     const auto placed = math::to_matrix(math::identity_quat(), at(100, 0)).value();
     std::vector<tactical::CollisionMesh> meshes{
@@ -822,7 +877,9 @@ void test_aimed_routes() {
         auto world = std::move(created).value();
         tactical::detail::CollectionTrees parents;
         const eawr::platform::ThreadWorkerAdapter executor(workers);
-        for (std::uint64_t frame = 0; frame <= 31; ++frame) {
+        // The scanner takes its target at its first scan (FC-06); a rebuild follows within the next 31 frames.
+        const auto first_scan = world.combat_state(100)->next_scan_frame;
+        for (std::uint64_t frame = 0; frame <= first_scan + 31; ++frame) {
             const auto step = world.step(executor);
             expect(static_cast<bool>(step), "DG-36b: ordinary-tree invariant step succeeds");
             if (!step) break;
@@ -836,8 +893,9 @@ void test_aimed_routes() {
                 && std::equal(expected.begin(), expected.end(), found),
                 "DG-36b: ordinary collection bytes keep parent bounds and persistent history");
             const auto state = world.combat_state(100);
-            expect(state && state->attack_target == 20,
-                "CO-11: attachment bounds never displace the first tied AI target after the rebuild");
+            if (frame >= first_scan)
+                expect(state && state->attack_target == 20,
+                    "CO-11: attachment bounds never displace the first tied AI target after the rebuild");
         }
     }
 
@@ -1311,6 +1369,21 @@ void test_range_boundary() {
         const auto beam = d::target_attack_distance(nullptr, world.units[2], at(0, -100), units(1000), false);
         expect(bow && beam && bow.value() == units(1013) && beam.value() == units(1024),
             "A-07: explicitly supplied specialized geometry uses its ideal hard extents");
+        // A-07: a deployed target's extents replace the ordinary ones, each axis for itself.
+        tactical::TargetFootprint launcher{3, units(11), units(30), units(15)};
+        launcher.deployed_beam_extent = units(24);
+        auto deployable = world.units[2];
+        deployable.formation_footprint.reset();
+        deployable.footprint = &launcher;
+        const auto reach = [&](const math::Vec3 from) {
+            const auto distance = d::target_attack_distance(nullptr, deployable, from, units(1000), false);
+            return distance ? distance.value() : Fixed{};
+        };
+        expect(reach(at(-100, 0)) == units(1030) && reach(at(0, -100)) == units(1015),
+            "A-07: a packed launcher uses its ordinary extents");
+        deployable.deployed_extents = true;
+        expect(reach(at(-100, 0)) == units(1030) && reach(at(0, -100)) == units(1024),
+            "A-07: a deployed launcher uses its deployed width and keeps its ordinary length");
         // A-07: a shooter one raw unit from a target whose bow points almost straight up: the bearing and the facing
         // are both below fixed-point resolution, and it measures at the beam.
         auto upright = world.units[2];
@@ -1582,11 +1655,13 @@ void test_same_frame_retarget_after_kill() {
     const eawr::sim::InlineExecutor inline_executor;
     std::optional<std::uint64_t> first_hit;
     std::uint64_t scan_frame = 0;
-    for (std::uint64_t tick = 0; tick < 30 && !first_hit; ++tick) {
+    // The shooter takes its victim at its first scan (FC-06); the deadline under test is the one that scan sets.
+    const auto first_scan = calibration.combat_state(1)->next_scan_frame;
+    for (std::uint64_t tick = 0; tick < first_scan + 30 && !first_hit; ++tick) {
         auto stepped = calibration.step(inline_executor);
         expect(static_cast<bool>(stepped), "WCC-25: due-scan calibration step succeeds");
         if (!stepped) return;
-        if (tick == 0) {
+        if (tick == first_scan) {
             const auto state = calibration.combat_state(1);
             expect(state && state->attack_target == 2, "WCC-25: calibration holds the nearer victim");
             if (!state) return;
@@ -1596,9 +1671,9 @@ void test_same_frame_retarget_after_kill() {
             if (event.kind == tactical::CombatEventKind::projectile_hit && event.shooter == 1 && event.target == 2)
                 first_hit = tick;
     }
-    expect(first_hit && scan_frame >= 30 && scan_frame <= 45 && *first_hit < scan_frame,
+    expect(first_hit && scan_frame >= first_scan + 30 && scan_frame <= first_scan + 45 && *first_hit < scan_frame,
         "WCC-25/T-05: the held target is hit before its ordinary 30..45-frame scan is due");
-    if (!first_hit || *first_hit >= scan_frame || scan_frame > 45) return;
+    if (!first_hit || *first_hit >= scan_frame || scan_frame > first_scan + 45) return;
     for (const auto death_frame : {scan_frame, scan_frame - 5}) {
         health.profiles[3].max_hull = units(10 * static_cast<std::int64_t>(death_frame - *first_hit + 1));
         std::vector<std::string> reference;

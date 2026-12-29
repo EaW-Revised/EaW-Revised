@@ -3,6 +3,7 @@
 #include "../replay_internal.hpp"
 #include "eawr/core/text.hpp"
 #include "eawr/sim/tactical/durability.hpp"
+#include "eawr/sim/tactical/motion.hpp"
 #include "eawr/sim/tactical/land_abilities.hpp"
 
 #include <algorithm>
@@ -48,6 +49,7 @@ std::string_view to_string(const OrderKind kind) noexcept {
     case OrderKind::script_despawn: return "script_despawn";
     case OrderKind::land_garrison: return "land_garrison";
     case OrderKind::land_unload: return "land_unload";
+    case OrderKind::land_strike: return "land_strike";
     case OrderKind::tactical_superweapon: return "tactical_superweapon";
     case OrderKind::gift: return "gift";
     case OrderKind::none:
@@ -305,6 +307,7 @@ std::size_t payload_prefix_size(const std::uint8_t opcode) noexcept {
         return 8;
     case 11: // #530 reinforce: type, position
     case opcode_area_ability: // ability kind, reserved word, world point
+    case opcode_land_strike: // LC-60/LC-64: strike kind, reserved word, world point
         return 32;
     case opcode_reserved_reinforce: // SAE-11: type, position, purchase token
         return 40;
@@ -359,6 +362,7 @@ std::uint8_t payload_opcode(const PlayerCommand& command) noexcept {
     if (std::holds_alternative<TacticalSuperweaponPayload>(command.payload)) return opcode_tactical_superweapon;
     if (std::holds_alternative<LandGarrisonPayload>(command.payload)) return opcode_land_garrison;
     if (std::holds_alternative<LandUnloadPayload>(command.payload)) return opcode_land_unload;
+    if (std::holds_alternative<LandStrikePayload>(command.payload)) return opcode_land_strike;
     if (std::holds_alternative<BattleControlPayload>(command.payload)) return opcode_battle_control;
     if (std::holds_alternative<ScriptInvulnerablePayload>(command.payload)) return opcode_script_invulnerable;
     if (std::holds_alternative<ScriptDespawnPayload>(command.payload)) return opcode_script_despawn;
@@ -487,6 +491,12 @@ void append_command(std::vector<std::uint8_t>& bytes, const PlayerCommand& comma
         sim::detail::append_u64(bytes, unload->occupant);
         sim::detail::append_u32(bytes, unload->all ? 1U : 0U);
         sim::detail::append_u32(bytes, 0);
+    } else if (const auto* strike = std::get_if<LandStrikePayload>(&command.payload)) {
+        sim::detail::append_u32(bytes, static_cast<std::uint32_t>(strike->kind));
+        sim::detail::append_u32(bytes, 0);
+        sim::detail::append_i64(bytes, strike->target.x.raw());
+        sim::detail::append_i64(bytes, strike->target.y.raw());
+        sim::detail::append_i64(bytes, strike->target.z.raw());
     } else if (const auto* control = std::get_if<BattleControlPayload>(&command.payload)) {
         sim::detail::append_u32(bytes, control->departed.value);
         append_controller_policy(bytes, control->policy, 4);
@@ -788,24 +798,27 @@ core::Result<void> validate_command_shape(
         const bool toggle = battle_switch(command.payload);
         const bool decides = cheat->kind == BattleCheatKind::victory || cheat->kind == BattleCheatKind::end_battle;
         const bool grants = cheat->kind == BattleCheatKind::grant_credits;
+        const bool heals = battle_heal(command.payload);
         const auto commandable = [&](const std::uint32_t id) {
             return std::any_of(players.begin(), players.end(), [&](const Player& player) { return player.player_id == id && player.commandable(); });
         };
         // A grant names a commandable player and a signed Q24 amount that is not zero and stays within the cap either way.
         const auto granted = static_cast<std::int64_t>(cheat->type);
         constexpr std::int64_t grant_limit = battle_cheat_credit_cap * math::Fixed::scale;
-        const bool shaped = kind < battle_cheat_kind_count && command.debug && command.units.empty()
-            && (!land_domain || grants || toggle || cheat->kind == BattleCheatKind::end_battle
+        const bool shaped = kind < battle_cheat_kind_count && command.debug && command.units.empty() != heals
+            && (!land_domain || grants || toggle || heals || cheat->kind == BattleCheatKind::end_battle
                 || (cheat->kind == BattleCheatKind::complete && commandable(cheat->value)))
             && (cheat->kind == BattleCheatKind::complete ? cheat->type == 0 && std::any_of(players.begin(), players.end(), [&](const Player& player) {
                       return player.player_id == cheat->value; })
                 : toggle ? cheat->value <= battle_cheat_flip && cheat->type == 0
+                : cheat->kind == BattleCheatKind::movement ? movement_change({}, {}, *cheat).has_value()
+                : heals ? cheat->value == 0 && cheat->type == 0
                 : decides ? cheat->type == 0 && commandable(cheat->value)
                 : grants ? commandable(cheat->value) && granted != 0 && granted >= -grant_limit && granted <= grant_limit
                 : cheat->value == 0 && cheat->type != 0);
         if (!shaped)
             return core::Result<void>::failure(diagnostic(diagnostic_codes::invalid_command,
-                std::string(context) + ": invalid battle console command (debug only, no units; land accepts damage, ceasefire, endbattle, complete or a credit grant for a commandable player)", logical_path));
+                std::string(context) + ": invalid battle console command (debug only, units for heal alone; land accepts damage, ceasefire, recharge, instantbuild, heal, endbattle, complete or a credit grant for a commandable player)", logical_path));
     }
     if (const auto* created = std::get_if<ScriptCreateObjectPayload>(&command.payload);
         // WGS-P11: only a script's space creation in a battle with shared sides may list one unit, the object whose script made it.
@@ -876,7 +889,8 @@ core::Result<void> validate_command_shape(
             || std::holds_alternative<ScriptStoryPayload>(command.payload)
             || std::holds_alternative<ScriptStancePayload>(command.payload)
             || std::holds_alternative<ScriptForceWeatherPayload>(command.payload)
-            || std::holds_alternative<ScriptFogRevealPayload>(command.payload))
+            || std::holds_alternative<ScriptFogRevealPayload>(command.payload)
+            || std::holds_alternative<LandStrikePayload>(command.payload))
         && !command.units.empty()) {
         return core::Result<void>::failure(diagnostic(diagnostic_codes::invalid_command,
             std::string(context) + ": a cancel or reinforce lists no unit", logical_path));
@@ -887,7 +901,8 @@ core::Result<void> validate_command_shape(
         && !std::holds_alternative<ScriptStoryPayload>(command.payload) && !std::holds_alternative<ScriptStancePayload>(command.payload)
         && !std::holds_alternative<ScriptFogRevealPayload>(command.payload)
         && !std::holds_alternative<ScriptForceWeatherPayload>(command.payload)
-        && !std::holds_alternative<ScriptPollCreationsPayload>(command.payload)) {
+        && !std::holds_alternative<ScriptPollCreationsPayload>(command.payload)
+        && !std::holds_alternative<LandStrikePayload>(command.payload)) {
         return core::Result<void>::failure(diagnostic(diagnostic_codes::invalid_command,
             std::string(context) + ": unit list is empty", logical_path));
     }
@@ -1084,6 +1099,17 @@ core::Result<void> validate_command_shape(
         area != nullptr && area->ability != AbilityKind::barrage) {
         return core::Result<void>::failure(diagnostic(diagnostic_codes::invalid_command,
             std::string(context) + ": area ability requires BARRAGE", logical_path));
+    }
+    if (const auto* strike = std::get_if<LandStrikePayload>(&command.payload)) {
+        constexpr auto limit = std::int64_t{1} << 42;
+        if (!land_domain || command.debug
+            || (strike->kind != LandStrikeKind::bombing_run && strike->kind != LandStrikeKind::bombardment))
+            return core::Result<void>::failure(diagnostic(diagnostic_codes::invalid_command,
+                std::string(context) + ": a land strike needs a land battle and a known strike kind", logical_path));
+        for (const auto value : {strike->target.x, strike->target.y, strike->target.z})
+            if (value.raw() < -limit || value.raw() > limit)
+                return core::Result<void>::failure(diagnostic(diagnostic_codes::invalid_command,
+                    std::string(context) + ": strike point outside the command coordinate bound", logical_path));
     }
     if (const auto* beacon = std::get_if<BeaconPayload>(&command.payload)) {
         constexpr auto limit = std::int64_t{1} << 42;

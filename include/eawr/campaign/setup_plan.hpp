@@ -74,8 +74,9 @@ struct CampaignSetupOptions {
     bool pending_retreat_allowed{};
     // WST-D1: the lobby host's agreed story-event rule, copied into GalacticSetup::untagged_story_events; carried as the retreat rule is.
     bool untagged_story_events{};
+    bool space_fleet_grouping{};
     // A local game (no network transport) binds the campaign's other types to its space battles for the console's spawn only when
-    // this is set (the viewer sets it from the Developer console switch). An online game ignores it: its battles follow the agreed
+    // this is set (the viewer always sets it: its console is always there). An online game ignores it: its battles follow the agreed
     // cheats flag, the same on every peer. Not part of the campaign identity.
     bool debug_spawn_types{};
     [[nodiscard]] CampaignRulesFlavour resolved_rules_flavour() const noexcept {

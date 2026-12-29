@@ -110,6 +110,10 @@ part of the game the returner has to replay stays short, and it does not matter 
    base after the return. The source sends a round for it before any fence, because the capture
    takes seconds with a big mod; a save between the fence and its tick is in the fence's delta.
    A save after the final log was made still ends the attempt.
+   A save's own tick (the cutoff) lies about D ticks after the request took effect. Up to the fence
+   the save goes first. A cutoff after the fence cannot be reached, because everybody is held at
+   the fence, and the final log waits while a save is open: the save's leader refuses such a save
+   as busy, the return goes first, and the requester asks again when the return is over (legacy EAWR-11426).
 3. The source proposes a completed-tick fence. For an inactive returner this is
    64 + D ticks ahead (D: the input delay in force, which adaptive timing moves away
    from the offered one online); an already stalled or diagnosed frontier can be fenced at
@@ -137,9 +141,12 @@ part of the game the returner has to replay stays short, and it does not matter 
 7. The cores remain held until publication ACKs and an explicit release. This
    prevents a new stream from sending input into another peer's obsolete core.
    A published peer awaiting release retains ordinary input from independently
-   released peers, with an 8 MiB byte limit and a roster/horizon frame limit.
-   Normal authenticated receive drains it after release; overflow quarantines
-   that participant with `catchup_limit`.
+   released peers. The limits count per sender: 1 MiB (plus 5 bytes) for one
+   message, 8 MiB in all, and a roster/horizon frame limit. Normal authenticated
+   receive drains it after release. A sender that exceeds a limit loses its
+   connection to that participant, and what was kept of it is dropped; the
+   ordinary rules for a closed link follow. Only a returner whose own source
+   exceeds a limit gives up, with `catchup_limit`.
 
 The ordinary D5/WGS-P03/P04 departure service runs before the fence gate and before
 replacement connections are armed. Recovery adds no two-peer reconnect grace. In a

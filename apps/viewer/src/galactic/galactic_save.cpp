@@ -88,7 +88,7 @@ void GalacticSaveControls::message(std::string text) {
 }
 void GalacticSaveControls::open() {
     if (visible()) return;
-    if (!state_.game || !state_.galaxy || (state_.loading && state_.loading->shown())) return;
+    if (!state_.game || !state_.galaxy || (state_.loading && state_.loading->shown()) || state_.battle_load_closes_input()) return;
     if (!build_widgets() || !admission().open) return;
     centre_dialogs();
     state_.held.clear(); state_.orbiting = false;
@@ -333,7 +333,7 @@ bool GalacticSaveControls::accept_loaded(std::unique_ptr<platform::PreparedLiveR
     state_.apply_conflict_zoom_fade(0.0F);
     if (state_.battle_dialog) state_.battle_dialog->restart();
     state_.vote_trace = {};
-    if (state_.story_text) state_.story_text->reset(); if (state_.story_summary) state_.story_summary->reset(); state_.story_hud.reset(); state_.story_hud_cursor = 0; state_.tutorial_arrows.arrows.clear(); state_.tutorial_planet_points.clear(); state_.story_hud_ticks = 0; state_.story_hud_reported.clear(); // a load recreates no story lock or flash
+    if (state_.story_text) state_.story_text->reset(); if (state_.story_summary) state_.story_summary->reset(); state_.story_hud.reset(); state_.map_input.combine_off_for.reset(); state_.map_input.gates.selection_locked = false; state_.destruction_hud.forced.clear(); state_.story_feed.reset(); state_.tutorial_arrows.arrows.clear(); state_.tutorial_planet_points.clear(); state_.story_hud_ticks = 0; state_.story_hud_reported.clear(); // a load recreates no story lock or flash
     state_.owner_lifetime = state_.game->lifetime(); galaxy_pause_ = false; paused_child_ = 0;
     const auto held_summary = first.summary_hold;
     if (held_summary && hints.acknowledgement.contains(held_summary))
@@ -351,6 +351,7 @@ bool GalacticSaveControls::accept_loaded(std::unique_ptr<platform::PreparedLiveR
     state_.briefing_conflict = hints.briefing; state_.briefing_done = hints.briefing_done;
     state_.restored_battle_view = hints.battle;
     state_.fleet_gui_indices = hints.fleet_indices; state_.fleet_layout_dirty = true;
+    state_.reset_fleet_projection();
     state_.map_input.selected = hints.selected; state_.selected_planet = hints.selected; state_.selected_hud = {};
     state_.held.clear(); state_.orbiting = false; state_.scrolling = false; state_.scroll_hold.end();
     state_.displayed_snapshot.reset(); state_.published_snapshot.reset(); state_.unchanged_snapshot.reset(); state_.snapshot_events.clear(); state_.pause_guard = {}; state_.player_pause = {}; state_.speed_guard.reset();

@@ -1,6 +1,7 @@
 #include "session_impl.hpp"
 #include "session_land_garrison.hpp"
 #include "session_land_direct.hpp"
+#include "session_land_hunt.hpp"
 #include "session_land_sites.hpp"
 #include "pads_internal.hpp"
 #include "session_tick.hpp"
@@ -66,6 +67,32 @@ LandCompanyBinding group_binding(const LandCompanyBinding& whole, const session_
         if (index < whole.members.size()) part.members.push_back(whole.members[index]);
     }
     return part;
+}
+
+// LR5-12: a squad whose spot lies this near ends its order at once and stays at the transport.
+constexpr auto land_squad_walk_minimum = Fixed::from_raw(40 * Fixed::scale);
+
+void face_as_transport(session_detail::LandSession& land, const std::vector<session_detail::LiveUnit>& live,
+    const session_detail::LandLanding& landing) {
+    const auto turns = math::divide(landing.yaw, Fixed::from_raw(360 * Fixed::scale));
+    if (!turns) return;
+    const auto heading = math::sin_cos_turn(turns.value());
+    for (std::size_t index = 0; index < land.movement.squads().size(); ++index) {
+        const auto& squad = land.movement.squads()[index];
+        // The turn makes the order idle, so it is given once. A redirected or waiting unit keeps its own facing.
+        if (squad.order != LandMoveOrder::reached || squad.has_formation || squad.generic_team || !land.movement.single_body(index)
+            || !std::binary_search(landing.deployed.begin(), landing.deployed.end(), squad.object)
+            || land.searches.contains(squad.object) || land.garrison_entries.contains(squad.object)) continue;
+        const auto members = land.movement.members();
+        const auto member = std::find_if(members.begin(), members.end(), [index](const auto& row) { return row.squad == index; });
+        if (member == members.end() || member->state != LandWalkState::stopped || member->speed != Fixed{}
+            || squad.speed != Fixed{}) continue;
+        const auto* body = session_detail::land_live_unit(live, member->object);
+        if (!body || (body->combat && body->combat->attack_target != invalid_entity_id)) continue;
+        math::Vec2 ahead;
+        if (math::try_add(member->position.x, heading.cosine, ahead.x) && math::try_add(member->position.y, heading.sine, ahead.y))
+            static_cast<void>(land.movement.turn_in_place(index, ahead, {}));
+    }
 }
 
 const LandCompanyBinding* company_binding(const LandSessionContent& content, const TypeId type) noexcept {
@@ -236,7 +263,9 @@ const LandSessionContent::PadBodyBinding* land_console_structure(const LandSessi
     }
     // No implicit default actions, garrison rewards or income from a debug creation.
     const auto* actions = abilities.find(type);
-    if ((actions && (!actions->abilities.empty() || !actions->special.empty() || !actions->income_defaults.empty()
+    if ((actions && (!actions->abilities.empty() || std::any_of(actions->special.begin(), actions->special.end(),
+                [](const auto& handler) { return !takes_blaster_damage(handler.kind); })
+            || !actions->income_defaults.empty()
             || actions->dispatch_defaults_to_members || !actions->default_member_abilities.empty()))
         || std::any_of(land.starting_garrisons.begin(), land.starting_garrisons.end(),
             [type](const auto& entry) { return entry.type == type; })) return nullptr;
@@ -268,6 +297,8 @@ const LandSessionContent::PadBodyBinding* land_console_freestanding(const LandSe
     const auto* actions = abilities.find(type);
     // new_unit initializes automatic healing. Zero range services only the structure itself.
     const auto needs_service = [](const auto& handler) {
+        // A block acts only when a shot lands (WRB-02).
+        if (takes_blaster_damage(handler.kind)) return false;
         return handler.kind != SpecialAbilityKind::force_healing || handler.heal_range.raw() != 0
             || handler.heal_amount.raw() < 0 || !automatic_ability_style(handler.style, BattleDomain::land, true);
     };
@@ -644,6 +675,9 @@ core::Result<void> session_detail::Tick::land_capture(std::vector<LiveUnit>& sur
             ? detail::advance_capture(*profile, next, point->state.owner, *resident, adjustments)
             : service_capture(*profile, next, point->state.owner, neutral, impl_->setup.players, near,
                 impl_->economy.pads, id, point->state.position, adjustments);
+        // BA-L-04: an owned point starts to turn neutral, also when the change completes in this one service.
+        if (state.progress.raw() == 0 && point->state.owner != neutral && next.target == neutral)
+            land_notices_.push_back({LandNotice::Kind::point_contested, point->state.owner, point->state.type_id, 0});
         if (next != state) { impl_->pad_stage.touch(id); state = next; }
         if (owner == point->state.owner) continue;
         const auto before = point->state;
@@ -659,6 +693,168 @@ core::Result<void> session_detail::Tick::land_capture(std::vector<LiveUnit>& sur
         if (const auto root = impl_->land->static_roots.find(id); root != impl_->land->static_roots.end()) root->second.owner = owner;
         if (const auto bound = impl_->land->bindings.find(id); bound != impl_->land->bindings.end()) bound->second.second = owner;
     }
+    return core::Result<void>::success();
+}
+
+// WGT-104..107 (legacy #3231). Each spawner is visited every 30 frames from a synchronized 0..29 frame phase. Its type's share is
+// drawn once over the spawners of that type the first time any of them is visited unset. An enabled spawner whose next-spawn frame
+// is due creates the missing individuals (or, in pack mode, a new pack once none it created survives), then waits the delay.
+// An individual takes the spawner's owner, a facing and a type drawn from the list (the last entry only on the top draw), and
+// up to 10 spots in the radius square (pack members: 50 around the first one) clipped to the map; it records the spawner's position and
+// allowed distance.
+template <class Place>
+core::Result<void> session_detail::Tick::indigenous_spawners(std::vector<LiveUnit>& live, const Place& place) {
+    auto& land = *impl_->land;
+    const auto& rows = land.content;
+    const auto seed = impl_->setup.seed;
+    const auto alive = [&](const EntityId id) { return land_live_unit(live, id) != nullptr || land.garrison_hiding(id) != nullptr; };
+    std::vector<std::pair<EntityId, TypeId>> spawners;
+    for (const auto& unit : live)
+        if (rows.indigenous_spawner(unit.state.type_id)) spawners.emplace_back(unit.state.entity_id, unit.state.type_id);
+    const auto standing = [&](const EntityId id) {
+        return std::any_of(spawners.begin(), spawners.end(), [id](const auto& row) { return row.first == id; });
+    };
+    // A destroyed spawner leaves the distribution; a dead individual leaves its spawner's survivors and its home record.
+    std::erase_if(land.ongoing_effects, [&](const auto& effect) {
+        if (const auto* record = std::get_if<LandIndigenousSpawner>(&effect)) return !standing(record->spawner);
+        const auto* home = std::get_if<LandIndigenousHome>(&effect);
+        return home && !alive(home->unit);
+    });
+    for (auto& effect : land.ongoing_effects)
+        if (auto* record = std::get_if<LandIndigenousSpawner>(&effect))
+            std::erase_if(record->units, [&](const EntityId id) { return !alive(id); });
+    std::map<EntityId, CombatRandom> randoms;
+    const auto random_of = [&](const EntityId id) -> CombatRandom& {
+        return randoms.try_emplace(id, seed, tick, id, land_indigenous_slot).first->second;
+    };
+    for (const auto& standing_row : spawners) {
+        const auto id = standing_row.first;
+        const bool known = std::any_of(land.ongoing_effects.begin(), land.ongoing_effects.end(), [id](const auto& effect) {
+            const auto* record = std::get_if<LandIndigenousSpawner>(&effect);
+            return record && record->spawner == id;
+        });
+        if (known) continue;
+        LandIndigenousSpawner record;
+        record.spawner = id;
+        record.next_service = tick + random_of(id).uniform(0, static_cast<std::uint32_t>(land_indigenous_interval - 1));
+        record.next_spawn = tick;
+        land.ongoing_effects.emplace_back(std::move(record));
+    }
+    const auto record_at = [&](const std::size_t index) { return std::get_if<LandIndigenousSpawner>(&land.ongoing_effects[index]); };
+    const auto type_of = [&](const EntityId id) {
+        return std::find_if(spawners.begin(), spawners.end(), [id](const auto& row) { return row.first == id; })->second;
+    };
+    const auto unit_fraction = [](CombatRandom& random) { return (random.symmetric_raw(Fixed::scale) + Fixed::scale) / 2; };
+    // The share: a negative chance is none, above one it is a percentage clamped to [0, 1]; the wanted count truncates.
+    const auto distribute = [&](const TypeId type, const Fixed chance, CombatRandom& random) {
+        std::vector<std::size_t> inactive;
+        std::size_t active = 0;
+        for (std::size_t i = 0; i < land.ongoing_effects.size(); ++i) {
+            auto* record = record_at(i);
+            if (!record || type_of(record->spawner) != type) continue;
+            if (record->share == LandSpawnShare::unset) record->share = LandSpawnShare::off;
+            if (record->share == LandSpawnShare::on) ++active;
+            else inactive.push_back(i);
+        }
+        std::int64_t share = std::max<std::int64_t>(chance.raw(), 0);
+        if (share > Fixed::scale) share = std::clamp<std::int64_t>(share / 100, 0, Fixed::scale);
+        const auto total = static_cast<std::int64_t>(active + inactive.size());
+        const auto wanted = total * share / Fixed::scale; // a spawner count times at most one
+        for (auto missing = wanted - static_cast<std::int64_t>(active); missing > 0 && !inactive.empty(); --missing) {
+            const auto pick = random.uniform(0, static_cast<std::uint32_t>(inactive.size() - 1));
+            record_at(inactive[pick])->share = LandSpawnShare::on;
+            inactive.erase(inactive.begin() + pick);
+        }
+    };
+    const auto map = land.occupancy.terrain().map_bounds() ? land.occupancy.terrain().map_bounds()
+                                                            : land.occupancy.terrain().playable_bounds();
+    std::vector<LandIndigenousHome> homes;
+    // One individual; none when the type entry is unbound, no spot takes it, or the battle cannot hold it.
+    const auto spawn = [&](const LandSessionContent::IndigenousSpawner& row, const UnitState& spawner, CombatRandom& random,
+                           const std::optional<math::Vec3> around) -> core::Result<std::optional<math::Vec3>> {
+        using Found = core::Result<std::optional<math::Vec3>>;
+        const auto facing_x = unit_fraction(random);
+        const auto facing_y = unit_fraction(random);
+        if (row.units.empty()) return Found::success(std::nullopt);
+        const auto top = static_cast<std::int64_t>(row.units.size() - 1);
+        const auto pick = static_cast<std::size_t>(unit_fraction(random) * top / Fixed::scale);
+        const auto* binding = row.units[pick] ? company_binding(rows, row.units[pick]) : nullptr;
+        if (!binding) return Found::success(std::nullopt);
+        const auto turn = math::atan2_turn(Fixed::from_raw(facing_y), Fixed::from_raw(facing_x));
+        Fixed yaw{};
+        if (turn && !math::try_multiply(turn.value(), Fixed::from_raw(360 * Fixed::scale), yaw)) yaw = Fixed{};
+        const auto centre = around ? *around : spawner.position;
+        const auto radius = around ? Fixed::from_raw(50 * Fixed::scale) : row.radius;
+        for (int attempt = 0; attempt < 10; ++attempt) {
+            Fixed dx{}, dy{};
+            math::Vec3 spot{{}, {}, centre.z};
+            if (!math::try_multiply(Fixed::from_raw(random.symmetric_raw(Fixed::scale)), radius, dx)
+                || !math::try_multiply(Fixed::from_raw(random.symmetric_raw(Fixed::scale)), radius, dy)
+                || !math::try_add(centre.x, dx, spot.x) || !math::try_add(centre.y, dy, spot.y))
+                return Found::success(std::nullopt);
+            if (map) {
+                spot.x = std::clamp(spot.x, map->min_x, map->max_x);
+                spot.y = std::clamp(spot.y, map->min_y, map->max_y);
+            }
+            auto placed = place(*binding, *binding, spawner.owner, spot, yaw, nullptr);
+            if (!placed) return Found::failure(placed.error());
+            const auto& result = placed.value();
+            if (result.failure) {
+                if (result.reason == RejectReason::invalid_position) continue;
+                return Found::success(std::nullopt);
+            }
+            const auto& members = land.movement.members();
+            const auto body = std::find_if(members.begin(), members.end(), [&](const auto& member) {
+                return land.movement.squads()[member.squad].object == result.first;
+            });
+            if (body == members.end()) return Found::success(std::nullopt);
+            const auto id = body->object;
+            homes.push_back({id, spawner.position, row.leash});
+            const auto* created = land_live_unit(live, id);
+            return Found::success(created ? std::optional{created->state.position} : std::optional{spot});
+        }
+        return Found::success(std::nullopt);
+    };
+    for (std::size_t i = 0; i < land.ongoing_effects.size(); ++i) {
+        auto* record = record_at(i);
+        if (!record || tick < record->next_service) continue;
+        record->next_service = tick + land_indigenous_interval;
+        const auto id = record->spawner;
+        const auto type = type_of(id);
+        const auto& row = *rows.indigenous_spawner(type);
+        auto& random = random_of(id);
+        if (record->share == LandSpawnShare::unset) distribute(type, row.chance, random);
+        record = record_at(i);
+        if (record->share != LandSpawnShare::on || tick < record->next_spawn) continue;
+        const auto spawner = land_live_unit(live, id)->state;
+        std::vector<EntityId> created;
+        const auto track = [&](const std::size_t before) {
+            for (auto it = homes.begin() + static_cast<std::ptrdiff_t>(before); it != homes.end(); ++it) created.push_back(it->unit);
+        };
+        if (row.packs) {
+            if (!record->units.empty()) continue;
+            const auto before = homes.size();
+            auto leader = spawn(row, spawner, random, std::nullopt);
+            if (!leader) return core::Result<void>::failure(leader.error());
+            if (leader.value()) {
+                const auto members = std::clamp<std::int64_t>(row.quantity, 1, static_cast<std::int64_t>(max_units));
+                for (std::int64_t member = 1; member < members; ++member)
+                    if (auto made = spawn(row, spawner, random, leader.value()); !made) return core::Result<void>::failure(made.error());
+            }
+            track(before);
+        } else {
+            const auto quantity = std::min<std::int64_t>(row.quantity, static_cast<std::int64_t>(max_units));
+            if (static_cast<std::int64_t>(record->units.size()) >= quantity) continue;
+            const auto before = homes.size();
+            for (auto missing = quantity - static_cast<std::int64_t>(record->units.size()); missing > 0; --missing)
+                if (auto made = spawn(row, spawner, random, std::nullopt); !made) return core::Result<void>::failure(made.error());
+            track(before);
+        }
+        record = record_at(i);
+        for (const auto unit : created) record->units.insert(std::upper_bound(record->units.begin(), record->units.end(), unit), unit);
+        record->next_spawn = tick + row.delay_frames;
+    }
+    for (auto& home : homes) land.ongoing_effects.emplace_back(std::move(home));
     return core::Result<void>::success();
 }
 
@@ -704,7 +900,7 @@ core::Result<void> session_detail::Tick::land_reinforcements(std::vector<LiveUni
     // A decision cancels every pending release, including timers due on this tick.
     const auto release_due = [&](const LandOngoingEffect& item) {
         const auto* charge = std::get_if<LandCharge>(&item);
-        return charge && ((charge->kind == AbilityKind::none && !charge->host)
+        return charge && ((!charge->host && (charge->kind == AbilityKind::none || charge->kind == AbilityKind::proximity_mines))
             || charge->kind == AbilityKind::deploy_troopers || charge->kind == AbilityKind::summon)
             && (decided || charge->deadline <= tick);
     };
@@ -749,12 +945,12 @@ core::Result<void> session_detail::Tick::land_reinforcements(std::vector<LiveUni
         default: return {};
         }
     };
-    if (land.landings.empty() && land_rewards_.empty()
-        && std::none_of(land.ongoing_effects.begin(), land.ongoing_effects.end(),
+    const bool deliveries = !land.landings.empty() || !land_rewards_.empty()
+        || std::any_of(land.ongoing_effects.begin(), land.ongoing_effects.end(),
             [&](const auto& effect) { return descent(effect).has_value(); })
-        && std::none_of(land.ongoing_effects.begin(), land.ongoing_effects.end(), release_due))
-        return core::Result<void>::success();
-    land.admissions.clear(); // The ledger now includes every accepted pool debit.
+        || std::any_of(land.ongoing_effects.begin(), land.ongoing_effects.end(), release_due);
+    if (!deliveries && land.content.indigenous_spawners.empty()) return core::Result<void>::success();
+    if (deliveries) land.admissions.clear(); // The ledger now includes every accepted pool debit.
     const auto& rules = land.content.reinforcement;
     const auto warn = [&](const std::string& text) {
         diagnostics.push_back(detail::diagnostic(diagnostic_codes::command_rejected, "land reinforcement " + text, {}, core::Severity::warning));
@@ -831,6 +1027,20 @@ core::Result<void> session_detail::Tick::land_reinforcements(std::vector<LiveUni
     using Placement = core::Result<CompanyPlacement>;
     std::size_t hidden = 0;
     for (const auto& row : land.garrison_entries) hidden += row.second.hidden.size();
+    // LR5-10/23: the deployment cards that count for a player. A source counts while its seller stands on the buyer's side.
+    const auto held_deployments = [&](const PlayerId owner, const auto& visit) {
+        for (const auto& account : impl_->ledgers) for (const auto& held : account.completed) {
+            if (held.script_identity) continue;
+            const auto* row = impl_->economy.deploy_upgrade(held.type);
+            if (!row || (row->all_allies ? !impl_->allied(account.player, owner) : account.player != owner)) continue;
+            const auto holder = std::lower_bound(live.begin(), live.end(), held.station,
+                [](const LiveUnit& unit, const EntityId id) { return unit.state.entity_id < id; });
+            if (holder == live.end() || holder->state.entity_id != held.station
+                || (holder->durability && holder->durability->hull.raw() <= 0)
+                || !impl_->allied(account.player, holder->state.owner)) continue;
+            visit(*row);
+        }
+    };
     const auto place = [&](const LandCompanyBinding& whole, const LandCompanyBinding& part, PlayerId owner,
                            math::Vec3 position, Fixed yaw, LandLanding* transport,
                            std::optional<std::size_t> begin = {}, EntityId join = {},
@@ -849,11 +1059,16 @@ core::Result<void> session_detail::Tick::land_reinforcements(std::vector<LiveUni
             if (!group || !layout || group->end > layout.value().size() || group->end - group->begin != part.members.size())
                 return Placement::success({"invalid unload layout", RejectReason::invalid_position, {}});
             slots = std::move(layout.value());
-            // LR5-12: a squad faces its bearing from the drop point, where the original's walk out of the transport ends.
-            Fixed turned;
-            if (group->begin < group->end && (!math::try_multiply(slots[group->begin].bearing,
-                    Fixed::from_raw(360 * Fixed::scale), turned) || !math::try_add(yaw, turned, facing)))
-                return Placement::success({"group has an unusable facing", RejectReason::invalid_position, {}});
+            // LR5-12: every unit is created facing as the transport does, but a later squad faces its bearing from the drop
+            // point. The original takes that bearing from the plain offset, so a later squad on the point faces heading zero.
+            if (transport->next_group != 0 && group->begin < group->end && whole.company.members[group->begin].create_team) {
+                const auto& slot = slots[group->begin];
+                Fixed turned;
+                if (slot.centre == math::Vec2{position.x, position.y}) facing = {};
+                else if (!math::try_multiply(slot.bearing, Fixed::from_raw(360 * Fixed::scale), turned)
+                    || !math::try_add(yaw, turned, facing))
+                    return Placement::success({"group has an unusable facing", RejectReason::invalid_position, {}});
+            }
         }
         const auto rotation = yaw_rotation(facing);
         if (!rotation) return Placement::success({"group has an unusable facing", RejectReason::invalid_position, {}});
@@ -875,19 +1090,21 @@ core::Result<void> session_detail::Tick::land_reinforcements(std::vector<LiveUni
         filter.join_squad = join;
         if (transport) {
             for (auto i = group->begin; i < group->end; ++i) filter.unload_slots.push_back(slots[i].position);
+            if (group->begin < group->end) filter.squad_centre = slots[group->begin].centre;
             for (const auto& member : moving.members) {
                 bool exact = false;
+                auto spot = member.position;
                 if (std::binary_search(transport->deployed.begin(), transport->deployed.end(), member.object)) {
-                    for (std::size_t i = 0; i < group->begin; ++i) {
-                        // LR5-14: a peer left at the transport does not push the next group off its slots either.
-                        if ((member.position == slots[i].position || member.position == math::Vec2{position.x, position.y})
-                            && member.source == whole.company.members[i]) {
-                            exact = true;
-                            break;
-                        }
-                    }
+                    // LR5-14: a peer still on its way counts where it is going to stand.
+                    const auto& squad = moving.squads[member.squad];
+                    if (const auto request = land.requests.find(squad.object); request != land.requests.end()) spot = request->second.end;
+                    exact = squad.has_formation;
+                    for (std::size_t i = 0; !exact && i < group->begin; ++i)
+                        // A peer left at the transport does not push the next group off its slots either.
+                        exact = (spot == slots[i].position || spot == math::Vec2{position.x, position.y})
+                            && member.source == whole.company.members[i];
                 }
-                (exact ? filter.exact_peers : filter.bodies).push_back({member.position, member.profile.radius});
+                (exact ? filter.exact_peers : filter.bodies).push_back({spot, member.profile.radius});
             }
         } else {
             for (const auto& member : moving.members) {
@@ -910,7 +1127,7 @@ core::Result<void> session_detail::Tick::land_reinforcements(std::vector<LiveUni
             failure = "group exceeds the unit budget";
             why = RejectReason::no_population_room;
         } else {
-            // LC-31: the walk off a transport counts as a move, although the bodies are placed at its end here.
+            // LC-31: the order off a transport counts as a move, also for a unit that ends it where it stands.
             if (transport) for (auto i = first_member; i < moving.members.size(); ++i) ++moving.members[i].progress;
             // Capture the new link before the member sort. Credit only after the group joins live.
             if (whole.company.direct_object && moving.squads.size() == first_squad + 1
@@ -932,6 +1149,11 @@ core::Result<void> session_detail::Tick::land_reinforcements(std::vector<LiveUni
             return Placement::success({failure, why, {}});
         }
         impl_->next_id = cursor;
+        // LR5-22..24: only what a transport unloads is easier to hurt for a while, from its creation. The card spares squads;
+        // a lone unit never asks it.
+        bool vulnerable = transport && impl_->economy.vulnerability_frames != 0 && impl_->economy.vulnerability.raw() != 0;
+        if (vulnerable && group->begin < group->end && whole.company.members[group->begin].create_team)
+            held_deployments(owner, [&](const CommandBonusProfile& row) { if (row.spares_landed_squads) vulnerable = false; });
         CompanyPlacement placement{nullptr, RejectReason::none, entry.entity_id};
         std::size_t next_rider = 0;
         for (auto& unit : added) {
@@ -942,6 +1164,9 @@ core::Result<void> session_detail::Tick::land_reinforcements(std::vector<LiveUni
                 const auto applied = impl_->apply_bonuses(unit, impl_->bonuses_for(unit, true), Impl::BonusAdjustment::gain);
                 if (!applied) return Placement::failure(applied.error());
             }
+            // The command wrapper has no health of its own and takes no hit.
+            // The last frame counts: created in this one, it is still vulnerable in this one plus the duration.
+            if (vulnerable && unit.durability) unit.arrival_vulnerable_until = tick + 2 + impl_->economy.vulnerability_frames;
             const auto id = unit.state.entity_id;
             land.bindings.emplace(id, std::pair{unit.state.type_id, unit.state.owner});
             land.landed.insert(std::upper_bound(land.landed.begin(), land.landed.end(), id), id);
@@ -951,6 +1176,26 @@ core::Result<void> session_detail::Tick::land_reinforcements(std::vector<LiveUni
         live.insert(live.end(), std::make_move_iterator(added.begin()), std::make_move_iterator(added.end()));
         std::sort(live.begin(), live.end(), [](const LiveUnit& a, const LiveUnit& b) { return a.state.entity_id < b.state.entity_id; });
         if (direct_member) land_record_direct(land, *impl_, whole, entry.entity_id, direct_member, live, true);
+        // LR5-14 (#12885): the units walk from the transport to their spots, a squad as one body. A spot out of reach leaves
+        // them at the transport.
+        for (const auto& walk : filter.walks) {
+            const auto squads = land.movement.squads();
+            const auto squad = std::find_if(squads.begin(), squads.end(), [&](const auto& row) { return row.object == walk.squad; });
+            const auto request = land.requests.find(walk.squad);
+            if (squad == squads.end() || request == land.requests.end()) continue;
+            auto order = request->second;
+            order.start = squad->position; order.end = walk.spot;
+            if (order.start != order.end && squad->has_formation && !squad->generic_team) {
+                math::Vec2 way;
+                Fixed distance;
+                if (!math::try_subtract(order.end.x, order.start.x, way.x) || !math::try_subtract(order.end.y, order.start.y, way.y)
+                    || !math::try_length(way, distance) || distance <= land_squad_walk_minimum
+                    || !session_detail::place_land_move(land, order, false, false)) order.end = order.start;
+            }
+            request->second = order;
+            if (order.start != order.end)
+                land.searches.emplace(walk.squad, LandPathService::begin(land.occupancy, land.arena, order));
+        }
         return Placement::success(placement);
     };
     // UNVERIFIED: deployment uses the carrier's ground position and the same open-ground search as script releases.
@@ -985,6 +1230,33 @@ core::Result<void> session_detail::Tick::land_reinforcements(std::vector<LiveUni
         if (!attack && (!slot || !profile_row->abilities[*slot].land_payload)) continue;
         if (attack && !land.content.spawn_attacks.contains(charge.type)) continue;
         const auto& data = attack ? land.content.spawn_attacks.at(charge.type) : *profile_row->abilities[*slot].land_payload;
+        if (charge.kind == AbilityKind::proximity_mines) {
+            // WLAB-70: the mine stands on the ground, faces zero and belongs to the caster's player. It neither moves nor
+            // blocks. A charge that gets no body is dropped below.
+            const auto id = impl_->next_id;
+            if (!id || id == std::numeric_limits<EntityId>::max() || live.size() + hidden >= max_units) continue;
+            UnitState state{id, data.object, charge.owner, {charge.point.x, charge.point.y,
+                terrain.height_at(charge.point.x, charge.point.y).value_or(charge.point.z)}, math::identity_quat(), {}};
+            const auto* caster = land_live_unit(live, charge.caster);
+            if (!impl_->attribute_output(state, caster ? caster->state.controller_seat : SeatId{})) continue;
+            auto mine = impl_->new_unit(state, tick);
+            if (!mine.durability) continue;
+            if (!impl_->bonus_categories.empty()) {
+                const auto applied = impl_->apply_bonuses(mine, impl_->bonuses_for(mine, true), Impl::BonusAdjustment::gain);
+                if (!applied) return applied;
+            }
+            impl_->next_id = id + 1;
+            land.bindings.emplace(id, std::pair{state.type_id, state.owner});
+            land.static_roots.emplace(id, state);
+            land.dynamic_children.insert(std::upper_bound(land.dynamic_children.begin(), land.dynamic_children.end(), id), id);
+            track_victory_change(nullptr, &mine.state, false);
+            live.insert(std::upper_bound(live.begin(), live.end(), id,
+                [](const EntityId key, const LiveUnit& row) { return key < row.state.entity_id; }), std::move(mine));
+            auto& planted = std::get<LandCharge>(land.ongoing_effects[i]);
+            planted.host = id;
+            planted.point = {};
+            continue;
+        }
         const auto* binding = company_binding(land.content, data.object);
         if (!binding) continue;
         auto created = place(*binding, *binding, charge.owner, charge.point, {}, nullptr);
@@ -1001,12 +1273,22 @@ core::Result<void> session_detail::Tick::land_reinforcements(std::vector<LiveUni
                 land.ongoing_effects.emplace_back(LandCharge{charge.owner, charge.type, member->object, {},
                     ChargeTrigger::proximity, tick, tick, 0, data.trigger_radius, AbilityKind::none, charge.caster});
         }
-        if (charge.kind == AbilityKind::summon)
+        if (charge.kind == AbilityKind::summon) {
             land.ongoing_effects.emplace_back(LandSummon{charge.caster, created.value().first});
+            // WLAB-85: the creature sounds, not its command wrapper.
+            const auto body = std::ranges::find_if(land.movement.members(), [&](const auto& row) {
+                return land.movement.squads()[row.squad].object == created.value().first;
+            });
+            const auto* creature = body == land.movement.members().end() ? nullptr : land_live_unit(live, body->object);
+            if (creature) land.cues.push_back({tick, LandAbilityCue::Moment::summoned, charge.kind, charge.type, charge.caster,
+                creature->state.entity_id, {}, creature->state.type_id, creature->state.owner, creature->state.position, 0});
+        }
         if (charge.kind == AbilityKind::deploy_troopers)
             land.ongoing_effects.emplace_back(LandDeployment{charge.caster, created.value().first});
     }
     std::erase_if(land.ongoing_effects, release_due);
+    if (!land.content.indigenous_spawners.empty())
+        if (auto spawned = indigenous_spawners(live, place); !spawned) return spawned;
     for (std::size_t index = 0; index < land.landings.size();) {
         auto& landing = land.landings[index];
         const auto* binding = company_binding(land.content, landing.company);
@@ -1039,23 +1321,14 @@ core::Result<void> session_detail::Tick::land_reinforcements(std::vector<LiveUni
         };
         if (binding == nullptr) { refuse("has no company binding", RejectReason::cannot_produce); continue; }
         // LR5-10: 2 s x (1 + the owner's held modifiers), read when each wait is armed.
-        // A source counts while its seller stands on the buyer's side; one entry per
-        // stacking category (the signed maximum, WBR-02), summed across categories.
+        // One entry per stacking category (the signed maximum, WBR-02), summed across categories.
         const auto unload_frames = [&]() -> std::uint32_t {
             std::map<std::uint32_t, math::Fixed> categories;
-            for (const auto& account : impl_->ledgers) for (const auto& held : account.completed) {
-                if (held.script_identity) continue;
-                const auto* row = impl_->economy.deploy_upgrade(held.type);
-                if (!row || (row->all_allies ? !impl_->allied(account.player, landing.owner)
-                                             : account.player != landing.owner)) continue;
-                const auto holder = std::lower_bound(live.begin(), live.end(), held.station,
-                    [](const LiveUnit& unit, const EntityId id) { return unit.state.entity_id < id; });
-                if (holder == live.end() || holder->state.entity_id != held.station
-                    || (holder->durability && holder->durability->hull.raw() <= 0)
-                    || !impl_->allied(account.player, holder->state.owner)) continue;
-                const auto [entry, added] = categories.emplace(row->bonus.stacking_category, row->deploy_delta);
-                if (!added && entry->second < row->deploy_delta) entry->second = row->deploy_delta;
-            }
+            held_deployments(landing.owner, [&](const CommandBonusProfile& row) {
+                if (!row.deploy_delta.raw()) return;
+                const auto [entry, added] = categories.emplace(row.bonus.stacking_category, row.deploy_delta);
+                if (!added && entry->second < row.deploy_delta) entry->second = row.deploy_delta;
+            });
             std::int64_t scale = math::Fixed::scale;
             for (const auto& [category, delta] : categories)
                 scale = std::max<std::int64_t>(0, scale + delta.raw());
@@ -1070,6 +1343,8 @@ core::Result<void> session_detail::Tick::land_reinforcements(std::vector<LiveUni
                 land.landings.erase(land.landings.begin() + static_cast<std::ptrdiff_t>(index));
             else ++index;
         };
+        // LR5-14: a lone unit's order off the transport carries the transport's heading, so it turns to that where its walk ended.
+        if (landing.phase_of() == session_detail::LandLandingPhase::unloading) face_as_transport(land, live, landing);
         // LR5-06/07: waiting. The delay passes at equality; then no overlapping transport that is landing or unloading.
         if (landing.phase_of() == session_detail::LandLandingPhase::waiting && tick - landing.created_frame >= rules.delay_frames) {
             const bool blocked = std::any_of(land.landings.begin(), land.landings.end(), [&](const session_detail::LandLanding& other) {

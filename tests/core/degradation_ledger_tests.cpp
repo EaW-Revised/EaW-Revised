@@ -718,6 +718,44 @@ void script_faults_by_layer(const std::filesystem::path& root) {
     check(find_class(deg::snapshot(), "EAWR-SCRIPT-0211", "unknown") != nullptr, "without mounted data a fault is unknown");
 }
 
+// #9189: a class can name every object with its detail, not only one example.
+void listed_objects_are_named_once() {
+    const auto record = [](const bool reversed) {
+        deg::reset_for_tests();
+        std::vector<std::pair<std::string, std::string>> rows{{"b.wav", "24-bit PCM"}, {"a.wav", "no fmt chunk"}, {"b.wav", "32-bit PCM"}};
+        if (reversed) std::reverse(rows.begin(), rows.end());
+        for (const auto& [object, detail] : rows) deg::record_listed("EAWR-A-0001", "stock", object, detail);
+        deg::record("EAWR-A-0001", "stock", "0-counted-only", "missing");
+        deg::record("EAWR-B-0001", "stock", "plain", "x");
+        return deg::snapshot();
+    };
+    const auto snapshot = record(false);
+    const auto* entry = find_class(snapshot, "EAWR-A-0001", "stock");
+    check(entry && entry->objects == 3 && entry->occurrences == 4, "listed objects count like any other");
+    check(entry && entry->listed == std::vector<deg::ListedObject>{{"a.wav", "no fmt chunk"}, {"b.wav", "24-bit PCM"}},
+        "each listed object is named once, with the smaller of its details, and a plain record is not listed");
+    const auto json = deg::summary_json(snapshot);
+    check(json.find("\"first_example\":{\"object\":\"0-counted-only\",\"detail\":\"missing\"},\"listed\":["
+                    "{\"object\":\"a.wav\",\"detail\":\"no fmt chunk\"},{\"object\":\"b.wav\",\"detail\":\"24-bit PCM\"}]}") != std::string::npos,
+        "the summary names them");
+    check(json.find("\"object\":\"plain\",\"detail\":\"x\"}}") != std::string::npos, "a class without listed objects has no such field");
+    check(deg::summary_json(record(true)).find(json.substr(json.find("\"totals\""))) != std::string::npos, "the order of the records does not matter");
+
+    for (const bool reversed : {false, true}) {
+        deg::reset_for_tests();
+        for (std::size_t i = 0; i <= deg::listed_limit; ++i) {
+            const auto number = std::to_string(1000 + (reversed ? deg::listed_limit - i : i));
+            deg::record_listed("EAWR-A-0001", "stock", number, "d");
+        }
+        const auto full = deg::snapshot();
+        const auto* many = find_class(full, "EAWR-A-0001", "stock");
+        check(many && many->objects == deg::listed_limit + 1 && many->listed.size() == deg::listed_limit
+                && many->listed.front().object == "1000" && many->listed.back().object == std::to_string(999 + deg::listed_limit),
+            "the list is bounded, keeps the smallest names in any order, and the count goes on");
+    }
+    deg::reset_for_tests();
+}
+
 } // namespace
 
 int main(const int argc, char** argv) {
@@ -741,6 +779,7 @@ int main(const int argc, char** argv) {
     overlay_line_text();
     script_faults_by_layer(root / "fault-layers");
     objects_are_counted_exactly();
+    listed_objects_are_named_once();
     session_copy_failures_are_reported(root / "user-failures");
     long_roots_never_lose_a_copy_silently(root / "long");
     prune_needs_a_complete_listing(root / "prune");

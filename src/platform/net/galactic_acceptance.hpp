@@ -254,7 +254,7 @@ private:
     std::ofstream hashes_, costs_, trace_, walls_;
     std::vector<std::uint64_t> save_ticks_;
     std::size_t saves_sent_{};
-    bool save_sent_{}, auto_resolve_{};
+    bool auto_resolve_{};
     std::vector<sim::galactic::Seat> roster_;
     std::shared_ptr<const sim::galactic::GalacticSnapshot> last_snapshot_;
     std::map<sim::SeatCommandKey, net::SeatInput> pending_;

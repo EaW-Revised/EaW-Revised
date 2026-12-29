@@ -65,8 +65,8 @@ def overlay_from_sources(sources, campaign, output, ai_controller=None):
         raise ValueError("campaign XML path escapes overlay")
     target.parent.mkdir(parents=True, exist_ok=True)
     ET.ElementTree(tree).write(target, encoding="utf-8", xml_declaration=True)
-    (destination / "Data").mkdir(exist_ok=True)
-    (destination / "Data" / "MegaFiles.xml").write_text("<Mega_Files><File>Absent.meg</File></Mega_Files>", encoding="utf-8")
+    # Loose files only, without a MegaFiles.xml (ML-09): a mod's own list replaces the game's, so the
+    # expansion's archives, and with them its campaigns, would not be mounted.
     return destination
 
 

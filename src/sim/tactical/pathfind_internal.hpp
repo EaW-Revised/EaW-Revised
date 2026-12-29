@@ -43,9 +43,8 @@ constexpr Fixed nine_tenths = ratio(9, 10);
 constexpr Fixed probe_step = whole(10);
 constexpr Fixed probe_limit = whole(180);
 constexpr Fixed degrees_per_radian_turn = whole(360); // turns -> degrees
-// PC-06 (project, #520): the bounded search's cap on FoC's first try, the try from which its
-// estimate is weighted (FoC's third) and that weight.
-constexpr std::uint32_t bounded_first_expansions = 500;
+// PC-06 (project, #520): the try from which the bounded search weights its estimate (FoC's
+// third) and that weight.
 constexpr std::uint32_t bounded_weighted_try = 2;
 constexpr Fixed bounded_estimate_weight = ratio(21, 20);
 
@@ -153,6 +152,7 @@ struct Box {
 // rectangle meets each cell. A leaf whose rectangle meets a query's meets one of the query's
 // cells, so the grid's candidates hold every leaf the prefilter keeps.
 struct BoxIndex {
+    Fixed largest_room{};
     std::vector<Box> boxes;
     std::vector<std::pair<std::uint64_t, std::uint32_t>> cells; // (cell, leaf), ascending; empty: no grid
     std::vector<std::uint32_t> wide;                            // leaves over too many cells, always candidates
@@ -183,6 +183,56 @@ private:
 [[nodiscard]] core::Result<std::uint8_t> movement_collision_filter(Boxes& boxes, const CollisionWorld& world,
     const Footprint& footprint, EntityId entity, std::uint64_t tick, Vec3 position, Vec3 destination, bool through_hazards);
 
+// AV-03, LR6-16. The tracked footprint and the query both change their
+// directional reach from one end of the segment to the other.
+template <typename Facing>
+[[nodiscard]] inline bool linear_intersection(Calc& calc, const LinearQuery& query, const TrackedLeaf& leaf,
+    const Vec2 from, const Vec2 to, const Vec2 p0, const Vec2 p1, Facing&& facing) {
+    const Fixed query_reach = std::max(query.x_extent, query.y_extent);
+    const Vec2 relative = minus(calc, from, p0);
+    const Vec2 motion = minus(calc, minus(calc, to, from), minus(calc, p1, p0));
+    const Fixed motion_square = calc.dot(motion.x, motion.y, motion.x, motion.y);
+    const Fixed along = calc.dot(relative.x, relative.y, motion.x, motion.y);
+    // An early miss, the same bits (#520): the test below hits only where the relative position
+    // comes within the blended reach sum, and a reach is at most the footprint's larger extent.
+    // A closest approach more than one unit beyond the extents' sum keeps its quadratic above
+    // 2 R + 1 units^2 on [0, 1], far above its Q24 roundings (under 2^-22), so it misses too.
+    Fixed nearest{};
+    if (along.raw() < 0 && motion_square.raw() > 0) nearest = std::min(whole(1), calc.div(calc.neg(along), motion_square));
+    const Fixed closest_x = calc.add(relative.x, calc.mul(motion.x, nearest));
+    const Fixed closest_y = calc.add(relative.y, calc.mul(motion.y, nearest));
+    const Fixed limit = calc.add(calc.add(query_reach, std::max(leaf.x_extent, leaf.y_extent)), whole(1));
+    if (calc.dot(closest_x, closest_y, closest_x, closest_y) > calc.mul(limit, limit)) return false;
+    const Vec2& query_facing = facing();
+    const Vec2 dir0 = unit(calc, minus(calc, leaf.start, from));
+    const Vec2 dir1 = unit(calc, minus(calc, leaf.end, to));
+    const Fixed reach0 = calc.add(reach(calc, dir0, query_facing, query.x_extent, query.y_extent),
+        reach(calc, dir0, leaf.facing, leaf.x_extent, leaf.y_extent));
+    const Fixed reach1 = calc.add(reach(calc, dir1, query_facing, query.x_extent, query.y_extent),
+        reach(calc, dir1, leaf.facing, leaf.x_extent, leaf.y_extent));
+    const Fixed growth = calc.sub(reach1, reach0);
+    // |relative + t motion| = reach0 + t growth: a t^2 + b t + c = 0.
+    const Fixed a = calc.sub(motion_square, calc.mul(growth, growth));
+    const Fixed b = calc.mul(whole(2), calc.sub(along, calc.mul(reach0, growth)));
+    const Fixed c = calc.sub(calc.dot(relative.x, relative.y, relative.x, relative.y), calc.mul(reach0, reach0));
+    const Fixed at_end = calc.add(calc.add(a, b), c);
+    bool hit = false;
+    if (a.raw() == 0) {
+        hit = c.raw() <= 0 || at_end.raw() <= 0;
+    } else if (a.raw() > 0) {
+        // Convex: the roots must overlap [0, 1].
+        if (discriminant_sign(calc, a, b, c) > 0) {
+            const Fixed twice = calc.mul(whole(2), a);
+            const Fixed vertex = calc.neg(b); // t* = -b / 2a
+            hit = c.raw() <= 0 || at_end.raw() <= 0 || (vertex.raw() > 0 && vertex < twice);
+        }
+    } else {
+        // Concave: a miss needs [0, 1] strictly inside the roots.
+        hit = discriminant_sign(calc, a, b, c) <= 0 || c.raw() < 0 || at_end.raw() < 0;
+    }
+    return hit;
+}
+
 // the query's clipped positions; the leaves move over their window [window_start,
 // window_end] and are placed at the query's full frames. `facing()` is the query's facing and
 // the window fractions are computed at the first exact test only (#520): the prefilter
@@ -193,10 +243,11 @@ template <typename Facing>
     const Fixed window_end, PathSearchStats& stats, Facing&& facing) {
     ++stats.windows;
     const Fixed query_reach = std::max(query.x_extent, query.y_extent);
-    const Fixed low_x = calc.sub(std::min(from.x, to.x), query_reach);
-    const Fixed low_y = calc.sub(std::min(from.y, to.y), query_reach);
-    const Fixed high_x = calc.add(std::max(from.x, to.x), query_reach);
-    const Fixed high_y = calc.add(std::max(from.y, to.y), query_reach);
+    const Fixed broad = query.parking ? calc.add(query_reach, index.largest_room) : query_reach;
+    const Fixed low_x = calc.sub(std::min(from.x, to.x), broad);
+    const Fixed low_y = calc.sub(std::min(from.y, to.y), broad);
+    const Fixed high_x = calc.add(std::max(from.x, to.x), broad);
+    const Fixed high_y = calc.add(std::max(from.y, to.y), broad);
     bool timed = false;
     Fixed t0{};
     Fixed t1 = whole(1);
@@ -209,6 +260,13 @@ template <typename Facing>
             continue;
         }
         ++stats.leaves;
+        if (query.parking && leaf.parking_room.raw() > 0) {
+            const auto sum = calc.add(query_reach, leaf.parking_room);
+            const auto delta = minus(calc, from, leaf.start);
+            if (calc.abs(delta.x) < sum && calc.abs(delta.y) < sum && calc.length(delta.x, delta.y) < sum)
+                hits = static_cast<std::uint8_t>(hits | leaf.collision);
+            continue;
+        }
         // The tree's rectangle prefilter; with reach >= every blended reach it never drops a hit.
         const Box& box = index.boxes[candidate];
         if (box.high_x < low_x || box.low_x > high_x || box.high_y < low_y || box.low_y > high_y) continue;
@@ -221,48 +279,7 @@ template <typename Facing>
         timed = true;
         const Vec2 p0 = lerp(calc, leaf.start, leaf.end, t0);
         const Vec2 p1 = lerp(calc, leaf.start, leaf.end, t1);
-        const Vec2 relative = minus(calc, from, p0);
-        const Vec2 motion = minus(calc, minus(calc, to, from), minus(calc, p1, p0));
-        const Fixed motion_square = calc.dot(motion.x, motion.y, motion.x, motion.y);
-        const Fixed along = calc.dot(relative.x, relative.y, motion.x, motion.y);
-        // An early miss, the same bits (#520): the test below hits only where the relative position
-        // comes within the blended reach sum, and a reach is at most the footprint's larger extent.
-        // A closest approach more than one unit beyond the extents' sum keeps its quadratic above
-        // 2 R + 1 units^2 on [0, 1], far above its Q24 roundings (under 2^-22), so it misses too.
-        Fixed nearest{};
-        if (along.raw() < 0 && motion_square.raw() > 0) nearest = std::min(whole(1), calc.div(calc.neg(along), motion_square));
-        const Fixed closest_x = calc.add(relative.x, calc.mul(motion.x, nearest));
-        const Fixed closest_y = calc.add(relative.y, calc.mul(motion.y, nearest));
-        const Fixed limit = calc.add(calc.add(query_reach, std::max(leaf.x_extent, leaf.y_extent)), whole(1));
-        if (calc.dot(closest_x, closest_y, closest_x, closest_y) > calc.mul(limit, limit)) continue;
-        const Vec2& query_facing = facing();
-        const Vec2 dir0 = unit(calc, minus(calc, leaf.start, from));
-        const Vec2 dir1 = unit(calc, minus(calc, leaf.end, to));
-        const Fixed reach0 = calc.add(reach(calc, dir0, query_facing, query.x_extent, query.y_extent),
-            reach(calc, dir0, leaf.facing, leaf.x_extent, leaf.y_extent));
-        const Fixed reach1 = calc.add(reach(calc, dir1, query_facing, query.x_extent, query.y_extent),
-            reach(calc, dir1, leaf.facing, leaf.x_extent, leaf.y_extent));
-        const Fixed growth = calc.sub(reach1, reach0);
-        // |relative + t motion| = reach0 + t growth: a t^2 + b t + c = 0.
-        const Fixed a = calc.sub(motion_square, calc.mul(growth, growth));
-        const Fixed b = calc.mul(whole(2), calc.sub(along, calc.mul(reach0, growth)));
-        const Fixed c = calc.sub(calc.dot(relative.x, relative.y, relative.x, relative.y), calc.mul(reach0, reach0));
-        const Fixed at_end = calc.add(calc.add(a, b), c);
-        bool hit = false;
-        if (a.raw() == 0) {
-            hit = c.raw() <= 0 || at_end.raw() <= 0;
-        } else if (a.raw() > 0) {
-            // Convex: the roots must overlap [0, 1].
-            if (discriminant_sign(calc, a, b, c) > 0) {
-                const Fixed twice = calc.mul(whole(2), a);
-                const Fixed vertex = calc.neg(b); // t* = -b / 2a
-                hit = c.raw() <= 0 || at_end.raw() <= 0 || (vertex.raw() > 0 && vertex < twice);
-            }
-        } else {
-            // Concave: a miss needs [0, 1] strictly inside the roots.
-            hit = discriminant_sign(calc, a, b, c) <= 0 || c.raw() < 0 || at_end.raw() < 0;
-        }
-        if (hit) hits = static_cast<std::uint8_t>(hits | leaf.collision);
+        if (linear_intersection(calc, query, leaf, from, to, p0, p1, facing)) hits = static_cast<std::uint8_t>(hits | leaf.collision);
     }
     return hits;
 }
@@ -316,7 +333,8 @@ template <typename Facing>
 
 [[nodiscard]] Vec2 open_position(Calc& calc, Work& work, Boxes& boxes, const AvoidanceRules& rules, const Footprint& footprint,
     const CollisionWorld& world, const EntityId entity, const Fixed now, const Vec2 position, const Vec2 destination,
-    const std::span<const EntityId> ignore_group = {}, std::uint8_t filter = collision_all);
+    const std::span<const EntityId> ignore_group = {}, std::uint8_t filter = collision_all,
+    std::span<const std::pair<math::Vec3, Fixed>> placed = {});
 
 [[nodiscard]] std::uint8_t context_filter(Calc& calc, Work& work, Boxes& boxes, const CollisionWorld& world,
     const Footprint& footprint, EntityId entity, Fixed now, Vec2 position, Vec2 destination, bool through_hazards);

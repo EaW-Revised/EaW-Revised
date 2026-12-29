@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <iostream>
+#include <limits>
 #include <optional>
 #include <string>
 #include <vector>
@@ -85,7 +86,51 @@ std::vector<eawr::sim::EntityId> structures(const eawr::campaign::GameSession& g
 }
 Fixed credits(const eawr::campaign::GameSession& game) { return game.galaxy().snapshot()->player_economy()->players[1].credits; }
 
+// A human landing scans the passengers in order. An unlisted ability cannot claim the landing.
+void human_landing(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
+    for (const auto kind : {gc::AbilityKind::structure_sabotage, gc::AbilityKind::superweapon_hack}) {
+        for (const bool with_second : {false, true}) {
+            auto config = setup();
+            const auto parent = saboteur(config), planet = config.planets[0].id;
+            constexpr eawr::sim::EntityId first = 60000;
+            config.fleets[1].members[0].type = 2000;
+            config.census->objects[1].original_type = config.census->objects[1].current_type = 2000;
+            config.fleet_control->types.push_back({2000, true, true, false});
+            config.fleet_control->types.push_back({2001, false, true, false});
+            config.control->types.push_back({2000, 0, false, false});
+            config.control->types.push_back({2001, 0, false, false});
+            auto& movement = ability_fixture::add_movement(config);
+            movement.types[1].transport = true;
+            movement.contents = {{parent, {{first, 2001}}}};
+            config.census->objects.push_back(ability_fixture::census_actor(first, 2001, 2, planet, parent));
+            if (with_second) {
+                movement.contents.front().children.push_back({second_saboteur, 1000});
+                config.census->objects.push_back(ability_fixture::census_actor(second_saboteur, 1000, 2, planet, parent));
+            }
+            auto& host = *config.ability_host;
+            host.profiles.front().ground_activated = {gc::AbilityKind::structure_sabotage};
+            host.activated_hack_abilities = {"HACK"};
+            auto& unlisted = host.profiles.emplace_back();
+            unlisted.type = 2001; unlisted.has_market = false; unlisted.ground_activated = {kind};
+            if (kind == gc::AbilityKind::structure_sabotage) unlisted.sabotage = gc::SabotageAbilityProfile{"OTHER", true, f(2)};
+            else unlisted.hack = gc::HackAbilityProfile{"OTHER", true};
+
+            auto world = take(gc::GalacticSession::create(config));
+            take(world.land_native_transports(2, config.fleets[1].id));
+            const auto snapshot = world.snapshot();
+            const auto& menus = world.ability_state()->preparations;
+            if (with_second) expect(menus.size() == 1 && menus.front().actor == second_saboteur && menus.front().open,
+                "an unlisted passenger leaves the landing to the listed saboteur");
+            else expect(menus.empty() && std::none_of(snapshot->events().begin(), snapshot->events().end(),
+                [](const auto& event) { return event.kind == gc::GalacticEventKind::command_rejected; }),
+                "a lone unlisted passenger lands without a menu or rejection");
+            hashes.push_back(take(world.step(pool)).state_hash.get());
+        }
+    }
+}
+
 void cases(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
+    human_landing(pool, hashes);
     {   // Choice list, forged capability, restore, success.
         const auto config = setup(); auto game = take(eawr::campaign::GameSession::create(config));
         const auto first = prepare(game, saboteur(config), config, pool, hashes);
@@ -156,6 +201,18 @@ void cases(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& h
         hashes.push_back(take(game.step(pool)).state_hash.get());
         expect(game.galaxy().ability_state()->preparations.empty(), "an ability outside Activated_Sabotage_Ability_Names is refused");
     }
+    {   // #13514: a structure whose price is too large for our numbers stays listed and cannot be bought; the one beside it can.
+        auto config = setup(); config.ability_host->sabotage_costs[1].cost = Fixed::from_raw(std::numeric_limits<std::int64_t>::max());
+        auto game = take(eawr::campaign::GameSession::create(config));
+        const auto first = prepare(game, saboteur(config), config, pool, hashes);
+        const auto menu = game.galaxy().ability_state()->preparations.at(0);
+        expect(menu.target_choices.size() == 3 && menu.target_choices[1].target == 9002
+            && menu.target_choices[1].price.raw() == std::numeric_limits<std::int64_t>::max() && first.price == f(100), "the structure without a price stays listed");
+        order(game, 2, gc::ExecutePreparedAbility{gc::prepared_ability(menu, 1)}); hashes.push_back(take(game.step(pool)).state_hash.get());
+        expect(structures(game).size() == 4 && credits(game) == f(1000), "it cannot be bought");
+        order(game, 3, gc::ExecutePreparedAbility{first}); hashes.push_back(take(game.step(pool)).state_hash.get());
+        expect(structures(game).size() == 3 && credits(game) == f(900), "the structure beside it is sabotaged");
+    }
     {   // The price helper is the fixture's: one shared escalation (WGCH-28).
         expect(take(gc::hero_actions::sabotage_price(f(100), f(2), 3)) == f(800), "escalation is cost times factor to the prior count");
     }
@@ -166,7 +223,7 @@ void cases(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& h
 void capture(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
     using Notice = gc::GalacticFeedbackNotice;
     const auto generic_on = [](std::optional<bool> flag) {
-        auto config = setup(); config.ability_host->profiles[0].named = false;
+        auto config = setup(); config.ability_host->profiles[0].named = false; config.ability_host->generic_hero_types = {1000};
         for (const auto& planet : config.planets) config.ability_host->theft_planets.push_back({planet.id, {}, {}, {}, flag});
         ability_fixture::add_observer(config, 2, {1000, 2000, 2001, 2002});
         config.observer->human_observers = {1, 2}; config.observer->solo_reference_human = 0;
@@ -209,8 +266,8 @@ void capture(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>&
         order_sabotage(game, config);
         expect(game.galaxy().ability_state()->preparations.size() == 1 && alive(game, saboteur(config)), "a planet without the flag opens the menu");
     }
-    {   // A named saboteur is not captured.
-        auto config = generic_on(true); config.ability_host->profiles[0].named = true;
+    {   // A named saboteur without the generic mark is not captured.
+        auto config = generic_on(true); config.ability_host->profiles[0].named = true; config.ability_host->generic_hero_types.clear();
         auto game = take(eawr::campaign::GameSession::create(config)); order_sabotage(game, config);
         expect(game.galaxy().ability_state()->preparations.size() == 1 && alive(game, saboteur(config)), "a named saboteur opens the menu");
     }
@@ -394,6 +451,12 @@ eawr::campaign::GameSession land_saboteur(const gc::GalacticSetup& config, const
 void computer_route(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
     using Ids = std::vector<eawr::sim::EntityId>;
     const Ids all{9001, 9002, 9003, 9004};
+    {
+        auto config = computer_setup();
+        config.ability_host->activated_sabotage_abilities = {"OTHER"};
+        const auto game = land_saboteur(config, pool, hashes);
+        expect(structures(game).size() == all.size() - 1, "a computer player sabotages on landing even when the name is unlisted");
+    }
     const auto drawn = [&](const std::int64_t money, const Ids& allowed) {
         std::vector<Ids::value_type> seen;
         for (std::uint64_t seed = 1; seed <= 32; ++seed) {
@@ -415,6 +478,29 @@ void computer_route(const eawr::sim::PartitionExecutor& pool, std::vector<std::s
     drawn(1000, all);
     drawn(60, {9002, 9004});
     drawn(0, {9004});
+    // #13528 (WGCH-31): the planet captures a saboteur by the generic mark alone, on a human's menu route and on this one.
+    for (const auto flag : {std::optional<bool>{}, std::optional<bool>{false}, std::optional<bool>{true}})
+        for (const bool named : {false, true}) for (const bool generic : {false, true}) {
+            const std::string who = std::string(named ? generic ? " (both marks" : " (named only" : generic ? " (generic only" : " (neither mark")
+                + (flag ? *flag ? ", flag set)" : ", flag unset)" : ", flag absent)");
+            for (const bool human : {true, false}) {
+                auto config = human ? setup() : computer_setup();
+                config.ability_host->profiles[0].named = named;
+                if (generic) config.ability_host->generic_hero_types = {1000};
+                for (const auto& planet : config.planets) config.ability_host->theft_planets.push_back({planet.id, {}, {}, {}, flag});
+                const bool captured = generic && flag.value_or(false);
+                auto game = take(eawr::campaign::GameSession::create(config));
+                if (human && captured) order(game, 1, gc::PrepareGalacticAbility{saboteur(config), config.planets[0].id, gc::AbilityKind::structure_sabotage});
+                else if (human) order(game, 2, gc::ExecutePreparedAbility{prepare(game, saboteur(config), config, pool, hashes)});
+                else order(game, 1, gc::DeployGroundAbility{saboteur(config), config.planets[0].id});
+                hashes.push_back(take(game.step(pool)).state_hash.get());
+                const auto& results = game.galaxy().ability_state()->results;
+                expect(results.size() == 1 && results[0].outcome == (captured ? gc::AbilityOutcome::refused : gc::AbilityOutcome::purchased),
+                    "the saboteur is captured or acts" + who);
+                expect(structures(game).size() == (captured ? 4U : 3U) && credits(game) == f(human && !captured ? 900 : 1000),
+                    "a captured saboteur destroys nothing and pays nothing" + who);
+            }
+        }
     {   // Nothing it can afford: nobody acts and the saboteur stays.
         auto config = computer_setup(); config.player_economy->players[1].credits = f(10);
         std::erase_if(config.production->planets[0].objects, [](const auto& object) { return object.id == 9004; });
@@ -426,7 +512,7 @@ void computer_route(const eawr::sim::PartitionExecutor& pool, std::vector<std::s
         for (const std::int64_t money : {1000, 0}) {
             auto config = computer_setup(); config.player_economy->players[1].credits = f(money);
             std::erase_if(config.production->planets[0].objects, [](const auto& object) { return object.id == 9004; });
-            config.ability_host->profiles[0].named = false;
+            config.ability_host->profiles[0].named = false; config.ability_host->generic_hero_types = {1000};
             gc::TheftPlanet row; row.planet = config.planets[0].id; row.auto_capture_minor = true;
             config.ability_host->theft_planets = {row};
             const auto game = land_saboteur(config, pool, hashes);
@@ -447,6 +533,46 @@ void computer_route(const eawr::sim::PartitionExecutor& pool, std::vector<std::s
         const auto next = take(game.step(pool)).state_hash.get();
         expect(take(restored.session.step(pool)).state_hash.get() == next, "the restored game steps to the same state");
         hashes.push_back(next);
+    }
+}
+// WGUI-187-S8, WGCH-135: a computer player's sabotage tells the planet's owner alone which hero destroyed which structure where.
+// A human saboteur's paid sabotage and a planet without a human owner tell nobody, and listening leaves the state as it is.
+void victim_line(const eawr::sim::PartitionExecutor& pool, std::vector<std::string>& hashes) {
+    using Notice = gc::GalacticFeedbackNotice;
+    constexpr auto bystander = ability_fixture::neutral_player; // a second human seat that owns no planet
+    enum class Case { computer, human, unwatched };
+    for (const auto which : {Case::computer, Case::human, Case::unwatched}) {
+        auto config = which == Case::human ? setup() : computer_setup();
+        auto& observer = ability_fixture::add_observer(config, 1, {1000, 2000, 2001, 2002});
+        observer.solo_reference_human = 0;
+        if (which == Case::computer) observer.human_observers = {1, bystander};
+        else if (which == Case::human) observer.human_observers = {1, 2};
+        else observer.human_observers = {bystander};
+        const auto here = config.planets[0].id;
+        std::vector<Notice> lines;
+        std::vector<std::string> states;
+        for (const bool listening : {true, false}) {
+            auto game = take(eawr::campaign::GameSession::create(config));
+            if (listening) game.set_feedback_notice_handler([&](const auto& notice) {
+                if (notice.kind == Notice::Kind::advisor_line) lines.push_back(notice); });
+            std::vector<std::string> scratch;
+            if (which == Case::human) order(game, 2, gc::ExecutePreparedAbility{prepare(game, saboteur(config), config, pool, scratch)});
+            else order(game, 1, gc::DeployGroundAbility{saboteur(config), here});
+            states.push_back(take(game.step(pool)).state_hash.get());
+            const auto left = structures(game);
+            expect(left.size() == 3, "the sabotage was carried out");
+            if (!listening || which != Case::computer) continue;
+            gc::TypeId destroyed{};
+            for (const auto& object : config.production->planets[0].objects)
+                if (std::find(left.begin(), left.end(), object.id) == left.end()) destroyed = object.type;
+            expect(lines.size() == 1 && lines[0].player == 1 && lines[0].advisor == Notice::Advisor::sabotage_victim
+                && lines[0].ability == gc::AbilityKind::structure_sabotage && lines[0].planet == here && lines[0].actor_type == 1000
+                && lines[0].target_type == destroyed && lines[0].colour_player == 2,
+                "the planet's owner alone reads which hero sabotaged which structure on which planet");
+        }
+        if (which != Case::computer) expect(lines.empty(), "a human's sabotage and a planet without a human owner name no line");
+        expect(states[0] == states[1], "the line does not change the state");
+        hashes.push_back(states[0]);
     }
 }
 // WGCH-77 / WGCH-134: a computer player's sabotage tells every player's plots that the hero landed. A human's, paid through the
@@ -470,9 +596,9 @@ void landing_story(const eawr::sim::PartitionExecutor& pool, std::vector<std::st
 int case_galactic_ability_sabotage_tests() {
     ability_fixture::arm_watchdog();
     try {
-        std::vector<std::string> baseline; eawr::platform::ThreadWorkerAdapter one(1); cases(one, baseline); capture(one, baseline); lifecycle(one, baseline); computer_route(one, baseline); landing_story(one, baseline); story_moments(one); map_effect(one);
+        std::vector<std::string> baseline; eawr::platform::ThreadWorkerAdapter one(1); cases(one, baseline); capture(one, baseline); lifecycle(one, baseline); computer_route(one, baseline); landing_story(one, baseline); victim_line(one, baseline); story_moments(one); map_effect(one);
         for (std::size_t workers : {2U, 4U, 8U}) {
-            eawr::platform::ThreadWorkerAdapter pool(workers); std::vector<std::string> hashes; cases(pool, hashes); capture(pool, hashes); voiced(pool, hashes); lifecycle(pool, hashes); computer_route(pool, hashes); landing_story(pool, hashes);
+            eawr::platform::ThreadWorkerAdapter pool(workers); std::vector<std::string> hashes; cases(pool, hashes); capture(pool, hashes); voiced(pool, hashes); lifecycle(pool, hashes); computer_route(pool, hashes); landing_story(pool, hashes); victim_line(pool, hashes);
             expect(hashes == baseline, "sabotage effects and restore hashes equal on 1/2/4/8");
         }
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }

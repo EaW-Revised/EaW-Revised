@@ -92,31 +92,40 @@ class GalacticBattleDialogRuntime(unittest.TestCase):
         self.assertEqual(clicked["battle_dialog"]["choices"], 1)
 
     def test_the_button_follows_the_chosen_state(self):
-        # #9635: staying out is the default state and says so; and the button reads the same for a seat that chose to watch.
+        # #9635: a seat that has not chosen has "Stay out" on its join prompt. #10375: a seat that watches has no prompt any
+        # more; its galaxy's banner names the battle and carries the button "Watch battle" instead.
         staying, _ = self.capture("battle-join")
-        watching, capture = self.capture("battle-join-spectating")
-        out, spectating = self.control(staying, "stay_out"), self.control(watching, "stay_out")
+        out = self.control(staying, "stay_out")
+        self.assertTrue(out["visible"])
         self.assertEqual(out["text"], "Stay out")
-        self.assertEqual(spectating["text"], "Stay out")
-        self.assertTrue(spectating["visible"])
-        self.assertEqual(out["rect"], spectating["rect"])
+        watching, capture = self.capture("battle-join-spectating")
+        self.assertFalse(any(row["visible"] for row in watching["battle_dialog"]["controls"]), "the prompt is gone")
+        banner = watching["pause_banner"]
+        self.assertEqual(banner["paused_banner"]["text"], "Battle in progress: Synthetic Alpha")
+        self.assertTrue(banner["resume_enabled"])
+        self.assertEqual(banner["resume_presses"], 0)
         self.assertTrue(capture.is_file())
-        clicked = self.click("battle-join-spectating", spectating)
-        self.assertEqual(clicked["battle_dialog"]["choices"], 1)
+        clicked = self.click("battle-join-spectating", {"rect": banner["resume_rect"]})
+        self.assertEqual(clicked["pause_banner"]["resume_presses"], 1)
+        # The press asks for the battle: it answers no prompt and does not resume the held galaxy as "Resume Game" would.
+        # (What the press opens needs a running battle: test_viewer_galactic_spectate_lan_runtime.)
+        self.assertEqual(clicked["battle_dialog"]["choices"], 0)
+        self.assertTrue(clicked["paused"])
 
     def test_stay_out_button_states_at_16_9_and_21_9(self):
-        # #9635 four-state pictures: default, hover, pressed, and the disabled press (error) of both states of the button,
-        # in a real 1600x900 (16:9) and a real 1680x720 (21:9) window.
+        # #9635 four-state pictures: default, hover, pressed, and the disabled press (error) of the prompt's button, in a real
+        # 1600x900 (16:9) and a real 1680x720 (21:9) window. A seat that watches has the galaxy's "Watch battle" instead
+        # (#10375), which is never disabled while it is offered.
         from PIL import Image
-        for fixture in ("battle-join", "battle-join-spectating"):
+        for fixture, name in (("battle-join", "stay_out"), ("battle-join-spectating", "EawrResumeGame")):
             for resolution in ((1600, 900), (1680, 720)):
-                for disabled in (False, True):
+                for disabled in (False, True) if name == "stay_out" else (False,):
                     with self.subTest(fixture=fixture, resolution=resolution, disabled=disabled):
                         directory = pathlib.Path(tempfile.mkdtemp(prefix="eawr-stayout-%s-%sx%s-" % (fixture, *resolution)))
                         driver, report = directory / "driver.gd", directory / "report.json"
-                        driver.write_text(STATE_DRIVER % ("true" if disabled else "false", json.dumps(str(directory).replace("\\", "/")),
-                                                          json.dumps(str(directory).replace("\\", "/")), json.dumps(str(directory).replace("\\", "/"))),
-                                          encoding="utf-8")
+                        target = json.dumps(str(directory).replace("\\", "/"))
+                        driver.write_text((STATE_DRIVER % ("true" if disabled else "false", target, target, target))
+                                          .replace('"stay_out"', json.dumps(name)), encoding="utf-8")
                         command = [os.environ["EAWR_GODOT_EXECUTABLE"], "--resolution", "%sx%s" % resolution,
                                    "--path", str(support.ROOT / "apps/viewer/project"), "--script", str(driver), "--",
                                    "--eawr-galactic", "synthetic", "--eawr-galactic-hud-fixture",
@@ -126,11 +135,22 @@ class GalacticBattleDialogRuntime(unittest.TestCase):
                         result = subprocess.run(command, cwd=support.ROOT, capture_output=True, text=True, timeout=300)
                         (directory / "viewer.log").write_text(result.stdout + result.stderr, encoding="utf-8")
                         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-                        dialog = json.loads(report.read_text(encoding="utf-8"))["battle_dialog"]
-                        button = next(row for row in dialog["controls"] if row["name"] == "stay_out")
-                        self.assertTrue(button["visible"])
-                        self.assertEqual(button["text"], "Stay out")
-                        x, y, width, height = button["rect"]
+                        data = json.loads(report.read_text(encoding="utf-8"))
+                        dialog = data["battle_dialog"]
+                        if name == "stay_out":
+                            button = self.control(data, name)
+                            self.assertTrue(button["visible"])
+                            self.assertEqual(button["text"], "Stay out")
+                            x, y, width, height = button["rect"]
+                        else:
+                            banner = data["pause_banner"]
+                            self.assertEqual(banner["paused_banner"]["text"], "Battle in progress: Synthetic Alpha")
+                            self.assertTrue(banner["resume_enabled"])
+                            x, y, width, height = banner["resume_rect"]
+                            self.assertGreater(width, 0)
+                            self.assertGreater(height, 0)
+                            self.assertGreaterEqual(x, 0)
+                            self.assertGreaterEqual(y, 0)
                         self.assertLessEqual(x + width, resolution[0])
                         self.assertLessEqual(y + height, resolution[1])
                         if disabled:

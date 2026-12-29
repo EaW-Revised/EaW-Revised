@@ -29,14 +29,12 @@ constexpr std::array<ProductionDomain, 2> layers{ProductionDomain::ground, Produ
 
 void GalacticSession::set_ability_story_handler(AbilityStoryHandler handler) { impl_->ability_story_handler = std::move(handler); }
 
-// WGCH-77/97: a corrupted planet, the authored routing, an enabled service and a non-allied target allegiance.
+// WGCH-77/97: a corrupted planet, an enabled service and a non-allied target allegiance.
 bool GalacticSession::Impl::sabotage_admitted(const CensusObject& actor, const PlanetId planet) const {
     const auto* profile = find(setup.ability_host->profiles, actor.current_type, [](const auto& r) { return r.type; });
     const auto* service = find(ability_host->actors, actor.id, [](const auto& r) { return r.actor; });
     if (!profile || !profile->sabotage || !service || !service->sabotage_enabled || service->sabotage_cancelled
         || !control || !economy_corruption || !production) return false;
-    const auto& names = setup.ability_host->activated_sabotage_abilities;
-    if (std::find(names.begin(), names.end(), profile->sabotage->name) == names.end()) return false;
     const auto* surface = find(control->planets, planet, [](const auto& r) { return r.planet; });
     const auto* economic = find(economy_corruption->planets, planet, [](const auto& r) { return r.planet; });
     if (!surface || surface->destroyed || !economic || !planets.contains(planet)
@@ -50,13 +48,6 @@ bool GalacticSession::Impl::sabotage_admitted(const CensusObject& actor, const P
             if (relation.player == actor.owner && relation.other == target && relation.allied) return false;
     }
     return true;
-}
-
-// WGCH-31: a planet that authors no flag captures nothing, and a named actor is never captured.
-bool GalacticSession::Impl::sabotage_captures(const CensusObject& actor, const PlanetId planet) const {
-    const auto* original = find(setup.ability_host->profiles, actor.original_type, [](const auto& r) { return r.type; });
-    const auto* content = find(setup.ability_host->theft_planets, planet, [](const auto& r) { return r.planet; });
-    return original && !original->named && content && content->auto_capture_minor.value_or(false);
 }
 
 void GalacticSession::Impl::capture_saboteur(const CensusObject& actor, const PlanetId planet, const std::uint64_t preparation,
@@ -74,7 +65,7 @@ void GalacticSession::Impl::capture_saboteur(const CensusObject& actor, const Pl
             && parent != actor_records.end() && parent->second.combat_role == ActorCombatRole::transport)
             captured->removed_objects.push_back(actor.container);
     }
-    if (!ability_consumption_handler(*captured)) { failed = true; return; }
+    if (auto lost = ability_consumption_handler(*captured); !lost) return stop(lost.error());
     if (auto* retained = find(ability_host->preparations, actor.id, [](const auto& p) { return p.actor; })) retained->open = false;
     // "Refused" records that no structure was sabotaged; the settled event below is WGCH-31's true result.
     AbilityResult result{ability_host->next_request++, preparation, actor.id, planet, actor.owner, 0, AbilityOutcome::refused};
@@ -91,21 +82,23 @@ void GalacticSession::Impl::prepare_sabotage(const GameCommand& command, const C
     GalacticEvent event{tick, GalacticEventKind::command_rejected, command.key.seat, actor.id, command.key.sequence};
     const auto reject = [&] { event.reason = GalacticRejectReason::unknown_value; events.push_back(event); };
     if (!economy || !sabotage_admitted(actor, target)) return reject();
-    if (!find(economy->players, actor.owner, [](const auto& p) { return p.player; })) return reject();
+    const auto* account = find(economy->players, actor.owner, [](const auto& p) { return p.player; });
+    if (!account) return reject();
+    const auto* purchaser = find(economy_corruption->players, actor.owner, [](const auto& p) { return p.player; });
+    const bool direct = purchaser && !purchaser->human;
     const auto* profile = find(setup.ability_host->profiles, actor.current_type, [](const auto& r) { return r.type; });
+    const auto& names = setup.ability_host->activated_sabotage_abilities;
+    if (!direct && std::find(names.begin(), names.end(), profile->sabotage->name) == names.end()) return reject();
     const auto* surface = find(control->planets, target, [](const auto& r) { return r.planet; });
     const auto& row = production->planets[static_cast<std::size_t>(surface - control->planets.data())];
     // WGCH-27/31: a generic actor on a planet that auto-captures minor heroes is captured when it would act on a planet with a
     // special structure: scheduled and removed before any offer, price or menu.
-    if (sabotage_captures(actor, target) && std::any_of(row.objects.begin(), row.objects.end(), [](const auto& object) {
+    if (planet_captures(actor, target) && std::any_of(row.objects.begin(), row.objects.end(), [](const auto& object) {
             return object.kind == ProductionKind::structure && std::find(layers.begin(), layers.end(), object.domain) != layers.end(); }))
         return capture_saboteur(actor, target, 0, event, events);
     const auto* history = find(ability_host->sabotage_history, target, [](const auto& r) { return r.planet; });
     const auto prior = history ? history->count : 0U;
     // WGCH-77: a computer player's saboteur opens no menu. It draws one of the structures its credits cover and acts at once.
-    const auto* purchaser = find(economy_corruption->players, actor.owner, [](const auto& p) { return p.player; });
-    const auto* account = find(economy->players, actor.owner, [](const auto& p) { return p.player; });
-    const bool direct = purchaser && !purchaser->human;
     AbilityPreparation prepared; prepared.actor = actor.id; prepared.planet = target;
     prepared.kind = AbilityKind::structure_sabotage; prepared.open = true;
     // WGCH-97: ground specials first, then space; prices below one are not targets; escalation is per planet history.
@@ -118,9 +111,10 @@ void GalacticSession::Impl::prepare_sabotage(const GameCommand& command, const C
             continue;
         }
         auto price = hero_actions::sabotage_price(cost->cost, profile->sabotage->cost_factor, prior);
-        if (!price) continue; // past what credits can hold: nobody can pay it
-        if (direct && account->credits < price.value()) continue;
-        prepared.target_choices.push_back({object.id, 0, price.value(), Fixed{}, Fixed{}, true}); // WGCH-77: menu absence zero
+        // #13514: a price too large for our numbers disables the menu's row; a computer player only lists what it can afford.
+        const auto shown = price ? price.value() : unworkable_price;
+        if (direct && !affords(account->credits, shown)) continue;
+        prepared.target_choices.push_back({object.id, 0, shown, Fixed{}, Fixed{}, true}); // WGCH-77: menu absence zero
     }
     if (prepared.target_choices.empty()) return reject();
     std::uint32_t selected = 0;
@@ -128,7 +122,7 @@ void GalacticSession::Impl::prepare_sabotage(const GameCommand& command, const C
         // Preparation and execution each allocate one request in this command.
         if (ability_host->next_request >= std::numeric_limits<std::uint64_t>::max() - 1) return reject();
         auto draw = economy_draw(*economy_corruption, setup.seed);
-        if (!draw) { failed = true; return; }
+        if (!draw) return stop(draw.error());
         dirty[static_cast<std::size_t>(StateSection::economy_corruption)] = true;
         const auto count = static_cast<std::int64_t>(prepared.target_choices.size());
         selected = static_cast<std::uint32_t>(std::min(count - 1, draw.value().raw() * count / Fixed::scale));
@@ -145,10 +139,10 @@ void GalacticSession::Impl::prepare_sabotage(const GameCommand& command, const C
     events.push_back(event);
     // WST-113: the human player's own sabotage menu opened.
     if (const auto* issuer = seat(command.key.seat); ability_story_handler && issuer && issuer->kind == SeatKind::human)
-        if (auto told = ability_story_handler({AbilityStoryNotice::Kind::sabotage_opened, actor.owner, target, 0, {}}); !told) failed = true;
+        if (auto told = ability_story_handler({AbilityStoryNotice::Kind::sabotage_opened, actor.owner, target, 0, {}}); !told) stop(told.error());
 }
 
-bool GalacticSession::Impl::remove_sabotaged_structure(const std::size_t index, const ProductionObject structure,
+core::Result<void> GalacticSession::Impl::remove_sabotaged_structure(const std::size_t index, const ProductionObject structure,
     const PlayerId saboteur, const bool told) {
     auto& row = production->planets[index];
     const auto planet = row.planet;
@@ -165,15 +159,14 @@ bool GalacticSession::Impl::remove_sabotaged_structure(const std::size_t index, 
     const std::array<EntityId, 1> gone{structure.id};
     detach_observer_sources(gone);
     // WST-113: the sabotaged structure's type reaches the story after its removal and before the payment.
-    if (told && ability_story_handler
-        && !ability_story_handler({AbilityStoryNotice::Kind::structure_sabotaged, saboteur, planet, structure.type, {}}))
-        return false;
+    if (told && ability_story_handler)
+        if (auto heard = ability_story_handler({AbilityStoryNotice::Kind::structure_sabotaged, saboteur, planet, structure.type, {}}); !heard) return heard;
     if (ability_host) {
         const auto* history = find(ability_host->sabotage_history, planet, [](const auto& r) { return r.planet; });
         SabotageHistory updated{planet, (history ? history->count : 0U) + 1U};
         put(ability_host->sabotage_history, updated, [](const auto& r) { return r.planet; });
     }
-    return true;
+    return core::Result<void>::success();
 }
 
 core::Result<void> GalacticSession::sabotage_script_structure(const PlanetId planet, const EntityId structure) {
@@ -212,7 +205,8 @@ void GalacticSession::Impl::execute_sabotage(const GameCommand& command, const C
     // WGCH-77: a computer player only has to be able to afford the price, which its choice already checked. It pays nothing.
     const auto* buyer = economy_corruption ? find(economy_corruption->players, actor.owner, [](const auto& r) { return r.player; }) : nullptr;
     const bool paid_route = !buyer || buyer->human;
-    if (!account || !surface || prepared.price.raw() < 0 || (paid_route && account->credits < prepared.price)) return reject();
+    if (!account || !surface || prepared.price.raw() < 0 || prepared.price == unworkable_price
+        || (paid_route && account->credits < prepared.price)) return reject();
     const auto index = static_cast<std::size_t>(surface - control->planets.data());
     if (index >= production->planets.size() || production->planets[index].planet != prepared.planet) return reject();
     auto& row = production->planets[index];
@@ -225,27 +219,28 @@ void GalacticSession::Impl::execute_sabotage(const GameCommand& command, const C
     }
     if (!found) return reject();
     // WGCH-31: a menu left open in a save made before the capture existed does not get past it.
-    if (sabotage_captures(actor, prepared.planet)) return capture_saboteur(actor, prepared.planet, prepared.preparation, event, events);
+    if (planet_captures(actor, prepared.planet)) return capture_saboteur(actor, prepared.planet, prepared.preparation, event, events);
     const auto* history = find(ability_host->sabotage_history, prepared.planet, [](const auto& r) { return r.planet; });
     if (history && history->count == std::numeric_limits<std::uint32_t>::max()) return reject();
     auto defeat = prepare_ability_defeat(actor, prepared.absence, true);
     if (!defeat) return reject();
     auto balance = math::subtract(account->credits, prepared.price), delta = math::negate(prepared.price);
-    if (!balance || !delta) { failed = true; return; }
+    if (!balance || !delta) return stop(balance ? delta.error() : balance.error());
+    const auto structure_type = found->type; // the removal below frees the row
     // WGCH-29/30: the structure leaves first; payment, history and the actor follow only after removal.
-    if (!remove_sabotaged_structure(index, *found, actor.owner, paid_route)) { failed = true; return; }
+    if (auto removed = remove_sabotaged_structure(index, *found, actor.owner, paid_route); !removed) return stop(removed.error());
     if (paid_route) {
         if (credit_notification_handler) {
             auto notice = credit_notification_handler({CreditNotification::Kind::windfall, actor.owner, balance.value(), delta.value(), {}});
-            if (!notice) { failed = true; return; }
+            if (!notice) return stop(notice.error());
         }
         account->credits = balance.value(); dirty[static_cast<std::size_t>(StateSection::players)] = true;
     }
     // WGCH-77/134: only a computer player's route reports the landing; the human's paid menu route reports the structure alone.
     if (ability_story_handler && !paid_route)
-        if (auto told = ability_story_handler({AbilityStoryNotice::Kind::hero_landed, actor.owner, prepared.planet, actor.current_type, {}}); !told) { failed = true; return; }
+        if (auto told = ability_story_handler({AbilityStoryNotice::Kind::hero_landed, actor.owner, prepared.planet, actor.current_type, {}}); !told) return stop(told.error());
     auto consumed = ability_consumption_handler(*defeat);
-    if (!consumed) { failed = true; return; }
+    if (!consumed) return stop(consumed.error());
     if (auto* retained = find(ability_host->preparations, actor.id, [](const auto& p) { return p.actor; })) retained->open = false;
     AbilityResult result{ability_host->next_request++, prepared.preparation, actor.id, prepared.planet,
         actor.owner, 0, AbilityOutcome::purchased};
@@ -257,6 +252,14 @@ void GalacticSession::Impl::execute_sabotage(const GameCommand& command, const C
         prepared.planet, events.size(), !paid_route);
     const auto* saboteur = economy_corruption ? find(economy_corruption->players, actor.owner, [](const auto& p) { return p.player; }) : nullptr;
     show_ability_effect(AbilityKind::structure_sabotage, prepared.planet, events.size(), saboteur && !saboteur->human);
+    // WGUI-187-S8, WGCH-135: a computer player's sabotage is told to the player the planet now belongs to, by its text alone. An
+    // unowned planet has nobody to tell (recipient 0 would mean every human).
+    if (const auto victim = control->state[index].current_player; !paid_route && victim && victim != actor.owner) {
+        GalacticFeedbackNotice line{}; line.planet = prepared.planet; line.ability = AbilityKind::structure_sabotage;
+        line.advisor = GalacticFeedbackNotice::Advisor::sabotage_victim; line.colour_player = actor.owner;
+        line.actor_type = actor.current_type; line.target_type = structure_type;
+        advise(line, victim, events.size());
+    }
     event.kind = GalacticEventKind::ability_settled; event.value = prepared.preparation; events.push_back(event);
 }
 } // namespace eawr::sim::galactic

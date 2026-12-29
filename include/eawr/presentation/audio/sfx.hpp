@@ -499,9 +499,9 @@ struct MusicEvent final {
     std::string name;
     std::vector<std::string> files;
     double volume{1.0};
-    double fade_in_seconds{};
-    double fade_out_previous_seconds{};
-    bool loop{};
+    double fade_in_seconds{2.0};
+    double fade_out_previous_seconds{2.0};
+    bool loop{true};
     bool internal_loop{}; // WGP-26: stream loops even while the music service is starved.
 };
 [[nodiscard]] MusicEvent parse_music_event(std::string_view name, std::span<const Field> fields);

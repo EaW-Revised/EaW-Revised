@@ -35,6 +35,7 @@ int main(int argc, char* argv[]) {
         test_leech_hit_saturation();
         test_beam_autofire();
         test_arriving_beam_autofire();
+        test_departing_tractor_target();
         if (failures != 0) return EXIT_FAILURE;
         std::cout << "beam lifecycle contracts accepted\n";
         return EXIT_SUCCESS;
@@ -111,6 +112,7 @@ int main(int argc, char* argv[]) {
     test_script_hold_fire();
     test_script_layering();
     test_script_hide_arrival_show();
+    test_script_hyperspace_delay_hold();
     test_script_creation_reference();
     test_debug_creation_without_ledger();
     test_console_spawn_identity();
@@ -131,6 +133,7 @@ int main(int argc, char* argv[]) {
         test_overlapping_invulnerability();
     test_buzz_team_request();
     test_buzz_solo_craft();
+    test_departing_buzz_source();
     test_buzz_droids();
     test_hostile_buzz_droids();
     test_hero_beams();
@@ -139,6 +142,7 @@ int main(int argc, char* argv[]) {
     test_beam_autofire();
     test_concentrate_autofire();
     test_arriving_beam_autofire();
+    test_departing_tractor_target();
     test_banked_ability_geometry();
     test_hunt_destinations();
     test_hunt_ship_order();
@@ -154,6 +158,7 @@ int main(int argc, char* argv[]) {
     test_multipliers();
     test_damage_ability_limits();
     test_turbo_session();
+    test_instant_recharge();
     test_expiry_snapshot_keeps_timed_duration();
     test_end_causes();
     test_plan_signals();

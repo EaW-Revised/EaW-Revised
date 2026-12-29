@@ -249,6 +249,7 @@ GodotRenderer::Impl::~Impl() {
         if (silhouette.mark.is_valid()) rendering->free_rid(silhouette.mark);
         if (silhouette.draw.is_valid()) rendering->free_rid(silhouette.draw);
     }
+    if (silhouette_held_material_.is_valid()) rendering->free_rid(silhouette_held_material_);
     if (silhouette_mark_shader_.is_valid()) rendering->free_rid(silhouette_mark_shader_);
     if (silhouette_draw_shader_.is_valid()) rendering->free_rid(silhouette_draw_shader_);
     for (const auto& item : preparing_) {
@@ -433,6 +434,7 @@ void GodotRenderer::Impl::set_lighting(const GodotRenderer::LightingState& light
     // as they are: the pass over every resource and fog consumer is skipped, the light below is still updated.
     const bool materials_need = detail::materials_need_lighting(lighting_, lighting);
     const bool shadow_change = (lighting_ && lighting_->shadows) != lighting.shadows;
+    if (!lighting_ || lighting_->toward_light != lighting.toward_light) light_axis_stale_ = true;
     lighting_ = lighting;
     view_changed(*rendering); // how far a shadow reaches follows the light
     apply_translation_lighting();
@@ -527,6 +529,12 @@ void GodotRenderer::Impl::set_casts_shadows(const sim::AssetId asset_id, const b
     batch_mark_asset(asset_id);
 }
 
+void GodotRenderer::Impl::set_shadow_only(const sim::AssetId asset_id, const bool shadow_only) {
+    if (shadow_only) shadow_only_.insert(asset_id);
+    else shadow_only_.erase(asset_id);
+    batch_mark_asset(asset_id);
+}
+
 void GodotRenderer::Impl::set_camera(const FixedCamera& authored_camera) {
     // The Godot camera, its culling and the translated shaders see the depth range Godot can project (EAWR-RENDER-0009).
     FixedCamera camera = authored_camera;
@@ -559,10 +567,14 @@ void GodotRenderer::Impl::set_camera(const FixedCamera& authored_camera) {
             const Vector2 size = viewport->get_visible_rect().size;
             if (size.y > 0.0F) aspect = std::max(aspect, static_cast<float>(size.x / size.y));
         }
-        const std::array<float, 11> numbers{camera.eye[0], camera.eye[1], camera.eye[2], camera.target[0], camera.target[1],
-            camera.target[2], camera.up[0], camera.up[1], camera.up[2], camera.vertical_fov_degrees, aspect};
+        const std::array<float, 13> numbers{camera.eye[0], camera.eye[1], camera.eye[2], camera.target[0], camera.target[1],
+            camera.target[2], camera.up[0], camera.up[1], camera.up[2], camera.vertical_fov_degrees, aspect,
+            camera.near_plane, camera.far_plane};
         if (!view_cull_ || numbers != view_numbers_) {
             view_numbers_ = numbers;
+            reach_view_ = lighting::caster_reach::View{camera.eye, camera.target, camera.up,
+                std::tan(static_cast<double>(camera.vertical_fov_degrees) * 0.5 * 0.017453292519943295), static_cast<double>(aspect),
+                static_cast<double>(camera.near_plane), static_cast<double>(camera.far_plane)};
             view_cull_.emplace(camera.eye, camera.target, camera.up,
                 std::tan(camera.vertical_fov_degrees * 0.5F * 0.017453292519943295F), aspect);
             stream_wide_.emplace(camera.eye, camera.target, camera.up,
@@ -1022,6 +1034,10 @@ void GodotRenderer::clear_occlusion_silhouette(const sim::EntityId entity_id) {
     impl_->clear_occlusion_silhouette(entity_id);
 }
 
+void GodotRenderer::show_occlusion_silhouette(const sim::EntityId entity_id, const bool shown) {
+    impl_->show_occlusion_silhouette(entity_id, shown);
+}
+
 std::optional<std::uint32_t> GodotRenderer::occlusion_silhouette_of(const sim::EntityId entity_id) const {
     const auto found = impl_->silhouettes_.find(entity_id);
     if (found == impl_->silhouettes_.end()) return std::nullopt;
@@ -1136,6 +1152,19 @@ bool GodotRenderer::listing_loads(const sim::AssetId asset_id) const noexcept {
 
 void GodotRenderer::set_casts_shadows(const sim::AssetId asset_id, const bool casts) {
     impl_->set_casts_shadows(asset_id, casts);
+}
+
+GodotRenderer::LightAxisStats GodotRenderer::light_axis_stats() const { return impl_->light_axis_stats(); }
+GodotRenderer::CasterReachStats GodotRenderer::caster_reach_stats() const { return impl_->caster_reach_stats(); }
+void GodotRenderer::set_object_sphere(const sim::EntityId entity_id, const std::array<float, 4>& sphere) {
+    impl_->set_object_sphere(entity_id, sphere);
+}
+bool GodotRenderer::caster_left_out(const sim::EntityId entity_id) const {
+    const auto found = impl_->instances_.find(entity_id);
+    return found != impl_->instances_.end() && found->second.light_far;
+}
+void GodotRenderer::set_shadow_only(const sim::AssetId asset_id, const bool shadow_only) {
+    impl_->set_shadow_only(asset_id, shadow_only);
 }
 
 void GodotRenderer::set_play_uploads(const bool enabled) noexcept {

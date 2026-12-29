@@ -51,6 +51,16 @@ struct TexturePrefetchChoice final {
     return enabled && !attract;
 }
 
+// Whether the initial compose builds a ship type once for every player (SpacePopulation::Options::share_ship_builds). The
+// hidden `--eawr-ship-builds shared|per-pose` picks one for a comparison run, which then also prints the compose digest.
+struct ShipBuildsChoice final { bool share{true}, digest{}; };
+[[nodiscard]] inline ShipBuildsChoice choose_ship_builds(const std::span<const std::string> user_args) {
+    ShipBuildsChoice choice;
+    for (std::size_t i = 0; i + 1 < user_args.size(); ++i)
+        if (user_args[i] == "--eawr-ship-builds") choice = {user_args[i + 1] != "per-pose", true};
+    return choice;
+}
+
 // The space population runs the read-ahead for a live session only; a static --eawr-populate map keeps its plain textures.
 [[nodiscard]] constexpr bool population_uses_texture_prefetch(const bool live_session, const bool enabled) noexcept {
     return live_session && enabled;

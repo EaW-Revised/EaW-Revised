@@ -137,5 +137,36 @@ int main() {
     probe.texture(recipe.retained());
     check(probe.result.textures == 1 && probe.result.texture_capacity.texture_payload_bytes == 4,
         "fallback bytes must remain counted once and reloadable payload must count zero");
+    {
+        // #13161: an alpha-only texture that comes back from its file is the same upload under the same key.
+        assets::Texture alpha = original;
+        alpha.format = assets::PixelFormat::a8;
+        alpha.width = alpha.height = 2;
+        alpha.mips = {{2, 2, 2, {std::byte{0}, std::byte{85}, std::byte{170}, std::byte{255}}}};
+        const auto item = texture_item(alpha);
+        TextureRecipe streamed(alpha, [&](const assets::Source&) { return std::optional<assets::Texture>(alpha); }, item);
+        const auto uploaded = [](const assets::Texture& texture) {
+            const auto tail = texture_upload_tail(texture);
+            std::vector<std::byte> bytes(upload_chain_bytes(texture, 0, tail));
+            write_upload_chain(texture, 0, tail, bytes);
+            return bytes;
+        };
+        const auto first = uploaded(*streamed.retained());
+        streamed.uploaded();
+        check(!streamed.retained(), "an alpha-only texture releases its pixels like any other");
+        const auto back = streamed.read();
+        check(back && back->mips[0].bytes == alpha.mips[0].bytes && texture_item(*back).key == item.key
+                && texture_item(*back).check == item.check,
+            "it comes back with its stored bytes and its key");
+        const auto again = back ? uploaded(*back) : std::vector<std::byte>{};
+        check(first.size() == 8 && again == first && item.bytes == 8, "and gives the same device bytes");
+        bool black = again.size() == 8, stored = black;
+        for (std::size_t texel = 0; texel < again.size() / 2; ++texel) {
+            black = black && again[texel * 2] == std::byte{0};
+            stored = stored && again[texel * 2 + 1] == alpha.mips[0].bytes[texel];
+        }
+        check(black, "read back from its file, the colour of a model's alpha-only texture is black");
+        check(stored, "read back from its file, the alpha of a model's alpha-only texture is the stored one");
+    }
     return checks.finish();
 }

@@ -148,32 +148,38 @@ constexpr PageInfo pages[] = {
 
 constexpr int keyboard_page_count = 5;
 
-// RF-06: the Tweaks page's rows, one per RevisedFeatures.xml entry that has a row, in page order.
-constexpr std::array<std::pair<model::RevisedFeature, const char*>, 13> tweak_rows{{
-    {model::RevisedFeature::selection_hotkeys, "IDC_SELECTION_HOTKEYS"},
-    {model::RevisedFeature::hover_owner_names, "IDC_HOVER_OWNER_NAMES"},
-    {model::RevisedFeature::reinforcement_areas, "IDC_REINFORCEMENT_AREAS_ONLY_WHILE_PLACING"},
-    {model::RevisedFeature::animated_loading_background, "IDC_ANIMATED_LOADING_BACKGROUND"},
-    {model::RevisedFeature::fit_radar_to_galaxy, "IDC_FIT_RADAR_TO_GALAXY"},
-    {model::RevisedFeature::space_pauses_galactic, "IDC_SPACE_PAUSES_GALACTIC"},
-    {model::RevisedFeature::galactic_build_tray, "IDC_GALACTIC_BUILD_TRAY"},
-    {model::RevisedFeature::developer_console, "IDC_DEVELOPER_CONSOLE"},
-    {model::RevisedFeature::energy_bars, "IDC_SHOW_ENERGY_BARS"},
-    {model::RevisedFeature::pending_battle_retreat, "IDC_PENDING_RETREAT_BUTTON"},
-    {model::RevisedFeature::gc_battle_colours, "IDC_GC_BATTLE_COLOURS"},
-    {model::RevisedFeature::unit_icon_colours, "IDC_UNIT_ICON_COLOURS"},
-    {model::RevisedFeature::cursor_size, "IDC_CURSOR_SIZE"},
+// RF-06: the Tweaks page's rows, one per RevisedFeatures.xml entry that has a row, in page order: the check boxes first, then
+// the lists; in each group the battle rows, the galaxy rows and last the row for everything else.
+struct TweakRow final {
+    model::RevisedFeature feature;
+    const char* id;
+    const char* caption;
+    bool check; // a check box; otherwise a list with its own label (`id` + "_LABEL")
+};
+constexpr std::array<TweakRow, 13> tweak_rows{{
+    {model::RevisedFeature::energy_bars, "IDC_SHOW_ENERGY_BARS", "TEXT_EAWR_SHOW_ENERGY_BARS", true},
+    {model::RevisedFeature::hover_owner_names, "IDC_HOVER_OWNER_NAMES", "TEXT_EAWR_HOVER_OWNER_NAMES", true},
+    {model::RevisedFeature::reinforcement_areas, "IDC_REINFORCEMENT_AREAS_ONLY_WHILE_PLACING", "TEXT_EAWR_REINFORCEMENT_AREAS", true},
+    {model::RevisedFeature::space_pauses_galactic, "IDC_SPACE_PAUSES_GALACTIC", "TEXT_EAWR_SPACE_PAUSES_GALACTIC", true},
+    {model::RevisedFeature::fit_radar_to_galaxy, "IDC_FIT_RADAR_TO_GALAXY", "TEXT_EAWR_FIT_RADAR_TO_GALAXY", true},
+    // DEV-43: the solo Retreat button on the battle prompt; a multiplayer room has its own rule in the lobby.
+    {model::RevisedFeature::pending_battle_retreat, "IDC_PENDING_RETREAT_BUTTON", "TEXT_EAWR_PENDING_RETREAT_SETTING", true},
+    {model::RevisedFeature::space_fleet_grouping, "IDC_SPACE_FLEET_GROUPING", "TEXT_EAWR_SPACE_FLEET_GROUPING", true},
+    {model::RevisedFeature::animated_loading_background, "IDC_ANIMATED_LOADING_BACKGROUND", "TEXT_EAWR_ANIMATED_LOADING_BACKGROUND", true},
+    {model::RevisedFeature::selection_hotkeys, "IDC_SELECTION_HOTKEYS", "TEXT_EAWR_SELECTION_HOTKEYS", false},
+    {model::RevisedFeature::unit_icon_colours, "IDC_UNIT_ICON_COLOURS", "TEXT_EAWR_UNIT_ICON_COLOURS", false}, // #9033 WU-21a
+    {model::RevisedFeature::gc_battle_colours, "IDC_GC_BATTLE_COLOURS", "TEXT_EAWR_GC_BATTLE_COLOURS", false},
+    {model::RevisedFeature::galactic_build_tray, "IDC_GALACTIC_BUILD_TRAY", "TEXT_EAWR_GALACTIC_BUILD_TRAY", false},
+    {model::RevisedFeature::cursor_size, "IDC_CURSOR_SIZE", "TEXT_EAWR_CURSOR_SIZE", false}, // CU-15 (owner 12-09)
 }};
 
-[[nodiscard]] constexpr bool is_check_row(const model::RevisedFeature feature) noexcept {
-    return feature != model::RevisedFeature::selection_hotkeys && feature != model::RevisedFeature::galactic_build_tray
-        && feature != model::RevisedFeature::gc_battle_colours
-        && feature != model::RevisedFeature::unit_icon_colours && feature != model::RevisedFeature::cursor_size;
+[[nodiscard]] const TweakRow* find_tweak_row(const std::string_view id) noexcept {
+    const auto row = std::find_if(tweak_rows.begin(), tweak_rows.end(), [id](const TweakRow& value) { return id == value.id; });
+    return row == tweak_rows.end() ? nullptr : &*row;
 }
 
 void choose_row(model::PlayerSettings& draft, const std::string_view id, const int value) {
-    for (const auto& [feature, row] : tweak_rows)
-        if (id == row) model::choose_tweak(draft, ActiveSettings::features(), feature, value);
+    if (const TweakRow* row = find_tweak_row(id)) model::choose_tweak(draft, ActiveSettings::features(), row->feature, value);
 }
 
 [[nodiscard]] model::PlayerSettings resolved_tweaks(model::PlayerSettings settings) {
@@ -880,7 +886,7 @@ void EawrOptionsScreen::rebuild_page() {
     if (page_ == Page::performance || page_ == Page::tweaks) {
         // Project-owned page; reuse the loaded dialog's skin and button styles.
         data::Dialog performance = service;
-        // Performance: four rows end at 178, the footer follows at 192 (Tweaks: rows end at 238).
+        // Performance: four rows end at 178, the footer follows at 192. Tweaks grows with its rows below.
         performance.rect.height = page_ == Page::tweaks ? 448 : 262;
         performance.controls.clear();
         const int width = performance.rect.width;
@@ -909,82 +915,41 @@ void EawrOptionsScreen::rebuild_page() {
             performance.controls.push_back(combo);
         } else {
             label("IDC_TWEAKS_TITLE", "TEXT_EAWR_TWEAKS", {12, 12, width - 24, 24});
-            label("IDC_SELECTION_HOTKEYS_LABEL", "TEXT_EAWR_SELECTION_HOTKEYS", {12, 52, width / 2 - 18, 24});
-            combo.id_name = "IDC_SELECTION_HOTKEYS";
-            combo.rect = {width / 2, 50, width / 2 - 12, 26};
-            performance.controls.push_back(combo);
-            data::DialogControl check;
-            check.statement = "CONTROL"; check.class_name = "Button";
-            check.style = {"WS_VISIBLE", "WS_TABSTOP", "BS_AUTOCHECKBOX"};
-            check.id_name = "IDC_HOVER_OWNER_NAMES"; check.text = "TEXT_EAWR_HOVER_OWNER_NAMES";
-            check.rect = {12, 88, width - 24, 24}; performance.controls.push_back(check);
-            check.id_name = "IDC_REINFORCEMENT_AREAS_ONLY_WHILE_PLACING";
-            check.text = "TEXT_EAWR_REINFORCEMENT_AREAS"; check.rect.y = 120;
-            performance.controls.push_back(check);
-            check.id_name = "IDC_ANIMATED_LOADING_BACKGROUND";
-            check.text = "TEXT_EAWR_ANIMATED_LOADING_BACKGROUND"; check.rect.y = 150;
-            performance.controls.push_back(check);
-            check.id_name = "IDC_FIT_RADAR_TO_GALAXY";
-            check.text = "TEXT_EAWR_FIT_RADAR_TO_GALAXY"; check.rect.y = 182;
-            performance.controls.push_back(check);
-            check.id_name = "IDC_SPACE_PAUSES_GALACTIC";
-            check.text = "TEXT_EAWR_SPACE_PAUSES_GALACTIC"; check.rect.y = 214;
-            performance.controls.push_back(check);
-            label("IDC_GALACTIC_BUILD_TRAY_LABEL", "TEXT_EAWR_GALACTIC_BUILD_TRAY", {12, 246, width / 2 - 18, 24});
-            combo.id_name = "IDC_GALACTIC_BUILD_TRAY";
-            combo.rect = {width / 2, 245, width / 2 - 12, 26};
-            performance.controls.push_back(combo);
-            // DC-2: the Developer console check sits at 278; the colours row and everything under it move down one row.
-            check.id_name = "IDC_DEVELOPER_CONSOLE";
-            check.text = "TEXT_EAWR_DEVELOPER_CONSOLE"; check.rect.y = 278;
-            performance.controls.push_back(check);
-            check.id_name = "IDC_SHOW_ENERGY_BARS";
-            check.text = "TEXT_EAWR_SHOW_ENERGY_BARS"; check.rect.y = 310;
-            performance.controls.push_back(check);
-            // DEV-43: the solo Retreat button on the battle prompt; a multiplayer room has its own rule in the lobby.
-            check.id_name = "IDC_PENDING_RETREAT_BUTTON";
-            check.text = "TEXT_EAWR_PENDING_RETREAT_SETTING"; check.rect.y = 342;
-            performance.controls.push_back(check);
-            constexpr int console_row = 96;
-            int colours_y = 278 + console_row;
-            int colours_label_y = 280 + console_row;
+            // RevisedTweaks.xml moves the colours row, and the lists under it, away from these reference positions.
+            constexpr int reference_list = 278, reference_label = 280;
+            int moved_list = 0, moved_label = 0;
             if (auto layout = eawr::data::load_document(*resources.filesystem, "data/xml/RevisedTweaks.xml")) {
                 for (const auto& node : layout.value().root.children) {
                     int y{};
                     const auto result = std::from_chars(node.raw_text.data(), node.raw_text.data() + node.raw_text.size(), y);
                     if (result.ec != std::errc{} || result.ptr != node.raw_text.data() + node.raw_text.size() || y < 0 || y > 300) continue;
-                    if (node.name == "IDC_GC_BATTLE_COLOURS") colours_y = y + console_row;
-                    if (node.name == "IDC_GC_BATTLE_COLOURS_LABEL") colours_label_y = y + console_row;
+                    if (node.name == "IDC_GC_BATTLE_COLOURS") moved_list = y - reference_list;
+                    if (node.name == "IDC_GC_BATTLE_COLOURS_LABEL") moved_label = y - reference_label;
                 }
             }
-            label("IDC_GC_BATTLE_COLOURS_LABEL", "TEXT_EAWR_GC_BATTLE_COLOURS", {12, colours_label_y, width / 2 - 18, 24});
-            combo.id_name = "IDC_GC_BATTLE_COLOURS";
-            combo.rect = {width / 2, colours_y, width / 2 - 12, 26};
-            performance.controls.push_back(combo);
-            // #9033 WU-21a: the unit icons in battle row sits one row under the colours row.
-            label("IDC_UNIT_ICON_COLOURS_LABEL", "TEXT_EAWR_UNIT_ICON_COLOURS", {12, colours_label_y + 34, width / 2 - 18, 24});
-            combo.id_name = "IDC_UNIT_ICON_COLOURS";
-            combo.rect = {width / 2, colours_y + 34, width / 2 - 12, 26};
-            performance.controls.push_back(combo);
-            // CU-15 (owner 12-09): the pointer's size, three levels; one more row under the unit icons row.
-            label("IDC_CURSOR_SIZE_LABEL", "TEXT_EAWR_CURSOR_SIZE", {12, colours_label_y + 68, width / 2 - 18, 24});
-            combo.id_name = "IDC_CURSOR_SIZE";
-            combo.rect = {width / 2, colours_y + 68, width / 2 - 12, 26};
-            performance.controls.push_back(combo);
-            // RF-06: a row that is not offered is left out and the rows under it move up.
-            for (const auto& [feature, id] : tweak_rows) {
-                if (ActiveSettings::features().rule(feature).offered) continue;
-                const auto row = std::find_if(performance.controls.begin(), performance.controls.end(),
-                                              [id = id](const auto& control) { return control.id_name == id; });
-                if (row == performance.controls.end()) continue;
-                const int top = row->rect.y;
-                const std::string own = id, own_label = own + "_LABEL";
-                std::erase_if(performance.controls, [&](const auto& control) { return control.id_name == own || control.id_name == own_label; });
-                int step = 0;
-                for (const auto& control : performance.controls)
-                    if (control.rect.y > top + 10 && (step == 0 || control.rect.y - top < step)) step = control.rect.y - top;
-                for (auto& control : performance.controls)
-                    if (control.rect.y > top + 10) control.rect.y -= step;
+            data::DialogControl check;
+            check.statement = "CONTROL"; check.class_name = "Button";
+            check.style = {"WS_VISIBLE", "WS_TABSTOP", "BS_AUTOCHECKBOX"};
+            int y = 52, list_shift = 0, label_shift = 0;
+            bool after_checks = false;
+            for (const TweakRow& row : tweak_rows) {
+                if (!ActiveSettings::features().rule(row.feature).offered) continue; // RF-06: the rows under it move up
+                if (row.check) {
+                    check.id_name = row.id; check.text = row.caption;
+                    check.rect = {12, y, width - 24, 24};
+                    performance.controls.push_back(check);
+                    y += 32;
+                    after_checks = true;
+                    continue;
+                }
+                if (std::exchange(after_checks, false)) y += 8; // a little air between the two groups
+                if (row.feature == model::RevisedFeature::gc_battle_colours) { list_shift = moved_list; label_shift = moved_label; }
+                const std::string label_id = std::string(row.id) + "_LABEL";
+                label(label_id.c_str(), row.caption, {12, y + 2 + label_shift, width / 2 - 18, 24});
+                combo.id_name = row.id;
+                combo.rect = {width / 2, y + list_shift, width / 2 - 12, 26};
+                performance.controls.push_back(combo);
+                y += 34;
             }
         }
 
@@ -1534,7 +1499,6 @@ void EawrOptionsScreen::wire_page() {
         }
         if (has("IDC_FIT_RADAR_TO_GALAXY")) check("IDC_FIT_RADAR_TO_GALAXY")->set_pressed_no_signal(shown.gameplay.fit_radar_to_galaxy);
         if (has("IDC_SPACE_PAUSES_GALACTIC")) check("IDC_SPACE_PAUSES_GALACTIC")->set_pressed_no_signal(shown.gameplay.space_pauses_galactic);
-        if (has("IDC_DEVELOPER_CONSOLE")) check("IDC_DEVELOPER_CONSOLE")->set_pressed_no_signal(shown.gameplay.developer_console);
         if (auto* combo = Object::cast_to<EawrUiCombo>(state.controls["IDC_GALACTIC_BUILD_TRAY"])) {
             const auto caption = [this](const char* id, const char* fallback) {
                 return text(resources_->text ? data::to_utf8(resources_->text->text(id)) : fallback);
@@ -1547,6 +1511,12 @@ void EawrOptionsScreen::wire_page() {
             combo->set_tooltip_text(caption("TEXT_EAWR_BUILD_TRAY_MODE_TOOLTIP",
                 "Replace bar: the tray takes the build bar's place. Tray: the tray opens above the original bar. Off: the original bar only."));
         }
+        if (has("IDC_SPACE_FLEET_GROUPING")) {
+            auto* grouping = check("IDC_SPACE_FLEET_GROUPING");
+            grouping->set_pressed_no_signal(shown.gameplay.space_fleet_grouping);
+            grouping->set_tooltip_text(text(resources_->text ? data::to_utf8(resources_->text->text("TEXT_EAWR_SPACE_FLEET_GROUPING_TIP"))
+                : "Ships in space battles park closer together. In multiplayer the host's setting applies."));
+        }
         if (has("IDC_ANIMATED_LOADING_BACKGROUND")) check("IDC_ANIMATED_LOADING_BACKGROUND")->set_pressed_no_signal(shown.gameplay.animated_loading_background);
         if (has("IDC_HOVER_OWNER_NAMES")) check("IDC_HOVER_OWNER_NAMES")->set_pressed_no_signal(model::hover_owner_names_enabled(shown.gameplay, options_.multiplayer));
         if (has("IDC_SHOW_ENERGY_BARS")) check("IDC_SHOW_ENERGY_BARS")->set_pressed_no_signal(shown.gameplay.show_energy_bars);
@@ -1557,9 +1527,9 @@ void EawrOptionsScreen::wire_page() {
         }
         if (has("IDC_REINFORCEMENT_AREAS_ONLY_WHILE_PLACING")) check("IDC_REINFORCEMENT_AREAS_ONLY_WHILE_PLACING")->set_pressed_no_signal(shown.gameplay.reinforcement_areas_only_while_placing);
         // RF-06: a mod's fixed value is shown and cannot be changed.
-        for (const auto& [feature, id] : tweak_rows) {
-            if (!has(id) || !ActiveSettings::features().rule(feature).fixed) continue;
-            disable(*state.controls[id], id, resources_->text
+        for (const TweakRow& row : tweak_rows) {
+            if (!has(row.id) || !ActiveSettings::features().rule(row.feature).fixed) continue;
+            disable(*state.controls[row.id], row.id, resources_->text
                 ? data::to_utf8(resources_->text->text("TEXT_EAWR_SET_BY_MOD")) : "Set by the mod.");
         }
         if (auto* apply = Object::cast_to<BaseButton>(state.controls["IDC_APPLY"])) apply->set_disabled(true);
@@ -1753,8 +1723,8 @@ void EawrOptionsScreen::update_tweaks_dirty() {
         || draft_.selection_hotkeys_authored != committed_.selection_hotkeys_authored
         || draft_.gameplay.galactic_build_tray != committed_.gameplay.galactic_build_tray
         || std::any_of(tweak_rows.begin(), tweak_rows.end(), [&](const auto& row) {
-               return model::shown_tweak(draft_, ActiveSettings::features(), row.first)
-                   != model::shown_tweak(committed_, ActiveSettings::features(), row.first);
+               return model::shown_tweak(draft_, ActiveSettings::features(), row.feature)
+                   != model::shown_tweak(committed_, ActiveSettings::features(), row.feature);
            });
     if (auto* apply = Object::cast_to<BaseButton>(state_->controls["IDC_APPLY"])) apply->set_disabled(!dirty_);
 }
@@ -1789,7 +1759,7 @@ void EawrOptionsScreen::on_toggled(const bool pressed, String id) {
         update_advanced_dirty();
         return;
     }
-    if (page_ == Page::tweaks && (name == "IDC_SHOW_ENERGY_BARS" || name == "IDC_HOVER_OWNER_NAMES" || name == "IDC_REINFORCEMENT_AREAS_ONLY_WHILE_PLACING" || name == "IDC_ANIMATED_LOADING_BACKGROUND" || name == "IDC_FIT_RADAR_TO_GALAXY" || name == "IDC_SPACE_PAUSES_GALACTIC" || name == "IDC_DEVELOPER_CONSOLE" || name == "IDC_PENDING_RETREAT_BUTTON")) {
+    if (const TweakRow* row = page_ == Page::tweaks ? find_tweak_row(name) : nullptr; row != nullptr && row->check) {
         choose_row(draft_, name, pressed ? 1 : 0);
         update_tweaks_dirty();
         return;
@@ -2031,13 +2001,12 @@ void EawrOptionsScreen::sync_draft_from_controls() {
     }
     case Page::tweaks:
         // The check rows only: the combos wrote their choice when it was picked. choose_tweak keeps what a row already shows.
-        for (const auto& [feature, id] : tweak_rows) {
-            if (feature == model::RevisedFeature::hover_owner_names) {
-                if (const auto v = value(id); v && (*v > 0.5) != model::hover_owner_names_enabled(resolved_tweaks(draft_).gameplay, options_.multiplayer))
-                    choose_row(draft_, id, *v > 0.5 ? 1 : 0);
-            } else if (is_check_row(feature)) {
-                if (const auto v = value(id)) choose_row(draft_, id, *v > 0.5 ? 1 : 0);
-            }
+        for (const TweakRow& row : tweak_rows) {
+            if (!row.check) continue;
+            const auto v = value(row.id);
+            if (!v || (row.feature == model::RevisedFeature::hover_owner_names
+                       && (*v > 0.5) == model::hover_owner_names_enabled(resolved_tweaks(draft_).gameplay, options_.multiplayer))) continue;
+            choose_row(draft_, row.id, *v > 0.5 ? 1 : 0);
         }
         break;
     case Page::advanced_video:
@@ -2106,7 +2075,7 @@ void EawrOptionsScreen::commit_page(const bool leave) {
         committed_.video.depth_prepass = draft_.video.depth_prepass;
         break;
     case Page::tweaks:
-        for (const auto& row : tweak_rows) model::commit_tweak(committed_, draft_, row.first);
+        for (const auto& row : tweak_rows) model::commit_tweak(committed_, draft_, row.feature);
         break;
     case Page::gameplay: committed_.gameplay = draft_.gameplay; break;
     case Page::network: committed_.network = draft_.network; break;
@@ -2165,7 +2134,7 @@ void EawrOptionsScreen::defaults_page() {
         update_performance_dirty();
         return;
     case Page::tweaks:
-        for (const auto& row : tweak_rows) model::reset_tweak(draft_, ActiveSettings::features(), row.first);
+        for (const auto& row : tweak_rows) model::reset_tweak(draft_, ActiveSettings::features(), row.feature);
         rebuild_page();
         update_tweaks_dirty();
         return;

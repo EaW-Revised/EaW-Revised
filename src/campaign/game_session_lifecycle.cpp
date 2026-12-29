@@ -10,6 +10,7 @@
 #include "eawr/campaign/joiner_retreat.hpp"
 #include "eawr/campaign/space_entry.hpp"
 #include "eawr/campaign/stayout_orders.hpp"
+#include "eawr/core/ascii.hpp"
 #include "eawr/core/gc_profile.hpp"
 #include "eawr/core/sha256.hpp"
 #include "eawr/core/work_counters.hpp"
@@ -290,6 +291,7 @@ core::Result<void> GameSession::stage_battle(ConflictRecord record, const tactic
         return fail<void>("conflict setup must reserve its ID and the shared allocator boundary");
     record.tactical.seed = child_seed(impl_->world().setup().seed, record.id);
     // DC-4 #8372: a battle inside a campaign permits debug commands exactly when the galaxy's agreed setup does.
+    record.tactical.space_fleet_grouping = record.layer == BattleLayer::space && impl_->world().setup().space_fleet_grouping;
     record.tactical.debug_permitted = galactic::debug_console_permitted(impl_->world().setup());
     impl_->derive_controllers(record);
     if (auto split = prepare_battle_controllers(record.tactical, content); !split) return split;
@@ -544,7 +546,8 @@ core::Result<void> GameSession::select_pending_battle(bool fight, const sim::Par
         // WAR-18: initiation failed; the conflict service cleans up, closes the dialog and returns the conflict to arbitration.
         // Arbitration runs again over the live set: the same admission service that admitted it (WGM-42/103/105), fed the live
         // invader fleet at the planet; a land invasion that came from a native request is simply put back in the queue so the
-        // normal tail admits it again, or lands it undefended (WGA-236). Nothing here decides an outcome.
+        // normal tail admits it again, or lands it undefended (WGA-236). An AI's invasion whose faction a human took meanwhile
+        // ends there instead (WGS-P10). Nothing here decides an outcome.
         const auto closed = entry.conflict; // `entry` is gone once the admission is reset
         const auto snapshot = impl.world().snapshot();
         std::string note = "the battle for conflict " + std::to_string(closed.id) + " lost a side before it began";
@@ -563,7 +566,7 @@ core::Result<void> GameSession::select_pending_battle(bool fight, const sim::Par
             if (!reopened) return core::Result<void>::failure(reopened.error());
             if (reopened.value()) {
                 note += "; the invasion is arbitrated again";
-                return close(); // the native tail admits it again on the next tick
+                return close(); // the native tail admits it again on the next tick; a taken faction's AI order has ended instead
             }
         }
         {
@@ -1160,6 +1163,13 @@ core::Result<void> GameSession::process_session_commands(StepContext& tick_conte
                 if (++impl.gui_clicks_this_tick[command.key.seat] > galactic::max_gui_clicks_per_tick)
                     out.diagnostics.push_back(fail<void>("corruption dialog notice dropped: too many story clicks from one seat in one tick").error());
                 else if (impl.world().corruption_dialog_admitted(issuer->player, opened->planet)) {
+                    // WST-140: the ability's own dialog first raises STORY_GENERIC corruption_dialog for every plot; the
+                    // information-only dialog does not.
+                    if (impl.story_engine && impl.world().corruption_dialog_prepared(issuer->player, opened->planet))
+                        if (auto told = impl.story_notice({std::nullopt, galactic::story::TextNotice{galactic::story::Text::generic,
+                                "corruption_dialog", std::nullopt}}); !told) {
+                            impl.failure = told.error(); return core::Result<void>::failure(*impl.failure);
+                        }
                     const auto planet = impl.story_planets.find(opened->planet);
                     if (planet != impl.story_planets.end()) {
                         auto told = impl.story_notice({issuer->player, galactic::story::TextNotice{
@@ -1181,33 +1191,39 @@ core::Result<void> GameSession::process_session_commands(StepContext& tick_conte
             else if (++impl.gui_clicks_this_tick[command.key.seat] > galactic::max_gui_clicks_per_tick)
                 out.diagnostics.push_back(fail<void>("GUI click dropped: more than " + std::to_string(galactic::max_gui_clicks_per_tick)
                     + " clicks from one seat in one tick (a story click loop?)").error());
-            else if (impl.child && impl.child_story && click->component != galactic::story::close_story_dialog_click
+            else if (impl.child && impl.child_story && galactic::story::generic_click_name(click->component).empty()
                 && !click->component.starts_with(galactic::story::select_planet_click)
                 && (player == impl.child->conflict.invader || player == impl.child->conflict.defender)) {
                 // WST-37: a battle player's running mode is the story battle, so its plot hears the command bar, not the
                 // galaxy's. A seat outside the battle is still on the galaxy map and takes the path below.
                 impl.child_story->click(player, click->component);
             } else if (impl.story_engine) {
-                // #10359: the summary closing (WST-84 CLOSE_STORY_DIALOG) rides the click command; it is a STORY_GENERIC, not a click.
-                const bool closed = click->component == galactic::story::close_story_dialog_click;
-                // WST-38: a planet selection rides it too and is a STORY_SELECT_PLANET. The original names no player for either,
-                // so every plot hears it. With several human seats the acting seat's plots do, and for a control's click also the
-                // plots no human seat owns: a mod keeps its button handling in a script faction's plot (#11433).
+                // #10359, WST-140: the summary closing (WST-84 CLOSE_STORY_DIALOG), a mouse press and a fleet icon's drag ride the
+                // click command; each is a STORY_GENERIC, not a click.
+                const auto generic = galactic::story::generic_click_name(click->component);
+                const bool named = !generic.empty();
+                // WST-38: a planet selection rides it too and is a STORY_SELECT_PLANET. The original names no player for any of
+                // them, so every plot hears it. With several human seats the acting seat's plots do, and for a control's click
+                // also the plots no human seat owns: a mod keeps its button handling in a script faction's plot (#11433).
                 const bool selected = click->component.starts_with(galactic::story::select_planet_click);
                 std::optional<galactic::PlayerId> recipient = player;
                 std::vector<galactic::PlayerId> unseated;
-                if (!closed) {
+                {
                     std::set<galactic::PlayerId> humans;
                     std::size_t human_seats{};
                     for (const auto& seat : impl.world().seats())
                         if (seat.kind == galactic::SeatKind::human) { ++human_seats; humans.insert(seat.player); }
                     if (human_seats == 1) recipient.reset();
-                    else if (!selected) for (const auto& plot : impl.story_engine->state().subplots)
+                    else if (!selected && !named) for (const auto& plot : impl.story_engine->state().subplots)
                         if (!humans.contains(plot.owner) && std::find(unseated.begin(), unseated.end(), plot.owner) == unseated.end())
                             unseated.push_back(plot.owner);
                 }
                 galactic::story::Payload payload = galactic::story::TextNotice{galactic::story::Text::click_gui, click->component, std::nullopt};
-                if (closed) payload = galactic::story::TextNotice{galactic::story::Text::generic, "close_story_dialog", std::nullopt};
+                if (named) {
+                    std::string name(generic);
+                    for (auto& c : name) c = static_cast<char>(core::ascii_lower(static_cast<unsigned char>(c)));
+                    payload = galactic::story::TextNotice{galactic::story::Text::generic, std::move(name), std::nullopt};
+                }
                 if (selected) {
                     const auto digits = std::string_view(click->component).substr(galactic::story::select_planet_click.size());
                     galactic::PlanetId id{};
@@ -1222,7 +1238,7 @@ core::Result<void> GameSession::process_session_commands(StepContext& tick_conte
                 for (const auto owner : unseated) if (told) told = impl.story_notice({owner, payload});
                 if (const auto through = impl.story_engine->triggered_sequence(); through != before)
                     impl.clicked_triggers.push_back({before, through, command.key.seat.value});
-                if (told && !closed && !selected) told = impl.forward_tray_call(player, command.key.seat, &click->component); // runs in this step
+                if (told && !named && !selected) told = impl.forward_tray_call(player, command.key.seat, &click->component); // runs in this step
                 if (!told) { impl.failure = told.error(); return core::Result<void>::failure(*impl.failure); }
             }
         } else if (std::holds_alternative<galactic::TrayRefresh>(command.payload)) {
@@ -1365,8 +1381,10 @@ core::Result<void> GameSession::process_session_commands(StepContext& tick_conte
             }
         } else if (const auto* console = std::get_if<galactic::DebugConsoleCommand>(&command.payload)) {
             // DC-3 #8377: gated again here, identically on every peer, then latched, then run by the verb's executor row.
-            const auto problem = galactic::debug_console_admission_problem(impl.world().setup(), console->verb, console->version,
+            auto problem = galactic::debug_console_admission_problem(impl.world().setup(), console->verb, console->version,
                 console->args.size());
+            if (const auto* typist = impl.seat(command.key.seat); problem.empty())
+                problem = galactic::debug_console_issuer_problem(*console, typist ? typist->player : galactic::PlayerId{});
             const auto* executor_row = find_debug_verb_executor(console->verb);
             if (!problem.empty() || !executor_row)
                 out.diagnostics.push_back(fail<void>("debug command refused: " + std::string(problem.empty() ? "no executor" : problem)).error());
@@ -1462,6 +1480,35 @@ core::Result<void> GameSession::Impl::bring_story_reinforcements(const sim::Part
     }
     return core::Result<void>::success();
 }
+// WGT-84: a child's record is written when the child is finished and goes when it is sold or killed, so the order of these events
+// decides, and a battle that is saved keeps its records in the galaxy's own journal and state. A linked battle writes none.
+bool GameSession::Impl::records_pad_children() {
+    return child->conflict.linked_mission_options.empty() && services(child->conflict).built && world().setup().control
+        && !repeats_recording() && !reconstructing_native_notices; // a repeated battle: the journal holds its records already
+}
+core::Result<void> GameSession::Impl::record_pad_children(const std::span<const tactical::StandingPadChild> before,
+    const std::span<const std::pair<sim::EntityId, tactical::PlayerId>> gone) {
+    auto& battle = *child;
+    const auto now = battle.session.world().pad_children();
+    if (std::equal(before.begin(), before.end(), now.begin(), now.end(),
+        [](const auto& a, const auto& b) { return a.child.entity_id == b.child.entity_id; })) return core::Result<void>::success();
+    const auto changes = services(battle.conflict).built(battle.conflict, battle.session.world(), before, gone);
+    if (!changes) return core::Result<void>::failure(changes.error());
+    const auto& control = *world().setup().control;
+    if (std::none_of(control.planets.begin(), control.planets.end(), [&](const auto& row) { return row.planet == battle.conflict.planet; }))
+        return core::Result<void>::success();
+    for (const auto& row : changes.value().removed)
+        if (auto done = world().remove_tactical_built_structure(battle.conflict.planet, row.type, row.position); !done) return done;
+    for (const auto& row : changes.value().built) {
+        // A map's own player is no galactic owner. The child of an ally's pad is recorded for the child's owner (WBP-05).
+        if (std::none_of(control.players.begin(), control.players.end(), [&](const auto& player) { return player.player == row.owner; })) continue;
+        if (auto done = world().add_tactical_built_structure(battle.conflict.planet, row, row.owner); !done) return done;
+    }
+    auto hash = galaxy_hash();
+    if (!hash) return core::Result<void>::failure(hash.error());
+    battle.galaxy_hash = std::move(hash).value();
+    return core::Result<void>::success();
+}
 core::Result<void> GameSession::step_child(StepContext& tick_context, const sim::PartitionExecutor& executor) {
     auto& impl = *impl_;
     auto& out = tick_context.out;
@@ -1539,14 +1586,21 @@ core::Result<void> GameSession::step_child(StepContext& tick_context, const sim:
         }
         return engine_effect || battle_controller(order.issuer) == galactic::FactionControl::ai;
     });
+    const bool records = impl.records_pad_children();
+    const auto pad_children = records ? impl.child->session.world().pad_children() : std::vector<tactical::StandingPadChild>{};
     auto stepped = impl.child->session.step(executor, inputs);
     if (!stepped) { impl.failure = stepped.error(); return core::Result<void>::failure(*impl.failure); }
+    if (records) if (auto recorded = impl.record_pad_children(pad_children, stepped.value().world.deaths); !recorded) {
+        impl.failure = recorded.error(); return core::Result<void>::failure(*impl.failure);
+    }
     if (auto brought = impl.bring_story_reinforcements(executor); !brought) {
         impl.failure = brought.error(); return core::Result<void>::failure(*impl.failure);
     }
     out.battle = stepped.value().world.snapshot;
     out.asteroid_impacts = stepped.value().world.asteroid_impacts;
     out.damage_changes = std::move(stepped.value().world.damage_changes);
+    out.land_notices = std::move(stepped.value().world.land_notices);
+    out.duel_wins = std::move(stepped.value().world.duel_wins);
     out.battle_presentation = std::move(stepped.value().presentation);
     out.battle_scripts = stepped.value().scripts.diagnostics; // a copy: the fault lines below read them too
     world_hash = stepped.value().world.state_hash;
@@ -1617,9 +1671,10 @@ core::Result<void> GameSession::execute_pending_retreat(const galactic::SeatId s
     };
     BattleResult result;
     result.conflict = conflict.id; result.winner = opponent; result.retreat_player = player;
-    result.station_level = conflict.station_level;
-    // The planet's starbase stands in the battle as its station; the retreating owner's station is destroyed with the retreat
-    // (RP-09 / WR-51), whatever its force role, and the stored base is cleared by the return (WGM-57).
+    // The planet's starbase stands in the battle as its station; the retreating side's station is destroyed with the retreat
+    // (RP-09 / WR-51), whatever its force role, and the stored base is cleared by the return (WGM-57). The other side's stays
+    // (#12776). The side decides, not the battle's stand-in: only a chosen Fight makes that, so the prompt usually has none.
+    result.station_level = space && station_side(conflict) == player ? 0 : conflict.station_level;
     const auto station_of_player = [&](const ConflictForce& force) { return pending_retreat_station_of(conflict, force, player); };
     for (const auto& force : conflict.forces) {
         const bool station = station_of_player(force);
@@ -1660,10 +1715,9 @@ core::Result<void> GameSession::execute_pending_retreat(const galactic::SeatId s
     core::Result<void> reconciled = core::Result<void>::success();
     if (impl.world().setup().control) {
         const auto parties = resolve_conflict_parties(nullptr, {.admitted = &conflict});
-        const auto station_level = conflict.layer != BattleLayer::land && !conflict.station ? 0 : final_result.station_level;
         const bool retreating_fleet = holds_live_fleet(*impl.world().snapshot(), conflict.planet, final_result.retreat_player,
             planned.value().destroyed, planned.value().despawned);
-        auto returned = build_control_battle_return(conflict, final_result, parties, station_level, retreating_fleet);
+        auto returned = build_control_battle_return(conflict, final_result, parties, final_result.station_level, retreating_fleet);
         for (std::size_t i = 0; i < conflict.forces.size(); ++i) {
             const auto disposition = final_result.forces[i].disposition;
             if (disposition == ForceDisposition::destroyed || disposition == ForceDisposition::destroy_after_tactical
@@ -1943,6 +1997,8 @@ core::Result<void> GameSession::step_galaxy(StepContext& tick_context, const sim
                 for (const auto& force : entry.conflict.forces)
                     out.conflict_events.push_back({impl.tick, galactic::GalacticEventKind::combat_imminent, {},
                         force.id, 0, entry.conflict.id, galactic::GalacticRejectReason::none});
+                if (entry.conflict.layer == BattleLayer::land && !entry.conflict.corruption_mission)
+                    out.land_invasions.emplace(entry.conflict.id, entry.conflict.invader);
                 out.conflict_events.push_back({impl.tick, galactic::GalacticEventKind::planet_combat_begin, {},
                     entry.conflict.planet, 0, entry.conflict.id, galactic::GalacticRejectReason::none});
             }

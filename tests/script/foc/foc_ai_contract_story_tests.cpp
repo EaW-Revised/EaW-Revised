@@ -6,6 +6,7 @@
 #include "tactical_ai_internal.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <set>
 #include <string>
@@ -30,7 +31,9 @@ struct StoryRun {
     bool ended{};
 };
 
-StoryRun story_run(const std::string& body, std::shared_ptr<const foc::StoryPlotLink> plots = {}) {
+// `prepare` changes the host and its view (unit 10 of player 1 is there) before the script runs.
+using Prepare = std::function<void(foc::detail::Host&, foc::detail::WorldView&)>;
+StoryRun story_run(const std::string& body, std::shared_ptr<const foc::StoryPlotLink> plots = {}, const Prepare& prepare = {}) {
     StoryRun out;
     auto host = std::make_shared<foc::detail::Host>();
     auto view = std::make_shared<foc::detail::WorldView>();
@@ -38,6 +41,7 @@ StoryRun story_run(const std::string& body, std::shared_ptr<const foc::StoryPlot
     unit.id = 10; unit.owner = 1; unit.type = 100;
     view->units.push_back(unit);
     view->players = {{1, 1, 0}};
+    if (prepare) prepare(*host, *view);
     host->view = view;
     host->story_plots = std::move(plots);
     auth::ModuleManifest manifest;
@@ -58,6 +62,12 @@ StoryRun story_run(const std::string& body, std::shared_ptr<const foc::StoryPlot
     });
     test_binding("Dead", [](auth::BindingContext&, const auth::ValueList&) -> eawr::core::Result<auth::ValueList> {
         return eawr::core::Result<auth::ValueList>::success({auth::Value{Handle{foc::handle_game_object, 99}}});
+    });
+    test_binding("Other", [](auth::BindingContext&, const auth::ValueList&) -> eawr::core::Result<auth::ValueList> {
+        return eawr::core::Result<auth::ValueList>::success({auth::Value{Handle{foc::handle_game_object, 11}}});
+    });
+    test_binding("Place", [](auth::BindingContext&, const auth::ValueList&) -> eawr::core::Result<auth::ValueList> {
+        return eawr::core::Result<auth::ValueList>::success({auth::Value{Handle{foc::ai::handle_ai_target, 5}}});
     });
     test_binding("Me", [](auth::BindingContext&, const auth::ValueList&) -> eawr::core::Result<auth::ValueList> {
         return eawr::core::Result<auth::ValueList>::success({auth::Value{Handle{foc::handle_player, 1}}});
@@ -123,9 +133,146 @@ void script_error_call(const std::string& name, const std::string& call) {
     expect(only_code(run, std::string(auth::codes::invalid_request)), "L-61: " + name + " reports a script error");
 }
 
+// One script error: the thread runs on to its end (Mark), then the script ends, and nothing but the error is reported.
+void ends_the_script(const StoryRun& run, const std::string& name) {
+    expect(run.loaded && run.marks == std::vector<int>{1} && run.ended && run.codes.size() == 1
+        && only_code(run, std::string(auth::codes::invalid_request)), name + " is a script error that ends the script");
+}
+
+// FH-25 (#11917): unit 10 fires A and carries B; unit 11 is the target. The multipliers of the rule's own test case: X does
+// half against the shield armour, everything else 1.
+void weapon_switch_contracts() {
+    const auto q = [](const std::int64_t half) { return eawr::sim::math::Fixed::from_ratio(half, 2).value(); };
+    const foc::AiProjectile a{q(20), {}, "X", true, true}, b{q(12), {}, "Y", true, true};
+    struct Case {
+        const char* name;
+        std::vector<foc::AiProjectile> projectiles;
+        bool shield;
+        bool expected;
+    };
+    const auto changed = [](foc::AiProjectile projectile, const auto& change) { change(projectile); return projectile; };
+    const auto five = changed(b, [&](auto& p) { p.damage = q(10); });
+    const std::vector<Case> cases{
+        {"the shield up, 5 against 6", {a, b}, true, true},
+        {"the shield at 0, 10 against 6", {a, b}, false, false},
+        {"a tie of 5 and 5", {a, five}, true, false},
+        {"the other projectile does no shield damage", {a, changed(b, [](auto& p) { p.shield_damage = false; })}, true, false},
+        {"the other projectile does no hull damage, shield up", {a, changed(b, [](auto& p) { p.hitpoint_damage = false; })}, true, true},
+        {"the current projectile does no shield damage", {changed(a, [](auto& p) { p.shield_damage = false; }), b}, true, true},
+        {"the current projectile does no hull damage", {changed(a, [](auto& p) { p.hitpoint_damage = false; }), b}, false, true},
+        {"neither does shield damage", {changed(a, [](auto& p) { p.shield_damage = false; }),
+            changed(b, [](auto& p) { p.shield_damage = false; })}, true, false},
+        {"the other projectile's larger blast counts", {a, changed(b, [&](auto& p) { p.blast_damage = q(22); })}, false, true},
+        {"the other projectile's smaller blast does not lower it", {a, changed(b, [&](auto& p) { p.blast_damage = q(2); })}, true, true},
+        {"the current projectile's own blast is not counted", {changed(a, [&](auto& p) { p.blast_damage = q(200); }), b}, true, true},
+        {"an unknown damage type multiplies by 1", {changed(a, [](auto& p) { p.damage_type = "UNLISTED"; }), b}, true, false},
+        {"one projectile type", {}, true, false},
+    };
+    const auto scene = [](const Case& row) -> Prepare {
+        return [&row](foc::detail::Host& host, foc::detail::WorldView& view) {
+            foc::AiType shooter, target;
+            shooter.type_id = 100; shooter.name = "SHOOTER"; shooter.switch_projectiles = row.projectiles;
+            target.type_id = 101; target.name = "TARGET"; target.armor_type = "HULL"; target.shield_armor_type = "SHIELD";
+            host.setup.content.types = {shooter, target};
+            for (const auto& type : host.setup.content.types) host.types.emplace(type.type_id, &type);
+            host.setup.content.armor_multipliers = {{{"X", "SHIELD"}, eawr::sim::math::Fixed::from_ratio(1, 2).value()},
+                {{"X", "HULL"}, eawr::sim::math::Fixed::from_integer(1).value()}};
+            auto unit = view.units.front();
+            unit.id = 11; unit.owner = 2; unit.type = 101;
+            unit.shield = eawr::script::numeric::LuaNumber(row.shield ? 1 : 0);
+            view.units.push_back(unit);
+        };
+    };
+    for (const auto& row : cases) {
+        const auto run = story_run("Flag(Unit().Should_Switch_Weapons(Other())) Mark(1)", {}, scene(row));
+        expect(run.loaded && run.marks == std::vector<int>{1} && run.flags == std::vector<bool>{row.expected} && run.codes.empty()
+            && run.commands == 0, std::string("FH-25: Should_Switch_Weapons, ") + row.name);
+    }
+    for (const char* argument : {"", "Other(), 1", "nil", "'TARGET'", "3", "Me()", "Dead()", "Place()"}) {
+        const std::string call = std::string("Unit().Should_Switch_Weapons(") + argument + ")";
+        ends_the_script(story_run("local answer = " + call + " if answer == nil then Mark(1) end", {}, scene(cases.front())), "FH-25: " + call);
+        // A type with fewer than two projectile types answers before the argument is looked at.
+        const auto single = story_run("Flag(" + call + ") Mark(1)", {}, scene(cases.back()));
+        expect(single.flags == std::vector<bool>{false} && single.codes.empty() && !single.ended,
+            "FH-25: " + call + " is false for one projectile type");
+    }
+}
+
+// FH-24a (#11903): the two effects are read from the object itself, in any letter case; every other name is a script error.
+void ability_effect_contracts() {
+    const auto scene = [](const bool tractor, const bool stunned) -> Prepare {
+        return [=](foc::detail::Host&, foc::detail::WorldView& view) {
+            view.units.front().in_tractor_beam = tractor;
+            view.units.front().ion_stunned = stunned;
+            view.units.front().abilities.push_back({});
+            view.units.front().abilities.back().kind = tactical::AbilityKind::turbo;
+            view.units.front().abilities.back().active = true;
+        };
+    };
+    const std::string both = "Flag(Unit().Is_Under_Effects_Of_Ability('TRACTOR_BEAM')) Flag(Unit().Is_Under_Effects_Of_Ability('Tractor_Beam')) "
+        "Flag(Unit().Is_Under_Effects_Of_Ability('ION_CANNON_SHOT')) Flag(Unit().Is_Under_Effects_Of_Ability('ion_cannon_shot')) Mark(1)";
+    for (const auto& [tractor, stunned] : {std::pair{false, false}, std::pair{true, false}, std::pair{false, true}, std::pair{true, true}}) {
+        const auto run = story_run(both, {}, scene(tractor, stunned));
+        expect(run.loaded && run.marks == std::vector<int>{1} && run.codes.empty()
+            && run.flags == std::vector<bool>{tractor, tractor, stunned, stunned}, "FH-24a: each effect answers for itself, in any letter case");
+    }
+    for (const char* argument : {"'TURBO'", "'NO_SUCH_ABILITY'", "''", "", "5", "nil", "Unit()", "'TRACTOR_BEAM', 1"}) {
+        const std::string call = std::string("Unit().Is_Under_Effects_Of_Ability(") + argument + ")";
+        ends_the_script(story_run("if " + call + " == nil then Mark(1) end", {}, scene(true, true)), "FH-24a: " + call);
+    }
+}
+
+// TL-27 (#11908): the player must hold an AI player type, whoever plays it and with a side in the battle or without one. A side
+// of the computer is accepted in silence. The others are accepted with a note that no battle AI is created, once per player.
+void script_actor_contracts() {
+    enum class Side { computer, human, human_standby, taken_over, none };
+    const auto scene = [](const Side side, const bool type) -> Prepare {
+        return [=](foc::detail::Host& host, foc::detail::WorldView&) {
+            host.setup.faction_names = {"REBEL", "EMPIRE", "UNDERWORLD", "HOSTILE"};
+            host.setup.campaign_players = {{"UNDERWORLD", 7, true}, {"EMPIRE", 8, false}};
+            if (side == Side::none) { host.setup.campaign_players.push_back({"REBEL", 1, type}); return; }
+            foc::AiPlayer player;
+            player.player = 1; player.faction = "REBEL"; player.profile = type;
+            player.human = side == Side::human;
+            player.ai = side != Side::human;
+            // A side prepared as AI that a human still holds: a lobby human's stand-in, or a computer's side a human took over.
+            if (side == Side::human_standby || side == Side::taken_over) host.setup.departure_players = {1};
+            host.setup.players = {player};
+            host.players.emplace(1, &host.setup.players.front());
+        };
+    };
+    const std::string twice = "Flag(Me().Enable_As_Actor() == nil) Flag(Me().Enable_As_Actor(1, 'x') == nil) Mark(1)";
+    const auto accepted = [&](const StoryRun& run, const std::size_t notes, const std::string& name) {
+        expect(run.loaded && run.marks == std::vector<int>{1} && run.flags == std::vector<bool>{true, true} && run.commands == 0 && !run.ended,
+            "TL-27: accepted, also a second time and with arguments: " + name);
+        expect(run.codes == std::vector<std::string>(notes, std::string(auth::codes::unsupported_api)), "TL-27: the notes of " + name);
+    };
+    for (const bool type : {true, false}) accepted(story_run(twice, {}, scene(Side::computer, type)), 0, "a side of the computer player");
+    accepted(story_run(twice, {}, scene(Side::human, true)), 1, "a human's side with an AI player type");
+    accepted(story_run(twice, {}, scene(Side::taken_over, true)), 1, "a computer's side that a human took over");
+    accepted(story_run(twice, {}, scene(Side::none, true)), 1, "a campaign player without a side, with an AI player type");
+    const auto both = story_run("local other = Find_Player('UNDERWORLD') Me().Enable_As_Actor() other.Enable_As_Actor() "
+        "Me().Enable_As_Actor() other.Enable_As_Actor() Mark(1)", {}, scene(Side::human, true));
+    expect(both.marks == std::vector<int>{1} && both.messages.size() == 2 && both.messages[0].find("REBEL") != std::string::npos
+        && both.messages[1].find("UNDERWORLD") != std::string::npos, "TL-27: one note for each player, which names its faction");
+    for (const auto& [side, name] : {std::pair{Side::human, "a human's side without a type, as every skirmish human"},
+             std::pair{Side::human_standby, "a skirmish human whose side has a stand-in"},
+             std::pair{Side::none, "a campaign player without a side and without a type"}})
+        ends_the_script(story_run("Me().Enable_As_Actor() Mark(1)", {}, scene(side, false)), std::string("TL-27: Enable_As_Actor for ") + name);
+    // Before the call: a known faction that has no side in the battle answers nil without a note, so a raid script that makes
+    // HOSTILE an actor stops at the method call on nil. This is how it is today, not how it should be.
+    const auto raid = story_run("local hostile = Find_Player('HOSTILE') Flag(hostile == nil) Mark(1) hostile.Enable_As_Actor() Mark(2)",
+        {}, scene(Side::computer, true));
+    expect(raid.loaded && raid.flags == std::vector<bool>{true} && raid.marks == std::vector<int>{1} && !raid.codes.empty(),
+        "TL-27: a script that makes a faction without a side an actor fails at the nil Find_Player gave it");
+}
+
 } // namespace
 
 void battle_story_contracts() {
+    weapon_switch_contracts();
+    ability_effect_contracts();
+    script_actor_contracts();
     valid_call("Story_Event(name)", "Story_Event('Foo')");
     valid_call("Story_Event(name, nil)", "Story_Event('Foo', nil)");
     valid_call("Story_Event(name, object)", "Story_Event('Foo', Unit())");

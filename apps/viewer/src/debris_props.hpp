@@ -88,9 +88,14 @@ public:
     [[nodiscard]] GodotParticleBackend* particle_backend() noexcept { return backend_.get(); }
     void measure_particles(bool on) noexcept { registry_->begin_measurement(on); }
     [[nodiscard]] const particles::RegistryTimings& particle_timings() const noexcept { return registry_->timings(); }
+    // WLEN-44: the scene's wind disturbances of the latest game frame (particle owners read them as they step).
+    [[nodiscard]] core::Result<void> set_wind_disturbances(const std::span<const particles::WindDisturbance> disturbances) {
+        return registry_->set_wind_disturbances(disturbances);
+    }
     [[nodiscard]] core::Result<void> set_particle_detail(const particles::ParticleDetail detail) {
         return registry_->set_detail(detail);
     }
+    void set_ground(std::shared_ptr<const particles::GroundTrace> ground) { registry_->set_ground(std::move(ground)); }
     // #10721: a unit that takes a model slot after the start gets that slot's props. A slot without them composes them
     // here, once (copied from a standing prop of the type where there is one); `placed_ships` matches the population's.
     void bind(sim::EntityId unit, std::size_t ship, const units::UnitTables& tables, const sim::tactical::CombatTable& combat,

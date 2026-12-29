@@ -70,6 +70,7 @@ EAWR_PAYLOAD_POLICY(ScriptRechargePayload, engine_only);
 EAWR_PAYLOAD_POLICY(ScriptStancePayload, engine_only);
 EAWR_PAYLOAD_POLICY(LandGarrisonPayload, human_wire);
 EAWR_PAYLOAD_POLICY(LandUnloadPayload, human_wire);
+EAWR_PAYLOAD_POLICY(LandStrikePayload, human_wire);
 EAWR_PAYLOAD_POLICY(TacticalSuperweaponPayload, human_wire);
 EAWR_PAYLOAD_POLICY(RepairHardpointPayload, human_wire);
 EAWR_PAYLOAD_POLICY(AiReservationDebitPayload, engine_only);

@@ -50,8 +50,18 @@ public:
     // Closed streams remain errors there; a real freeze never runs liveness expiry.
     virtual std::vector<PeerIndex> waiting_for_peers() const { return {}; }
     virtual bool frozen() const { return false; }
-    // Peers whose announced match end this peer's own completed ticks contradict. Their votes are not counted.
+    // Called once per pump, before false_match_ends(): answers a match end that contradicts our own completed ticks. The seats in
+    // `lost` have a closed link: while this list names them no vote of theirs is waited for; what they did send still counts.
+    virtual core::Result<void> settle_match_ends(std::span<const PeerIndex> lost = {}) {
+        static_cast<void>(lost);
+        return core::Result<void>::success();
+    }
+    // Peers that made a false statement about the match end. Their votes are not counted.
     virtual std::vector<PeerIndex> false_match_ends() const { return {}; }
+    // This peer claims another match end than ours and has not proved it yet.
+    virtual bool unproven_match_end(PeerIndex) const { return false; }
+    // The highest completed tick that another active peer announced; zero without one.
+    virtual std::uint64_t peers_ahead() const { return 0; }
     virtual bool ready_for_resync() const { return false; }
     // A code-only deferred monitor can receive another peer's recovery vote
     // before executing its last bounded ticks. Other monitors never defer it.
@@ -73,6 +83,9 @@ public:
         return core::Result<void>::failure(std::move(error));
     }
     virtual bool may_step() const = 0; // False while an exchange is pending or the match is frozen.
+    // The caller's permission to run a tick now (a loading barrier, or a service call between due ticks). A held seat's
+    // catch-up to its cutoff may pass a pending exchange (may_step), never this.
+    virtual bool may_advance() const { return true; }
     // All active peers have independently proved this exact completed state.
     // Unknown monitor implementations fail closed instead of losing diagnostics.
     virtual core::Result<void> on_reconnect(std::uint64_t tick, std::string_view hash,

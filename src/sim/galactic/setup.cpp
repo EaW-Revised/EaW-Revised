@@ -78,6 +78,7 @@ EntityId highest_entity_id(const GalacticSetup& setup) {
 core::Result<void> validate_setup(const GalacticSetup& setup, const std::function<std::string(TypeId)>& type_name) {
     if (setup.victory) { if (auto v = validate_victory(*setup.victory); !v) return v; }
     if (setup.first_free_entity_id && !setup.fleet_control) return invalid("a recorded identity frontier needs the fleet services");
+    if (setup.first_omitted_start_record && !setup.fleet_control) return invalid("a recorded start cut needs the fleet services");
     std::set<EntityId> outcome_conflicts;
     std::uint64_t outcome_tick{};
     std::uint64_t outcome_bytes{};

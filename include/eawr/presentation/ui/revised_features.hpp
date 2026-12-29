@@ -26,12 +26,12 @@ enum class RevisedFeature : std::uint8_t {
     fit_radar_to_galaxy,
     space_pauses_galactic,
     galactic_build_tray,
-    developer_console,
     energy_bars,
     pending_battle_retreat,
     gc_battle_colours,
     unit_icon_colours,
     cursor_size,
+    space_fleet_grouping,
     untagged_story_events_mp, // no Tweaks row: the file only
 };
 inline constexpr std::size_t revised_feature_count = 14;

@@ -468,11 +468,9 @@ public:
         flash_->set_anchors_preset(PRESET_TOP_LEFT);
         flash_->set_position(box.position); flash_->set_size(box.size);
     }
-    // The flash art at its own texture's size times `scale`, centred on the button; call it again when the button's size changes.
-    void set_flash_natural_scale(const float scale) {
-        if (!flash_ || flash_->get_texture().is_null()) return;
-        const Vector2 size = flash_->get_texture()->get_size() * scale;
-        set_flash_box(Rect2((get_size() - size) * 0.5F, size));
+    // The size of the picture the flash shows; zero without one.
+    [[nodiscard]] Vector2 flash_art_size() const {
+        return flash_ && flash_->get_texture().is_valid() ? flash_->get_texture()->get_size() : Vector2{};
     }
     [[nodiscard]] Rect2 flash_rect() const { return flash_ ? flash_->get_global_rect() : Rect2{}; }
     // One frame of a flash its caller times: the additive flash art at `level` (1 full, 0 gone). False without such art.

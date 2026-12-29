@@ -23,6 +23,7 @@
 #include "eawr/core/load_profile.hpp"
 #include "render_profile_viewport.hpp"
 #include "shutdown_trace.hpp"
+#include "viewer_log_path.hpp"
 #include "eawr/presentation/particles/map_attachment_owner.hpp"
 
 namespace eawr::presentation::godot_backend {
@@ -703,6 +704,7 @@ bool EnvironmentView::prepare_placement(const assets::Map& map, const vfs::Vfs& 
                 ? &map.placements[placement.record_ordinal] : nullptr;
             Placed placed;
             placed.role = std::string(space::to_string(family));
+            placed.backdrop = background;
             placed.object = placement.object_id;
             placed.record = placement.record_ordinal;
             placed.model_path = placement.model_path;
@@ -872,7 +874,7 @@ bool EnvironmentView::finish_ready() {
 void EnvironmentView::show_live_error(const std::string& message) {
     if (!live_error_.empty()) return;
     live_error_ = message;
-    UtilityFunctions::printerr(String(("live session stopped: " + message).c_str()));
+    UtilityFunctions::printerr(viewer_log_text("live session stopped: " + message));
     if (host_ == nullptr) return;
     auto* layer = memnew(CanvasLayer);
     host_->add_child(layer);
@@ -987,7 +989,8 @@ bool EnvironmentView::write_report() const {
             << ", \"asset\": " << item.asset << ", \"pass\": " << json(item.status == "drawn" ? to_string(item.pass) : "")
             << '}';
     }
-    output << (items_.empty() ? "" : "\n    ") << "],\n    \"idle_placements\": [";
+    output << (items_.empty() ? "" : "\n    ") << "],\n    \"lens_flare_strength\": "
+        << number(lens_flare_ ? lens_flare_->strength() : lens_flare_strength_) << ",\n    \"idle_placements\": [";
     for (std::size_t index = 0; index < environment_idle_.size(); ++index) {
         const auto& idle = environment_idle_[index];
         output << (index == 0 ? "" : ",") << "{\"object\":" << json(idle.object)
@@ -1399,6 +1402,7 @@ std::optional<int> EnvironmentView::process(const double delta) {
             submit_snapshot_ms_ = std::chrono::duration<double, std::milli>(SubmitClock::now() - snapshot_start).count();
         snapshot_stale_ = false;
     }
+    if (lens_flare_) lens_flare_->frame(camera_, delta);
     const auto work_before = renderer_->submit_work();
     renderer_->submit(snapshot_);
     submit_since(submit_start);

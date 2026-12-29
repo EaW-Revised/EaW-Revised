@@ -168,6 +168,7 @@ The hosted job has no installed game data. It excludes the following CTest names
 - `galactic_story_m12_end_stock`
 - `galactic_story_mandalore_piracy_stock`
 - `galactic_story_planet_faction_stock`
+- `galactic_story_sandbox_objectives_stock`
 - `galactic_story_sleep_stock`
 - `galactic_story_tutorial_piracy_stock`
 - `galactic_story_without_ai_stock`

@@ -185,7 +185,8 @@ public:
             if (auto queued = scripts_->submit_event(std::move(event)); !queued) return Result::failure(queued.error());
             instances.push_back(pump.instance);
         }
-        // #10229: an object script's EvaluatePerception suspends its thread at the call; after the partitioned phase the
+        // #10229, #13332: an object script's EvaluatePerception or Evaluate_In_Galactic_Context suspends its thread at the call;
+        // after the partitioned phase the
         // calls run alone, in ascending instance order, on the completed view (the AI turn's own), and the threads resume with
         // the answer in the same turn. Nothing is pending when the turn returns.
         authoritative::ServiceOptions turn_options;
@@ -827,6 +828,11 @@ core::Result<void> tactical_ai_detail::service_objects(const sim::PartitionExecu
     object_diagnostics_.insert(object_diagnostics_.end(), diagnostics.begin(), diagnostics.end());
     const auto attachments = scripts.object_scripts();
     const auto active = scripts.instances();
+    // HA-03: a finished script keeps its attachment and loses its instance.
+    host_->ended_object_scripts.clear();
+    for (const auto& object : attachments)
+        if (!std::binary_search(active.begin(), active.end(), object.instance)) host_->ended_object_scripts.push_back(object.object.id);
+    std::sort(host_->ended_object_scripts.begin(), host_->ended_object_scripts.end());
     if (!schedule || attachments.empty()) {
         object_count_ = static_cast<std::uint32_t>(std::count_if(attachments.begin(), attachments.end(),
             [&](const auto& object) { return std::binary_search(active.begin(), active.end(), object.instance); }));

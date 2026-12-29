@@ -1009,6 +1009,70 @@ struct AdaptiveOpaque {
     }
 };
 
+void late_proposal_during_quit(unsigned count, unsigned delay_ms, bool departure_first, unsigned quitter,
+    bool intervening_ready = false) {
+    AdaptiveOpaque match(1000, true, {}, 4, count);
+    auto& network = match.network;
+    const auto quit = [](auto) { return eawr::core::Result<std::vector<std::uint8_t>>::success({0}); };
+    for (unsigned peer = 0; peer < count; ++peer) {
+        match.adapters[peer].recognize_departures = true;
+        match.sessions[peer].enable_departures(quit);
+    }
+    bool delayed{}, voted{}, sealed{}, departure_started{};
+    network.fault = [&](auto from, auto to, auto bytes) {
+        FakeDelivery delivery;
+        if (from == 0 && to == 1 && bytes.front() == net::timing_proposal_kind) {
+            delayed = true;
+            delivery.ordered_delay = delay_ms;
+        }
+        // Either another vote reaches seat 1 first or it sees the closure
+        // before any timing frames. The host can recover the sealed quit.
+        if (bytes.front() == net::timing_ready_kind) {
+            if (from == quitter) voted = true;
+            if (departure_first && from != 0 && to == 1) delivery.ordered_delay = delay_ms + 10;
+            // In four seats a survivor's READY can arrive between closure and the host proposal.
+            if (intervening_ready && from == 2 && to == 1) delivery.ordered_delay = delay_ms / 2;
+        }
+        if (from == quitter && bytes.front() == net::sealed_batch_kind && !require(net::decode_batch(bytes)).commands.empty())
+            sealed = true;
+        if (from == 1 && bytes.front() == net::departure_proposal_kind) departure_started = true;
+        return delivery;
+    };
+    std::optional<sim::SeatCommandKey> key;
+    std::vector<unsigned> departures(count);
+    std::vector<bool> activated(count);
+    for (network.round = 0; network.round < 1200; ++network.round) {
+        if (voted && !key) key = require(match.sessions[quitter].submit(quit));
+        // The host's ordered stream delivers its final batch to seat 1 with
+        // the proposal. Closing earlier would simulate an unannounced loss.
+        if (sealed && (quitter != 0 || network.round >= network.frontier[0][1])) network.open[quitter] = false;
+        for (unsigned peer = 0; peer < count; ++peer) {
+            if ((peer == quitter && sealed) || match.adapters[peer].tick == 500) continue;
+            const auto result = match.sessions[peer].pump(network.round);
+            if (!result) {
+                std::cerr << "late proposal seats=" << count << " delay=" << delay_ms << " peer=" << peer
+                          << " departure_first=" << departure_first << " " << result.error().message << '\n';
+                expect(false, "a late proposal crossing a quit must not end a survivor's match");
+                return;
+            }
+            if (match.adapters[peer].tick == 166) activated[peer] = match.sessions[peer].input_delay() == 8;
+            for (const auto& event : result.value().departure_events) {
+                expect(event.key == key && event.reason == net::DepartureReason::quit, "only the sealed quitter leaves");
+                ++departures[peer];
+            }
+        }
+    }
+    expect(delayed && voted && sealed && (!departure_first || departure_started), "late proposal races a voted quit");
+    const auto& survivor = match.adapters[quitter == 0 ? 1 : 0];
+    for (unsigned peer = 0; peer < count; ++peer) {
+        if (peer == quitter) continue;
+        expect(departures[peer] == 1 && match.adapters[peer].tick == 500 && activated[peer],
+            "each survivor applies the agreed delay and finishes with exactly one departure");
+        expect(match.adapters[peer].executed == survivor.executed
+            && match.adapters[peer].state_hash() == survivor.state_hash(), "survivors agree after the quit");
+    }
+}
+
 void input_wait_and_receipt_diagnostics() {
     class ObservedTransport final : public net::MessageTransport {
     public:
@@ -1823,6 +1887,12 @@ int main() {
         adaptive_frontier_carries_the_delay();
         adaptive_high_rtt_recovers();
         adaptive_save_load_sweep();
+        for (const auto count : {2U, 3U, 4U}) for (const auto delay : {250U, 325U, 400U}) {
+            late_proposal_during_quit(count, delay, false, count - 1);
+            late_proposal_during_quit(count, delay, false, 0);
+            if (count > 2) late_proposal_during_quit(count, delay, true, count - 1);
+            if (count == 4) late_proposal_during_quit(count, delay, true, count - 1, true);
+        }
         adaptive_settled_departure();
         adaptive_settled_departure(true);
         adaptive_settled_departure(false, true);
@@ -1867,6 +1937,7 @@ int main() {
         allied_last_human_is_named_winner();
         ai_slot_does_not_hold_one_human_match();
         partially_delivered_quit();
+        departures_need_an_own_sign();
         departure_wire_refusals();
         monitored_maximum_lead();
         monitor_send_close_race();

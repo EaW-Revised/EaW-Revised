@@ -2,12 +2,18 @@
 """The one release version (config/release-version.json) and the rules that derive every other version string.
 
 CMake reads the same file (cmake/EawrReleaseVersion.cmake), so the project version, the mods service version and the
-default build identity follow it. A kit label is the release version plus an operator suffix; a kit version adds the
-first eight characters of the kit commit; a release tag is `v` plus the version.
+default build identity follow it. A kit label is `<version>-preview.<P>.kit.<N>`: P is the last published preview of that
+version (0 before the first one) and N the kit number, so a kit ranks above the preview it follows and below the next one
+(0.3.16-preview.2 < 0.3.16-preview.2.kit.6 < 0.3.16-preview.3 < 0.3.16). A kit version adds the first eight characters of the
+kit commit; a release tag is `v` plus the version.
+
+A build reports its label (`game_release`, the launcher's header) only when the label has one of these forms, else the plain
+version. A kit or preview that calls itself plain 0.3.16 is refused by cut_kit.py, finish_kit.py, publish_kit.py,
+check_release_builds.py and upload_release.py.
 
   python tools/release/release_version.py                # print the version
   python tools/release/release_version.py check-tag v0.3.3      # also accepts a release candidate, v0.3.3-rc1
-  python tools/release/release_version.py label c-clang   # print the kit label for a suffix
+  python tools/release/release_version.py label -preview.2.kit.6   # print the kit label for a suffix
 """
 from __future__ import annotations
 
@@ -24,7 +30,9 @@ VERSION = re.compile(r"\d+\.\d+\.\d+(?:\.[1-9][0-9]{0,2})?")
 LABEL = re.compile(r"[A-Za-z0-9._-]{1,32}")
 # Prerelease numbers are positive and limited to three digits, as for release candidates.
 CANDIDATE = re.compile(r"-(?:rc|preview\.)[1-9][0-9]{0,2}")
+KIT = re.compile(r"-preview\.(?:0|[1-9][0-9]{0,2})\.kit\.[1-9][0-9]{0,2}")
 SUFFIX = re.compile(r"[A-Za-z0-9._-]{0,24}")
+BUILD_LABEL = "include/eawr/core/build_label.hpp"  # game_release(): what a build with a label reports
 
 
 def read(path: Path = VERSION_FILE) -> str:
@@ -48,8 +56,54 @@ def kit_label(suffix: str, version: str | None = None) -> str:
     label = version + suffix
     if not LABEL.fullmatch(label):
         raise ValueError(f"kit label {label!r} is invalid: 1-32 characters from A-Z a-z 0-9 . _ -")
-    check_label(label, version)
+    check_kit_label(label, version)
     return label
+
+
+def check_kit_label(label: str, version: str | None = None) -> None:
+    """Refuse a kit label the game would not report: its launcher header would show the plain release version."""
+    version = read() if version is None else version
+    if not KIT.fullmatch(check_label(label, version)):
+        raise ValueError(f"kit label {label!r} is refused: a kit is {version}-preview.<P>.kit.<N> (P = the last published preview of "
+                         f"{version}, 0 when there is none); with any other label the launcher shows the plain {version}")
+
+
+def reported_release(label: str, version: str) -> str:
+    """What a build with this label reports as game_release: the rule of game_release() in build_label.hpp."""
+    if version and label.startswith(version) and (CANDIDATE.fullmatch(label[len(version):]) or KIT.fullmatch(label[len(version):])):
+        return label
+    return version
+
+
+def reports_kit_labels(build_label_source: str) -> bool:
+    """Whether a game tree (the text of its build_label.hpp) reports kit labels. An older one reports the plain version for them."""
+    return '".kit."' in build_label_source
+
+
+def identity_label(identity: str) -> str:
+    """The label of a build identity as it lies in a binary: a hex digit table may stand directly before it."""
+    text = identity.split("+", 1)[0]
+    match = re.search(r"\d+\.\d+\.\d+[0-9A-Za-z._-]*$", text)
+    return match[0] if match else text
+
+
+def identity_problem(identity: str, label: str) -> str | None:
+    """Why a binary with this identity does not show `label` in the launcher, or None."""
+    found = identity_label(identity)
+    if found != label:
+        return f"calls itself {found}, not {label}"
+    version = VERSION.match(label)
+    shown = reported_release(label, version[0]) if version else ""
+    return None if shown == label else f"is labelled {label}, which the launcher shows as {shown or 'no version'}"
+
+
+def order_key(version: str) -> tuple:
+    """Sort key of a release or kit version, the order of the launcher's update_version.gd: a plain version is above its own
+    pre-releases, numbers sort below words, and a longer pre-release is above the shorter one it starts with."""
+    number, _, pre = version.partition("-")
+    parts = [int(part) for part in number.split(".")]
+    words = tuple((0, int(part), "") if part.isdecimal() else (1, 0, part) for part in pre.split(".")) if pre else ()
+    return tuple(parts + [0] * (4 - len(parts))), not pre, words
 
 
 def check_label(label: str, version: str | None = None) -> str:

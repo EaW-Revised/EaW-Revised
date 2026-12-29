@@ -1,14 +1,18 @@
 #pragma once
 
 #include "eawr/data/xml.hpp"
+#include "eawr/presentation/live/effect_model.hpp"
 #include "eawr/presentation/particles/particles.hpp"
+#include "eawr/presentation/particles/render.hpp"
 #include "eawr/presentation/space/shield_hits.hpp"
 #include "eawr/sim/tactical/combat.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstdlib>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -38,6 +42,59 @@ namespace eawr::presentation::godot_backend::battle_effects_detail {
     if (!field) return 0;
     const auto lifetime = numbers(field->value.raw_text);
     return lifetime.empty() ? 0U : static_cast<std::uint32_t>(std::max(0.0F, lifetime.front()));
+}
+
+[[nodiscard]] inline float scale_factor(const data::EffectiveObject& object) {
+    const auto* field = object.value("Scale_Factor");
+    const auto scale = field ? numbers(field->value.raw_text) : std::vector<float>{};
+    return scale.empty() ? 1.0F : scale.front();
+}
+
+// WLAB-86: the DYNAMIC_TRANSFORM behaviour of an effect object. The defaults of absent tags are this project's (unverified).
+[[nodiscard]] inline std::optional<live::DynamicTransform> dynamic_transform(const data::EffectiveObject& object, const bool land) {
+    const auto has = [&](const std::string_view list) {
+        const auto* field = object.value(list);
+        if (!field) return false;
+        std::string text = field->value.raw_text;
+        for (auto& c : text) c = static_cast<char>(std::toupper(static_cast<unsigned char>(c)));
+        return text.find("DYNAMIC_TRANSFORM") != std::string::npos;
+    };
+    if (!has("Behavior") && !has(land ? "LandBehavior" : "SpaceBehavior")) return std::nullopt;
+    const auto read = [&](const std::string_view tag) {
+        const auto* field = object.value(tag);
+        return field ? numbers(field->value.raw_text) : std::vector<float>{};
+    };
+    const auto one = [&](const std::string_view tag, const float absent) {
+        const auto values = read(tag);
+        return values.empty() ? absent : values.front();
+    };
+    const auto colour = [&](const std::string_view tag) {
+        std::array<float, 4> result{1.0F, 1.0F, 1.0F, 1.0F};
+        const auto values = read(tag);
+        std::copy_n(values.begin(), std::min(values.size(), result.size()), result.begin());
+        return result;
+    };
+    live::DynamicTransform result;
+    constexpr float longest_delay = 3600.0F; // seconds; keeps a broken mod value inside the frame counter
+    result.delay_frames = static_cast<std::uint32_t>(std::clamp(one("Dynamic_Transform_Delay_Seconds", 0.0F), 0.0F, longest_delay)
+        * static_cast<float>(sim::tactical::logical_frames_per_second));
+    result.start_scale = one("Dynamic_Transform_Start_Scale", 1.0F);
+    result.end_scale = one("Dynamic_Transform_End_Scale", 1.0F);
+    result.seconds = one("Dynamic_Transform_Seconds", 1.0F);
+    result.start_colour = colour("Dynamic_Transform_Start_Color");
+    result.end_colour = colour("Dynamic_Transform_End_Color");
+    return result;
+}
+
+// WLAB-86: a mesh surface of an effect: ONE/ONE, depth tested, no depth write, a texture that wraps. The stream holds front faces only.
+[[nodiscard]] inline particles::EmitterRenderPlan effect_mesh_plan(const std::string& texture) {
+    particles::EmitterRenderPlan plan;
+    plan.family = particles::RenderFamily::billboard;
+    plan.blend_selector = 1; plan.program = "Engine/PrimAdditive.fx"; plan.technique = "t1";
+    plan.blend = particles::Blend::additive; plan.phase = particles::DrawPhase::transparent;
+    plan.depth_test = true; plan.depth_write = false; plan.drawable = true; plan.repeat_sampling = true;
+    plan.texture = texture;
+    return plan;
 }
 
 [[nodiscard]] constexpr bool should_detach(std::uint32_t age, std::uint32_t lifetime, bool detached) {

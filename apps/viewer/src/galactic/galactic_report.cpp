@@ -3,6 +3,7 @@
 #include "report_privacy.hpp"
 #include "viewer_path.hpp"
 #include "ui/build_queue_dial.hpp"
+#include "ui/kit.hpp"
 #include "eawr/core/diagnostic.hpp"
 #include <godot_cpp/classes/image.hpp>
 #include <system_error>
@@ -140,7 +141,8 @@ void GalacticMode::State::write_report_session(std::ostringstream& output) const
            << ", \"native_ai_installed_at_start\": " << (options.restore_save ? "null" : native_ai_installed ? "true" : "false")
            << ", \"submitted_orders\": " << submitted_orders
            << ", \"galactic_reveal\": " << (options.galactic_reveal ? "true" : "false");
-    output << ", \"departure_hint_visible\": " << (departure_hint && departure_hint->is_visible_in_tree() ? "true" : "false");
+    output << ", \"departure_hint_visible\": " << (departure_hint && departure_hint->is_visible_in_tree() ? "true" : "false")
+           << ", \"cheats_allowed_label_visible\": " << (cheats_allowed_label && cheats_allowed_label->is_visible_in_tree() ? "true" : "false"); // DC-7 #8374
     if (displayed_snapshot) {
         const auto& clock = displayed_snapshot->clock();
         output << ", \"session_tick\": " << clock.session_tick << ", \"galactic_frame\": " << clock.galactic_frame
@@ -860,6 +862,18 @@ void GalacticMode::State::write_report_galaxy(std::ostringstream& output) const 
                    << ", \"title\": " << json(planet.ability.title)
                    << ", \"description\": " << json(planet.ability.description) << "}"
                    << ", \"layer\": " << json(galactic_view::to_string(static_cast<galactic_view::SceneLayer>(planet_layer(planet.id))));
+            // WGP-02c: where the drawn model's own +X axis points on the map (its scale included).
+            const auto drawn_instance = std::find_if(instances.begin(), instances.end(), [&](const auto& instance) {
+                const auto object = instance_planets.find(instance.entity_id);
+                return object != instance_planets.end() && object->second == planet.id;
+            });
+            if (drawn_instance != instances.end()) {
+                const auto& rows = drawn_instance->fixed_transform.rows;
+                const auto axis = [&](const std::size_t row) {
+                    return static_cast<double>(rows[row][0].raw()) / static_cast<double>(sim::math::Fixed::scale);
+                };
+                output << ", \"model_x_axis\": [" << axis(0) << ", " << axis(1) << ", " << axis(2) << "]";
+            }
             // #8158: the radius the planet hides its neighbours' controls with, and the model extents behind it (every planet).
             output << ", \"body_radius\": " << planet_body_radius(planet);
             if (const auto drawn = planet_models.find(planet.id); drawn != planet_models.end() && drawn->second) {

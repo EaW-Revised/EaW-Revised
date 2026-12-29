@@ -4,6 +4,7 @@
 #include "debris_props.hpp"
 #include "particle_texture_load.hpp"
 #include "eawr/presentation/particles/lane_guard.hpp"
+#include "eawr/presentation/particles/step_clock.hpp"
 #include "presentation_constants.hpp"
 
 #include "eawr/scene/scene.hpp"
@@ -25,7 +26,7 @@ namespace {
 namespace tactical = sim::tactical;
 
 // A detached effect that never reports finished is released after this many further samples.
-constexpr std::uint32_t drain_limit_frames = 300;
+constexpr std::uint32_t drain_limit_frames = 334; // 10 s of the particles' clock
 // The report keeps this many spawn and expiry rows.
 constexpr std::size_t row_limit = 1024;
 // Breakoff props are live ships of their own, never session units: their IDs sit far above
@@ -664,7 +665,7 @@ bool DebrisProps::follow(const Effect& effect, const std::uint64_t sample) {
 bool DebrisProps::step(Effect& effect, const std::uint64_t sample, bool& gone, const std::uint32_t elapsed) {
     gone = false;
     if (!follow(effect, sample + elapsed - 1U)) return false;
-    auto advanced = registry_->advance(effect.handle, static_cast<float>(elapsed) * presentation_constants::logical_frame_seconds, camera_frame_);
+    auto advanced = registry_->advance(effect.handle, static_cast<float>(elapsed) * particles::step_clock::seconds_per_frame, camera_frame_);
     if (!advanced) {
         failure_ = "breakoff effect " + effect.particle + ": " + core::format_diagnostic(advanced.error());
         return false;
@@ -710,7 +711,7 @@ bool DebrisProps::advance_until(const std::uint64_t target) {
                 if (!follow(effect, effect.born + consumed + count - 1U)) return false;
                 batch_handles_.push_back(effect.handle);
                 elapsed.push_back(static_cast<std::uint32_t>(count));
-                deltas.push_back(static_cast<float>(count) * presentation_constants::logical_frame_seconds);
+                deltas.push_back(static_cast<float>(count) * particles::step_clock::seconds_per_frame);
             }
             if (auto advanced = registry_->advance_all(batch_handles_, deltas, camera_frame_, batch_stats_); !advanced) {
                 failure_ = "folded effect: " + core::format_diagnostic(advanced.error());
@@ -744,7 +745,7 @@ bool DebrisProps::advance_until(const std::uint64_t target) {
             if (!follow(effect, samples_)) return false;
             batch_handles_.push_back(effect.handle);
         }
-        if (auto advanced = registry_->advance_all(batch_handles_, presentation_constants::logical_frame_seconds, camera_frame_, batch_stats_);
+        if (auto advanced = registry_->advance_all(batch_handles_, particles::step_clock::seconds_per_frame, camera_frame_, batch_stats_);
             !advanced) {
             failure_ = "breakoff effect: " + core::format_diagnostic(advanced.error());
             return false;

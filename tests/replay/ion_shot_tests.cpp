@@ -389,6 +389,13 @@ void test_rejections() {
     expect(reason_of(shot(1, 1, container, 999)) == tactical::RejectReason::target_not_live, "AB-62: a dead target is refused");
     expect(reason_of(shot(1, 1, craft_a, frigate)) == tactical::RejectReason::ability_unavailable,
         "AB-60: a craft cannot switch the team ability on itself");
+    // TL-22: a frigate flying a script departure is no ion shot target.
+    const auto departing = run({{{0, empire, 0}, {frigate}, tactical::ScriptDespawnPayload{true, true}}, shot(1, 1, container, frigate)},
+        {rebel}, inline_executor, 3);
+    expect(std::any_of(departing.events.begin(), departing.events.end(), [](const tactical::Event& event) {
+        return event.unit == container && event.kind == tactical::EventKind::order_rejected
+            && event.reason == tactical::RejectReason::target_not_hostile;
+    }), "TL-22: an ion shot at a departing frigate is refused");
     // A second shot while the first is on, and one while it recharges.
     const auto twice = run({shot(1, 1, container, frigate), shot(2, 2, container, frigate)}, {rebel}, inline_executor, 4);
     expect(twice.events.size() >= 2 && twice.events[1].reason == tactical::RejectReason::ability_unavailable,

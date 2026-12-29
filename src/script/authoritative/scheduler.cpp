@@ -878,7 +878,7 @@ core::Result<void> ScriptScheduler::register_prelude(::std::string_view module) 
 }
 
 core::Result<void> ScriptScheduler::register_method(
-    const ::std::uint32_t handle_kind, ::std::string_view method, Binding binding) {
+    const ::std::uint32_t handle_kind, ::std::string_view method, Binding binding, const MethodArguments arguments) {
     impl_->invalidate_state();
     if (!impl_->instances.empty()) {
         return core::Result<void>::failure(
@@ -894,7 +894,8 @@ core::Result<void> ScriptScheduler::register_method(
     ::std::string name(1, detail::method_binding_prefix);
     name += ::std::to_string(handle_kind) + "." + ::std::string(method);
     methods.emplace(::std::string(method), static_cast<int>(impl_->shared->bindings.size()));
-    impl_->shared->bindings.push_back(detail::BindingEntry{::std::move(name), ::std::move(binding), false});
+    impl_->shared->bindings.push_back(detail::BindingEntry{::std::move(name), ::std::move(binding), false,
+        arguments == MethodArguments::object_only});
     return core::Result<void>::success();
 }
 

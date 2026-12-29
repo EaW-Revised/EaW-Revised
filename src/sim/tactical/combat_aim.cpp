@@ -327,6 +327,7 @@ bool UnitCombat::land_can_engage(const CombatUnit& target, const bool body_turns
             if (is_grenade(weapon) && !grenade_lob(*weapon.shot->flight, weapon.shot->speed, origin, adjusted_target(target))) continue;
             // LC-29: the squad's reach, not this body's, as at the shot. A grenade needs an arc from there as well.
             if (world_.squad_reach && !in_squad_reach(target, fire_reach(weapon), &weapon)) continue;
+            if (body_turns && weapon.fixed_to_body()) return true; // LC-31: the body turns until the gun bears
             const auto accepts = [&](const math::Vec3& point) {
                 return (world_.squad_reach || within_range(middle, point, reach, RangeMetric::planar))
                     && pointable(weapon, origin, point);
@@ -690,6 +691,13 @@ void UnitCombat::hardpoint_turret(const std::uint32_t slot) {
             local = math::Vec3{take(math::dot(bone[0], local)), take(math::dot(bone[1], local)),
                 take(math::dot(bone[2], local))};
         }
+        if (unit_.fixed_gun_yaw.raw() != 0 && weapon.fixed_to_body()) {
+            // LC-31: the arc lies around the body's own heading, which the visible hull can trail.
+            const auto lead = math::sin_cos_turn(unit_.fixed_gun_yaw);
+            local = math::Vec3{
+                take(math::add(take(math::multiply(local.x, lead.cosine)), take(math::multiply(local.y, lead.sine)))),
+                take(math::subtract(take(math::multiply(local.y, lead.cosine)), take(math::multiply(local.x, lead.sine)))), local.z};
+        }
         const auto x = local.x;
         const auto y = local.y;
         const auto z = local.z;
@@ -864,9 +872,10 @@ bool UnitCombat::parts_out_of_aim(const AimScan& scan, const CombatUnit& target,
                     != world_.weather_immune.end()) return radius;
             return take(math::multiply(radius, (*world_.weather_scatter)[static_cast<std::size_t>(weapon.shot->category)]));
         };
-        // DG-24: the type's fixed radius replaces the rows for every weapon, doubled in space like them. An ability's
-        // override (above) is not doubled, and a corruption entry with no radius leaves the rows.
-        const auto scale = unit_.barrage_point ? 1 : 2;
+        // DG-24, WLEN-19: the type's fixed radius replaces the rows for every weapon; both are doubled in space and used as
+        // authored on land, before the weather. An ability's override (above) is never doubled, and a corruption entry with
+        // no radius leaves the rows.
+        const auto scale = world_.squad_reach ? 1 : 2;
         if (!unit_.corrupt_inaccuracy && profile_.fire_inaccuracy_fixed_radius.raw() > 0)
             return draw(weathered(math::Fixed::from_raw(profile_.fire_inaccuracy_fixed_radius.raw() * scale)).raw());
         const auto row = std::find_if(weapon.shot->inaccuracy.begin(), weapon.shot->inaccuracy.end(),

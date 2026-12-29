@@ -38,6 +38,8 @@ void encode_fiscal(std::vector<std::uint8_t>& bytes, const FiscalSetup& fiscal);
 void encode_income(std::vector<std::uint8_t>&, const IncomeSetup&, OfferPool* pool = nullptr);
 void encode_income_state(std::vector<std::uint8_t>&, const IncomeState&, OfferPool* pool = nullptr);
 void encode_economy_corruption(std::vector<std::uint8_t>&, const EconomyCorruptionState&);
+// 15: the list of types with the generic-hero mark (WGCH-52).
+inline constexpr std::uint32_t ability_setup_version = 15;
 void encode_ability_setup(std::vector<std::uint8_t>&, const GalacticAbilitySetup&);
 [[nodiscard]] std::optional<GalacticAbilitySetup> decode_ability_setup(std::span<const std::uint8_t>);
 void encode_ability_state(std::vector<std::uint8_t>&, const GalacticAbilityState&);

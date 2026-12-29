@@ -341,9 +341,19 @@ core::Result<void> session_detail::Tick::abilities_tracking() {
                 if (moving[index].ion_stun) Impl::service_ion_stun(moving[index], tick);
                 auto& recipient = moving[index];
                 if (recipient.corrupt) {
-                    // WHE-34: drain before the final decrement; this is a shield setter, not damage.
-                    if (recipient.durability) recipient.durability->shields = math::Fixed::from_raw(std::max<std::int64_t>(0,
-                        recipient.durability->shields.raw() - recipient.corrupt->drain_per_frame.raw()));
+                    // WHE-34: drain before the final decrement, also on the last service. Emptying the shield starts the
+                    // depletion effect (DG-08) and ends DEFEND (AB-17); a shield that is already empty is skipped.
+                    if (recipient.durability && recipient.durability->shields.raw() > 0) {
+                        auto& state = *recipient.durability;
+                        const auto drain = recipient.corrupt->drain_per_frame;
+                        const auto* profile = impl_->health_profile(recipient);
+                        if (profile && impl_->durability.damage) {
+                            lower_shields(*profile, *impl_->durability.damage, state, drain, tick);
+                            impl_->end_depleted_defend(recipient, tick);
+                        } else {
+                            state.shields = math::Fixed::from_raw(std::max<std::int64_t>(0, state.shields.raw() - drain.raw()));
+                        }
+                    }
                     if (tick >= recipient.corrupt->expires_tick) {
                         recipient.corrupt.reset();
                         if (recipient.abilities) {
@@ -358,6 +368,7 @@ core::Result<void> session_detail::Tick::abilities_tracking() {
                         }
                     }
                 }
+                if (!instant_recharge_.empty()) Impl::instant_recharge(moving[index], instant_recharge_, tick);
                 speed_changed[index] = speed ? 1U : 0U;
             }
         });
@@ -483,7 +494,7 @@ core::Result<void> session_detail::Tick::abilities_tracking() {
                 const auto range = partition_range(partition, moving.size());
                 for (auto index = range.begin; index < range.end; ++index) {
                     const auto& unit = moving[index];
-                    const auto* footprint = tracked_footprint(table, unit.state.type_id);
+                    const auto* footprint = held_footprint(table, unit.state.type_id);
                     const bool moves = unit.motion && unit.motion->kind != MotionKind::none;
                     if (footprint == nullptr || footprint->obstacle || (!moves && published[index] == nullptr)) {
                         continue;
@@ -573,6 +584,10 @@ core::Result<void> session_detail::Tick::commands() {
     auto& arrivals = staging_.value().arrivals.value();
     auto& staged = tracked_.value().staged.value();
     auto& events = impacts_.value().events.value();
+    const auto staged_unit = [&staged](const EntityId id) -> LiveUnit* {
+        const auto found = staged.find(id);
+        return found == staged.end() ? nullptr : &found->second;
+    };
     PlanLanes lanes{*this};
     auto& concentrate_batches = lanes.concentrate_batches;
     auto& concentrate_new_bodies = lanes.concentrate_new_bodies;
@@ -1311,8 +1326,7 @@ core::Result<void> session_detail::Tick::commands() {
             for (const auto id : command.units) {
                 const auto found = staged.find(id);
                 if (found == staged.end() || !found->second.abilities) continue;
-                for (auto& slot : found->second.abilities->slots)
-                    if (slot.ready_tick > tick) slot.ready_tick = tick + 1;
+                end_recharges(*found->second.abilities, tick);
             }
             continue;
         }
@@ -1415,6 +1429,18 @@ core::Result<void> session_detail::Tick::commands() {
             // A flip (value 2) is the session's own state in command order: two presses in one tick are back where they began.
             case BattleCheatKind::objects_damaged: objects_off_ = cheat->value == battle_cheat_flip ? !objects_off_ : cheat->value == 0U; break;
             case BattleCheatKind::cease_fire: cease_fire_ = cheat->value == battle_cheat_flip ? !cease_fire_ : cheat->value != 0U; break;
+            case BattleCheatKind::movement: {
+                if (auto failed = plan_pending()) return unit_failure(failed->first, failed->second);
+                const auto next = movement_change(impl_->movement_rules, impl_->initial_movement, *cheat);
+                if (next && *next != impl_->movement_rules) {
+                    impl_->apply_movement_rules(*next);
+                    // Preserve predictions and in-flight searches. Rebuild only the
+                    // geometry over the samples for the next order in this tick.
+                    if (auto& tracking = tracked_.value().tracking.value())
+                        for (auto& view : tracking->views) view.reset();
+                }
+                break;
+            }
             case BattleCheatKind::remove_type: {
                 // The first object whose ORIGINAL (purchase) type is the named one, any owner, a deployed variant included; one per
                 // command, with its craft or passengers. Ids ascend, so the pick is the same on every peer.
@@ -1426,8 +1452,32 @@ core::Result<void> session_detail::Tick::commands() {
                 break;
             }
             case BattleCheatKind::complete:
-                impl_->complete_builds(static_cast<PlayerId>(cheat->value), tick, staged, staging_->ledgers.value());
+                impl_->complete_builds(static_cast<PlayerId>(cheat->value), tick, staged_unit, staging_->ledgers.value());
                 break;
+            // The issuer's own switches are read off the executed commands, from the next tick on.
+            case BattleCheatKind::instant_recharge:
+            case BattleCheatKind::instant_build: break;
+            case BattleCheatKind::heal: {
+                // The named units, a squadron with its craft, in the command's order. No owner test, as for the console's `kill`.
+                bool healed = false;
+                const auto apply = [&](const EntityId id) {
+                    if (auto* unit = staged_unit(id)) healed = heal_fully(*unit) || healed;
+                };
+                for (const auto id : command.units) {
+                    apply(id);
+                    const auto group = std::lower_bound(impl_->squadrons.begin(), impl_->squadrons.end(), id,
+                        [](const auto& row, const EntityId value) { return row.container < value; });
+                    if (group != impl_->squadrons.end() && group->container == id) for (const auto member : group->members) apply(member);
+                    for (const auto& arrival : staging_->arrived_squadrons.value())
+                        if (arrival.container == id) for (const auto member : arrival.members) apply(member);
+                }
+                if (healed) break;
+                events.push_back(Event{tick, EventKind::order_rejected, issuer, command.key.sequence, command.units.front(),
+                    OrderKind::battle_cheat, RejectReason::unit_not_live});
+                diagnostics.push_back(detail::diagnostic(diagnostic_codes::command_rejected,
+                    command_context(command.key) + ": heal found no living unit with health", {}, core::Severity::warning));
+                break;
+            }
             // A credit grant acts on a ledger, so it runs with the economy commands above and never reaches this switch.
             case BattleCheatKind::grant_credits: break;
             case BattleCheatKind::victory:
@@ -1674,6 +1724,9 @@ core::Result<void> session_detail::Tick::commands() {
                 {}, core::Severity::warning));
         }
     }
+
+    // #13444: after the tick's own orders, so a build bought this tick finishes with it. A few players and their pads, no unit pass.
+    for (const auto player : instant_build_) impl_->complete_builds(player, tick, staged_unit, staging_->ledgers.value());
 
     return lanes.finish();
 }

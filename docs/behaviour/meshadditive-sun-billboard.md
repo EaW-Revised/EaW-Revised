@@ -303,6 +303,6 @@ L = +X, and a mode-7 bone translated to o under an identity root.
 | G-06 | The ambient cull, depth-enable, fog and table-fog, separate-alpha-blend, alpha-write, and sRGB decode/write states of the original pipeline. The effect does not set them. |
 | G-07 | Animated mode-7 bones (B-05). |
 | G-08 | The researcher reports that the 18 Remake-profile sun billboards, including mod-layer models, were not scanned for authored values or chains. |
-| G-09 | Modes 1–6 and `Lensflare0`. |
+| G-09 | Modes 1–6. (`Lensflare0`: [sun-lens-flare.md](sun-lens-flare.md).) |
 | G-10 | L zero, vertical or near vertical; a singular, collapsed, scaled or otherwise non-rigid rest chain; a billboard ancestor; nonfinite input; or a degenerate camera basis. |
 | G-11 | Precision of the ps_1_1 fixed-point path. |

@@ -13,6 +13,7 @@
 #include "eawr/campaign/setup.hpp"
 #include "eawr/campaign/space_entry.hpp"
 #include "eawr/campaign/standalone_replay.hpp"
+#include "eawr/checkpoint/game.hpp"
 #include "eawr/data/galactic/galactic_data.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/data/retail_values.hpp"
@@ -320,6 +321,7 @@ void story_battle(bool tiny) {
     std::uint64_t sequence = 1, reported_line = 0, speech_reports = 0;
     // The stock mission: Escape during the intro, once its first speech line has been heard (WST-122).
     std::optional<std::uint64_t> escaped_at, objectives_at, pong_added_at, pong_removed_at;
+    bool sandboxed{};
     for (int i = 0; i < 6000 && after_end < 30; ++i) {
         if (const auto* battle = game->battle(); !tiny && battle && game->conflict() && !escaped_at && speech_reports > 0
             && battle->completed_tick() >= 120) {
@@ -340,6 +342,7 @@ void story_battle(bool tiny) {
                     presented.push_back(*type);
                     if (*type == "ADD_OBJECTIVE" && !objectives_at && game->battle()) objectives_at = game->battle()->completed_tick();
                     const auto* goal = command.arguments.size() > 1 ? std::get_if<std::string>(&command.arguments[1].data) : nullptr;
+                    if (goal && goal->starts_with("TEXT_TACTICAL_PRIMARY_")) sandboxed = true;
                     if (goal && *goal == "TEXT_TINY_PONG" && game->battle())
                         (*type == "ADD_OBJECTIVE" ? pong_added_at : pong_removed_at) = game->battle()->completed_tick();
                 }
@@ -364,6 +367,7 @@ void story_battle(bool tiny) {
     expect(battled, "WST-50: the LINK_TACTICAL queues the story battle and the battle is entered");
     expect(starts_when_loaded, "WST-128: the stock link shows no battle-pending dialog, so the battle starts once loaded");
     expect(held, "WGS-18: the mission plot holds ordinary victory (ENABLE_VICTORY 0)");
+    expect(!sandboxed, "WGT-31: a battle the story launched loads no battle objectives plot");
     const auto& story = *game->story_engine();
     if (tiny) {
         expect(ended && result && result->winner == underworld, "WGS-130: the plot's VICTORY ends the battle for the Underworld");
@@ -393,6 +397,82 @@ void story_battle(bool tiny) {
         expect(escaped_at && objectives_at && *objectives_at < *escaped_at + 150,
             "WST-122: Escape during the intro reaches the script's Story_Handle_Esc, which skips the intro to its objectives");
     }
+}
+
+// WGT-31: an ordinary space battle of the story campaign (one the story did not launch) runs the battle objectives plot: its
+// display is enabled at once, and two seconds in (battle frame 60, as in retail's captures of the campaign's ordinary battles)
+// the player, who attacks, has the objective TEXT_TACTICAL_PRIMARY_SPACE_ATTACK. The overlay replaces the campaign's main plot
+// by one that does nothing; the Underworld's fleet at Ryloth then attacks the Hutts at Shola.
+std::vector<eawr::vfs::MountSpec> sandbox_overlay(const Overlay& folder) {
+    const auto base = base_mounts();
+    std::filesystem::create_directories(folder.directory / "xml");
+    write_text(folder.directory / "xml" / "story_campaign_underworld.xml",
+        "<?xml version=\"1.0\" ?>\n<Story>\n" + event("Test_Idle", "STORY_ELAPSED", {"100000"}) + "</Story>\n");
+    auto layered = base;
+    layered.insert(layered.begin(), {"sandbox-battle-overlay", folder.directory, "data", {}});
+    return layered;
+}
+
+void sandbox_battle() {
+    const Overlay folder{std::filesystem::current_path() / ("sandbox-battle-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))};
+    const Installed installed(sandbox_overlay(folder));
+    const auto plan = installed.plan();
+    const auto services = must(cp::prepare_live_campaign_services(*installed.files, installed.loaded.catalog, installed.data, installed.types, plan, "Normal_Default"));
+    auto root = must(cp::CampaignRoot::create(plan, services));
+    const auto space = must(cp::prepare_stock_space_entry(*installed.files, installed.loaded.catalog, installed.data, installed.types, *root.plan()));
+    must(cp::configure_live_campaign_conflicts(root, *installed.files, installed.loaded.catalog, installed.data, installed.types, space));
+    auto* game = root.game();
+    const auto underworld = installed.player_of(plan, "Underworld");
+    gc::SeatId human{};
+    for (const auto& seat : installed.options.seats) if (seat.kind == gc::SeatKind::human) human = seat.seat_id;
+    gc::PlanetId ryloth{}, shola{};
+    for (const auto& row : plan.locations()) if (row.planet) {
+        if (row.original_type == "Ryloth") ryloth = row.planet->id;
+        if (row.original_type == "Shola") shola = row.planet->id;
+    }
+    eawr::sim::EntityId fleet{};
+    for (const auto& row : game->galaxy().snapshot()->fleets())
+        if (row.owner == underworld && row.orbit == ryloth && !row.members.empty()) fleet = row.id;
+    if (!ryloth || !shola || !fleet) throw std::runtime_error("the Underworld has no fleet at Ryloth or Shola is absent");
+    std::uint64_t sequence = 0;
+    must(game->submit({{game->completed_tick(), human, ++sequence}, gc::MoveFleet{fleet, {ryloth, shola}, {}}}));
+    eawr::platform::ThreadWorkerAdapter executor(1);
+    eawr::sim::EntityId answered{};
+    bool battled{}, ordinary{}, attacks{};
+    std::optional<std::uint64_t> display_at, first_tick;
+    std::vector<std::pair<std::uint64_t, std::string>> added;
+    for (int i = 0; i < 20000; ++i) {
+        if (const auto pending = game->pending_conflict_view(human); pending && pending->choice_ready && pending->conflict.id != answered) {
+            answered = pending->conflict.id;
+            must(game->submit({{game->completed_tick(), human, ++sequence}, gc::BattleChoice{answered, true}}));
+        }
+        const auto tick = must(game->step(executor));
+        const auto* battle = game->battle();
+        for (const auto& command : tick.battle_presentation) {
+            if (command.verb != cp::verb_story_presentation || command.arguments.empty() || !battle) continue;
+            const auto* type = std::get_if<std::string>(&command.arguments[0].data);
+            const auto* first = command.arguments.size() > 1 ? std::get_if<std::string>(&command.arguments[1].data) : nullptr;
+            if (type && *type == "ENABLE_OBJECTIVE_DISPLAY" && !display_at) display_at = battle->completed_tick();
+            if (type && *type == "ADD_OBJECTIVE" && first) added.emplace_back(battle->completed_tick(), *first);
+        }
+        if (battle) {
+            battled = true;
+            if (!first_tick) first_tick = battle->completed_tick();
+            if (const auto* conflict = game->conflict()) {
+                ordinary = conflict->story_plot.empty() && !conflict->corruption_mission;
+                attacks = conflict->defender != underworld;
+            }
+            if (battle->completed_tick() >= 150) break;
+        }
+    }
+    std::cerr << "first battle tick seen " << (first_tick ? std::to_string(*first_tick) : "none") << ", objective display at "
+              << (display_at ? std::to_string(*display_at) : "none") << '\n';
+    for (const auto& [at, text] : added) std::cerr << "sandbox objective at battle tick " << at << ": " << text << '\n';
+    expect(battled && ordinary && attacks, "WGT-31: the Underworld's fleet from Ryloth starts an ordinary battle at the Hutts' Shola");
+    // Retail enables it at battle frame 1, the battle plot's first service (WST-11).
+    expect(display_at && *display_at <= 2, "WGT-31: the objectives plot enables the objectives display at its first service");
+    expect(added.size() == 1 && added.front().second == "TEXT_TACTICAL_PRIMARY_SPACE_ATTACK" && added.front().first == 60,
+        "WGT-31: at battle frame 60 the attacking player has the objective to attack, and no other objective");
 }
 
 // WST-40 CHANGE_OWNER in a story battle: the first run finds a type the Underworld fields, the second runs the tiny plot
@@ -478,12 +558,14 @@ std::vector<view::InputPlanet> input_planets(const gc::GalacticSnapshot& snapsho
 }
 
 // A script error the original raises too, so it is not one of ours (MIS-C4): an AI plan's `Weave` moves its taskforce to
-// `Project_By_Unit_Range(enemy, tf)`, which on identical positions warns and returns nothing, and the taskforce's `Move_To`
-// with no destination is then a script error that stops the plan. Only that error, right after that warning in the same
-// plan thread, is let through.
+// `Project_By_Unit_Range(enemy, tf)`, and the attacked-unit handler's kite moves the unit to
+// `Project_By_Unit_Range(attacker, friendly)`; on identical positions that warns and returns nothing, and the taskforce's
+// or the unit's `Move_To` with no destination is then a script error that stops the plan (FH-41). Only those errors, right
+// after that warning in the same plan thread, are let through.
 [[nodiscard]] bool original_raises_too(const std::string& previous, const std::string& error) {
     return previous.find("Project_By_Unit_Range -- unable to project: positions are identical") != std::string::npos
-        && error.find("TaskForce order: no destination") != std::string::npos;
+        && (error.find("TaskForce order: no destination") != std::string::npos
+            || error.find("Move_To -- Parameter 1 is not a valid destination for unit") != std::string::npos);
 }
 
 void check_original_raises_too() {
@@ -493,6 +575,11 @@ void check_original_raises_too() {
     expect(!original_raises_too("", error), "MIS-C4: a lone no-destination error still counts");
     expect(!original_raises_too("thread 0: some other note", error), "MIS-C4: a no-destination error after another note still counts");
     expect(!original_raises_too(warning, "thread 0: EAWR-SCRIPT-0210: #5.Attack_Target: no target"), "MIS-C4: another error after the warning still counts");
+    const std::string kite = "thread 0: Move_To -- Parameter 1 is not a valid destination for unit TEAM";
+    expect(original_raises_too(warning, kite), "MIS-C4: the kite's unit Move_To error right after the warning is the original's");
+    expect(!original_raises_too("", kite), "MIS-C4: a lone unit Move_To error still counts");
+    expect(!original_raises_too(warning, "thread 0: Attack_Move -- Parameter 1 is not a valid destination for unit TEAM"),
+        "MIS-C4: another order's destination error after the warning still counts");
 }
 
 // The local player's side of the session: every order goes in as the viewer sends it; galactic story speech ends as soon as
@@ -542,6 +629,7 @@ struct Walk {
     eawr::sim::EntityId focus_target{};
     eawr::sim::EntityId chaser{};                    // the enemy the escort keeps off a hurt leader, until it dies or leaves
     std::map<eawr::sim::EntityId, bool> resting;     // a leader out of the fight until his shield is back
+    std::map<eawr::sim::EntityId, bool> escort_resting; // an escort ship out of the fight until its shield is back
     std::map<eawr::sim::EntityId, bool> sheltering;  // a hurt leader held back until no armed enemy is near him
     struct Progress { eawr::sim::EntityId target{}; double left{}; std::uint64_t since{}; };
     Progress progress; // the target's lowest health seen, and when it last fell
@@ -609,6 +697,9 @@ struct Walk {
     // Carida: the mission is lost with Tyber's ship, so he leaves the fight while his shield recharges and waits behind the
     // escort's toughest ship.
     bool shield_rest{};
+    // Kessel: when the objective is the defences, an escort ship of frigate size or more leaves the fight for its start once its
+    // shield is nearly down and comes back once it is mostly up, as a player saves a ship the defences and the Victory wear down.
+    bool escort_shield_rest{};
     // What an objective tells the player to do at the place the mission marks on the radar: the unit type, which flies to the
     // marked place and switches the ability on there, then stays. It is there when the mission takes the blip away, or within
     // 140 m on the map. Bespin: "activate the Interdictor at the designated location".
@@ -636,6 +727,9 @@ struct Walk {
     std::uint64_t hold_quiet{};
     eawr::sim::EntityId hold_target{};
 
+    // Runs after the corruption menu opens and before its choice is made (a tutorial's lesson may hold the choice back).
+    std::function<bool()> before_choice;
+
     void submit(gc::CommandPayload payload) { must(game.submit({{game.completed_tick(), seat, ++sequence}, std::move(payload)})); }
     [[nodiscard]] std::string type_name(const tt::TypeId type) const {
         if (type_names) if (const auto found = type_names->find(type); found != type_names->end()) return found->second;
@@ -660,7 +754,7 @@ struct Walk {
     void watch(const cp::GameTick& tick) {
         if (const auto* conflict = game.conflict(); conflict && conflict->id != battle_conflict) {
             battle_conflict = conflict->id;
-            blips.clear(); sweep.clear(); standing.clear(); defences.clear(); home.clear(); fleet.clear(); focus_target = {}; chaser = {}; resting.clear(); progress = {}; blips_reached.clear(); ability_ready.clear(); recharging.clear(); at_start.clear(); dangers.clear(); sweep_again = false; sweep_progress = {}; sweep_looked = 0; visited.clear(); next_reinforcement = 0; pool_before = 0; jobs.clear(); job_report = 0; legs.clear();
+            blips.clear(); sweep.clear(); standing.clear(); defences.clear(); home.clear(); fleet.clear(); focus_target = {}; chaser = {}; resting.clear(); escort_resting.clear(); progress = {}; blips_reached.clear(); ability_ready.clear(); recharging.clear(); at_start.clear(); dangers.clear(); sweep_again = false; sweep_progress = {}; sweep_looked = 0; visited.clear(); next_reinforcement = 0; pool_before = 0; jobs.clear(); job_report = 0; legs.clear();
 
             battle_line = battle_line_until = battle_line_reported = 0;
             controls_locked = false;
@@ -1025,12 +1119,16 @@ struct Walk {
             return now >= progress.since + 900;
         };
         const bool fight_stalled = defences_first && escorted && focus && stalled(*focus);
-        // A player with credits builds a defence on each build pad he holds (see `pad_build`).
+        // A player with credits builds a defence on each build pad he holds (see `pad_build`), once no armed enemy is within
+        // 2500 of it: one built inside the fight draws the Empire's Victory Destroyer to it (MIS-C13).
         if (!pad_build.empty())
             for (const auto& pad : units)
                 if (pad.owner == me && upper(type_name(pad.type_id)).ends_with("_PAD")
                     && std::none_of(units.begin(), units.end(), [&](const auto& other) {
                            return other.entity_id != pad.entity_id && other.owner == me && distance(other.position, pad.position) < 60.0 && !battle->motion().find(other.type_id);
+                       })
+                    && std::none_of(theirs.begin(), theirs.end(), [&](const auto* enemy) {
+                           return armed(*enemy) && battle->durability_state(enemy->entity_id) && distance(enemy->position, pad.position) < 2500.0;
                        }))
                     give(*conflict, me, pad, "builds " + pad_build, tt::PadBuildPayload{eawr::battle::type_id(pad_build)});
         reinforce(*battle, *conflict, me, lead ? home[lead->entity_id] : from);
@@ -1508,6 +1606,17 @@ struct Walk {
                 }
                 if (pick_up && !guarded && unit == lead) { give(*conflict, me, *unit, "flies to " + goal_name, tt::MovePayload{*goal}); continue; }
             }
+            if (escort_shield_rest && defences_first && armed(*unit) && !tyber(*unit))
+                if (const auto* profile = battle->durability().find(unit->type_id);
+                    profile && metres(profile->max_hull) >= 500.0 && profile->max_shields > eawr::sim::math::Fixed{}) {
+                    auto& rest = escort_resting[unit->entity_id];
+                    if (shield_share(*unit) < 0.2) rest = true;
+                    else if (shield_share(*unit) > 0.8) rest = false;
+                    if (rest) {
+                        give(*conflict, me, *unit, "pulls back while its shield recharges", tt::MovePayload{home.at(unit->entity_id)});
+                        continue;
+                    }
+                }
             // While the way is being cleared the gunships stay with the errand unit and shoot what comes at it.
             if (blocker && errand_unit && upper(type_name(unit->type_id)) == "CRUSADER_GUNSHIP") {
                 if (const auto* near = nearest_enemy(errand_unit->position); near && distance(near->position, errand_unit->position) < 2000.0) {
@@ -2060,6 +2169,11 @@ struct Walk {
         if (!until([&] { held = snapshot(); menu = held->corruption_menu(); return menu && menu->planet == planet && menu->player == player; },
                 120, "the Corrupt Planet menu at " + std::string(planet_name))) return false;
         submit(gc::CorruptionDialogOpened{planet});
+        if (before_choice) {
+            if (!before_choice()) return false;
+            held = snapshot(); menu = held->corruption_menu();
+            if (!menu || menu->planet != planet) return false;
+        }
         const gc::ObservedCorruptionChoice* chosen{};
         for (const auto& row : menu->choices) if (row.prepared.choice.type == type) chosen = &row;
         if (chosen && !chosen->affordable && chosen->live_prepared) {
@@ -2080,8 +2194,9 @@ struct Walk {
     }
 };
 
-void install_story_runtime(cp::CampaignRoot& root, const Installed& installed, const cp::CampaignSetupPlan& plan,
-    const cp::CampaignSetupServices& services, std::shared_ptr<const cp::StockSpaceEntry> space);
+eawr::platform::CampaignServiceConfiguration install_story_runtime(cp::CampaignRoot& root, const Installed& installed, const cp::CampaignSetupPlan& plan,
+    const cp::CampaignSetupServices& services, std::shared_ptr<const cp::StockSpaceEntry> space,
+    eawr::platform::CampaignServiceConfiguration configuration = {});
 
 // `tiny`: the space missions win by themselves (missions_overlay) and the walk goes on through Act I; otherwise the stock
 // piracy mission runs for two minutes, or with `play` is played to its end, which must be a win that corrupts Mandalore.
@@ -2572,9 +2687,10 @@ void stock_mission(const MissionCase& mission, const int minutes, const bool pla
 }
 
 // The live session hosts the campaign's galactic story Lua, story-only when no seat acquires an AI controller (WST-03/53); a
-// bare campaign root hosts none, so a walk whose plot needs its Lua installs the same runtime.
-void install_story_runtime(cp::CampaignRoot& root, const Installed& installed, const cp::CampaignSetupPlan& plan,
-    const cp::CampaignSetupServices& services, std::shared_ptr<const cp::StockSpaceEntry> space) {
+// bare campaign root hosts none, so a walk whose plot needs its Lua installs the same runtime. The answer also restores a save.
+eawr::platform::CampaignServiceConfiguration install_story_runtime(cp::CampaignRoot& root, const Installed& installed, const cp::CampaignSetupPlan& plan,
+    const cp::CampaignSetupServices& services, std::shared_ptr<const cp::StockSpaceEntry> space,
+    eawr::platform::CampaignServiceConfiguration configuration) {
     const auto* fog = installed.data.constant("AIUsesFogOfWarGalactic");
     if (!fog) throw std::runtime_error("the stock galactic AI fog policy is missing");
     const auto setup = must(cp::prepare_stock_galactic_ai_runtime(*installed.files, installed.loaded.catalog, installed.data, installed.types,
@@ -2593,10 +2709,132 @@ void install_story_runtime(cp::CampaignRoot& root, const Installed& installed, c
         out.external.emplace("GALACTIC_USABILITY", std::move(provider));
         return eawr::core::Result<cp::GalacticAiStockQueries>::success(std::move(out));
     };
-    eawr::platform::CampaignServiceConfiguration configuration;
     must(cp::configure_galactic_ai_runtime(configuration, setup,
         must(cp::stock_galactic_ai_providers(setup, services.stock_starting_forces, std::move(space), std::move(queries)))));
     must(configuration.configure_native_ai(*root.game()));
+    return configuration;
+}
+
+// #13380 (WGA-80): a campaign whose players are all human. The overlay's campaign assigns the Underworld an AI player type and the
+// others none; the Underworld's fleet at Ryloth attacks the Hutts at Shola, and the battle's question to the galaxy gets a number
+// for the Underworld and none for the others. Nothing decides for the Underworld: up to the battle the galaxy, its journal and the
+// scripts' state (their random streams among it) are those of the same campaign without an assigned type.
+void human_perception() {
+    const Overlay folder{std::filesystem::current_path() / ("human-perception-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))};
+    auto mounts = sandbox_overlay(folder);
+    std::filesystem::create_directories(folder.directory / "xml" / "ai" / "perceptualequations");
+    write_text(folder.directory / "xml" / "ai" / "perceptualequations" / "human_perception_test.xml",
+        "<?xml version=\"1.0\" ?>\n<Equations>\n\t<Human_Test_Planets>Variable_Self.PlanetsControlledUnnormalized</Human_Test_Planets>\n"
+        "\t<Human_Test_Target>Variable_Target.IsHumanControlled</Human_Test_Target>\n</Equations>\n");
+    Installed installed(mounts);
+    std::vector<std::string> playable;
+    for (const auto& faction : installed.data.factions) if (faction.is_playable.value_or(false)) playable.push_back(faction.name);
+    expect(playable.size() >= 2, "the campaign seats at least two humans");
+    for (auto& seat : installed.options.seats) {
+        const auto& faction = installed.options.players.at(seat.player - 1).faction;
+        if (std::find(playable.begin(), playable.end(), faction) == playable.end()) continue;
+        seat.kind = gc::SeatKind::human; seat.human_side_id = seat.player;
+    }
+    installed.options.solo_reference_human.reset();
+    const auto type = [&] {
+        for (const auto& faction : installed.data.factions) if (faction.name == "Underworld") return faction.basic_ai;
+        return std::string();
+    }();
+    expect(!type.empty(), "the Underworld names an AI player type");
+
+    struct Watched { std::vector<std::string> states; eawr::sim::galactic::GalacticReplay journal; std::size_t instances{}; };
+    struct Answers { std::vector<eawr::script::foc::GalacticContextAnswer> rows; std::string galaxy; std::uint64_t tick{}; };
+    const auto campaign = [&](const bool assigned) {
+        Watched watched;
+        for (auto& row : installed.data.campaigns) if (row.name == installed.campaign) {
+            row.ai_player_control.clear();
+            if (assigned) row.ai_player_control.push_back({"Underworld", type});
+        }
+        const auto plan = installed.plan();
+        expect(!cp::galactic_ai_selects_any_player(installed.data, plan), "#13380: no computer player in the campaign");
+        expect(must(cp::campaign_serves_human_perception(*installed.files, installed.loaded.catalog, installed.data, plan)) == assigned,
+            "#13380: the campaign serves a human's perception exactly when it assigns one a type");
+        const auto services = must(cp::prepare_live_campaign_services(*installed.files, installed.loaded.catalog, installed.data, installed.types, plan, "Normal_Default"));
+        auto root = must(cp::CampaignRoot::create(plan, services));
+        const auto space = must(cp::prepare_stock_space_entry(*installed.files, installed.loaded.catalog, installed.data, installed.types, *root.plan()));
+        eawr::platform::CampaignServiceConfiguration configuration;
+        configuration.configure = [&](auto& game) {
+            return cp::configure_live_campaign_conflicts(game, *installed.files, installed.loaded.catalog, installed.data, installed.types, plan, space); };
+        configuration.restore.configure_session = configuration.configure;
+        configuration.restore.content = [space](const auto& conflict) { return space->content(conflict); };
+        must(configuration.configure(*root.game()));
+        configuration = install_story_runtime(root, installed, plan, services, space, std::move(configuration));
+        const auto underworld = installed.player_of(plan, "Underworld");
+        gc::SeatId human{};
+        for (const auto& seat : installed.options.seats) if (seat.player == underworld) human = seat.seat_id;
+        gc::PlanetId ryloth{}, shola{};
+        for (const auto& row : plan.locations()) if (row.planet) {
+            if (row.original_type == "Ryloth") ryloth = row.planet->id;
+            if (row.original_type == "Shola") shola = row.planet->id;
+        }
+        auto& started = *root.game();
+        eawr::sim::EntityId fleet{};
+        for (const auto& row : started.galaxy().snapshot()->fleets())
+            if (row.owner == underworld && row.orbit == ryloth && !row.members.empty()) fleet = row.id;
+        if (!ryloth || !shola || !fleet) throw std::runtime_error("the Underworld has no fleet at Ryloth or Shola is absent");
+        std::uint64_t sequence = 0;
+        must(started.submit({{started.completed_tick(), human, ++sequence}, gc::MoveFleet{fleet, {ryloth, shola}, {}}}));
+        const auto identities = eawr::checkpoint::game_identities(started.galaxy().setup());
+        std::vector<std::uint8_t> saved;
+        // Plays to the third tick of the battle and asks there. Only the started game is watched and saved on the way.
+        const auto play = [&](cp::GameSession& game, const eawr::sim::PartitionExecutor& executor, const bool started_here) {
+            Answers out;
+            eawr::sim::EntityId answered{};
+            for (int i = 0; i < 20000 && !(game.battle() && game.battle()->completed_tick() >= 3); ++i) {
+                const auto pending = game.pending_conflict_view(human);
+                if (pending && pending->choice_ready && pending->conflict.id != answered) {
+                    answered = pending->conflict.id;
+                    must(game.submit({{game.completed_tick(), human, sequence + 1}, gc::BattleChoice{answered, true}}));
+                } else if (started_here && !pending && !game.battle() && game.completed_tick() % 60 == 10) { // between two publications
+                    watched.states.push_back(game.galaxy().state_sha256() + must(game.galactic_scripts()->script_state_hash()));
+                    watched.journal = game.galaxy().record();
+                    saved = must(eawr::checkpoint::save_game_checkpoint(game, identities));
+                }
+                must(game.step(executor));
+            }
+            if (started_here) watched.instances = game.galactic_scripts()->ai_scheduler().instances().size();
+            const auto* conflict = game.conflict();
+            expect(game.battle() && conflict, "#13380: the Underworld's fleet starts a battle at Shola");
+            if (!game.battle() || !conflict) return out;
+            const auto ask = game.conflict_parent_queries(cp::BattleLayer::space)(*conflict);
+            for (const auto& faction : playable) for (const auto name : {"Human_Test_Planets", "Human_Test_Target"})
+                out.rows.push_back(ask(name, static_cast<tt::PlayerId>(installed.player_of(plan, faction))));
+            out.galaxy = game.galaxy().state_sha256(); out.tick = game.completed_tick();
+            return out;
+        };
+        const auto first = play(started, eawr::platform::ThreadWorkerAdapter(1), true);
+        if (first.rows.size() != 2 * playable.size()) return watched;
+        for (std::size_t i = 0; i < playable.size(); ++i) {
+            const auto &planets = first.rows[2 * i], &target = first.rows[2 * i + 1];
+            if (assigned && playable[i] == "Underworld")
+                expect(planets && *planets.value > eawr::script::numeric::LuaNumber(0) && target == eawr::script::numeric::LuaNumber(0),
+                    "#13380: the assigned human gets its count of planets, and 0 for a target no human holds");
+            else expect(!planets && !target && planets.refusal == eawr::script::foc::GalacticContextAnswer::Refusal::no_profile,
+                "#13380: a human without an assigned type gets no number: " + playable[i]);
+        }
+        if (!assigned || saved.empty()) return watched;
+        for (const std::size_t workers : {1U, 2U, 4U, 8U}) {
+            const eawr::platform::ThreadWorkerAdapter executor(workers);
+            auto restored = must(eawr::checkpoint::load_game_checkpoint(saved, identities, configuration.restore, executor));
+            const auto where = " (" + std::to_string(workers) + " workers)";
+            expect(must(eawr::checkpoint::save_game_checkpoint(restored.session, identities)) == saved, "#13380: a load reproduces the save" + where);
+            const auto again = play(restored.session, executor, false);
+            expect(again.tick == first.tick && again.galaxy == first.galaxy, "#13380: the loaded campaign goes on as the one that ran on" + where);
+            expect(again.rows.size() == first.rows.size() && std::equal(again.rows.begin(), again.rows.end(), first.rows.begin(),
+                [](const auto& left, const auto& right) { return left.value == right.value; }), "#13380: the same answers after a load" + where);
+        }
+        return watched;
+    };
+    const auto without = campaign(false), with = campaign(true);
+    expect(!with.states.empty() && with.states == without.states,
+        "#13380: the galaxy and the scripts, with their random streams, are those of the campaign without an assigned human");
+    expect(with.journal == without.journal, "#13380: no order and no effect comes from the assigned human's perception");
+    expect(with.instances == 0 && without.instances == 0, "#13380: no plan or free store script starts");
 }
 
 // The Underworld tutorial, a campaign of its own (Tutorial_Underworld), played from its start as a player plays it: once the
@@ -2628,6 +2866,12 @@ void story_tutorial(const int minutes) {
         for (const auto& line : walk.battles) std::cerr << "  " << line << '\n';
     };
     using Type = gc::corruption_fixture::Type;
+    // WST-140: the HUD's own STORY_GENERIC names, as the viewer sends them: a mouse press, and a press on a planet's fleet icon.
+    const auto press = [&](std::string_view token) {
+        expect(walk.game.story_engine() && std::ranges::binary_search(walk.game.story_engine()->click_listeners(), std::string(token)),
+            "the tutorial listens for " + std::string(token));
+        walk.submit(gc::GuiClick{std::string(token)});
+    };
     if (!walk.event("Underworld_Tutorial_Unlock_Controls_00")) return report();
     // The opening state spawns Urai Fen's team on Ryloth's surface and assembles it: the team is lifted into a fleet of its own
     // in Ryloth's orbit (WST-98). The Defiler starts in orbit, as its unit always spawns there (WGS-80).
@@ -2640,11 +2884,34 @@ void story_tutorial(const int minutes) {
     std::cerr << "  tutorial: controls handed over at tick " << walk.game.completed_tick() << "; Urai Fen "
               << (in_orbit("Urai_Fen") ? "in orbit" : "not in orbit") << ", Defiler " << (in_orbit(walk.saboteur) ? "in orbit" : "not in orbit")
               << " at Ryloth\n";
+    // WST-146: the opening's TUTORIAL_PLAYER makes the Underworld's player the tutorial player.
+    {
+        const auto* control = walk.game.galaxy().snapshot()->control();
+        expect(walk.reached("Underworld_Tutorial_Demo_Set_Tutorial_Mode") && control
+            && std::ranges::any_of(control->players, [&](const auto& row) { return row.player == walk.player && row.tutorial; })
+            && std::ranges::none_of(control->players, [&](const auto& row) { return row.player != walk.player && row.tutorial; }),
+            "the opening makes the Underworld's player, and only it, the tutorial player");
+    }
+    press(st::click_generic); press(st::start_fleet_drag_generic);
+    expect(walk.event("Underworld_Tutorial_Flash_Defiler_Remove", 30) && walk.event("Underworld_Tutorial_Flash_Spread_Corruption_Slot_Remove", 30),
+        "the Defiler's drag takes the lesson's flashes away");
     // The entry event is perpetual (it arms again once it fires): the dialog event it leads to becomes active instead.
     if (!walk.send(walk.saboteur, "Mandalore_Prologue") || !walk.until([&] {
             return walk.game.story_engine()->active(walk.plot, "Underworld_Tutorial_Open_Corruption_Dialog"); }, 600,
             "the Saboteur's entry at Mandalore opens the corruption lesson")) return report();
-    if (!walk.corrupt(Type::piracy, "Mandalore_Prologue")) return report();
+    // The menu raises corruption_dialog; the lesson locks the controls, speaks, and frees them; the player's press on the
+    // piracy option takes its highlight away.
+    walk.before_choice = [&] {
+        if (!walk.event("Underworld_Tutorial_Open_Corruption_Dialog", 30)) return false;
+        expect(walk.reached("Underworld_Tutorial_Lock_Controls_For_Corruption_Menu") && walk.reached("Underworld_Tutorial_Highlight_Piracy_Option"),
+            "the corruption lesson locks the controls and highlights piracy");
+        if (!walk.event("Underworld_Tutorial_Unlock_Controls_For_Corruption_Menu", 3000)) return false;
+        press(st::click_generic);
+        return walk.event("Underworld_Tutorial_Highlight_Piracy_Option_Remove", 30);
+    };
+    const bool chosen = walk.corrupt(Type::piracy, "Mandalore_Prologue");
+    walk.before_choice = nullptr;
+    if (!chosen) return report();
     if (!walk.until([&] { return walk.game.battle() != nullptr; }, 3000, "the tutorial's piracy battle starts")) return report();
     const auto field = [&](std::string_view when) {
         const auto* battle = walk.game.battle();
@@ -2667,7 +2934,20 @@ void story_tutorial(const int minutes) {
     if (played && walk.result->winner == walk.player) {
         expect(walk.until([&] { return walk.corruption("Mandalore_Prologue") == Type::piracy; }, 3000, "Mandalore_Prologue is corrupted with piracy"),
             "the won piracy mission corrupts Mandalore_Prologue");
-        static_cast<void>(walk.event("Underworld_Tutorial_Corruption_Increased_On_Mandalore", 3000));
+        // WST-141: the corruption the won mission begins raises increase_corruption, and the lesson's block after it runs
+        // (Mandalore relocked, the droid log and market locks, the planet lock, Urai Fen's respawn, the controls locked) up to
+        // the black-market lesson's unlock.
+        expect(walk.event("Underworld_Tutorial_Relock_Mandalore_After_Piracy", 3000), "the begun corruption relocks Mandalore_Prologue");
+        for (const auto* name : {"Underworld_Tutorial_Lock_Droid_Log_For_Tutorial_01", "Underworld_Tutorial_Lock_Market_Close_For_Tutorial_01",
+                 "Underworld_Tutorial_Demo_Lock_Planet_Selection_After_Mandalore", "Underworld_Tutorial_Force_Urai_Respawn_After_Mandalore_Corruption",
+                 "Underworld_Tutorial_Lock_Controls_After_Piracy_Mission"})
+            expect(walk.reached(name), std::string(name) + " follows the relock");
+        // WST-143: the stock team type resolves, so Urai Fen's forced respawn is applied, never refused.
+        expect(std::none_of(walk.refused.begin(), walk.refused.end(), [](const auto& row) { return row.find("FORCE_RESPAWN") != std::string::npos; }),
+            "Urai Fen's forced respawn names a known type");
+        expect(walk.event("Underworld_Tutorial_Corruption_Increased_On_Mandalore", 3000), "Mandalore_Prologue's corruption completes");
+        expect(walk.event("Underworld_Tutorial_Unlock_Controls_For_Defiler_To_Black_Market", 3000),
+            "the black-market lesson hands the controls back");
     }
     report();
 }
@@ -2742,6 +3022,7 @@ void story_kessel(const int minutes) {
     walk.leaders.push_back("ig-2000");
     walk.defences_first = true;
     walk.leader_retreat = 0.35;
+    walk.escort_shield_rest = true;
     walk.hold_start = true;
     walk.hold_limit = 3600;
     walk.area_abilities = {{"IG-2000", tt::AbilityKind::corrupt_systems}, {"STARVIPER_SQUADRON", tt::AbilityKind::buzz_droids}};
@@ -2790,6 +3071,7 @@ int main(int argc, char** argv) {
         const std::string only = argc > 1 ? argv[1] : "";
         if (only.empty() || only == "battle") { story_battle(true); story_battle(false); }
         if (only == "change_owner") story_change_owner();
+        if (only == "sandbox") { sandbox_battle(); human_perception(); }
         if (only.empty() || only == "walk") story_walk(true);
         if (only == "mandalore") story_walk(false, true); // the first space battle, played to its end
         if (only == "bespin") story_walk(true, false, true); // the walk to mission 7, then the Bespin piracy story mission played

@@ -13,6 +13,16 @@ avoiding a full-image expansion or recompression during loading. The same rule
 applies to mesh and normalized particle uploads. GPU accounting includes the
 generated tail, including when texture pressure drops authored top levels.
 
+An alpha-only DDS stores one byte per texel. Its upload copy is luminance and alpha, two bytes per texel. The colour depends
+on who draws it:
+
+- On models a sample is (0, 0, 0, alpha), as Direct3D 9 gives for this format: black with the stored alpha, at every level,
+  the generated tail included, and in the layers of a texture array.
+- In the user interface it is white with the stored alpha.
+
+GPU accounting counts the two bytes; the content key and the decoded asset keep the stored one. An opaque diffuse texture may
+still not be alpha-only.
+
 The DDS decoder's accepted formats and partial mip counts do not change. Bytes
 after the last level of a DDS chain are ignored with a decode notice; they never
 become a further level. Levels the header does not declare are kept only when they
@@ -66,7 +76,8 @@ Scope and limits, so nothing here is a hidden rule:
   textures and all ten of its bush textures as one level, and without a chain single dark texels stand in the picture. The stock
   files have full chains and look as before. There is no read-ahead on land: the chain is built on the loading thread while the
   map composes, once per path and policy, and never during the battle. A land texture re-admitted after a GPU eviction gets the
-  authored levels back, as in space.
+  authored levels back, as in space. A translated material reads its textures itself. On a land map and in the unit preview it draws the
+  levels of the file first, and a worker of the renderer makes the missing ones and puts them in place, also after an eviction.
 - Land water gets the plain chain (legacy EAWR-6764): the water plane texture and the river, track and water-decoration textures are
   sampled with linear mip filtering, so the land compose completes a chain stopping above 1x1 on the loading thread with the plain
   2x2 box average (`ChainKind::colour`, the kind the environment textures take), once per water texture, never during the battle.

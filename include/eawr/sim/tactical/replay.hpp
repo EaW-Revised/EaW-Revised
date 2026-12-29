@@ -59,6 +59,7 @@ inline constexpr std::uint16_t replay_extension_garrison_marked = 22; // #9433 W
 inline constexpr std::uint16_t replay_extension_story_battle = 23; // WST-45: STRY, only in a story battle
 inline constexpr std::uint16_t replay_extension_opening_arrival = 24; // OA-01..05: only a campaign battle with an arriving attacker
 inline constexpr std::uint16_t replay_extension_paused_frame = 25; // #10201: the reinforcement call-ins that ran at the pause, before the next tick
+inline constexpr std::uint16_t replay_extension_space_fleet_grouping = 27;
 inline constexpr std::uint16_t replay_extension_searched_ticks = 26; // SAE-10 #11456: the ticks with an AI reinforcement search; the records follow the object-turn uses
 inline constexpr std::size_t replay_searched_tick_record_size = 12;
 inline constexpr std::size_t replay_max_bytes = 256U * 1024U * 1024U;
@@ -220,6 +221,7 @@ struct TacticalSetup {
     std::optional<AttractPoolReturn> attract_pool; // MAT-15/16: the demo attract's pool return, opt-in
     std::optional<TswSetup> tsw; // TSW-03/04: the super weapon targets and the conflict gate; absent without a TSW object
     bool debug_permitted{}; // DC-4 #8372: header tag 21; absent = debug commands (opcode 55) are refused
+    bool space_fleet_grouping{};
     std::optional<StoryBattleSetup> story; // WST-45: a story battle (its plot owns victory waits and retreat blocks)
     std::optional<OpeningArrivalSetup> opening_arrival{}; // OA-01..05; absent: every unit starts in place
     BattleDomain domain{BattleDomain::space};

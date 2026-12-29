@@ -135,7 +135,7 @@ Production has no per-unit update. It runs in four places:
 |---|---|---|---|---|
 | WPR-20 | **Validity sweep**, from the last entry to the first. An entry stays while its type can still be produced at its station. The build limits count the entry itself as allowed (WPR-33). A failing entry is removed: a human gets no refund, an AI player gets the built share of its price back (through WPR-12). Removing the front makes the next entry the front. This is also what happens to the queue when the building station dies. | debug build WP-09, WP-10 | same (PU-18) | does, including all authored limits and owned prerequisites. |
 | WPR-21 | **The front builds.** With `Pay_As_You_Go` (false in FoC's data, on when omitted) a human's front entry pays each frame's share and pauses when short (PU-15); otherwise it counts down. It completes in the first frame at least its build time after it became the front. | debug build WP-09 | same (PU-15, PU-16) | does. |
-| WPR-22 | **Completion**, in order: <br>1. The player's count of that type ever built rises (the lifetime build limits read it). <br>2. The local player hears the type's build-complete speech, else its `SFXEvent_Tactical_Build_Complete`, else its `SFXEvent_Build_Complete`. <br>3. An **upgrade object** (behaviour `DUMMY_UPGRADE`) is created at its station's position and facing and held by the station (WPR-51, WPR-52). Any **other type** joins the owner's reinforcement pool; for the local player the reinforcement button flashes continuously until opened or disabled (PU-71; the passed `CB_Flash_Count` is unused on this route); an AI player reserves it for its plans. <br>4. A type with `Destroy_Previous_Upgrade_Level` removes every allied object of its `Previous_Upgrade_Level_Type`. <br>5. A type with `Tactical_Build_Increments_Tech_Level` raises the tech level of every allied player of the same faction. <br>6. The next entry becomes the front and its countdown starts. | debug build WP-09, WP-20 | differs: PU-19 has the pool and the upgrade object; steps 1, 2 and 4 to 6 are missing there | does steps 1-5, including held upgrade objects, previous-level removal and tech increments; production-complete sounds remain G-3; reinforcement flashing follows PU-71. |
+| WPR-22 | **Completion**, in order: <br>1. The player's count of that type ever built rises (the lifetime build limits read it). <br>2. The local player hears the type's build-complete speech, else its `SFXEvent_Tactical_Build_Complete`, else its `SFXEvent_Build_Complete`. <br>3. An **upgrade object** (behaviour `DUMMY_UPGRADE`) is created at its station's position and facing and held by the station (WPR-51, WPR-52). Any **other type** joins the owner's reinforcement pool; for the local player the reinforcement button flashes continuously until opened or disabled (PU-71; the passed `CB_Flash_Count` is unused on this route); an AI player reserves it for its plans. <br>4. A type with `Destroy_Previous_Upgrade_Level` removes every allied object of its `Previous_Upgrade_Level_Type`. <br>5. A type with `Tactical_Build_Increments_Tech_Level` sets every allied player of the same faction, the buyer included, to the buyer's level plus one, capped by each player's maximum. An ally that stood higher comes down to it (WP-32). <br>6. The next entry becomes the front and its countdown starts. | debug build WP-09, WP-20 | differs: PU-19 has the pool and the upgrade object; steps 1, 2 and 4 to 6 are missing there | does steps 1-5, including held upgrade objects, previous-level removal and tech increments; production-complete sounds remain G-3; reinforcement flashing follows PU-71. |
 | WPR-23 | A unit destroyed later gives nothing back. A type returns to its owner's pool on death only in the attract-mode demo. | debug build WP-21 | missing there | does: nothing is returned in a battle; the attract demo returns by [MAT-15](../main-menu-attract.md). |
 
 ### Commands
@@ -277,8 +277,9 @@ units, held upgrades, both queues and reinforcement pools; lifetime counts rise
 on completion. Missing limits are unrestricted; authored zero forbids the type.
 
 WPR-22 steps 3-5 allocate a stable hidden upgrade object under the station,
-remove the named previous level among allies, and apply explicit tech increments
-to allies of the same faction. WPR-50 selects the queue from the type's data.
+remove the named previous level among allies (which costs its owner a level when
+it authors WPR-87), and set the allies of the same faction to the buyer's level
+plus one. WPR-50 selects the queue from the type's data.
 The effective FoC XML differs from the earlier WPR-50 summary: Rebel improved
 weapons takes 25 seconds; the Empire reactor costs 650 and takes 20 seconds and
 raises TIE craft speed. Prices and times remain data, including the 2000-credit,
@@ -387,11 +388,14 @@ the next tick uses the remaining sources immediately.
 A custom map or mod can give a side several stations. In space skirmish a held
 upgrade then moves to the first live unit of an allied player whose menu lists it
 for the upgrade owner's faction: `prune_upgrade_holders`, the upgrade transfer
-between allied stations (legacy EAWR-1016). A mining facility's own upgrades keep
+between allied stations (legacy EAWR-1016). The original goes through the players in
+list order and searches each allied player's objects in turn (WP-32), so an
+earlier player's holder wins over a later one's, whoever owned the upgrade. A mining facility's own upgrades keep
 their U-BP-6 rule. Two project choices: a pending
 level-up (which WSL-31 consumes on the station that bought it) is lost with its
-station instead of moving, and the search runs in entity order. The original
-search order remains unverified, as does complete holder ownership-change propagation.
+station instead of moving, and one player's own objects are searched in entity order.
+The original order within one player remains unverified, as does complete holder
+ownership-change propagation.
 Neither is pending capture work.
 Campaign persistence remains outside the skirmish scope.
 
@@ -450,7 +454,7 @@ ability subset. This does not disable its ordinary weapons or upgrade bonuses.
 | ID | Remaining question | Source boundary |
 |---|---|---|
 | WPR-53 | Station replacement lifetime of attack targets and other non-held references. Still unverified: Station upgrade explicitly transfers held upgrades and hardpoint state before destroying the old station. Arbitrary non-held attack/reference observers depend on later detach callbacks, which are not exhaustively traced by that replacement body. | EUS-25 |
-| WPR-57 | Arbitrary non-death holder deletion and holder-search order (mod/campaign boundary). Still unverified: The stock no-eligible-holder branch is already sourced. Arbitrary non-death deletion and alternate-holder search ordering require their deletion/search callers; the remake searches in entity order until they are read. | EUS-25 |
+| WPR-57 | Arbitrary non-death holder deletion and holder-search order (mod/campaign boundary). Still unverified: The stock no-eligible-holder branch is already sourced. Arbitrary non-death deletion and the order among one player's own objects require their callers; the players themselves are searched in list order (WP-32), and the remake takes one player's objects in entity order. | EUS-25 |
 
 ## WPR-78: Ground-only upgrade cards in space
 
@@ -505,10 +509,28 @@ zero and the owner's maximum. Allies keep theirs, although completing the same
 card raised every same-faction ally (WPR-22 step 5). A tactical battle inside a
 campaign does not lower tech, unless skirmish rules are forced there.
 
-If WPR-57 also holds for land producers, a card is destroyed only when no other
-allied producer can take it. That was read for stations only. Stock data authors
-the tag on the six land command tech cards. **Ours:** missing. A card that finds
-no new holder expires and leaves the tech level unchanged (legacy EAWR-654).
+**When a card is destroyed (debug build, WP-32).** The holder search of WPR-57 is
+the same for land producers and stations. When a holder is destroyed, each card
+in it first looks for a new home. The search takes the players in list order and
+skips players that are not allies of the card's owner or not of a playable
+faction. The first living object whose build list offers the card to the owner's
+faction takes it. A card that moves is not destroyed, so no tech is lost. A card
+without a home is destroyed with its holder and lowers the level at once. Two
+tech cards in one command centre cost two levels. The ownership change of a
+holder does not itself move or destroy its cards or touch a tech level; what its
+listeners do is unread (WPR-57). A next-level card that destroys its previous
+level (WPR-22 step 4) also costs that card's owner a level, before step 5 raises
+it again.
+
+Buying the lost tier again puts every same-faction ally at the buyer's new level
+(WPR-22 step 5). Allies that kept their level therefore do not climb above it.
+
+Stock data authors the tag on the six land command tech cards, and on two
+level-four cards that no land menu sells. **Ours:** same, in land and space
+skirmish, in `lose_tech` (legacy EAWR-654). Two limits: a land producer taken by an
+enemy still expires its cards (U-R4-06), without a tech loss; and a card used up
+by a special weapon (WSW-09) lowers nothing, because that removal was not read
+and no stock card has both.
 
 ## WPR-85: Generic space purchase adapter coverage
 

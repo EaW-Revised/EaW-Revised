@@ -547,6 +547,14 @@ struct TcpTransport::Mesh {
         for (auto& link : links) if (link) { link->cancelled = true; link->stop(); }
         pending.clear();
     }
+    // A wrong control ends only the stream it came on, like any other malformed message. From the host it ends this
+    // player's join; once the match is open, the session's rules for a lost host decide the rest.
+    void refuse_control(PeerIndex from, std::string message) {
+        if (from == 0 && !opened) { fail(std::move(message)); return; }
+        auto& link = *links[from];
+        link.controls.clear();
+        link.refuse("EAWR-NET-1301", std::move(message));
+    }
     bool queue(Impl& link, Bytes bytes, bool admission = false) {
         if (bytes.size() > 2048 || link.outbound.size() >= options.queue_frames
             || link.outbound_bytes > options.queue_bytes || bytes.size() + 4 > options.queue_bytes - link.outbound_bytes) {
@@ -608,7 +616,7 @@ struct TcpTransport::Mesh {
     void roster(std::span<const std::uint8_t> body) {
         std::uint32_t count{};
         if (!assigned || roster_seen || !read_word(body, count) || count != options.peers) {
-            fail("Invalid or duplicate mesh roster"); return;
+            refuse_control(0, "Invalid or duplicate mesh roster"); return;
         }
         frozen_mask = 1U;
         for (PeerIndex peer = 1; peer < count; ++peer) {
@@ -644,7 +652,7 @@ struct TcpTransport::Mesh {
             if (assigned || !read_word(body, count) || !read_word(body, seat) || !body.empty()
                 || count < 2 || count > max_match_seats || (!options.staging_capacity && count != options.peers)
                 || seat == 0 || seat >= count || (options.seat != 0 && seat != options.seat)) {
-                fail("Invalid mesh seat assignment"); return;
+                refuse_control(from, "Invalid mesh seat assignment"); return;
             }
             options.peers = count;
             links.resize(count); confirmed.resize(count); pair_sent.resize(count); ready.resize(count); released.resize(count);
@@ -656,13 +664,13 @@ struct TcpTransport::Mesh {
             if (!roster_seen || confirmed[from] || body.size() != size + 8
                 || !std::equal(secrets[from].begin(), secrets[from].end(), body.begin())
                 || u32(body.subspan(size)) != from || u32(body.subspan(size + 4)) != index) {
-                fail("Mesh pair identity does not match the assigned seats"); return;
+                refuse_control(from, "Mesh pair identity does not match the assigned seats"); return;
             }
             confirmed[from] = true;
         } else if (hosting && kind == TcpMessage::mesh_ready && roster_seen && !opened && !ready[from] && body.empty()) ready[from] = true;
         else if (!hosting && from == 0 && kind == TcpMessage::mesh_open && ready_sent && !opened && body.empty()) {
             opened = true; socket::close(listener); listener = socket::invalid;
-        } else fail("Unexpected mesh control, sender or phase");
+        } else refuse_control(from, "Unexpected mesh control, sender or phase");
     }
     void accept_candidate() {
         if (listener != socket::invalid && pending.size() < options.peers) {

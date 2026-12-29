@@ -28,6 +28,7 @@ inline constexpr std::string_view text_duplicate_key = "EAWR-UI-0103";
 inline constexpr std::string_view text_missing_key = "EAWR-UI-0104";
 inline constexpr std::string_view text_language = "EAWR-UI-0105";
 inline constexpr std::string_view text_list_line = "EAWR-UI-0106";
+inline constexpr std::string_view text_list_replaced = "EAWR-UI-0107"; // information: a stronger list set the text again
 } // namespace diagnostic_codes
 
 struct TextEntry final {

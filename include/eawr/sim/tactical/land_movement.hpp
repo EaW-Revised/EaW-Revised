@@ -15,6 +15,7 @@
 namespace eawr::sim::tactical {
 
 struct LandFormationSettings;
+struct LandFireDeployment;
 
 inline constexpr std::uint8_t land_straggler_wait_visits = 30; // WLPA-93
 
@@ -81,6 +82,7 @@ struct LandMemberMotionInput {
     bool valid{};
     bool turn_fraction_valid{}; // only members whose moving path consumes the LR13-24 turn budget publish it
     bool recovering{}, recovery_started{}; // LR6-18: independent flight, and the tick a new waypoint was requested.
+    bool flight_path_started{}; // SND-46: a move, a redirect or an attack leg
     friend bool operator==(const LandMemberMotionInput&, const LandMemberMotionInput&) = default;
 };
 
@@ -112,6 +114,8 @@ struct LandWalkerMotion {
     math::Vec2 prior_step{}; // actual displacement, including world-coordinate rounding
     friend bool operator==(const LandWalkerMotion&, const LandWalkerMotion&) = default;
 };
+
+enum class LandStrafeLeg : std::uint8_t { none, inbound, outbound };
 
 struct LandMovingMember {
     EntityId object{};
@@ -145,6 +149,15 @@ struct LandMovingMember {
     math::Fixed fleeing{math::Fixed::from_raw(math::Fixed::scale)};
     math::Fixed secondary_facing{};
     LandWalkerMotion walker{};
+    // LR13-26: how far a walker with a Hover_Height is off the ground, and whether it is on its way down.
+    math::Fixed hover{};
+    bool settling{};
+    // LDA-02. Derived afresh from the order and deployment phase before motion.
+    math::Fixed deployed_walk_speed{};
+    LandStrafeLeg strafe_leg{};
+    math::Fixed strafe_height{}; // current target Z inbound, committed waypoint Z outbound
+    math::Fixed strafe_length{}; // planar distance at leg start, independent of remaining distance
+    [[nodiscard]] bool flying() const noexcept;
     [[nodiscard]] bool walker_needs_start_turn(math::Fixed heading_error, math::Fixed frame_turn) const noexcept;
     [[nodiscard]] math::Fixed hull_facing() const noexcept {
         return profile.secondary_angle > math::Fixed{} ? secondary_facing : facing;
@@ -234,9 +247,11 @@ struct LandRowsInput {
 
 // LR5-12, LC-80: one member's slot in company axes (forward, side). `unturned` is the slot before its squad's turn;
 // `bearing` (turns) is the squad's bearing from the drop point, zero for independent bodies and for a squad on the point.
+// `centre` is the squad's centre; an independent body is its own.
 struct LandRolloutSlot {
     math::Vec2 local{}, unturned{};
     math::Fixed bearing{};
+    math::Vec2 centre{};
 };
 // Local company slots before rotation. A zero team size means independent bodies. Squad centres form a block whose
 // cell is `pitch_scale` times the squad box's half extents; each squad's members turn by its bearing.
@@ -255,8 +270,24 @@ struct LandPadBody {
     friend bool operator==(const LandPadBody&, const LandPadBody&) = default;
 };
 
+// MV-13, LR6-18. A speed change covers the area under the velocity curve.
+// Keep terminal speed distinct from distance travelled during this frame.
+struct LandFlightStep {
+    math::Fixed speed, distance;
+};
+[[nodiscard]] std::optional<LandFlightStep> land_flight_step(const LandMovingMember& member, math::Fixed speed,
+    math::Fixed path_length);
+
 // LR6-18. The current formation destination after the attack or extension decision.
-struct LandAttackRun { math::Vec3 destination; bool turn_back{}; };
+struct LandAttackRun {
+    math::Vec3 destination;
+    bool turn_back{};
+    LandStrafeLeg leg{};
+    bool started{};
+    math::Fixed speed{};
+    math::Fixed length{};
+    math::Vec2 target_centre{}; // LR6-15: depression angle to the object, independent of path length
+};
 
 // Land-only service seam beside L4, deliberately free of space containers and session bytes.
 // LR1-03/D5: caller runs ordinary motion once, before late contact/coordinator publication.
@@ -309,6 +340,11 @@ public:
     // Distinct member indices can be updated in parallel. Each squad has one writer for its own limit.
     [[nodiscard]] bool set_speed_bonus(std::size_t member, math::Fixed bonus, math::Fixed team_bonus,
         std::optional<math::Fixed> rush = {}) noexcept;
+    // LR13-26: one frame of a hovering walker's rise or descent. True while it has to stand still for it.
+    // Distinct member indices can be updated in parallel.
+    [[nodiscard]] bool service_hover(std::size_t member, math::Fixed height, math::Fixed seconds) noexcept;
+    // LR13-26, LR8-08: an accepted boarding or unload order sends the hovering bodies of this object down, once.
+    void lower_hover(EntityId object) noexcept;
     [[nodiscard]] std::span<const LandMemberMotionInput> member_motion_inputs() const noexcept { return member_motion_inputs_; }
     [[nodiscard]] math::Fixed formation_deceleration(std::size_t squad) const { return turn_limits(squad).deceleration; }
     [[nodiscard]] bool install_path(std::size_t squad, LandPath path, std::uint64_t following_start,
@@ -318,6 +354,8 @@ public:
     [[nodiscard]] bool turn_towards(std::size_t squad, math::Vec2 point, std::uint64_t following_start);
     // True from an accepted turn_towards until its order ends: the route is the heading marker, not a walk.
     [[nodiscard]] bool turning_on_spot(std::size_t squad) const;
+    // LC-31: a lone standing body drops what is left of its walk and stays where it is.
+    void settle(std::size_t squad);
     // WLPA-88: the node a walking container finishes its current segment at. Present only for a squad that is
     // translating on its own path (non-generic, following, no contact route, not turning, a node left to walk).
     // A re-order searches from this node and splices the result in, so the squad never stops for the search.
@@ -337,7 +375,17 @@ public:
     }
     void begin_duel_frame() { duel_members_.clear(); }
     void align_duelist(std::size_t squad, math::Vec2 destination, math::Fixed facing, math::Fixed speed);
-    [[nodiscard]] bool drop_order(std::size_t squad);
+    // WLPA-105: `replaced` says a new order path follows (a Move or a re-plan), so the contacts are told when it is installed;
+    // a squad that walks a contact route still drops it, since that route was planned to the old order's end.
+    [[nodiscard]] bool drop_order(std::size_t squad, bool replaced = false, bool anchor_flight = false);
+    // WLPA-105: the squad walks a contact route, which holds it until the route ends.
+    [[nodiscard]] bool held_by_contact(std::size_t squad) const {
+        return squad < state_.squads.size() && state_.squads[squad].temporary_first != 0;
+    }
+    // WLPA-105: a held squad's new order path to the same end goes under its contact route. The route, its row and the locks
+    // stay; the squad walks the new path when the route ends. False for a squad that is not held or a path not found.
+    [[nodiscard]] bool place_under_route(std::size_t squad, LandPath path);
+    [[nodiscard]] const LandMovingMember* single_flyer(std::size_t squad) const;
     // LC-29: ends the path where the squad's own braking brings it to rest and returns that point. Empty when it does not
     // walk a path of its own; the caller then drops the order.
     [[nodiscard]] std::optional<math::Vec2> brake(std::size_t squad);
@@ -357,6 +405,10 @@ public:
         LandMovingSquad squad;
         std::vector<LandMovingMember> members;
     };
+    // WLPA-25: the hard radius a squad searches an open place with. A team's is the diagonal of its container's box (WLPA-95),
+    // a single object's that of its own extents. The members of a generic team walk for themselves: the widest of theirs.
+    [[nodiscard]] std::optional<math::Fixed> hard_radius(std::size_t squad) const;
+    [[nodiscard]] static std::optional<math::Fixed> hard_radius(const DetachedSquad& detached);
     // Ordered lifecycle operations: detached squads do not participate in movement or contacts.
     [[nodiscard]] std::optional<DetachedSquad> detach_squad(EntityId squad);
     [[nodiscard]] bool restore_squad(DetachedSquad detached, math::Vec2 position);
@@ -368,16 +420,19 @@ public:
     // services disjoint member indices after the ordered movement commit.
     [[nodiscard]] bool builder_locked(std::size_t squad) const noexcept;
     void begin_builder_transition(std::size_t squad, bool deploying);
+    void advance_automatic(std::size_t member, const LandFireDeployment& policy);
     void advance_builder(std::size_t member, bool first_visit, std::uint64_t almost, std::uint64_t held);
     [[nodiscard]] bool set_animation_progress(EntityId member, math::Fixed transition_frame, math::Fixed deployment_frame);
     [[nodiscard]] bool configure_contacts(LandContactSettings settings);
     // LR1-09: invoke once in the late service, after ordinary motion. Does not move objects.
     // `squad_sides` (empty, or one entry per squad in squad order) is each squad's side for the contact rules: the team of a
     // non-neutral owner, or a negative value for none. Two squads on different non-negative sides are hostile (WHZ-51): a
-    // moving body never pushes a hostile idle body (WLPA-57). Derived by the session every tick, never saved.
+    // moving body never pushes a hostile idle body (WLPA-57). `team_gaps` (empty, or one entry per squad) is 20 times the
+    // formation spacing of a team's container type, which pads its open spot (WLPA-25); zero for anything else. Both are
+    // derived by the session every tick, never saved.
     [[nodiscard]] core::Result<void> service_contacts(const LandOccupancy& occupancy,
         const PartitionExecutor& executor, std::uint64_t synchronization_frame,
-        std::span<const std::int64_t> squad_sides = {});
+        std::span<const std::int64_t> squad_sides = {}, std::span<const math::Fixed> team_gaps = {});
     [[nodiscard]] std::span<const LandContact> contacts() const noexcept { return state_.contacts; }
     // Preserves nonmember occupations. Dynamic members keep zero static restriction bits;
     // swept pair admission and the late retained-contact service own their local restrictions.
@@ -398,6 +453,7 @@ public:
         std::span<const math::Fixed> point_clips = {});
     [[nodiscard]] bool predict_recovery(const LandTerrain& terrain, const LandMovingMember& member,
         math::Fixed stride, math::Fixed expansion, std::span<math::Vec2> samples) const;
+    [[nodiscard]] static bool predict_approach(const LandMovingMember& member, std::span<math::Vec2> samples);
     // Session LR1-03/D5 barrier: motion once, late contacts, then occupancy publication.
     [[nodiscard]] core::Result<void> commit_occupancy(LandOccupancy& occupancy, const PartitionExecutor& executor);
     // Debug/reference oracle; scratch policy only, never serialized or hashed.
@@ -416,9 +472,16 @@ public:
     // The same for a saved state, before from_checkpoint checks its speeds against the limits.
     static void bind_fleeing(Checkpoint& state, math::Fixed factor);
     void face_crusher(EntityId object, math::Fixed facing);
+    // WLAB-42/67/68: a cast turns its caster at once. A lone body's container follows, or idle steering would turn it back.
+    void face(EntityId object, math::Fixed facing);
     // LC-38/WLPA-48: an entrant walks into its garrison host's body, so that pair meets no contact rule. The session
     // derives the (entrant squad, host squad or body) pairs from its saved entries before every step; not saved here.
     void set_boarding(std::span<const std::pair<EntityId, EntityId>> pairs);
+    // WLAB-16: squads whose members are all in the air. Their body waits at the landing place and meets nobody until they are
+    // down. Derived by the session before every step; not saved here.
+    void set_airborne(std::span<const EntityId> squads);
+    // WLAB-16: whether a body of this squad stands on another one: their oriented boxes meet. `ignored` names squads to skip.
+    [[nodiscard]] bool body_overlapped(std::size_t squad, std::span<const EntityId> ignored);
     // Test-only A/B policy for #4840; not authoritative state or checkpoint identity.
     void set_straggler_repulsion(bool enabled) noexcept { straggler_repulsion_ = enabled; }
 private:
@@ -449,6 +512,8 @@ private:
     };
     std::vector<EntityId> duel_members_; // transient poses supplied by this frame's duel prefix
     std::vector<std::pair<std::size_t, std::size_t>> boarding_; // (entrant squad, host squad) indexes
+    std::vector<std::size_t> airborne_; // squad indexes, ascending
+    [[nodiscard]] bool airborne(const Body& body) const noexcept;
     std::vector<CrushPolicy> crush_policy_;
     math::Fixed fleeing_speed_{math::Fixed::from_raw(math::Fixed::scale)};
     math::Fixed crusher_prediction_distance_{};
@@ -489,6 +554,7 @@ private:
     std::vector<std::uint32_t> member_visits_, squad_visits_, pair_visits_;
     StepWork work_;
     void invalidate_contacts(std::size_t squad);
+    void contact_path_changed(std::size_t squad);
     // WLPA-90/91: the squad's corner limits from its members (read only; safe inside a partition).
     [[nodiscard]] LandTurnLimits turn_limits(std::size_t squad) const;
     Checkpoint state_;
@@ -503,6 +569,9 @@ private:
         math::Fixed stride_cursor{};
         std::uint8_t stop_variant{};
         LandMemberMotionInput motion_input{};
+        LandStrafeLeg strafe_leg{};
+        math::Fixed strafe_height{};
+        math::Fixed strafe_length{};
         math::Fixed secondary_facing{};
         math::Fixed assigned_speed{};
         bool terrain_blocked{};
@@ -519,6 +588,7 @@ private:
         bool terrain_blocked{};
         math::Vec2 terrain_target{};
         bool start_admitted{true};
+        bool airborne{};
         bool braking_to_stop{}, walking_turn{}, redirect_stop{}, finish_leg{}, point_end{};
         LandPivotStep pivot{};
         bool turning{};
@@ -552,6 +622,7 @@ private:
     // none). Scratch of one tick, read by the late contact service of the same tick: every veto owns a contact row.
     std::vector<EntityId> pair_blocker_;
     std::unique_ptr<LandPathArena> contact_arena_;
+    LandZoneCache contact_zones_; // derived from occupancy, for the open-position search of a push
 };
 
 } // namespace eawr::sim::tactical

@@ -72,13 +72,17 @@ void TcpLanMatch::capture_diagnostic(const net::DesyncReport& report) {
             }
             return;
         }
+        // The first report stays cached until another incident replaces it or cancel() resets the match.
+        if (!diagnostic_sink_ && !diagnostic_bundle_)
+            diagnostics_->emit("desync", "bundle-not-saved", diagnostics_->seat, "no-diagnostic-folder");
         diagnostics_->emit("desync", "hash-mismatch", diagnostics_->seat,
             "divergent_tick=" + std::to_string(report.first_divergent_tick));
         view_.desync_tick = report.first_divergent_tick;
         view_.bundle_path = report.bundle_location;
         diagnostic_bundle_ = report.bundle;
         diagnostic_saved_ = !report.bundle_location.empty() && !report.bundle_error;
-        view_.diagnostic_available = !report.bundle.files.empty(); view_.diagnostic_saved = diagnostic_saved_; view_.diagnostic_saved_automatically = diagnostic_saved_;
+        view_.diagnostic_available = diagnostic_sink_ && !report.bundle.files.empty();
+        view_.diagnostic_saved = diagnostic_saved_; view_.diagnostic_saved_automatically = diagnostic_saved_;
         refused();
     }
 

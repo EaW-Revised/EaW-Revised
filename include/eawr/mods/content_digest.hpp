@@ -85,6 +85,8 @@ struct ContentJobStats {
     const char* media = "unknown";    // "hdd", "ssd" or "unknown": what the folder's storage was taken for
     bool paused = false;              // waiting on ContentDigestOptions::pause_while right now
     bool adopted = false;             // finished by taking a digest another process cached; no file was read for it
+    std::chrono::steady_clock::time_point queued_at{};    // when the digest was asked for
+    std::chrono::steady_clock::time_point finished_at{};  // set with `finished`
 };
 
 class ContentDigests {

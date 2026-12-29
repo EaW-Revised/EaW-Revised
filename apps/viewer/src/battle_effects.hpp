@@ -4,6 +4,7 @@
 #include "eawr/core/flat_id_map.hpp"
 
 #include "battle_effects_data.hpp"
+#include "wreck_end.hpp"
 #include "laser_point.hpp"
 #include "projectile_sample.hpp"
 
@@ -14,6 +15,7 @@
 
 #include "eawr/presentation/particles/render.hpp"
 #include "eawr/presentation/renderer.hpp"
+#include "eawr/presentation/audio/land_ability_cues.hpp"
 #include "eawr/presentation/live/projectiles.hpp"
 #include "eawr/presentation/live/unit_fade.hpp"
 #include "eawr/presentation/ui/selection.hpp"
@@ -80,15 +82,29 @@ public:
     using UnitLookup = std::function<std::optional<UnitFrame>(sim::EntityId)>;
     struct ContactBoneFrame final { particles::EmitterFrame frame; bool visible{}; };
     using BoneLookup = std::function<std::optional<ContactBoneFrame>(sim::EntityId, std::uint32_t)>;
+    // The named bone of the death clone drawn for a dead unit, or the clone's own frame (`named` false) without it.
+    struct CloneBone final { ContactBoneFrame bone; bool named{}; };
+    using CloneLookup = std::function<std::optional<CloneBone>(sim::EntityId, const std::string&)>;
+    void set_clones(CloneLookup clones) { clone_bones_ = std::move(clones); }
     struct TerminalSound final {
         std::string projectile;
         std::array<double, 3> position{};
         bool death_payload{};
+        // BA-85: the blast of a land unit's bomb. It sounds as the bomb object's own death.
+        std::optional<sim::tactical::TypeId> bomb{};
     };
     // WPJ-35/37: consumed once by audio, only after the lifetime effect was created.
     [[nodiscard]] std::vector<TerminalSound> take_terminal_sounds() {
         return std::exchange(terminal_sounds_, {});
     }
+    // UA-17: the wrecks that left since the last call; the next frame() shows their end explosions.
+    void note_wreck_ends(const std::span<const WreckEnd> ends) {
+        for (const WreckEnd& end : ends) if (end.sequence > wreck_ends_noted_) {
+            wreck_ends_noted_ = end.sequence;
+            wreck_ends_.push_back(end);
+        }
+    }
+    [[nodiscard]] std::uint64_t wreck_ends_noted() const noexcept { return wreck_ends_noted_; }
     using MuzzleLookup = std::function<std::optional<particles::Vec3>(sim::EntityId, std::uint32_t,
         const sim::tactical::TacticalSnapshot* birth_pose)>;
     // BP-01: set before prepare; a land battle's projectiles and effects name Land_Model_Name.
@@ -97,6 +113,12 @@ public:
         land_muzzle_lookup_ = std::move(lookup);
         land_muzzles_ = static_cast<bool>(land_muzzle_lookup_);
     }
+    // UA-07: the session view's draw among a type's Death_Clone alternatives, so the explosion is the shown wreck's.
+    using DeathCloneDraw = std::function<std::uint64_t(sim::EntityId unit, std::uint64_t death_tick)>;
+    void set_death_clone_draw(DeathCloneDraw draw) { death_clone_draw_ = std::move(draw); }
+    // WLAB-86: the light scale a unit is drawn with; a model that hangs on the unit takes it too. Unset: one.
+    using UnitLight = std::function<std::array<float, 3>(sim::EntityId unit)>;
+    void set_unit_light(UnitLight light) { unit_light_ = std::move(light); }
     using ProjectileObserver = std::function<bool(sim::tactical::PlayerId, const sim::math::Vec3&, std::uint64_t, bool)>;
     void observe_projectiles(const sim::tactical::TacticalSnapshot& previous,
                              const sim::tactical::TacticalSnapshot& latest, double presented_tick,
@@ -188,9 +210,14 @@ public:
     [[nodiscard]] const std::array<double, 9>& owner_timings() const noexcept { return owner_timings_; }
     [[nodiscard]] const std::array<std::uint64_t, 3>& owner_counts() const noexcept { return owner_counts_; }
     [[nodiscard]] const particles::RegistryTimings& particle_timings() const noexcept { return registry_->timings(); }
+    // WLEN-44: the scene's wind disturbances of the latest game frame (particle owners read them as they step).
+    [[nodiscard]] core::Result<void> set_wind_disturbances(const std::span<const particles::WindDisturbance> disturbances) {
+        return registry_->set_wind_disturbances(disturbances);
+    }
     [[nodiscard]] core::Result<void> set_particle_detail(const particles::ParticleDetail detail) {
         return registry_->set_detail(detail);
     }
+    void set_ground(std::shared_ptr<const particles::GroundTrace> ground) { registry_->set_ground(std::move(ground)); }
     [[nodiscard]] particles::ParticleDetail particle_detail() const noexcept { return registry_->detail(); }
     void measure_preparation(bool enabled) noexcept { measure_preparation_ = enabled; projectile_prepare_ms_ = 0.0; }
     [[nodiscard]] double projectile_prepare_ms() const noexcept { return projectile_prepare_ms_; }
@@ -271,6 +298,7 @@ private:
     std::optional<SnapshotPair> observed_pair_;  // the last observe_projectiles
     std::optional<SnapshotPair> noted_pair_;     // the last note_types, until something else touches what it notes
     MuzzleLookup land_muzzle_lookup_;
+    DeathCloneDraw death_clone_draw_;
     [[nodiscard]] std::optional<particles::Vec3> posed_land_launch(const sim::tactical::Projectile& projectile,
         sim::tactical::TypeId shooter_type, const sim::tactical::TacticalSnapshot& birth, bool skipped_birth) const;
     struct LiveEffect final {
@@ -288,6 +316,7 @@ private:
             particles::EmitterFrame offset;
             particles::EmitterFrame last;
             bool hidden{};
+            std::string clone_bone{}; // set: the owner is dead and this bone of its death clone carries the effect
         };
         std::optional<Contact> contact;
         std::uint32_t drain_from{};
@@ -297,6 +326,10 @@ private:
         sim::EntityId lure_team{}; // WLU-09: the luring team it follows
         sim::EntityId blast_owner{};
         bool blast_charged{};
+        // WLAB-86: a child of a mesh model effect. It keeps its place in the model, which grows with the steps.
+        std::shared_ptr<const std::vector<live::EffectStep>> steps{};
+        particles::EmitterFrame in_model{};
+        std::optional<particles::EmitterFrame> surface_offset{}; // set: its particles are born on a mesh of the model
     };
     // One spawned effect: the tick of its event, reason:particle, its age when a frame first
     // drew it (none: gone before one did).
@@ -319,7 +352,38 @@ private:
     std::set<std::uint64_t> laser_continuation_ticks_; // the distinct sim ticks a continuing beam was drawn on
     std::uint64_t laser_beams_before_fire_{};   // SUPER_LASER beams drawn while aiming or playing the clip: stays zero (WSPL-04)
     std::uint64_t leech_beams_drawn_{};
-    std::uint64_t land_beams_drawn_{};
+    std::uint64_t land_beams_drawn_{}, land_beams_on_clones_{};
+    live::LandCastStarts land_cast_starts_;
+    // WLAB-87: the bolts of every cast that still shows some, by caster and victim, with the ends they had last.
+    struct LandBolts final {
+        std::string effect;
+        sim::EntityId victim{};
+        particles::Vec3 start{}, end{};
+        bool drain{};
+    };
+    std::map<sim::EntityId, LandBolts> land_bolts_;
+    [[nodiscard]] bool start_land_cast(sim::EntityId entity, const std::string& particle, const std::vector<std::string>& bones,
+        const UnitLookup& units, std::uint64_t tick);
+    // WLAB-86: the mesh model effects that hang on units, and their triangles by texture.
+    struct ModelEffect final {
+        sim::EntityId owner{};
+        std::uint32_t bone{}, lifetime{};
+        std::uint64_t born{};
+        std::shared_ptr<const live::EffectModel> model;
+        std::shared_ptr<const std::vector<live::EffectStep>> steps;
+    };
+    std::vector<ModelEffect> model_effects_;
+    std::map<std::string, Batch> effect_mesh_batches_;
+    std::uint64_t model_effects_started_{}, model_effect_frames_{}, model_effect_triangles_{};
+    float model_effect_radius_{}; // the farthest drawn corner from its unit
+    UnitLight unit_light_;
+    std::optional<std::array<float, 3>> model_effect_first_light_; // of the first drawn frame
+    audio::LandAbilityCues land_ability_starts_;
+    [[nodiscard]] static std::uint32_t carrier_bone(const TypeLooks& looks, const std::vector<std::string>& bones);
+    [[nodiscard]] bool start_land_abilities(const sim::tactical::TacticalSnapshot& latest, const UnitLookup& units);
+    [[nodiscard]] bool start_model_effect(sim::EntityId entity, const std::string& particle, const ParticleType& type,
+        std::uint32_t bone, std::uint64_t tick);
+    [[nodiscard]] bool draw_model_effects(const UnitLookup& units);
     std::uint64_t laser_beam_tiles_{}, laser_particles_{};
     std::map<sim::EntityId, particles::EffectHandle> energy_owner_effects_;
     std::map<std::uint64_t, sim::tactical::TypeId> spawned_projectile_types_;
@@ -370,6 +434,11 @@ private:
     std::vector<RefusedEffect> refused_effects_;
     std::uint64_t eligible_effects_{};
     std::vector<TerminalSound> terminal_sounds_;
+    std::vector<WreckEnd> wreck_ends_;
+    std::uint64_t wreck_ends_noted_{};
+    // UA-17: the wreck a land unit leaves, picked as the session view picks it; null when the type is unknown.
+    [[nodiscard]] const WreckLook* wreck_of(const TypeLooks& looks, const sim::tactical::Event& event,
+                                            std::uint64_t death_tick) const;
     [[nodiscard]] bool follow_contacts(const sim::tactical::TacticalSnapshot& latest);
     [[nodiscard]] bool draw_projectiles(const sim::tactical::TacticalSnapshot& previous,
         const sim::tactical::TacticalSnapshot& latest, double alpha, const UnitLookup& units, const FixedCamera& camera);
@@ -400,6 +469,7 @@ private:
     std::vector<particles::EffectFrameStats> batch_stats_;
     std::vector<LiveEffect> effects_;
     BoneLookup contact_bones_;
+    CloneLookup clone_bones_;
     std::uint64_t contact_attached_{}, contact_missing_{}, contact_hidden_{}, contact_removed_{};
     struct ContactSample final {
         std::uint64_t sample{};

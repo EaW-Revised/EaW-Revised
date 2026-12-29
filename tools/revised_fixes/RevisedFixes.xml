@@ -1,0 +1,4 @@
+<Revised_Fixes>
+  <!-- Keep positive custom extents and fill missing axes from the ship model. -->
+  <Space_Route_Box Mode="Missing_Only"/>
+</Revised_Fixes>

@@ -27,6 +27,8 @@ struct SaveAgreementReport {
     checkpoint::GameCaptureTimings capture;
     std::uint64_t tick{};
     bool writer{};
+    sim::SeatId requester{};
+    std::string filename;
 };
 
 namespace save_log_detail {
@@ -51,6 +53,8 @@ inline std::string format_save_line(const SaveAgreementReport& report, const Sav
     field("seat", num(b.self)); field("tick", num(report.tick)); field("epoch", num(b.epoch)); field("cutoff_tick", num(b.cutoff_tick));
     field("attempt", num(b.attempt)); field("leader", num(b.leader)); field("voters", num(b.voters));
     field("role", report.writer ? "writer" : "peer"); field("bytes", num(c.bytes));
+    field("requester", num(report.requester.value));
+    field("file", report.filename.empty() ? "none" : "\"" + report.filename + "\"");
     if (!b.agreed) field("refusal", "\"" + b.refusal + "\"");
     field("begin_to_cutoff_ms", ms(b.begin_to_cutoff_us)); field("cutoff_to_limit_ms", ms(b.cutoff_to_limit_us));
     field("capture_ms", ms(b.capture_us));

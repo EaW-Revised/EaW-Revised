@@ -15,3 +15,5 @@
 {"input":"reveal","key":"TEXT_EAWR_CONSOLE_GC_REVEAL","text":"","speed":null,"reveal":true,"envelopes":[]}
 {"input":"reveal off","key":"TEXT_EAWR_CONSOLE_GC_REVEAL","text":"","speed":null,"reveal":false,"envelopes":[]}
 {"input":"unknown","key":"TEXT_EAWR_CONSOLE_ERROR_UNKNOWN","text":"","speed":null,"reveal":null,"envelopes":[]}
+{"input":"instantbuild","key":"TEXT_EAWR_CONSOLE_GC_INSTANTBUILD","text":"instantbuild toggled","speed":null,"reveal":null,"envelopes":["d000010100000002"]}
+{"input":"instantbuild off","key":"TEXT_EAWR_CONSOLE_GC_INSTANTBUILD","text":"instantbuild off","speed":null,"reveal":null,"envelopes":["d000010100000000"]}

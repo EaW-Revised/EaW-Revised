@@ -87,11 +87,14 @@ std::optional<fs::path> find_child_ci(const fs::path& directory, std::string_vie
     if (fs::exists(exact, error)) return exact;
     error.clear();
     const std::string wanted = lower_ascii(name);
+    // With several spellings the first in name order, as the game's mount picks: the disk lists them in no fixed order.
+    std::optional<fs::path> found;
     for (fs::directory_iterator iterator(directory, fs::directory_options::skip_permission_denied, error), end;
          !error && iterator != end; iterator.increment(error)) {
-        if (lower_ascii(path_to_utf8(iterator->path().filename())) == wanted) return iterator->path();
+        if (lower_ascii(path_to_utf8(iterator->path().filename())) == wanted && (!found || iterator->path() < *found))
+            found = iterator->path();
     }
-    return std::nullopt;
+    return found;
 }
 
 bool same_location(const fs::path& left, const fs::path& right) {

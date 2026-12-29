@@ -410,6 +410,13 @@ core::Result<std::vector<LaneFlight>> formation_lane_flight(const std::span<cons
     Calc calc;
     std::vector<LaneFlight> flights(members.size());
     if (members.empty()) return core::Result<std::vector<LaneFlight>>::success(std::move(flights));
+    // A lane's maximum speed bounds its flight speed from above, so it is never negative.
+    for (const auto& member : members) {
+        if (member.max_speed.raw() < 0) {
+            return core::Result<std::vector<LaneFlight>>::failure(detail::diagnostic(diagnostic_codes::invalid_setup,
+                "squadron formation flight: a lane's maximum speed is negative"));
+        }
+    }
     // FO-11: the formation flies at its slowest member's `Max_Speed` (project: FoC's formation
     // maximum was not read), and a squadron ahead of its place slows toward the largest
     // `Min_Speed` of the formation (debug build: the formation's minimum speed).
@@ -432,7 +439,7 @@ core::Result<std::vector<LaneFlight>> formation_lane_flight(const std::span<cons
         const Fixed error = calc.sub(lane.aside, side);
         auto& flight = flights[index];
         flight.direction = lane.direction;
-        flight.individual_speed = members.size() == 1;
+        flight.individual_speed = members.size() == 1 && !members.front().paced;
         if (side_error_max.raw() > 0 && calc.abs(error) > side_error_min) {
             const Fixed beyond = error.raw() > 0 ? calc.sub(error, side_error_min) : calc.add(error, side_error_min);
             flight.shift = calc.div(beyond, side_error_max);

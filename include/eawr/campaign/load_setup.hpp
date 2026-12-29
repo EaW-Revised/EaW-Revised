@@ -8,6 +8,7 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <utility>
 
 namespace eawr::campaign {
 // These limits describe our representation, not restrictions on retail XML.
@@ -78,7 +79,24 @@ inline void normalize_campaign_offers(sim::galactic::ProductionSetup& production
         const auto keep = std::min(remaining, planet.offers.size());
         if (keep != planet.offers.size()) setup_load_note(notes, "EAWR-LOAD-1030", campaign,
             "Production_Offers", std::to_string(planet.offers.size()), std::to_string(keep), core::LoadAction::skipped_object);
-        planet.offers.resize(keep); remaining -= keep;
+        if (keep != planet.offers.size()) planet.offers.resize(keep); // planets share equal tables: no write, no copy
+        remaining -= keep;
+    }
+}
+
+// An offer whose template the campaign left out is never built directly. Planets that shared a table share the changed one.
+inline void close_omitted_offers(sim::galactic::ProductionSetup& production, const std::set<sim::galactic::TypeId>& omitted) {
+    if (omitted.empty()) return;
+    using Offers = sim::galactic::SharedRows<sim::galactic::ProductionOffer>;
+    std::map<const sim::galactic::ProductionOffer*, std::pair<Offers, Offers>> changed; // by the first row: the table, kept alive, and its result
+    for (auto& planet : production.planets) {
+        const auto closes = [&](const auto& offer) { return offer.direct_build_allowed && omitted.contains(offer.type); };
+        const auto* rows = std::as_const(planet.offers).data();
+        if (const auto at = changed.find(rows); at != changed.end()) { planet.offers = at->second.second; continue; }
+        if (std::none_of(planet.offers.begin(), planet.offers.end(), closes)) continue;
+        const auto before = planet.offers;
+        for (auto& offer : planet.offers.mutable_rows()) if (closes(offer)) offer.direct_build_allowed = false;
+        changed.emplace(rows, std::pair{before, planet.offers});
     }
 }
 

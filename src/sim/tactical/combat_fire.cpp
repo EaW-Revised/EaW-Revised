@@ -60,12 +60,14 @@ core::Result<CombatStep> UnitCombat::run(const BattleDomain domain) {
         if (unit_.unpowered) {
             // BP-01 (debug build, the turret service): without base power it drops its target on every service and leaves
             // before the turret turns.
-            state_.attack_target = state_.handed_target = invalid_entity_id;
-            state_.attack_hardpoint = state_.handed_hardpoint = no_hardpoint;
+            state_.attack_target = invalid_entity_id;
+            state_.attack_hardpoint = no_hardpoint;
+            hand_all(invalid_entity_id, no_hardpoint);
             state_.direct = false;
-            for (auto& weapon : state_.weapons) if (weapon.turret) {
-                weapon.turret->target = invalid_entity_id;
-                weapon.turret->ready = false;
+            for (std::size_t slot = 0; slot < state_.weapons.size(); ++slot) if (auto& turret = state_.weapons[slot].turret) {
+                turret->target = invalid_entity_id;
+                turret->ready = false;
+                turret->power_up_left = profile_.weapons[slot].object_turret_power_up_frames;
             }
         } else {
             ship_target(domain);
@@ -109,7 +111,13 @@ core::Result<CombatStep> UnitCombat::run(const BattleDomain domain) {
         for (std::uint32_t slot = 0; slot < profile_.weapons.size(); ++slot) {
             auto& turret = state_.weapons[slot].turret;
             // FC-60/61: a retained out-of-range target holds, without starting a rest timer.
-            if (turret && !unit_.barrage_point && !unit_.unpowered && turret->target == invalid_entity_id)
+            if (!turret || unit_.unpowered) continue;
+            // With the power back this later turn waits for the power-up clip. Targeting, aiming and fire do not.
+            if (turret->power_up_left != 0) {
+                --turret->power_up_left;
+                continue;
+            }
+            if (!unit_.barrage_point && turret->target == invalid_entity_id)
                 idle_object_turret(profile_.weapons[slot], *turret);
         }
         if (error_) {
@@ -121,14 +129,20 @@ core::Result<CombatStep> UnitCombat::run(const BattleDomain domain) {
     }
 
 void UnitCombat::hand_off_hardpoint() {
-        if (state_.handed_target != invalid_entity_id) {
-            const auto* handed = world_.find(state_.handed_target);
-            // T-10: a handed target that died is dropped, and stealth drops it too.
-            if (handed == nullptr || (handed->durability && handed->durability->hull.raw() <= 0) || unit_.stealth_on) {
-                state_.handed_target = invalid_entity_id;
-                state_.handed_hardpoint = no_hardpoint;
-            }
+        // T-10: a handed target that died or is no longer an enemy is dropped, and stealth drops it too.
+        const auto dropped = [&](const EntityId id) {
+            const auto* handed = world_.find(id);
+            return handed == nullptr || (handed->durability && handed->durability->hull.raw() <= 0) || !hostile(*handed);
+        };
+        if (state_.handed_target != invalid_entity_id && dropped(state_.handed_target)) {
+            state_.handed_target = invalid_entity_id;
+            state_.handed_hardpoint = no_hardpoint;
         }
+        if (state_.ordered_target != invalid_entity_id && dropped(state_.ordered_target)) {
+            state_.ordered_target = invalid_entity_id;
+            state_.ordered_hardpoint = no_hardpoint;
+        }
+        if (unit_.stealth_on) hand_all(invalid_entity_id, no_hardpoint);
         if (!unit_.ship) return;
         if (unit_.ship_formation) state_.formationless = false;
         // T-10: a ship in a movement formation whose held hardpoint is gone takes the formation's for its
@@ -143,8 +157,7 @@ void UnitCombat::hand_off_hardpoint() {
         if (chosen == nullptr) chosen = best_hardpoint(world_.table, &profile_, *target, unit_.position, unit_.priority_override);
         if (chosen == nullptr) return;
         state_.attack_hardpoint = chosen->hardpoint;
-        state_.handed_target = state_.attack_target;
-        state_.handed_hardpoint = chosen->hardpoint;
+        hand_all(state_.attack_target, chosen->hardpoint);
     }
 
 core::Result<CombatStep> UnitCombat::fire_planetary(const CombatUnit& target) {
@@ -289,8 +302,10 @@ bool UnitCombat::attempt(const std::uint32_t slot, const EntityId target_id, Com
         const bool held_target = !resolved_craft && target_id == state_.attack_target;
         const TargetHardpoint* aimed = nullptr;
         if (held_target && (state_.direct || unit_.target_prepared)) aimed = standing_hardpoint(*target, state_.attack_hardpoint);
-        if (aimed == nullptr && !own_weapon && !resolved_craft && unit_.ship && target_id == state_.handed_target)
-            aimed = surviving_hardpoint(*target, state_.handed_hardpoint);
+        if (aimed == nullptr && !own_weapon && !resolved_craft && unit_.ship) {
+            const auto [handed, handed_hardpoint] = handed_to(profile_.weapons[slot]);
+            if (target_id == handed) aimed = surviving_hardpoint(*target, handed_hardpoint);
+        }
         if (aimed == nullptr && own_weapon && held_target && kept_hardpoint)
             aimed = surviving_hardpoint(*target, state_.attack_hardpoint);
         if (aimed != nullptr) {
@@ -619,6 +634,7 @@ void UnitCombat::service_weapon(const std::uint32_t slot) {
         if (burst_begun) spend_pulse(weapon, state, random);
         // FT-07: an idle squadron craft holds fire; its countdowns keep running.
         if (unit_.squadron_idle || !unit_.deployment_allows(weapon)) return;
+        if (unit_.body_holds_fire && weapon.hardpoint == object_weapon) return; // LC-31: a begun burst still runs out
         if (weapon.hardpoint == object_weapon) {
             // The unit's own weapon fires at its ship-level target. EN-05: a shot that costs
             // energy waits, with its countdown at zero and its burst unspent, until the pool holds
@@ -660,13 +676,14 @@ void UnitCombat::service_weapon(const std::uint32_t slot) {
         // R-01: an AI owner's quick-recharge hardpoint counts both flags as on.
         const bool forced = weapon.ai_opportunity_forced && unit_.ai_owned;
         auto attack = state_.direct || unit_.target_prepared ? state_.attack_target : invalid_entity_id;
-        // T-10: a ship's weapon hardpoint holds the target its ship handed it. It fires at it while that is
-        // its formation's attack target, or regardless when it may fire when idle; otherwise it holds fire.
-        if (attack == invalid_entity_id && unit_.ship && state_.handed_target != invalid_entity_id) {
+        // T-10: a ship's weapon hardpoint holds the target its ship handed it (A-02: an attack order's, for a
+        // hardpoint without opportunity fire while targeting). It fires at it while that is its formation's
+        // attack target, or regardless when it may fire when idle; otherwise it holds fire.
+        if (const auto handed = handed_to(weapon).first; attack == invalid_entity_id && unit_.ship && handed != invalid_entity_id) {
             const bool formation_target = unit_.ship_formation
-                && (state_.handed_target == state_.attack_target || state_.handed_target == unit_.order_target);
+                && (handed == state_.attack_target || handed == unit_.order_target);
             if (!formation_target && !weapon.opportunity_when_idle && !forced) return;
-            attack = state_.handed_target;
+            attack = handed;
         }
         if (attack != invalid_entity_id) {
             const auto* target = world_.resolve_target(world_.find(attack), unit_.position);

@@ -25,6 +25,8 @@ calls to it, and one site doing many calls per frame (a mesh upload asks once pe
 | Fog material swap on a mesh | surface count | Reads `Resource::surface_count` |
 | Render-category instance bookkeeping (diagnostic mode) | surface count | Reads `Resource::surface_count` |
 | Compile check, uniform reflection, fog stage contract, particle program probe | reflected uniform list of a shader | Read once per shader RID (`shader_parameter_list.hpp`); an empty list (compile refused) is not kept |
+| Fog stage contract, once for each declared fog consumer | text of a shader | Read once per shader RID that passes (same file); a refusal is not kept |
+| Registration of a fog material whose shader someone else owns | both of the above | Read at each registration, and nothing is kept afterwards (`ForeignShaderRead`): the owner frees the shader without telling the renderer |
 
 Evidence-only read-backs (`fog_consumer_evidence`, `instance_evidence`, the one-time prewarm check) still ask the engine
 on purpose: they exist to compare the adapter's bookkeeping with the engine's state.

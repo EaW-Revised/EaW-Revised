@@ -51,6 +51,11 @@ namespace session_detail {
     return footprint;
 }
 
+// AV-24: in space a Use_Special_Submit_Rules type is untracked at every path and position submission.
+[[nodiscard]] const Footprint* held_footprint(const MotionTable& table, const TypeId type) noexcept {
+    return table.special_submit(type) ? nullptr : tracked_footprint(table, type);
+}
+
 // `clip`: a waiting group member's plan frame; later frames predict the unit held where its plan
 // puts it then (FM-10).
 [[nodiscard]] core::Result<std::vector<Prediction>> sample_windows(const MotionState& motion, const std::uint64_t start,
@@ -100,7 +105,7 @@ namespace session_detail {
     view.windows.resize(tracking.windows);
     for (const auto& [id, unit] : staged) {
         if (tracking.suspended.contains(id)) continue;
-        const auto* footprint = tracked_footprint(table, unit.state.type_id);
+        const auto* footprint = held_footprint(table, unit.state.type_id);
         if (footprint == nullptr || dynamic_layer_index(footprint->layer) != index) continue;
         const std::vector<Prediction>* samples = nullptr;
         if (const auto found = tracking.samples.find(id); found != tracking.samples.end()) {
@@ -130,7 +135,7 @@ namespace session_detail {
     std::vector<TrackedLeaf> leaves;
     for (const auto& [id, unit] : staged) {
         if (tracking.suspended.contains(id)) continue;
-        const auto* footprint = tracked_footprint(table, unit.state.type_id);
+        const auto* footprint = held_footprint(table, unit.state.type_id);
         if (footprint == nullptr || footprint->layer != SpaceLayer::static_object) continue;
         auto yaw = yaw_degrees(unit.state.rotation);
         if (!yaw) return core::Result<void>::failure(yaw.error());
@@ -318,12 +323,17 @@ core::Result<MotionProfile> TacticalSession::Impl::limits_of(const LiveUnit& uni
             if (!pursuing) return core::Result<MotionProfile>::failure(pursuing.error());
             factor = pursuing.value();
         }
-        // SMS-01: a script override replaces the type's Max_Speed before the factors above apply.
+        // SMS-01: a script override replaces the type's Max_Speed before the factors above apply, the space speed multiplier
+        // first among them, as the profiles carry it. A positive product is held to the type speeds' interval; zero stays
+        // zero (the override and the multiplier are never negative).
         const auto* base = motion.find(unit.state.type_id);
         MotionProfile overridden;
         if (unit.script_view && unit.script_view->max_speed_override) {
+            const auto requested = *unit.script_view->max_speed_override;
+            auto speed = math::multiply(requested, motion.rules.speed_multiplier);
             overridden = *base;
-            overridden.max_speed = *unit.script_view->max_speed_override;
+            overridden.max_speed = requested.raw() == 0 ? math::Fixed{}
+                : normalized_max_speed(speed ? speed.value() : math::Fixed::from_raw(INT64_MAX));
             base = &overridden;
         }
         auto limits = scaled_profile(*base, factor);
@@ -352,6 +362,8 @@ core::Result<TacticalSession::Impl::PathInputs> TacticalSession::Impl::path_inpu
         if (!yaw) return core::Result<PathInputs>::failure(yaw.error());
         auto limits = limits_of(unit);
         if (!limits) return core::Result<PathInputs>::failure(limits.error());
+        if (movement_rules.slow_only_while_turning)
+            limits.value().turning_floor = movement_rules.minimum_turning_speed;
         if (max_speed) limits.value().max_speed = std::min(limits.value().max_speed, *max_speed);
         return core::Result<PathInputs>::success(PathInputs{unit.state.position, yaw.value(), unit.speed, limits.value()});
     }
@@ -532,7 +544,10 @@ math::Fixed TacticalSession::Impl::approach_range(const LiveUnit& unit, const bo
         if (!detail::has_aim_hardpoint(*target)) {
             extension = {};
             const auto* geometry = target->formation_footprint ? &*target->formation_footprint : target->footprint;
-            if (geometry != nullptr)
+            if (movement_rules.route_box != SpaceRouteBox::file && motion.route_boxes.contains(target->type_id)) {
+                const auto& size = motion.route_boxes.at(target->type_id)[static_cast<std::size_t>(movement_rules.route_box)];
+                extension = std::min(size.x, size.y);
+            } else if (geometry != nullptr)
                 extension = std::min(geometry->x_extent, geometry->y_extent);
             else if (const auto* footprint = motion.footprint(target->type_id))
                 extension = std::min(footprint->x_extent, footprint->y_extent);

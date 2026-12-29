@@ -81,10 +81,8 @@ class AdditiveSceneClock(SpaceMapRunner, unittest.TestCase):
         overlay = directory / "map-overlay"
         maps = overlay / "Data/Art/Maps"
         maps.mkdir(parents=True)
-        # Like the other loose-only fixtures, declare an absent synthetic archive
-        # to establish ordering while every fixture file remains loose.
-        (overlay / "Data/MegaFiles.xml").write_text(
-            "<Mega_Files><File>EawrClockFixture.meg</File></Mega_Files>", encoding="utf-8")
+        # Loose files only, without a MegaFiles.xml (ML-09): a mod's own list replaces
+        # the game's and would unmount the expansion's archives.
         header = fixture._mini(0, struct.pack("<I", 0x0201)) + fixture._mini(1, struct.pack("<I", 2))
         environment = fixture._chunk(4, fixture._chunk(6, fixture._mini(0x14, fixture._cstring("CLOCK_TEST"))), True)
         placement = (fixture._mini(0, struct.pack("<I", 1))

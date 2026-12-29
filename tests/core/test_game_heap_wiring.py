@@ -36,7 +36,7 @@ class BuildRules(unittest.TestCase):
                          r'set\(EAWR_GAME_HEAP_DEFAULT mimalloc\)\s*else\(\)\s*set\(EAWR_GAME_HEAP_DEFAULT system\)', text)
         self.assertIsNotNone(rule)
         kit = re.compile(rule.group(1).replace("\\\\", "\\"))
-        for label in ("0.3.16-kit.1", "0.3.15-kit.12"):
+        for label in ("0.3.16-preview.2.kit.6", "0.3.17-preview.0.kit.12", "0.3.16-kit.1"):
             self.assertTrue(kit.search(label), label)
         for label in ("0.3.16-preview.1", "0.3.16", "0.3.16.1", "0.3.16-kit.1-preview.2"):
             self.assertFalse(kit.search(label), label)

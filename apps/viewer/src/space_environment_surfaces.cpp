@@ -1,4 +1,5 @@
 #include "space_environment_internal.hpp"
+#include "backdrop_depth.hpp" // include-guard: keep (the depth bands)
 #include "family_textures.hpp"
 #include "environment_texture.hpp"
 #include "galactic/planet_effect_defaults.hpp"
@@ -66,7 +67,8 @@ void EnvironmentView::upload(Item item, const space::SceneSurface& surface, cons
     if (matrix && surface.native_geometry && surface.route != space::SceneRoute::missing_effect) {
         auto uploaded = renderer_->upload_shader_material(asset, geometry,
             sky ? GodotRenderer::ShaderScene::sky : planet ? GodotRenderer::ShaderScene::planet
-                : GodotRenderer::ShaderScene::background);
+                : GodotRenderer::ShaderScene::background,
+            !sky && item.backdrop ? backdrop_depth_scale : 1.0F);
         if (!uploaded) return skip(core::format_diagnostic(uploaded.error()));
         native = uploaded.value();
         if (native) ++next_asset_;
@@ -180,6 +182,10 @@ void EnvironmentView::upload(Item item, const space::SceneSurface& surface, cons
             const auto offset = material.program.find(fragment);
             if (offset == std::string::npos) return skip("sky shader has no fragment function");
             material.program.insert(offset + fragment.size(), "\n    DEPTH = 0.0;");
+        } else if (item.role == "primary_sky" || item.role == "secondary_sky") {
+            material.depth_scale = sky_depth_scale;
+        } else if (item.backdrop) {
+            material.depth_scale = backdrop_depth_scale;
         }
         std::shared_ptr<const assets::Texture> primary;
         if (!based) {
@@ -265,45 +271,7 @@ void EnvironmentView::upload(Item item, const space::SceneSurface& surface, cons
     if (native) item.route = "translated";
     item.pass = material.pass;
     item.status = "drawn";
-    // A see-through surface is not in the depth the second draw compares with; an alpha-tested one is.
-    const bool solid = native ? native->writes_depth && native->pass != RenderPass::transparent : material.pass == RenderPass::opaque;
-    if (planet && !sky && solid) upload_background_depth_reset(item, geometry, *matrix, idle);
     items_.push_back(std::move(item));
-}
-
-void EnvironmentView::upload_background_depth_reset(const Item& body, const assets::Model& geometry,
-                                                    const sim::math::Mat3x4& matrix, const std::optional<std::size_t> idle) {
-    const sim::AssetId asset = next_asset_;
-    MaterialDescription material{
-        .schema_version = MaterialDescription::current_schema_version,
-        .route = MaterialRoute::modern_spatial,
-        .pass = RenderPass::transparent,
-        .program = std::string(background_depth_reset_shader),
-        .technique = {},
-        .pass_name = {},
-        .bindings = {},
-        .own_program_only = true,
-    };
-    const auto refused = [&](const core::Diagnostic& error) {
-        not_rendered_.push_back(body.role + " " + body.object + ": background depth reset: " + core::format_diagnostic(error));
-    };
-    ++next_asset_;
-    if (auto uploaded = renderer_->upload(asset, geometry, family_placeholder_texture(legacy::TexturePlaceholder::black),
-            material); !uploaded) return refused(uploaded.error());
-    if (auto ordered = renderer_->set_material_priority(asset, background_depth_reset_priority); !ordered) {
-        static_cast<void>(renderer_->release(asset));
-        return refused(ordered.error());
-    }
-    renderer_->set_casts_shadows(asset, false);
-    assets_.push_back(asset);
-    instances_.push_back({static_cast<sim::EntityId>(asset), asset, matrix});
-    if (body.record) record_instances_[*body.record].push_back(instances_.size() - 1);
-    renderer_->set_render_category(static_cast<sim::EntityId>(asset), render_categories::Role::map);
-    if (idle) {
-        auto& group = environment_idle_[*idle].instances;
-        if (std::any_of(group.begin(), group.end(), [&](const auto& entry) { return entry.second == body.asset; }))
-            group.emplace_back(static_cast<sim::EntityId>(asset), asset);
-    }
 }
 
 void EnvironmentView::compose_object(const Placed& placed, const std::vector<space::SceneSurface>& surfaces) {
@@ -315,6 +283,7 @@ void EnvironmentView::compose_object(const Placed& placed, const std::vector<spa
         if (!scene::mesh_lod_selected(scene::mesh_levels(surface.mesh_name), selected_lod)) continue;
         Item item;
         item.role = placed.role;
+        item.backdrop = placed.backdrop;
         item.object = placed.object;
         item.record = placed.record;
         item.model = placed.model_path;
@@ -366,6 +335,7 @@ void EnvironmentView::compose_object(const Placed& placed, const std::vector<spa
         space::Billboard billboard;
         if (surface.billboard == 7 && sky) {
             item.role = "sun";
+            item.backdrop = true;  // it stands among the planets, so a nearer one covers it (BP-75)
             if (!light_) {
                 item.cause = "environment light 0 does not decode, so the sun has no direction";
                 items_.push_back(std::move(item));
@@ -387,6 +357,35 @@ void EnvironmentView::compose_object(const Placed& placed, const std::vector<spa
         upload(std::move(item), surface, billboard.model, space::identity_affine, placed.model);
     }
     if (sky) compose_sky_points(placed);
+}
+
+bool EnvironmentView::compose_lens_flare(const Placed& placed, const std::uint32_t bone, Item& item) {
+    if (!lens_flares_) {
+        lens_flares_ = space::load_lens_flares(*filesystem_);
+        for (const auto& note : lens_flares_->notes) not_rendered_.push_back(note);
+    }
+    const space::LensFlare* flare = lens_flares_->find(item.mesh);
+    if (flare == nullptr) return false;
+    item.role = "lens_flare";
+    item.route = "lens_flare";
+    item.pass = RenderPass::transparent;
+    if (bone < placed.model->bones.size()) item.billboard = placed.model->bones[bone].billboard;
+    std::string logical;
+    std::string problem;
+    if (lens_flare_) item.cause = "another sky already carries a lens flare";
+    else if (item.billboard != 7) item.cause = "the point does not stand on the sun's bone";
+    else if (!light_) item.cause = "environment light 0 does not decode, so the sun has no direction";
+    else if (const auto picture = texture(std::string(space::lens_flare_texture), logical, problem); !picture) item.cause = problem;
+    else {
+        item.texture = logical;
+        auto view = std::make_unique<LensFlareView>(*host_, *flare, *picture, space::render_from_source(light_->toward_light));
+        item.cause = view->failure();
+        if (item.cause.empty()) {
+            lens_flare_ = std::move(view);
+            item.status = "drawn";
+        }
+    }
+    return true;
 }
 
 void EnvironmentView::compose_sky_points(const Placed& placed) {
@@ -415,7 +414,8 @@ void EnvironmentView::compose_sky_points(const Placed& placed) {
             items_.push_back(std::move(missing));
         };
         if (points[index].resolved.empty()) {
-            skip("no model or particle file of this name");
+            if (compose_lens_flare(placed, points[index].bone, item)) items_.push_back(std::move(item));
+            else skip("no model or particle file of this name");
             continue;
         }
         const auto bytes = filesystem_->open(points[index].resolved);

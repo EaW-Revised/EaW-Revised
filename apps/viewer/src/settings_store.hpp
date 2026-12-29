@@ -69,6 +69,12 @@ public:
     [[nodiscard]] static std::uint64_t generation() noexcept;
 };
 
+[[nodiscard]] inline bool local_fleet_grouping() noexcept {
+    const auto* settings = ActiveSettings::get();
+    return settings ? settings->gameplay.space_fleet_grouping
+                    : ActiveSettings::features().session_value(presentation::ui::RevisedFeature::space_fleet_grouping) != 0;
+}
+
 // AB-45: the local player turned "abilities default to autofire" off. Main thread; only for a battle or campaign that starts new
 // on this machine (a room agrees each player's own value, a save and a replay keep theirs).
 [[nodiscard]] inline bool local_manual_abilities() noexcept {

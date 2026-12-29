@@ -12,6 +12,7 @@
 #include "laser_clip.hpp"
 #include "perf_trace.hpp"
 #include "skirmish_save_hints.hpp"
+#include "unit_pick_mesh.hpp"
 #include "eawr/checkpoint/checkpoint.hpp"
 
 #include "battle_source_internal.hpp"
@@ -231,13 +232,50 @@ void LiveSessionView::prepare_console_names(const vfs::Vfs& filesystem, const da
 void LiveSessionView::prepare_occlusion_silhouettes(const data::Catalog& catalog, const ui::MinimapSettings& settings) {
     silhouette_types_.clear();
     silhouette_sent_.clear();
+    silhouette_blockers_.clear();
+    silhouette_gate_.set_ground({});
     silhouette_settings_ = settings;
+    // OS-10: only a land battle ever draws one, whatever a mod's space types author.
+    const auto terrain = land_terrain();
+    if (!terrain) return;
     // OS-02: with the game constant off no type shows one, so the per-frame pass has nothing to look at.
     if (!tables_ || !settings.occlusion_silhouettes) return;
     for (const auto& type : tables_->units) {
         const auto resolved = catalog.resolve_shared(type.id, data::Category::game_object);
         if (resolved && ui::occlusion_silhouette_type_enabled(*resolved.value())) silhouette_types_.insert(battle::type_id(type.id));
     }
+    if (silhouette_types_.empty()) return;
+    ui::OcclusionGate::Ground ground{terrain->width(), terrain->height(), to_float(terrain->spacing()), {}};
+    ground.heights.reserve(static_cast<std::size_t>(ground.width) * ground.height);
+    for (std::uint32_t y = 0; y < ground.height; ++y) for (std::uint32_t x = 0; x < ground.width; ++x) {
+        const auto height = terrain->height_at(sim::math::Fixed::from_raw(static_cast<std::int64_t>(x) * terrain->spacing().raw()),
+            sim::math::Fixed::from_raw(static_cast<std::int64_t>(y) * terrain->spacing().raw()));
+        ground.heights.push_back(height ? to_float(*height) : 0.0F);
+    }
+    silhouette_gate_.set_ground(std::move(ground));
+}
+
+const std::shared_ptr<const ui::PickMesh>& LiveSessionView::silhouette_blocker(const sim::tactical::TypeId type) {
+    const auto entry = silhouette_blockers_.try_emplace(type);
+    auto& kept = entry.first->second;
+    if (!entry.second || !tables_ || silhouette_types_.contains(type)) return kept;
+    const auto keep = [&kept](const std::span<const units::CollisionMesh> meshes) {
+        auto mesh = viewer::unit_pick_mesh(meshes);
+        if (mesh.triangles.empty()) return;
+        ui::index_pick_mesh(mesh);
+        kept = std::make_shared<const ui::PickMesh>(std::move(mesh));
+    };
+    for (const auto& unit : tables_->units) {
+        if (battle::type_id(unit.id) != type) continue;
+        keep(unit.collision_meshes);
+        return kept;
+    }
+    for (const auto& object : tables_->land_static_objects) { // a map object without a unit row
+        if (battle::type_id(object.id) != type) continue;
+        keep(object.collision_meshes);
+        break;
+    }
+    return kept;
 }
 
 struct LiveSessionView::TailTask final {

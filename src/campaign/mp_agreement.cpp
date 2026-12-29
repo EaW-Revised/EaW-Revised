@@ -81,7 +81,7 @@ struct Derived {
 // Controller kind a faction has at tick zero: the roster's human sides hold their factions, everyone else is AI.
 core::Result<Derived> derive_local(const MpLocalContent& local, const gc::MpRoster& roster, const MpSessionTerms& terms,
     std::span<const std::uint8_t> checkpoint_bytes = {}, checkpoint::RecoveredCheckpoint* recovered = nullptr,
-    const Digest* identity_only_tick_zero = nullptr) {
+    const Digest* identity_only_tick_zero = nullptr, bool* identity_matched = nullptr) {
     using Result = core::Result<Derived>;
     const core::gc_load::Scope derive_scope("mp.derive_local");
     if (!local.data || !local.types) return refuse<Derived>("local content is not loaded");
@@ -109,6 +109,7 @@ core::Result<Derived> derive_local(const MpLocalContent& local, const gc::MpRost
     options.debug_commands = roster.cheats_permitted; // DC-7 #8374: the host's one cheats flag
     options.pending_retreat_allowed = roster.pending_retreat; // DEV-43: the host's retreat rule
     options.untagged_story_events = roster.untagged_story_events; // WST-D1: the host's story-event rule
+    options.space_fleet_grouping = roster.space_fleet_grouping;
     if (roster.custom) options.custom = CampaignCustomOptions{roster.credits, roster.starting_tech, roster.maximum_tech, roster.allow_heroes};
     for (const auto& player : roster.players) {
         // RGC-126: an authored default name is the HOST's resolved value in the agreed roster; a peer never resolves its own
@@ -185,6 +186,7 @@ core::Result<Derived> derive_local(const MpLocalContent& local, const gc::MpRost
         // DEV-43: likewise the retreat rule (a save made before it reads as off).
         if (saved_setup.value().pending_retreat_allowed != roster.pending_retreat) return refuse<Derived>("saved_retreat_rule_mismatch");
         if (saved_setup.value().untagged_story_events != roster.untagged_story_events) return refuse<Derived>("saved_story_event_rule_mismatch");
+        if (saved_setup.value().space_fleet_grouping != roster.space_fleet_grouping) return refuse<Derived>("saved_grouping_rule_mismatch");
         const auto identities = checkpoint::game_identities(out.plan->galaxy());
         if (!saved_setup.value().uses_network_transport()
             || saved_setup.value().seed != out.plan->galaxy().seed
@@ -201,6 +203,7 @@ core::Result<Derived> derive_local(const MpLocalContent& local, const gc::MpRost
         }
         if (auto valid = checkpoint::check_identities(saved.value().header, identities); !valid)
             return Result::failure(valid.error());
+        if (identity_matched) *identity_matched = true;
         verify_scope.reset();
         if (identity_only_tick_zero) { // #8912: the plan and the setup identity are all the caller asked for
             out.tick_zero = *identity_only_tick_zero;
@@ -261,6 +264,23 @@ core::Result<Derived> derive_local(const MpLocalContent& local, const gc::MpRost
     if (!zero) return Result::failure(zero.error());
     out.tick_zero = zero.value();
     return Result::success(std::move(out));
+}
+
+// A saved game's setup. An MP entry may also have been launched with SP rules, and the save names its flavour only through the setup
+// identity: when the entry's own flavour does not match it, the other one is tried. A flavour that matched is the save's own, so what
+// fails after that is the answer; trying the other one would replace it with an identity mismatch that says nothing about the cause.
+core::Result<Derived> derive_saved(const MpLocalContent& local, const gc::MpRoster& roster, const MpSessionTerms& terms,
+    std::span<const std::uint8_t> bytes, checkpoint::RecoveredCheckpoint* recovered = nullptr,
+    const Digest* identity_only_tick_zero = nullptr, const std::atomic<bool>* cancel = nullptr) {
+    bool matched = false;
+    auto derived = derive_local(local, roster, terms, bytes, recovered, identity_only_tick_zero, &matched);
+    if (derived || matched || terms.rules_flavour || (cancel && cancel->load(std::memory_order_acquire))) return derived;
+    const auto* entry = local.data ? local.data->campaign(roster.campaign) : nullptr;
+    if (!entry || !entry->is_multiplayer.value_or(false)) return derived;
+    auto alternate = terms;
+    alternate.rules_flavour = CampaignRulesFlavour::single_player;
+    auto other = derive_local(local, roster, alternate, bytes, recovered, identity_only_tick_zero, &matched);
+    return other || matched ? std::move(other) : std::move(derived);
 }
 
 // The galaxy layout as the map identity: planet positions and the route graph, in setup order.
@@ -524,16 +544,7 @@ core::Result<MpAgreement> plan_mp_restore_identity(const MpLocalContent& local, 
     if (auto valid = gc::validate_mp_roster(roster); !valid) return Result::failure(valid.error());
     if (stopped()) return refuse<MpAgreement>("restore_cancelled");
     const Digest tick_zero = metadata.state_digest;
-    auto derived = derive_local(local, roster, terms, bytes, nullptr, &tick_zero);
-    if (!derived && !terms.rules_flavour) {
-        // The same other-flavour retry as restore_mp_agreement.
-        const auto* entry = local.data ? local.data->campaign(roster.campaign) : nullptr;
-        if (entry && entry->is_multiplayer.value_or(false)) {
-            auto alternate = terms;
-            alternate.rules_flavour = CampaignRulesFlavour::single_player;
-            derived = derive_local(local, roster, alternate, bytes, nullptr, &tick_zero);
-        }
-    }
+    auto derived = derive_saved(local, roster, terms, bytes, nullptr, &tick_zero, cancel);
     if (stopped()) return refuse<MpAgreement>("restore_cancelled");
     if (!derived) return Result::failure(derived.error());
     auto claims = roster; claims.tick_zero = derived.value().tick_zero;
@@ -549,19 +560,7 @@ core::Result<MpAgreement> restore_mp_agreement(const MpLocalContent& local, cons
     const auto stopped = [cancel] { return cancel && cancel->load(std::memory_order_acquire); };
     if (auto valid = gc::validate_mp_roster(roster); !valid) return Result::failure(valid.error());
     if (stopped()) return refuse<MpAgreement>("restore_cancelled");
-    auto derived = derive_local(local, roster, terms, bytes);
-    if (stopped()) return refuse<MpAgreement>("restore_cancelled");
-    if (!derived && !terms.rules_flavour) {
-        // An MP entry may also have been launched with SP rules. Try the other
-        // flavour against the saved setup identity rather than inferring it from
-        // the network transport; a mismatching plan never reaches restoration.
-        const auto* entry = local.data ? local.data->campaign(roster.campaign) : nullptr;
-        if (entry && entry->is_multiplayer.value_or(false)) {
-            auto alternate = terms;
-            alternate.rules_flavour = CampaignRulesFlavour::single_player;
-            derived = derive_local(local, roster, alternate, bytes);
-        }
-    }
+    auto derived = derive_saved(local, roster, terms, bytes, nullptr, nullptr, cancel);
     if (stopped()) return refuse<MpAgreement>("restore_cancelled");
     if (!derived) return Result::failure(derived.error());
     // #8946: a save whose script bindings were mapped by name restores to a rebased hash (the same on every peer, which derive it
@@ -600,16 +599,7 @@ core::Result<checkpoint::RecoveredCheckpoint> recover_mp_history(const MpLocalCo
     if (auto valid = gc::validate_mp_roster(roster); !valid) return Result::failure(valid.error());
     if (bytes.empty()) return refuse<checkpoint::RecoveredCheckpoint>("no saved game to convert");
     checkpoint::RecoveredCheckpoint recovered;
-    auto derived = derive_local(local, roster, terms, bytes, &recovered);
-    if (!derived && !terms.rules_flavour) {
-        // The same other-flavour retry as restore_mp_agreement: the saved setup names the entry's rules flavour.
-        const auto* entry = local.data ? local.data->campaign(roster.campaign) : nullptr;
-        if (entry && entry->is_multiplayer.value_or(false)) {
-            auto alternate = terms;
-            alternate.rules_flavour = CampaignRulesFlavour::single_player;
-            derived = derive_local(local, roster, alternate, bytes, &recovered);
-        }
-    }
+    auto derived = derive_saved(local, roster, terms, bytes, &recovered);
     if (!derived) return Result::failure(derived.error());
     if (recovered.bytes.empty()) return refuse<checkpoint::RecoveredCheckpoint>("history_recovery_unavailable");
     return Result::success(std::move(recovered));

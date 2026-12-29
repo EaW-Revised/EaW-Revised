@@ -743,40 +743,80 @@ std::optional<std::vector<Vec2>> land_formation_member_path(const LandOccupancy&
         if (index > 0) smoothed[index] = std::max(smoothed[index], narrowing[index - 1]);
         if (index + 1 < samples.size()) smoothed[index] = std::max(smoothed[index], narrowing[index + 1]);
     }
+    std::vector<Vec2> offsets(samples.size());
+    const auto place = [&](std::size_t index) {
+        auto& step = smoothed[index];
+        for (; step <= row_squeeze_steps; ++step) {
+            offsets[index] = position_at(samples[index], step);
+            if (!c.ok) return false;
+            if (point_admitted(occupancy, mask, radius, offsets[index], occupation_width)) return true;
+        }
+        return false;
+    };
+    for (std::size_t i = 0; i < samples.size(); ++i)
+        if (!place(i)) return std::nullopt;
+
     std::vector<Vec2> nodes;
     std::vector<std::uint32_t> segments;
-    nodes.push_back(member_start);
-    segments.push_back(0);
-    for (std::size_t index = 0; index < samples.size(); ++index) {
-        const auto& sample = samples[index];
-        std::optional<Vec2> chosen;
-        for (std::int64_t step = smoothed[index]; step <= row_squeeze_steps && !chosen; ++step) {
-            const auto at = position_at(sample, step);
-            if (c.ok && point_admitted(occupancy, mask, radius, at, occupation_width)) chosen = at;
+    const auto assemble = [&] {
+        nodes.clear();
+        segments.clear();
+        nodes.push_back(member_start);
+        segments.push_back(0);
+        for (std::size_t index = 0; index < samples.size(); ++index) {
+            const auto& sample = samples[index];
+            const auto chosen = offsets[index];
+            if (chosen == nodes.back()) continue;
+            // No doubling back: while the step to this sample is behind the sample's own heading (not for the end slot, which
+            // stands in the plan's frame) or turns by more than a right angle at the last node, that node lies on the inside of a
+            // corner and is cut. The new sample is always kept, so one cut cannot turn every later sample away.
+            const bool last = index + 1 == samples.size();
+            while (nodes.size() > 1 && c.ok) {
+                const auto step = c.sub(chosen, nodes.back());
+                const auto before = c.sub(nodes.back(), nodes[nodes.size() - 2]);
+                if ((last || c.dot(step, sample.heading) > Fixed{}) && c.dot(step, before) >= Fixed{}) break;
+                // Only cut the corner when the shortcut itself is clear: across a wall tip it is not, and the member then keeps
+                // the small step back rather than losing its whole shared route.
+                if (!line_clear(c, occupancy, mask, radius, nodes[nodes.size() - 2], chosen, occupation_width)) break;
+                nodes.pop_back();
+                segments.pop_back();
+            }
+            if (!c.ok) return false;
+            nodes.push_back(chosen);
+            segments.push_back(sample.segment);
         }
-        if (!chosen || !c.ok) return std::nullopt;
-        if (*chosen == nodes.back()) continue;
-        // No doubling back: while the step to this sample is behind the sample's own heading (not for the end slot, which
-        // stands in the plan's frame) or turns by more than a right angle at the last node, that node lies on the inside of a
-        // corner and is cut. The new sample is always kept, so one cut cannot turn every later sample away.
-        const bool last = index + 1 == samples.size();
-        while (nodes.size() > 1 && c.ok) {
-            const auto step = c.sub(*chosen, nodes.back());
-            const auto before = c.sub(nodes.back(), nodes[nodes.size() - 2]);
-            if ((last || c.dot(step, sample.heading) > Fixed{}) && c.dot(step, before) >= Fixed{}) break;
-            // Only cut the corner when the shortcut itself is clear: across a wall tip it is not, and the member then keeps
-            // the small step back rather than losing its whole shared route.
-            if (!line_clear(c, occupancy, mask, radius, nodes[nodes.size() - 2], *chosen, occupation_width)) break;
-            nodes.pop_back();
-            segments.pop_back();
+        if (nodes.size() < 2) return false;
+        for (std::size_t i = 1; i < nodes.size(); ++i)
+            if (!line_clear(c, occupancy, mask, radius, nodes[i - 1], nodes[i], occupation_width)) return false;
+        return true;
+    };
+    if (!assemble()) {
+        // A wide outside turn can span a blocked cell between two legal samples. Before falling
+        // back to the centre for the entire walk, narrow just the ends of each blocked leg.
+        // Revisiting the preceding leg costs at most four increments per sample in total.
+        if (!c.ok || slot == Vec2{}) return std::nullopt;
+        for (std::size_t i = 0; i < offsets.size();) {
+            const auto from = i ? offsets[i - 1] : member_start;
+            if (line_clear(c, occupancy, mask, radius, from, offsets[i], occupation_width)) {
+                ++i;
+                continue;
+            }
+            if (!c.ok) return std::nullopt;
+            const bool left = i && smoothed[i - 1] < row_squeeze_steps;
+            const bool right = smoothed[i] < row_squeeze_steps;
+            if (!left && !right) return std::nullopt;
+            if (right) {
+                ++smoothed[i];
+                if (!place(i)) return std::nullopt;
+            }
+            if (left) {
+                --i;
+                ++smoothed[i];
+                if (!place(i)) return std::nullopt;
+            }
         }
-        if (!c.ok) return std::nullopt;
-        nodes.push_back(*chosen);
-        segments.push_back(sample.segment);
+        if (!assemble()) return std::nullopt;
     }
-    if (nodes.size() < 2) return std::nullopt;
-    for (std::size_t i = 1; i < nodes.size(); ++i)
-        if (!line_clear(c, occupancy, mask, radius, nodes[i - 1], nodes[i], occupation_width)) return std::nullopt;
     if (centre_segments) *centre_segments = std::move(segments);
     return nodes;
 }

@@ -7,6 +7,7 @@
 #include "eawr/platform/campaign_service_configuration.hpp"
 #include "eawr/platform/live_game_session.hpp"
 #include "eawr/platform/sim_workers.hpp"
+#include "eawr/presentation/galactic_pause.hpp"
 #include "eawr/script/authoritative/scheduler.hpp"
 #include "eawr/sim/galactic/story_engine.hpp"
 #include "eawr/vfs/vfs.hpp"
@@ -493,6 +494,147 @@ void pause_levels(const World& world) {
         "with no level left an unpause does nothing");
 }
 
+// WST-109 (#10705): every combination of who holds the galaxy. A speech and the command-bar movie wait for the player, a menu
+// and a battle, not for a story's pause or an open mission page. The viewer asks this one function for both.
+void speech_hold_combinations() {
+    for (const std::uint32_t player : {0U, 1U, 2U}) for (const std::uint32_t story : {0U, 1U, 2U})
+        for (const bool page : {false, true}) for (const bool menu : {false, true}) for (const bool battle : {false, true}) {
+            const std::uint32_t depth = player + story + page + menu + battle;
+            expect(eawr::presentation::galactic_speech_held({depth, story, page, menu}) == (player != 0 || menu || battle),
+                "speech hold with player " + std::to_string(player) + ", story " + std::to_string(story) + ", page " + std::to_string(page)
+                    + ", menu " + std::to_string(menu) + ", battle " + std::to_string(battle));
+        }
+    // In a match a menu over a story's pause takes no level of its own. A window whose level has not arrived yet holds nothing.
+    expect(eawr::presentation::galactic_speech_held({1, 1, false, true}), "a menu over a story's pause in a match");
+    expect(!eawr::presentation::galactic_speech_held({0, 0, true, true}) && !eawr::presentation::galactic_speech_held({0, 2, false, false}),
+        "a running galaxy holds no speech");
+}
+
+// #10705: which levels of the counter are the story's, from the counter and the rewards of each step.
+void story_pause_levels() {
+    const auto reward = [](std::string type, std::string outcome = "applied") {
+        st::Triggered row; row.reward_type = std::move(type); row.outcome = std::move(outcome); return row;
+    };
+    const std::vector<st::Triggered> none, pause{reward("PAUSE_GALACTIC")}, unpause{reward("UNPAUSE_GALACTIC")};
+    struct Step { std::uint32_t depth; bool battle; std::vector<st::Triggered> rewards; std::uint32_t levels; const char* what; };
+    const auto play = [](const std::vector<Step>& steps) {
+        eawr::platform::LiveStoryPause story;
+        for (const auto& step : steps) { story.step(step.depth, step.battle, step.rewards); expect(story.levels() == step.levels, step.what); }
+    };
+    play({{1, false, none, 0, "the player's pause"}, {2, false, pause, 1, "a story pauses too"}, {1, false, none, 1, "the player lets go first"},
+        {0, false, none, 0, "the next resume ends the story's pause"}, {1, false, none, 0, "a new pause is the player's"}});
+    play({{1, false, pause, 1, "a story pauses"}, {2, false, none, 1, "a menu opens"}, {1, false, unpause, 0, "the story lets go under the menu"},
+        {0, false, none, 0, "the menu closes"}});
+    play({{1, false, none, 0, "the player pauses"}, {0, false, unpause, 0, "a story takes the player's level"}});
+    play({{2, false, {reward("PAUSE_GALACTIC"), reward("PAUSE_GALACTIC", "applied (replay)")}, 2, "two story pauses nest"},
+        {3, true, none, 2, "a battle waits"}, {1, true, none, 0, "a resume to the battle's own level"}, {0, false, none, 0, "the battle is over"}});
+    play({{1, false, {reward("PAUSE_GALACTIC", "refused: no"), reward("CREDITS")}, 0, "a refused reward takes no level"}});
+    play({{1, false, none, 0, "the player pauses"}, {1, false, pause, 1, "the player lets go in the step a story pauses"}});
+    play({{0, false, {reward("PAUSE_GALACTIC"), reward("UNPAUSE_GALACTIC")}, 0, "both in one step"}});
+}
+
+std::vector<st::EventDef> waiting_plot(const bool with_movie = false) {
+    const auto event = [](std::string name, std::string type, std::string prereq, std::string reward) {
+        st::EventDef def;
+        def.name = std::move(name); def.type = std::move(type); def.reward_type = std::move(reward);
+        if (!prereq.empty()) def.prereqs = {{std::move(prereq)}};
+        return def;
+    };
+    auto hold = event("HOLD", "STORY_ELAPSED", "", "PAUSE_GALACTIC"); hold.params[0] = {"0"};
+    auto line = event("LINE", "STORY_TRIGGER", "HOLD", "SPEECH"); line.reward_params[0] = {"Probe_Line"};
+    if (with_movie) { // WST-48: the speech is parameter 8, the looping command-bar movie 9 and 10
+        line.reward_type = "MULTIMEDIA";
+        line.reward_params[0].clear();
+        line.reward_params[7] = {"Probe_Line"}; line.reward_params[8] = {"Probe_Loop"}; line.reward_params[9] = {"1"};
+    }
+    auto go = event("GO", "STORY_SPEECH_DONE", "", "UNPAUSE_GALACTIC"); go.params[0] = {"Probe_Line"};
+    return {hold, line, go};
+}
+
+// #10705: a plot pauses, speaks with a speaker's hologram and waits for its line. Voice and movie go on while the galaxy stands
+// still; the player's pause or a menu on top holds both until it goes; the reported end of the line lets the galaxy run on. The
+// digests do not depend on the worker count. `held` is the decision the viewer gives to the voice and to the movie.
+std::vector<std::string> speech_in_story_pause(World world, const std::size_t workers) {
+    world.subs.front().events = waiting_plot(true);
+    world.config.speech = {{"PROBE_LINE", "Probe_Line"}};
+    const eawr::platform::ThreadWorkerAdapter executor(workers);
+    auto game = take(cpn::GameSession::create(world.setup));
+    const auto link = std::make_shared<cpn::GalacticStoryLink>();
+    take(install(world, game, link));
+    eawr::platform::LiveStoryPause story;
+    std::vector<std::string> trail;
+    std::uint64_t sequence{};
+    std::vector<std::vector<std::string>> movies; // the command-bar movies asked for, by name and loop flag
+    std::uint32_t held_at_movie{99}; // the pause depth of the step that asked for one
+    const auto step = [&](std::optional<gc::CommandPayload> order = std::nullopt) {
+        if (order) take(game.submit(gc::GameCommand{{game.completed_tick(), {1}, ++sequence}, std::move(*order)}));
+        const auto done = take(game.step(executor));
+        story.step(game.galaxy().clock().pause_depth, false, done.story_triggers);
+        for (const auto& event : done.story_presentation)
+            if (const auto* request = std::get_if<st::ConsumerRequest>(&event.payload); request && request->reward_name == "COMMANDBAR_MOVIE") {
+                movies.push_back(request->parameters);
+                held_at_movie = game.galaxy().clock().pause_depth;
+            }
+        trail.push_back(game.state_sha256());
+    };
+    const auto depth = [&] { return game.galaxy().clock().pause_depth; };
+    const auto frame = [&] { return game.galaxy().clock().galactic_frame; };
+    const auto held = [&](const bool menu = false) { return eawr::presentation::galactic_speech_held({depth(), story.levels(), false, menu}); };
+    for (int i = 0; i < 10 && movies.empty(); ++i) step();
+    const auto lines = game.story_engine()->speech().lines;
+    const auto still = frame();
+    expect(movies == std::vector<std::vector<std::string>>{{"Probe_Loop", "1"}} && held_at_movie == 1 && lines.size() == 1,
+        "one step asks for the line and its looping movie, under the plot's pause");
+    expect(depth() == 1 && story.levels() == 1 && !held(), "that pause holds neither the voice nor the movie");
+    if (lines.empty()) return trail;
+    for (int i = 0; i < 5; ++i) step();
+    expect(frame() == still && !held() && game.story_engine()->speech().lines.size() == 1, "they go on while the galaxy stands still");
+    for (const bool menu : {false, true}) { // the player's pause, then an open menu, which takes a level in the same way
+        step(gc::PauseGalaxy{});
+        expect(depth() == 2 && story.levels() == 1 && held(menu), "a pause on top holds both");
+        step(gc::ResumeGalaxy{});
+        expect(depth() == 1 && story.levels() == 1 && !held(), "it goes: both go on under the story's pause");
+    }
+    expect(frame() == still && movies.size() == 1, "the galaxy stood still all along, and the movie was asked for once");
+    step(gc::StorySpeechDone{lines.front().line});
+    for (int i = 0; i < 5 && depth() != 0; ++i) step();
+    expect(depth() == 0 && story.levels() == 0 && !held(), "the end of the line lets the galaxy run on without the player");
+    return trail;
+}
+
+// The live session publishes the story's levels with the frame they belong to.
+void live_story_pause(World world) {
+    using namespace std::chrono_literals;
+    world.subs.front().events = waiting_plot();
+    world.config.speech = {{"PROBE_LINE", "Probe_Line"}};
+    const auto services = std::make_shared<eawr::platform::CampaignServiceConfiguration>();
+    const auto link = std::make_shared<cpn::GalacticStoryLink>();
+    services->configure_native_ai = [&world, link](cpn::GameSession& game) { return install(world, game, link); };
+    eawr::platform::LiveGameSession::Options options;
+    options.workers = 1;
+    options.services = services;
+    const auto live = take(eawr::platform::LiveGameSession::start(world.setup, std::move(options)));
+    const auto wait_for_depth = [&](const std::uint32_t depth) {
+        for (int i = 0; i < 500; ++i) {
+            const auto frame = live->frame();
+            if (frame.latest && frame.latest->clock().pause_depth == depth) return frame;
+            std::this_thread::sleep_for(10ms);
+        }
+        return live->frame();
+    };
+    const auto paused = wait_for_depth(1);
+    expect(paused.latest && paused.latest->clock().pause_depth == 1 && paused.story_pause_levels == 1, "the frame names the story's pause");
+    const auto speech = live->story_speech();
+    expect(speech && speech->lines.size() == 1, "the line is published under the pause");
+    if (speech && !speech->lines.empty()) {
+        live->submit(eawr::platform::LiveGameOrder{{1}, gc::StorySpeechDone{speech->lines.front().line}, {}});
+        const auto running = wait_for_depth(0);
+        expect(running.latest && running.latest->clock().pause_depth == 0 && running.story_pause_levels == 0, "and the galaxy runs on after it");
+    }
+    live->stop();
+    expect(!live->failure(), "the live game stops cleanly after the speech");
+}
+
 void run(const std::filesystem::path& root) {
     const World world(root / "paying");
     std::vector<std::string> reference;
@@ -502,6 +644,15 @@ void run(const std::filesystem::path& root) {
         else expect(trail == reference, "every step's digest is equal on " + std::to_string(workers) + " workers");
     }
     pause_levels(world);
+    speech_hold_combinations();
+    story_pause_levels();
+    std::vector<std::string> spoken;
+    for (const auto workers : eawr::platform::determinism_worker_counts()) {
+        const auto trail = speech_in_story_pause(world, workers);
+        if (spoken.empty()) spoken = trail;
+        else expect(trail == spoken, "the speech plot's digests are equal on " + std::to_string(workers) + " workers");
+    }
+    live_story_pause(world);
     live_paused_story(world);
     solo_pause_presses_never_nest(world);
     pause_press_after_skipped_redraws(world);

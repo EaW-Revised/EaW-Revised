@@ -53,7 +53,8 @@ inline constexpr std::uint16_t child_log_section_version = 1;
 // Child state version 11: the campaign squadron a further battle team belongs to (FL-23).
 // Child state version 12: damage per remembered attacker (WTA-30), a diverted attack-move's route point, a squadron's way back
 // and the wait before it (WMV-17, FT-08) and the formation it diverts in (FT-09).
-inline constexpr std::uint16_t child_state_section_version = 12; // Combined campaign and Skirmish continuation with retained squadron hardpoints and the station ship ledger (#3956), section 11
+// Child state version 13: each saved path search leads with its search layout (PC-06).
+inline constexpr std::uint16_t child_state_section_version = 13; // Combined campaign and Skirmish continuation with retained squadron hardpoints and the station ship ledger (#3956), section 11
 // Version 9: a formation squad is one collision body (container class, jiggle, own terrain refusal, contact speeds); soldier detours removed.
 // Version 10 (Q2 PR2): corner speed and start gate retain the squad's first-corner heading,
 // the splice-anchor flag and the profile's move-start angle and minimum turn speed fraction.
@@ -92,8 +93,20 @@ inline constexpr std::uint16_t child_state_section_version = 12; // Combined cam
 // Version 41 (WLEN-04, #3224; WLEN-06..14, #3225): on a map with environment records, the weather's random stream (u64) ends the
 // section, then the running weather: loaded flag, pattern, easing flag, timer, frames served, type, strength and number of changes.
 // The record it runs in is version 40's light.
-// Version 44 (WLAB-55; 42 and 43 are reserved for other changes): a drain effect ends with the tick its caster may drain again (u64).
-inline constexpr std::uint16_t land_state_section_version = 44;
+// Version 44 (WLAB-55): a drain effect ends with the tick its caster may drain again (u64).
+// Version 45 (LBS-02/03): base shield states after the ability motion records.
+// Version 46 (LBS-07): the units crossing a base shield dome after the shield states.
+// Version 47 (LC-64..68): the orbital bombardment records (one per bombardment row) after the crossing units.
+// Version 51 (WLAB-83): each land conversion record ends with a u8 conversion-blast mark.
+// Version 52 (42, 43 and 48 to 50 are unused): each hidden garrison unit carries its optional script view, with the capture and
+// reveal disable counters, after its invulnerability flag.
+// Version 53 (LR13-26, #12886): each walker record ends with the member's height off the ground and its descent flag.
+// Version 54 (WLAB-42): running Force lightning is ongoing effect 22: caster, first and end tick (u64 each) and the victims in
+// activation order.
+// Version 55 (WLPA-105): the restart tick of each land contact row, after its retry count.
+// Version 56 (WGT-104..107, WLEN-46): indigenous spawner, spawned-unit home and wandering unit records among the ongoing land effects.
+// Version 57 (LR6-18) saves each flying member's attack leg (u8) and the height and initial length of an active leg.
+inline constexpr std::uint16_t land_state_section_version = 57;
 // Section 22 (DC-4 #8372): u32 tag 1, u64 command count, u64 first tick, u64 last tick, u32 last inner opcode. Written only by a
 // battle that used debug commands, so a clean save has no such section; a load checks it against the battle's own log.
 inline constexpr std::uint16_t battle_debug_section_version = 1;

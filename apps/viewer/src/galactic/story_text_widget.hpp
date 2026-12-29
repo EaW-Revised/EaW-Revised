@@ -33,6 +33,7 @@ private:
     void build(GalacticMode::State&);
     void redraw(GalacticMode::State&);
     viewer::galactic::StoryTextState model_;
+    std::shared_ptr<platform::LiveStoryTextWatch> watch_{std::make_shared<platform::LiveStoryTextWatch>()};
     std::uint64_t cursor_{}, ticks_{};
     std::string drawn_;
     std::shared_ptr<data::ui::TextDatabase> text_;

@@ -274,8 +274,15 @@ void retained_feedback() {
         live->advance_to(2); expect(live->wait_for(2, 10s), "live corruption starts");
         const auto before = live->galactic_events_after(0);
         // WGCH-09/128: a direct start voices the chosen slot once (no sound cue); it is never the due-completion cue.
-        std::size_t voiced{};
+        // WGCH-128 (#13229): it asks for the bearer's activation once too.
+        std::size_t voiced{}, activated{};
         for (const auto& row : before.events) if (row.feedback) {
+            if (row.feedback->kind == Notice::Kind::ability_effect) {
+                expect(row.feedback->ability == galactic::AbilityKind::corruption && row.feedback->player == 2
+                    && row.feedback->planet == setup.planets[0].id && row.feedback->acting_player == 2, "the activation names the bearer's owner and the planet");
+                ++activated;
+                continue;
+            }
             expect(row.feedback->kind == Notice::Kind::corruption_success_voiced && row.feedback->player == 2
                 && row.feedback->planet == setup.planets[0].id && row.feedback->slot == prepared.corruption.slot,
                 "ability success does not masquerade as due corruption completion");
@@ -284,6 +291,7 @@ void retained_feedback() {
             ++voiced;
         }
         expect(voiced == 1, "a direct corruption start voices the chosen slot exactly once");
+        expect(activated == 1, "and asks for the activation exactly once");
         live->advance_to(160); expect(live->wait_for(160, 10s), "live corruption reaches completion");
         const auto after = live->galactic_events_after(before.through);
         std::size_t completed{};

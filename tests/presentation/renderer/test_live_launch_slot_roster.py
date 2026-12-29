@@ -1310,6 +1310,7 @@ struct PopulationStorage {
     std::vector<std::optional<int>> land_clips_, land_idle_, land_clip_bindings_, live_clip_bindings_;
     std::vector<int> land_attacks_;
     std::map<std::size_t, int> land_treads_, base_power_clips_;
+    std::map<std::size_t, std::size_t> land_holster_bones_;
     std::map<std::size_t, std::string> land_clip_stems_;
     std::vector<std::vector<int>> hull_surface_assets_, contact_bones_, hardpoint_states_;
     std::vector<std::map<std::uint32_t, int>> hardpoint_turret_bindings_;
@@ -1354,10 +1355,12 @@ bool storage_contract() {
     storage.land_clips_ = {7, 9, 3, 5};
     storage.land_idle_ = {1, 2, 3, 4};
     storage.land_treads_ = {{1, 9}, {3, 5}};
+    storage.land_holster_bones_ = {{1, 4}, {3, 6}};
     storage.land_attacks_ = {4, 5, 6, 7};
     storage.base_power_clips_ = {{0, 8}, {3, 7}};
     storage.grow(); // Roll back an append past the last land slot.
     if (storage.land_treads_.size() != 1 || storage.land_treads_.at(1) != 9) return false;
+    if (storage.land_holster_bones_.size() != 1 || storage.land_holster_bones_.at(1) != 4) return false;
     if (storage.land_attacks_ != std::vector<int>({4, 5, 6})
         || storage.base_power_clips_.size() != 1 || storage.base_power_clips_.at(0) != 8) return false;
     if (storage.land_clips_ != std::vector<std::optional<int>>({7, 9, 3})
@@ -1368,7 +1371,7 @@ bool storage_contract() {
     storage.composed_ = false;
     storage.grow();
     return storage.land_attacks_.empty() && storage.base_power_clips_.empty()
-        && storage.land_treads_.empty() && storage.land_clips_.empty() && storage.land_idle_.empty() && storage.bind_players_.players.empty()
+        && storage.land_treads_.empty() && storage.land_holster_bones_.empty() && storage.land_clips_.empty() && storage.land_idle_.empty() && storage.bind_players_.players.empty()
         && storage.live_shown_ == std::vector<bool>({true, true, true})
         && !storage.posed_known_ && storage.posed_ships_.empty() // a new composition has posed nothing yet
         && storage.live_defend_ == std::vector<bool>({false, false, false})

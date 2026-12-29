@@ -14,6 +14,8 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <optional>
 #include <set>
 #include <span>
@@ -72,6 +74,19 @@ void issue_move(BindingContext& context, const ViewUnit& unit, const math::Vec3&
     arguments.push_back(number(numeric::from_fixed(target.y)));
     arguments.push_back(number(numeric::from_fixed(target.z)));
     context.issue_command(std::string(verb_move), std::move(arguments));
+}
+
+// FH-41 (L-61): an object's Move_To, Attack_Move or Guard_Target without a usable destination is a script error; the
+// call answers nothing and the calling handler runs on.
+core::Result<ValueList> no_destination(const Host& host, BindingContext& context, std::string_view name, const ViewUnit& unit,
+    const ValueList& arguments) {
+    if (arguments.size() < 2)
+        return script_error_exit(context, std::string(name) + " -- invalid number of parameters.  Expected 1 or 2, got 0.");
+    if (as_handle(arguments[1], handle_game_object) != nullptr || as_handle(arguments[1], ai::handle_ai_target) != nullptr)
+        return script_error_exit(context, std::string(name) + " -- Target is already dead.");
+    const AiType* type = host.type(unit.type);
+    return script_error_exit(context, std::string(name) + " -- Parameter 1 is not a valid destination for unit "
+        + (type != nullptr ? type->name : std::string()));
 }
 
 // FH-20: a properties or category mask names one or more values separated by '|', spaces,
@@ -301,6 +316,39 @@ core::Result<ValueList> script_error_and_exit(BindingContext& context, std::stri
     return none();
 }
 
+// WGA-80/81: the retained parent's number for the equation and the passed player. An object's script takes every refusal as a script
+// error, which ends it (SOS-48); a plan gets no value and a note.
+core::Result<ValueList> evaluate_in_galactic_context(Host& host, BindingContext& context, const ValueList& arguments, const bool object_script) {
+    const auto wrong = [&](const char* text) {
+        const auto message = "Evaluate_In_Galactic_Context" + std::string(text);
+        return object_script ? script_error_and_exit(context, message) : fail(message);
+    };
+    if (arguments.size() != 2 || as_text(arguments[0]) == nullptr) return wrong(" expects an equation name and player");
+    const auto* player = as_handle(arguments[1], handle_player);
+    if (!player || player->id > std::numeric_limits<tactical::PlayerId>::max()) return wrong(": parameter 2 is not a player");
+    using Refusal = GalacticContextAnswer::Refusal;
+    const GalacticContextAnswer answer = host.setup.perception.campaign_game && host.setup.evaluate_in_galactic_context
+        ? host.setup.evaluate_in_galactic_context(*as_text(arguments[0]), static_cast<tactical::PlayerId>(player->id))
+        : GalacticContextAnswer(Refusal::no_parent);
+    if (answer) return one(number(*answer.value));
+    if (!object_script) {
+        context.report(authoritative::codes::unsupported_api,
+            "Evaluate_In_Galactic_Context requires its retained campaign parent, manager and conflict planet");
+        return none();
+    }
+    const auto why = [&]() -> std::string {
+        switch (answer.refusal) {
+        case Refusal::no_parent: return "the battle has no galactic manager to ask";
+        case Refusal::unknown_equation: return "unrecognised perception function " + *as_text(arguments[0]);
+        case Refusal::no_profile: return "cannot evaluate perceptions for a player with no AI";
+        case Refusal::no_manager: return "the player's galactic manager is missing";
+        case Refusal::failed: break;
+        }
+        return "error evaluating the perception function " + *as_text(arguments[0]);
+    };
+    return script_error_and_exit(context, "Evaluate_In_Galactic_Context -- " + why());
+}
+
 // The serial round of an object turn reads the completed view; the turn's staged rows come back afterwards.
 struct CompletedScope {
     Host& host;
@@ -347,14 +395,18 @@ core::Result<ValueList> evaluate_perception_in_turn(Host& host, BindingContext& 
             return script_error_and_exit(context, "EvaluatePerception -- parameter 3 is neither an object nor a target");
         }
     }
+    // The computer plays the side, or a human does and the side holds an AI player type (a profile) all the same: the campaign
+    // assigned the human one, or the human took the side over. A side with neither has no AI.
     const auto found = host.players.find(player_id);
-    if (found == host.players.end() || !found->second->ai || host.ai_controller_taken(player_id))
+    const bool played = found != host.players.end() && found->second->ai && !host.ai_controller_taken(player_id);
+    if (!played && (found == host.players.end() || !found->second->profile))
         return script_error_and_exit(context, "EvaluatePerception -- cannot evaluate perceptions for a player with no AI");
-    if (host.engine == nullptr || !host.ai_admitted(player_id) || !host.engine->has_ai_player(player_id)) {
+    if (host.engine == nullptr || (played ? !host.ai_admitted(player_id) || !host.engine->has_ai_player(player_id)
+            : host.engine->kept_enemy(player_id) == nullptr)) {
         context.report(authoritative::codes::script_warning, "EvaluatePerception -- the AI is not initialized yet; ask again later");
         return none();
     }
-    const auto value = host.engine->evaluate(*name, player_id, target);
+    const auto value = played ? host.engine->evaluate(*name, player_id, target) : host.engine->evaluate_profile(*name, player_id, target);
     if (!value) return script_error_and_exit(context, "EvaluatePerception(" + *name + ") -- error evaluating the perception function");
     return one(number(*value));
 }
@@ -397,24 +449,25 @@ core::Result<ValueList> first_object_of_type(Host& host, BindingContext& context
 void register_globals(ScriptScheduler& scripts, const HostPtr& host, std::vector<core::Diagnostic>& errors, bool install_type_lists,
     bool tactical_world_queries, bool evaluator) {
     const auto add = [&](std::string_view name, Binding binding) {
-        // Dynamic manager/parent queries still depend on a completed barrier.
-        // Fail before entering their transitive world/snapshot readers in a turn.
+        // Dynamic manager/parent queries read a completed barrier, their caches among it. In an object turn they run in its serial
+        // round (SOS-48): in the partitioned phase the thread suspends here before the call stages, draws or reports anything; a
+        // call that cannot be suspended (a pcall, a metamethod, a callback) keeps the tripwire.
         if (name == "EvaluatePerception" || name == "Evaluate_In_Galactic_Context") {
-            binding = [host, tactical_world_queries, name = std::string(name), call = std::move(binding)](BindingContext& context, const ValueList& arguments) {
-                if (host->in_object_turn && name == "EvaluatePerception") {
-                    // #10229: the call runs in the serial round of the turn. In the partitioned phase the thread suspends here
-                    // before the call stages, draws or reports anything; a call that cannot be suspended (a pcall, a metamethod,
-                    // a callback) keeps the tripwire.
-                    if (host->object_turn_serial_round) return evaluate_perception_in_turn(*host, context, arguments);
-                    if (context.serial_continuation_eligible()) {
-                        context.request_serial();
-                        return none();
-                    }
-                    return fail_turn_read("object turn dynamic-read tripwire: " + name + " (not at a suspendable call)");
+            const bool galactic = name == "Evaluate_In_Galactic_Context";
+            binding = [host, tactical_world_queries, galactic, name = std::string(name), call = std::move(binding)](BindingContext& context, const ValueList& arguments) {
+                // A battle without a parent galaxy answers the galactic call at once: it reads nothing.
+                if (!host->in_object_turn || (galactic && tactical_world_queries && !host->setup.perception.campaign_game))
+                    return call(context, arguments);
+                if (host->object_turn_serial_round) {
+                    if (!galactic) return evaluate_perception_in_turn(*host, context, arguments);
+                    const CompletedScope scope(*host);
+                    return call(context, arguments); // WGA-80: the number a plan's call gets
                 }
-                if (host->in_object_turn && (name != "Evaluate_In_Galactic_Context" || !tactical_world_queries || host->setup.perception.campaign_game))
-                    return fail_turn_read("object turn dynamic-read tripwire: " + name);
-                return call(context, arguments);
+                if (context.serial_continuation_eligible()) {
+                    context.request_serial();
+                    return none();
+                }
+                return fail_turn_read("object turn dynamic-read tripwire: " + name + " (not at a suspendable call)");
             };
         }
         // Lookups inside the call see the caller's own staged creations.
@@ -575,19 +628,7 @@ void register_globals(ScriptScheduler& scripts, const HostPtr& host, std::vector
                     "Evaluate_In_Galactic_Context is only available in tactical games spawned from campaign mode");
                 return none();
             }
-            if (arguments.size() != 2 || as_text(arguments[0]) == nullptr)
-                return fail("Evaluate_In_Galactic_Context expects an equation name and player");
-            const auto* player = as_handle(arguments[1], handle_player);
-            if (!player) return fail("Evaluate_In_Galactic_Context: parameter 2 is not a player");
-            const auto value = host->setup.perception.campaign_game && host->setup.evaluate_in_galactic_context
-                ? host->setup.evaluate_in_galactic_context(*as_text(arguments[0]), static_cast<tactical::PlayerId>(player->id))
-                : std::nullopt;
-            if (!value) {
-                context.report(authoritative::codes::unsupported_api,
-                    "Evaluate_In_Galactic_Context requires its retained campaign parent, manager and conflict planet");
-                return none();
-            }
-            return one(number(*value));
+            return evaluate_in_galactic_context(*host, context, arguments, tactical_world_queries && context.instance() >= first_object_instance);
         });
     }
     add("Find_Object_Type", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
@@ -857,12 +898,83 @@ std::optional<tactical::TacticalSession::ScriptedDamagePreview> staged_damage(co
     return host.world->preview_scripted_damage(unit.id, hits);
 }
 
+// The object's shield share (0 without shields), with this instance's own Take_Damage calls of the service applied (TL-09).
+LuaNumber shield_share(const Host& host, BindingContext& context, const ViewUnit& unit) {
+    if (const auto damaged = staged_damage(host, context, unit); damaged && unit.max_shields && unit.max_shields->raw() > 0)
+        return numeric::from_fixed(damaged->state.shields) / numeric::from_fixed(*unit.max_shields);
+    return unit.shield;
+}
+
+// FH-25: the object that stands for a squad in Should_Switch_Weapons: its first living member, or nothing when none is left.
+// Any other object stands for itself.
+const ViewUnit* switch_member(const Host& host, const ViewUnit& unit) {
+    if (const auto squad = land_squad_view(host, unit); squad && squad->root == unit.id)
+        return squad->members.empty() ? nullptr : squad->members.front();
+    return projectile_leader(host, unit);
+}
+
+// FH-25: whether another projectile type of the shooter would do strictly more to the layer the target shows now. `current`
+// is the caller's own projectile index and `skipped` its first member's: they differ only for a squad after a swap.
+bool better_projectile(const Host& host, const AiType& shooter, const std::size_t current, const std::size_t skipped,
+    const std::string& armor, const bool shield_up) {
+    const auto& projectiles = shooter.switch_projectiles;
+    const auto score = [&](const AiProjectile& projectile, const math::Fixed damage) {
+        const auto& multipliers = host.setup.content.armor_multipliers;
+        const auto found = multipliers.find({projectile.damage_type, armor});
+        return numeric::from_fixed(damage) * (found == multipliers.end() ? LuaNumber(1) : numeric::from_fixed(found->second));
+    };
+    const auto hits = [&](const AiProjectile& projectile) { return shield_up ? projectile.shield_damage : projectile.hitpoint_damage; };
+    // The projectile in use counts with its direct damage only, every other one with the larger of its two damages.
+    const auto& used = projectiles[current];
+    const LuaNumber held = hits(used) ? score(used, used.damage) : LuaNumber(0);
+    for (std::size_t index = 0; index < projectiles.size(); ++index) {
+        if (index == skipped || !hits(projectiles[index])) continue;
+        if (held < score(projectiles[index], std::max(projectiles[index].damage, projectiles[index].blast_damage))) return true;
+    }
+    return false;
+}
+
+// FH-23, DT-04: a team object (a squadron's container, not a lone flyer) answers the health queries for its live members.
+std::vector<const ViewUnit*> team_members(const Host& host, const ViewUnit& unit) {
+    std::vector<const ViewUnit*> members;
+    if (!unit.is_team() || host.view == nullptr) return members;
+    for (const sim::EntityId id : unit.members)
+        if (const ViewUnit* member = host.view->find(id)) members.push_back(member);
+    return members;
+}
+
+// DT-04: a team's summed health and summed rate of damage taken, over its DAMAGE_TRACKING members.
+std::pair<math::Fixed, math::Fixed> team_damage(const std::vector<const ViewUnit*>& members) {
+    std::int64_t health = 0, rate = 0;
+    constexpr std::int64_t top = std::numeric_limits<std::int64_t>::max();
+    for (const ViewUnit* member : members) {
+        if (!member->damage_tracking) continue;
+        const std::int64_t hull = member->hull ? std::max<std::int64_t>(0, member->hull->raw()) : 0;
+        const std::int64_t taken = std::max<std::int64_t>(0, member->damage_rate.raw());
+        health = hull > top - health ? top : health + hull;
+        rate = taken > top - rate ? top : rate + taken;
+    }
+    return {math::Fixed::from_raw(health), math::Fixed::from_raw(rate)};
+}
+
 } // namespace
 
 Binding hull_query(const HostPtr& host) {
     return [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         const ViewUnit* unit = live_object(*host, arguments[0]);
         if (unit == nullptr) return none();
+        if (unit->is_team()) {
+            const auto members = team_members(*host, *unit);
+            if (members.empty()) return one(number(LuaNumber(0)));
+            LuaNumber total(0);
+            for (const ViewUnit* member : members) {
+                const auto damaged = staged_damage(*host, context, *member);
+                total += damaged && damaged->profile.max_hull.raw() > 0
+                    ? hull_share(nullptr, damaged->state.hull, damaged->profile.max_hull, {})
+                    : member->health;
+            }
+            return one(number(total / LuaNumber(static_cast<std::int64_t>(members.size()))));
+        }
         if (const auto damaged = staged_damage(*host, context, *unit); damaged && damaged->profile.max_hull.raw() > 0) {
             std::vector<std::pair<math::Fixed, math::Fixed>> hardpoints;
             for (std::size_t index = 0; index < damaged->profile.hardpoints.size() && index < damaged->state.hardpoints.size(); ++index)
@@ -916,10 +1028,39 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
     // Mark_Parent_Mode_Object_For_Death(): the object's galactic counterpart dies after the battle. A battle-only object (a
     // script's spawn) has no galactic counterpart and never returns to the galaxy, so there is nothing to mark.
     object("Mark_Parent_Mode_Object_For_Death", [](BindingContext&, const ValueList&) -> core::Result<ValueList> { return none(); });
-    // Enable_As_Actor(): a player whose units the script moves itself; the player's own AI keeps running here.
-    player("Enable_As_Actor", [](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
-        if (arguments.size() != 1) return fail("Enable_As_Actor takes no arguments");
-        context.report(authoritative::codes::unsupported_api, "Enable_As_Actor: the player's AI is not switched to scripted control yet");
+    // TL-27: Enable_As_Actor() makes sure that the player keeps its battle AI, or gets one, until the battle ends; it switches
+    // nothing off. The arguments are not checked. The player must hold an AI player type, with a side in the battle or without
+    // one, or the script ends. A side that the computer plays keeps its AI here anyway. For the others the original creates a
+    // battle AI and we do not: that is noted once for each script and player. What was noted is session memory, never saved: a
+    // loaded battle notes it again, and a call costs the same either way.
+    struct ActorNotes {
+        std::mutex mutex; // scripts of one tick run on several workers
+        std::set<std::pair<std::uint64_t, tactical::PlayerId>> made;
+    };
+    player("Enable_As_Actor", [host, notes = std::make_shared<ActorNotes>()](BindingContext& context, const ValueList& arguments)
+            -> core::Result<ValueList> {
+        const auto id = static_cast<tactical::PlayerId>(std::get<Handle>(arguments[0].data).id);
+        const auto side = host->players.find(id);
+        const std::string* faction = nullptr;
+        bool played = false, profile = false;
+        if (side != host->players.end()) {
+            faction = &side->second->faction;
+            played = side->second->ai && !host->ai_controller_taken(id) && !host->switch_pending.contains(id);
+            profile = side->second->profile;
+        } else {
+            const auto& campaign = host->setup.campaign_players;
+            const auto absent = std::find_if(campaign.begin(), campaign.end(), [&](const auto& entry) { return entry.player == id; });
+            if (absent != campaign.end()) { faction = &absent->faction; profile = absent->profile; }
+        }
+        if (!played && !profile) return script_error_exit(context, "Enable_As_Actor -- the player has no AI player attached.");
+        if (played) return none();
+        const auto message = "Enable_As_Actor: no battle AI is created yet for " + upper(*faction) + ", which the computer does not play in this battle";
+        const bool first = [&] {
+            const std::lock_guard lock(notes->mutex);
+            return notes->made.emplace(context.instance(), id).second;
+        }();
+        if (first) context.report(authoritative::codes::unsupported_api, message);
+        else context.charge_host_work(1 + authoritative::codes::unsupported_api.size() + message.size()); // what the note costs
         return none();
     });
     // TL-26: player.Select_Object(object) puts the object in that player's selection. The battle HUD does not take a script
@@ -945,7 +1086,7 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
         if (!immediate || !immediate.value().empty()) return immediate;
         const ViewUnit* unit = live_object(*host, arguments[0]);
         if (unit == nullptr) return none();
-        return one(handle(handle_type, unit->type));
+        return one(handle(handle_type, host->ai_world ? host->ai_world->script_type(unit->id, unit->type) : unit->type));
     });
     object("Get_Owner", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         if (const auto unit = pending_created_object(*host, context, arguments[0])) return one(handle(handle_player, unit->owner));
@@ -1515,11 +1656,27 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
     object("Should_Switch_Weapons", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         const ViewUnit* unit = live_object(*host, arguments[0]);
         if (unit == nullptr) return none();
-        const AiType* type = host->type(unit->type);
-        // FH-25: fewer than two projectile types never switch.
-        if (type == nullptr || type->projectile_types < 2) return one(boolean(false));
-        context.report(authoritative::codes::unsupported_api, "Should_Switch_Weapons returned false: armour tests are not modelled");
-        return one(boolean(false));
+        // FH-25: a squad asks with its first member's type; fewer than two projectile types never switch, whatever the target.
+        const ViewUnit* shooter = switch_member(*host, *unit);
+        const AiType* type = shooter != nullptr ? host->type(shooter->type) : nullptr;
+        if (type == nullptr || type->switch_projectiles.size() < 2) return one(boolean(false));
+        if (arguments.size() != 2)
+            return script_error_exit(context, "Should_Switch_Weapons -- invalid number of parameters. Expected 1.");
+        if (as_handle(arguments[1], handle_game_object) == nullptr && as_handle(arguments[1], ai::handle_ai_target) == nullptr)
+            return script_error_exit(context, "Should_Switch_Weapons -- invalid type for parameter 1. Expected game object or AI target.");
+        const ViewUnit* target = destination_object(*host, arguments[1]);
+        if (target == nullptr)
+            return script_error_exit(context, "Should_Switch_Weapons -- the target is dead or is not a game object.");
+        if ((target = switch_member(*host, *target)) == nullptr) return one(boolean(false));
+        // WLAB-19: the projectile index in use. A squad object has its own, which SWAP_WEAPONS on the squad never changes.
+        const auto index = [&](const ViewUnit& holder) -> std::size_t {
+            const auto motion = host->world != nullptr ? host->world->land_ability_motion(holder.id) : std::nullopt;
+            return motion && motion->projectile < type->switch_projectiles.size() ? motion->projectile : 0U;
+        };
+        const bool shield_up = LuaNumber(0) < shield_share(*host, context, *target);
+        const AiType* target_type = host->type(target->type);
+        const std::string armor = target_type == nullptr ? std::string{} : shield_up ? target_type->shield_armor_type : target_type->armor_type;
+        return one(boolean(better_projectile(*host, *type, index(*unit), index(*shooter), armor, shield_up)));
     });
     // FH-26: the squads inside a land garrison host, the last boarded first (LC-98); empty for everything else.
     const auto garrisoned_units = [](const Host& scripts_host, const ViewUnit& unit) {
@@ -1591,9 +1748,8 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
     const auto move_like = [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         const ViewUnit* unit = live_object(*host, arguments[0]);
         if (unit == nullptr) return none();
-        if (arguments.size() < 2) return fail("expects a target");
-        const auto target = unit_destination(*host, *unit, arguments[1], false, false);
-        if (!target) return fail("the target is not a live object, AI target, TaskForce or position");
+        const auto target = arguments.size() < 2 ? std::nullopt : unit_destination(*host, *unit, arguments[1], false, false);
+        if (!target) return no_destination(*host, context, "Move_To", *unit, arguments);
         auto block = next_order_block(context);
         issue_move(context, *unit, target->position);
         new_orders(context, *unit);
@@ -1647,16 +1803,15 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
     });
     // FH-40, space-orders OR-12 and OR-14: an attack-move or guard of a live object keeps the
     // object as its target; any other position is an attack-move or guard of that point.
-    const auto ordered = [host](std::string_view verb) {
-        return [host, verb](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+    const auto ordered = [host](std::string_view verb, std::string_view name) {
+        return [host, verb, name](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
             const ViewUnit* unit = live_object(*host, arguments[0]);
             if (unit == nullptr) return none();
-            if (arguments.size() < 2) return fail("expects a target");
+            auto target = arguments.size() < 2 ? std::nullopt : unit_destination(*host, *unit, arguments[1], true, verb == verb_guard);
+            if (!target) return no_destination(*host, context, name, *unit, arguments);
             ValueList command;
             command.push_back(number(LuaNumber(static_cast<std::int64_t>(unit->owner))));
             command.push_back(handle(handle_game_object, unit->id));
-            auto target = unit_destination(*host, *unit, arguments[1], true, verb == verb_guard);
-            if (!target) return fail("the target is not a live object, AI target, TaskForce or position");
             // FH-41 (debug build: only an enemy destination object is the formation's attack target): an attack-move
             // that names a friendly or neutral object has nothing to attack, so it is a move to the object.
             if (verb == verb_attack_move && target->object != 0) {
@@ -1678,8 +1833,8 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
             return one(std::move(block));
         };
     };
-    object("Attack_Move", ordered(verb_attack_move));
-    object("Guard_Target", ordered(verb_guard));
+    object("Attack_Move", ordered(verb_attack_move, "Attack_Move"));
+    object("Guard_Target", ordered(verb_guard, "Guard_Target"));
     object("Attack_Target", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         const ViewUnit* unit = live_object(*host, arguments[0]);
         if (unit == nullptr) return none();
@@ -1702,9 +1857,7 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
     object("Get_Shield", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
         const ViewUnit* unit = live_object(*host, arguments[0]);
         if (unit == nullptr) return none();
-        if (const auto damaged = staged_damage(*host, context, *unit); damaged && unit->max_shields && unit->max_shields->raw() > 0)
-            return one(number(numeric::from_fixed(damaged->state.shields) / numeric::from_fixed(*unit->max_shields)));
-        return one(number(unit->shield));
+        return one(number(shield_share(*host, context, *unit)));
     });
     // FH-24 (#76): the ability calls read the snapshot's ability status (AB-44); a cut ability
     // (an unsupported kind) exists but is never ready or active.
@@ -1731,6 +1884,21 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
     object("Is_Ability_Ready", ability_query("Is_Ability_Ready", 1));
     object("Is_Ability_Active", ability_query("Is_Ability_Active", 2));
     object("Is_Ability_Autofire", ability_query("Is_Ability_Autofire", 3));
+    // FH-24a: asked of the victim, whoever the source is. Only these two abilities have an effect that can be asked for; every
+    // other name, a valid ability included, is a script error. The object itself is read, never a squadron's members.
+    object("Is_Under_Effects_Of_Ability", [host](BindingContext& context, const ValueList& arguments) -> core::Result<ValueList> {
+        const ViewUnit* unit = live_object(*host, arguments[0]);
+        if (unit == nullptr) return none();
+        if (arguments.size() != 2)
+            return script_error_exit(context, "Is_Under_Effects_Of_Ability -- invalid number of parameters. Expected 1.");
+        const std::string* name = as_text(arguments[1]);
+        if (name == nullptr)
+            return script_error_exit(context, "Is_Under_Effects_Of_Ability -- invalid type for parameter 1. Expected string.");
+        const auto ability = upper(*name);
+        if (ability == "TRACTOR_BEAM") return one(boolean(unit->in_tractor_beam)); // WHE-27
+        if (ability == "ION_CANNON_SHOT") return one(boolean(unit->ion_stunned)); // IS-03
+        return script_error_exit(context, "Is_Under_Effects_Of_Ability -- no effect can be asked for ability " + *name + ".");
+    });
     // FH-23a: the same target Get_Attack_Target answers, so a squadron reports its team's target.
     object("Has_Attack_Target", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
         const ViewUnit* unit = live_object(*host, arguments[0]);
@@ -1897,16 +2065,25 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
     });
     // DT-04, WTA-32: the unit's remaining health (its destroyable hardpoints', else its hull, plus
     // its shield) over its rate of damage taken; 10^18 at a zero rate or without damage tracking.
+    // A team: its tracked members' summed hull over their summed rate.
     object("Get_Time_Till_Dead", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
         const ViewUnit* unit = live_object(*host, arguments[0]);
         if (unit == nullptr) return none();
+        if (unit->is_team()) {
+            const auto [health, rate] = team_damage(team_members(*host, *unit));
+            math::Fixed time;
+            if (rate.raw() <= 0 || !math::try_divide(health, rate, time))
+                return one(number(LuaNumber(std::int64_t{1000000000000000000})));
+            return one(number(numeric::from_fixed(time)));
+        }
         if (!unit->time_till_dead) return one(number(LuaNumber(std::int64_t{1000000000000000000})));
         return one(number(numeric::from_fixed(*unit->time_till_dead)));
     });
-    // DT-04, WTA-30: the hull and shield taken in the last 30-frame window, per second.
+    // DT-04, WTA-30: the hull and shield taken in the last 30-frame window, per second (a team: its tracked members' sum).
     object("Get_Rate_Of_Damage_Taken", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
         const ViewUnit* unit = live_object(*host, arguments[0]);
         if (unit == nullptr) return none();
+        if (unit->is_team()) return one(number(numeric::from_fixed(team_damage(team_members(*host, *unit)).second)));
         return one(number(numeric::from_fixed(unit->damage_rate)));
     });
     // WSW-37/40: the Empire online handler retries its attached planetary source here.
@@ -2089,7 +2266,7 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
         const auto id = static_cast<tactical::PlayerId>(std::get<Handle>(arguments[0].data).id);
         const auto& campaign = host->setup.campaign_players;
         return one(boolean(host->players.contains(id)
-            || std::any_of(campaign.begin(), campaign.end(), [&](const auto& entry) { return entry.second == id; })));
+            || std::any_of(campaign.begin(), campaign.end(), [&](const auto& entry) { return entry.player == id; })));
     });
     // RGC-126: the stored player name is a string, including when it is empty.
     player("Get_Name", [host](BindingContext&, const ValueList& arguments) -> core::Result<ValueList> {
@@ -2265,8 +2442,8 @@ void register_methods(ScriptScheduler& scripts, const HostPtr& host, std::vector
         const std::string* faction = nullptr;
         if (const auto player = host->players.find(id); player != host->players.end()) faction = &player->second->faction;
         else // SSU-11: a campaign player with no side in the battle still has its faction.
-            for (const auto& [name, campaign] : host->setup.campaign_players)
-                if (campaign == id) { faction = &name; break; }
+            for (const auto& absent : host->setup.campaign_players)
+                if (absent.player == id) { faction = &absent.faction; break; }
         if (faction == nullptr) return one(Value{false});
         const auto& list = *found->affiliations;
         return one(Value{std::find(list.begin(), list.end(), upper(*faction)) != list.end()});

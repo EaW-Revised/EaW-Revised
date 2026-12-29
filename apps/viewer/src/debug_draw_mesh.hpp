@@ -10,9 +10,8 @@
 namespace eawr::presentation::godot_backend {
 
 // The one mesh every debug overlay draws with (F4's land movement lines, `collision`, `navmesh`): unshaded vertex colours. Lines
-// ignore depth, so they read through terrain and models. Ground triangles are translucent and hidden by what stands more than
-// 10 world units in front of them, except those uploaded as `through`. Each upload replaces the mesh; nothing exists before the
-// first one.
+// ignore depth, so they read through terrain and models. Translucent ground triangles respect scene depth except
+// for cells uploaded as `through`. Each upload replaces the mesh. Nothing exists before the first one.
 class DebugDrawMesh final {
 public:
     enum class Kind { lines, ground_triangles };

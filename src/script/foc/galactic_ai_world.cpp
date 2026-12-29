@@ -1482,4 +1482,12 @@ std::optional<galactic::PlanetId> GalacticWorld::containing_planet(sim::EntityId
     const auto containing = bound().reader_.containing(object);
     return containing ? std::optional{containing} : std::nullopt;
 }
+tactical::TypeId GalacticWorld::script_type(sim::EntityId object, tactical::TypeId shown) const {
+    // A fleet shell has no type in the view and keeps none here.
+    if (!shown || !bound().snapshot_) return shown;
+    // Both tables are sorted by id; the order is the one prepare_forces reads them in.
+    for (const auto records : {bound().snapshot_->commissioned_originals(), bound().snapshot_->actor_records()})
+        if (const auto* row = find_row(records, object, [](const auto& at) { return at.id; }); row && row->original_type) return row->original_type;
+    return shown;
+}
 } // namespace eawr::script::foc::ai

@@ -7,6 +7,15 @@
 
 namespace eawr::sim::tactical::checkpoint_detail {
 
+// Hidden occupants leave the live roster, so the land version fixes their unit layout
+// independently of the flags selected for the tactical child state.
+inline void configure_land_archive(auto& archive) {
+    archive.fire_range_bonuses = true;
+    archive.script_invulnerable = true;
+    archive.script_view = true;
+    archive.reveal_switches = true;
+}
+
 template <> struct Fields<session_detail::LandDominationHold> {
     template <class A, class T> static void apply(A& a, T& v) { a(v.player, v.remaining); }
 };
@@ -57,8 +66,20 @@ template <> struct Fields<session_detail::LandStunBlast> {
 template <> struct Fields<LandTroopDrop> {
     template <class A, class T> static void apply(A& a, T& v) { a(v.carrier, v.squad, v.company, v.started, v.riders); }
 };
+template <> struct Fields<session_detail::LandLightning> {
+    template <class A, class T> static void apply(A& a, T& v) { a(v.caster, v.started, v.finish, v.victims); }
+};
 template <> struct Fields<session_detail::LandBurning> {
     template <class A, class T> static void apply(A& a, T& v) { a(v.unit, v.next_burn, v.next_run, v.every_frame); }
+};
+template <> struct Fields<session_detail::LandIndigenousSpawner> {
+    template <class A, class T> static void apply(A& a, T& v) { a(v.spawner, v.share, v.next_service, v.next_spawn, v.units); }
+};
+template <> struct Fields<session_detail::LandIndigenousHome> {
+    template <class A, class T> static void apply(A& a, T& v) { a(v.unit, v.home, v.leash); }
+};
+template <> struct Fields<session_detail::LandWander> {
+    template <class A, class T> static void apply(A& a, T& v) { a(v.unit, v.next_visit); }
 };
 template <> struct Fields<session_detail::LandStunned> {
     template <class A, class T> static void apply(A& a, T& v) { a(v.unit, v.until); }
@@ -74,7 +95,7 @@ template <> struct Fields<session_detail::LandHack> {
     template <class A, class T> static void apply(A& a, T& v) { a(v.root, v.member, v.target, v.finish); }
 };
 template <> struct Fields<session_detail::LandConversion> {
-    template <class A, class T> static void apply(A& a, T& v) { a(v.object, v.original, v.owner, v.started); }
+    template <class A, class T> static void apply(A& a, T& v) { a(v.object, v.original, v.owner, v.started, v.blast); }
 };
 
 template <> struct Fields<session_detail::LandConfusion> {
@@ -101,6 +122,20 @@ template <> struct Fields<session_detail::LandDeployment> {
 
 template <> struct Fields<session_detail::LandAbilityMotion> {
     template <class A, class T> static void apply(A& a, T& v) { a(v.locomotor, v.deploy, v.jump_phase, v.jump_point, v.projectile, v.jump_frames, v.jump_speed, v.jump_position); }
+};
+
+template <> struct Fields<session_detail::LandBaseShield> {
+    template <class A, class T> static void apply(A& a, T& v) { a(v.object, v.first_tick, v.state, v.upgraded, v.down_tick); }
+};
+
+template <> struct Fields<session_detail::LandShieldCrossing> {
+    template <class A, class T> static void apply(A& a, T& v) { a(v.unit, v.shield, v.contact); }
+};
+
+template <> struct Fields<session_detail::LandBombardment> {
+    template <class A, class T> static void apply(A& a, T& v) {
+        a(v.player, v.available, v.active, v.available_frame, v.next_shot_frame, v.shot, v.salvo, v.distribution_index, v.target);
+    }
 };
 
 template <> struct Fields<session_detail::LandLanding> {
@@ -187,13 +222,21 @@ template <> struct Fields<LandWalkerMotion> {
 };
 template <> struct Fields<LandMovingMember> {
     // Section 28 keeps the base row intact and writes the stride after the ongoing effects.
-    template <class A, class T> static void stride(A& a, T& v) { a(v.walker); }
+    template <class A, class T> static void stride(A& a, T& v) { a(v.walker, v.hover, v.settling); }
+    // The end of the base row: only a flying member has a leg, and only a leg that is not `none` a height and a length.
+    template <class A, class T, class Leg, class Length>
+    static void strafe(A& a, const T& member, Leg& leg, Length& height, Length& length) {
+        if (!member.flying()) return;
+        a(leg);
+        if (leg != LandStrafeLeg::none) a(height, length);
+    }
     template <class A, class T> static void apply(A& a, T& v) {
         a(v.object, v.squad, v.source, v.profile, v.mask, v.position, v.slot, v.facing, v.speed, v.stop_velocity,
             v.transition_frame, v.deployment_frame, v.state, v.gates, v.collision_class, v.pass_admitted,
             v.path_around_admitted, v.offset_compatible, v.terrain_blocked, v.assigned_speed, v.collision_speed,
             v.collision_lock, v.terrain_target, v.escape_aligned_admitted, v.escape_opposed_admitted, v.progress,
             v.next_node, v.temporary_next, v.hard_x, v.hard_y, v.gap, v.straggler_best_lag, v.secondary_facing);
+        strafe(a, v, v.strafe_leg, v.strafe_height, v.strafe_length);
     }
 };
 template <> struct Fields<LandMovingSquad> {
@@ -227,7 +270,7 @@ template <> struct Fields<LandContact> {
             v.score, v.terrain_target, v.first_speed_limit, v.second_speed_limit, v.deadlock_remaining,
             v.search_passes, v.first_progress, v.second_progress, v.charged_nodes, v.first_stopped,
             v.second_stopped, v.search_succeeded, v.installed, v.motion_observed, v.retry_failed,
-            v.retry_remaining);
+            v.retry_remaining, v.restart_tick);
     }
 };
 template <> struct Fields<LandMovement::Checkpoint> {

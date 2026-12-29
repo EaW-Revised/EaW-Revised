@@ -260,9 +260,11 @@ void stock_research(const Prepared& prepared, const auto& drop_points) {
         && block(heavy_one, heavy_body, 0, {two}, 550, 20)
         && block(heavy_two, heavy_body, heavy_one, {three, heavy_one}, 825, 28),
         "stock vehicle blocks retain exact member, handler, queue, price, tech, tier and replacement bindings");
+    // The three sealed structure cards join only where the map places the Outfitter that sells them.
+    const bool outfitter = rules.menu(skirmish::type_id("Secondary_Mercenary_Outfitter"), skirmish::faction_id("Empire")) != nullptr;
     expect(std::count_if(rules.upgrades.begin(), rules.upgrades.end(), [](const auto& row) {
         return !row.ability_enables.empty();
-    }) == 4, "no structure or other named switch is admitted as a vehicle block");
+    }) == (outfitter ? 7 : 4), "only the vehicle blocks and a placed Outfitter's building blocks are admitted");
     expect(targets(reactors, walker, 5, 15) && targets(reactors_two, walker, 5, 30)
         && rules.upgrade(reactors_two)->removes_previous == reactors,
         "both reactor tiers bind the deployable walker and the second replaces the first");
@@ -323,11 +325,13 @@ void stock_research(const Prepared& prepared, const auto& drop_points) {
     const auto* next = tech ? tech->find(three) : nullptr;
     expect(first && first->kind == BuildKind::upgrade && first->queue == BuildQueue::units && first->available
         && first->price == whole(2500) && first->build_frames == 60 * 30 && first->requirements.current_allies == 1U
-        && first->requirements.prerequisites.empty() && rules.upgrade(two) && rules.upgrade(two)->increments_tech,
+        && first->requirements.prerequisites.empty() && rules.upgrade(two) && rules.upgrade(two)->increments_tech
+        && rules.upgrade(two)->loss_lowers_tech,
         "the command center sells tech two on the units queue with a one-per-alliance limit");
     expect(next && next->available && next->price == whole(4000) && next->build_frames == 85 * 30
         && next->requirements.prerequisites == std::vector<TypeId>{two}
-        && rules.upgrade(three) && rules.upgrade(three)->increments_tech && !rules.upgrade(three)->removes_previous,
+        && rules.upgrade(three) && rules.upgrade(three)->increments_tech && rules.upgrade(three)->loss_lowers_tech
+        && !rules.upgrade(three)->removes_previous,
         "tech three requires and retains the tech two object");
     const auto* defense = rules.upgrade(armor);
     expect(defense && defense->bonuses.size() == 1 && defense->bonuses.front().stacking_category == 3
@@ -621,7 +625,13 @@ bool stock_artillery_drop(const Prepared& prepared) {
             LandPlacementQuery query;
             query.mask = terrain.movement_mask(binding->company.members[i].movement_class).value();
             query.from = query.desired = slots[i].position; query.radius = binding->members[i].locomotion.radius;
-            query.formation_spacing = binding->formation_spacing;
+            const auto square = land_footprint(sim::math::Fixed::from_raw(query.radius.raw()
+                + land_placement_padding(query.radius, binding->formation_spacing).raw()), terrain.spacing());
+            const auto column = land_cell_of(query.desired.x, terrain.spacing(), terrain.width());
+            const auto row = land_cell_of(query.desired.y, terrain.spacing(), terrain.height());
+            if (!column || !row || static_cast<std::int64_t>(*column) + square.low < 0 || static_cast<std::int64_t>(*row) + square.low < 0
+                || static_cast<std::int64_t>(*column) + square.high >= terrain.width() || static_cast<std::int64_t>(*row) + square.high >= terrain.height()
+                || !grid.admits_footprint(*column + square.low, *row + square.low, *column + square.high, *row + square.high, query.mask)) return false;
             if (land_find_open_position(grid, query).status != LandPlacementStatus::exact) return false;
             for (const auto& member : members)
                 if (std::hypot(plain(member.position.x) - plain(query.desired.x), plain(member.position.y) - plain(query.desired.y))
@@ -1061,6 +1071,12 @@ int installed(const bool artillery_only) {
                             [&](const auto& child) { return child.constructed == choice.id; })),
                     "the console uses the effective construction result, never the unfinished offer");
             }
+            // WRB-02: a building's disabled block needs no service, so the console still offers it.
+            expect(std::any_of(choices.begin(), choices.end(), [&](const auto& choice) {
+                const auto* carrier = expanded.content.abilities.find(choice.id);
+                return carrier && std::any_of(carrier->special.begin(), carrier->special.end(),
+                    [](const auto& handler) { return handler.kind == SpecialAbilityKind::redirect_blaster; });
+            }), "a building with a passive block stays a console choice");
             facts.types.insert(facts.types.end(), structures.types.begin(), structures.types.end());
             structures.types = facts.types;
             std::set<TypeId> ids;

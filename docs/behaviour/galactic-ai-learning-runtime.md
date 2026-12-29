@@ -23,7 +23,7 @@ while a negative expiry after a future positive entry survives that sweep. Empty
 keys remain and cumulative counters do not decay (WGA-216).
 
 The shared player archive includes all eight tables. The galactic component uses
-`eawr-galactic-goals-v4`; the tactical archive uses `eawr-tactical-ai-v14` (their current
+`eawr-galactic-goals-v4`; the tactical archive uses `eawr-tactical-ai-v16` (v15 adds each tactical player's chosen enemy and v16 that of a human player with an AI player type, PE-06; their current
 versions: [record versions](../checkpoint-format.md#record-versions)). Restore checks the exact configuration/content closure and
 retains target identities, results, order, expiries, counters and per-player synchronized RNG (GFS-A24).
 No outcome or fresh expiry is manufactured by restore (WGA-223).
@@ -49,7 +49,7 @@ drain pending attachments (WGA-202/204/209).
 Campaign tactical children receive a reconstructed `Evaluate_In_Galactic_Context`
 closure holding the retained parent manager, world and conflict planet. It reads
 that parent's equation context without admitting a parent service. An absent
-parent or equation produces no numeric value; standalone tactical setups retain
+parent or equation produces no numeric value, and an object's script ends there (SOS-48); standalone tactical setups retain
 their existing binding set (WGA-80/81/209).
 
 Remaining seams:

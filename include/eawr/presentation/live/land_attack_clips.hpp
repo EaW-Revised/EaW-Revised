@@ -6,6 +6,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <optional>
 
 // Which ATTACK clip a land shot plays, and how a type with Attack_Animation_Is_Overlay plays it
@@ -36,6 +37,14 @@ inline constexpr std::size_t duel_clip_first = std::size_t{1} << 20;
     if (count < 2) return 0;
     return sim::tactical::CombatRandom(seed, shot_tick, shooter, sim::tactical::land_attack_variant_slot)
         .uniform(0, static_cast<std::uint32_t>(count - 1));
+}
+
+// UA-07: the draw that picks one of a destroyed unit's Death_Clone alternatives, taken anew at every death. The key is
+// the battle seed, the death's tick and the unit, so every view of the battle leaves the same wreck.
+[[nodiscard]] inline std::uint64_t death_clone_draw(const std::uint64_t seed, const std::uint64_t death_tick,
+    const sim::EntityId unit) noexcept {
+    return sim::tactical::CombatRandom(seed, death_tick, unit, sim::tactical::death_clone_slot)
+        .uniform(0, std::numeric_limits<std::uint32_t>::max());
 }
 
 // UA-15: the firing layer runs three times as fast as its clip and starts over with every shot.

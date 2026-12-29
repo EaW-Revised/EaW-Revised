@@ -245,6 +245,25 @@ void squeeze_contracts() {
     // facing), and the end slot is laid out in the plan's heading.
     auto open = make_field(std::vector<std::string>(30, std::string(30, '.')));
     const std::vector<sim::math::Vec2> bend{at(100, 100), at(300, 100), at(300, 300)};
+    // Both samples on the outside of the bend are legal, but the line from (280,60) to
+    // approximately (328,72) clips the wall at (300,60). Only the bend needs to squeeze.
+    std::vector<std::string> corner(20, std::string(20, '.'));
+    corner[3][15] = '#';
+    const auto tip = make_field(corner);
+    std::vector<std::uint32_t> segments;
+    const auto outside = land_formation_member_path(tip.occupancy, bend, at(100, 60), at(0, -40),
+        walker, whole(4), at(0, 1), &segments);
+    expect(outside.has_value(), "a blocked offset leg at a distant bend keeps the shared route");
+    if (outside) {
+        LandPath route;
+        route.nodes = *outside;
+        expect(walkable(tip, route, walker), "the repaired outside track clears the wall between samples");
+        expect(std::find(outside->begin(), outside->end(), at(200, 60)) != outside->end()
+            && outside->back() == at(340, 300), "the full side offset survives before and after the bend");
+        expect(segments.size() == outside->size() && !segments.empty() && segments.front() == 0
+            && segments.back() == 1 && std::is_sorted(segments.begin(), segments.end()),
+            "repaired nodes keep their centre segments for formation speed");
+    }
     for (const std::int64_t side : {30, -30}) {
         const auto route = land_formation_member_path(open.occupancy, bend, at(60, 100 + side), at(0, side), walker, whole(4), at(0, 1));
         expect(route.has_value() && route->size() >= 3, "a member finds a route round the corner");
@@ -541,6 +560,69 @@ void formation_prepass_contracts() {
 // first and the last onto its middle. The last must end somewhere else (stock Naboo mixed choke: five squads were sent to one
 // point and the last tank ended 126 short of it).
 // On open ground every end is the slot itself.
+void departure_slots() {
+    using sim::math::Vec2;
+    // Click east, depart south. The left tank stays left, the northern tank trails,
+    // and the southern tank takes the right track in both original-game runs.
+    const std::vector<Vec2> starts{at(170, 400), at(220, 424), at(212, 376)};
+    const auto left = at(27, -31), right = at(27, 31), rear = at(-27, 0);
+    enum class Route { bend, mixed, stub_bend, stub_straight };
+    for (const auto route : {Route::bend, Route::mixed, Route::stub_bend, Route::stub_straight}) {
+        auto field = make_field(std::vector<std::string>(30, std::string(40, '.')));
+        LandSessionContent content_input;
+        content_input.formation = settings;
+        session_detail::LandSession land(std::move(content_input), std::move(field.occupancy));
+        LandMovement::Checkpoint saved;
+        LandFormationOrder order;
+        order.lead = 100;
+        order.heading = at(1, 0);
+        order.slots = {{102, left}, {101, right}, {100, rear}};
+        for (std::size_t i = 0; i < starts.size(); ++i) {
+            LandMovingSquad squad;
+            squad.object = static_cast<sim::EntityId>(100 + i);
+            squad.position = starts[i];
+            squad.maximum_speed = whole(80);
+            squad.has_formation = false;
+            squad.formation = order.lead;
+            squad.formation_slot = order.slots[2 - i].offset;
+            saved.squads.push_back(squad);
+            LandMovingMember member;
+            member.object = static_cast<sim::EntityId>(1 + i);
+            member.squad = i;
+            member.position = squad.position;
+            member.source.type = route == Route::mixed && i == 1 ? "B" : "A";
+            member.profile = {whole(80), whole(100), whole(100), whole(1), whole(4), false, units::LandCollisionGroup::vehicle};
+            member.mask = walker;
+            saved.members.push_back(member);
+            auto& request = land.requests[squad.object];
+            request.entity = squad.object;
+            request.mask = walker;
+            request.radius = whole(4);
+            request.start = squad.position;
+        }
+        land.movement = LandMovement::from_checkpoint(std::move(saved)).value();
+        LandPath centre;
+        centre.status = LandPathStatus::found;
+        centre.nodes = {at(200, 400), at(200, 200), at(600, 200)};
+        // The exact start is southeast of its cell centre. This short northwest
+        // step must neither reverse the southbound rows nor reorder a straight trip.
+        if (route == Route::stub_bend) centre.nodes.insert(centre.nodes.begin(), at(208, 392));
+        if (route == Route::stub_straight) centre.nodes = {at(208, 392), at(200, 400), at(600, 400)};
+        const auto alone = session_detail::install_land_formation(land, order, centre, centre.nodes.back(), 1);
+        expect(alone.empty() && land.walking_formations.size() == 1, "the vehicles share the route");
+        const auto squads = land.movement.squads();
+        const bool keep_plan = route == Route::mixed || route == Route::stub_straight;
+        const std::vector<Vec2> expected = keep_plan ? std::vector<Vec2>{rear, right, left} : std::vector<Vec2>{left, rear, right};
+        for (std::size_t i = 0; i < squads.size(); ++i) {
+            const auto& squad = squads[i];
+            expect(squad.formation == order.lead && squad.formation_slot == expected[i],
+                "only interchangeable vehicles change slots to match the first leg");
+            const auto end = land_formation_slot_position(centre.nodes.back(), order.heading, expected[i]);
+            expect(end && !squad.path.nodes.empty() && squad.path.nodes.back() == *end, "the final row faces the click");
+        }
+    }
+}
+
 void member_ends_stay_apart() {
     for (const bool lane : {true, false}) {
         std::vector<std::string> picture(20, std::string(40, '.'));
@@ -1288,6 +1370,7 @@ void digest_contracts() {
 
 int main() {
     try {
+        departure_slots();
         formation_speed_contracts(); planner_contracts(); squeeze_contracts(); formation_prepass_contracts(); member_ends_stay_apart(); malformed_formation_contracts(); formation_leader_escape_contracts(); mixed_speed_contracts(); mixed_speed_corner_contracts(); mixed_speed_hairpin_contracts(); generic_team_speed_contracts(); session_contracts(); single_squad_blocked_terrain_destination(); single_squad_building_destination(); narrow_gap_contracts(); comparison_contracts(); pending_contracts(); refused_contracts(); reorder_pending_contracts(); digest_contracts();
         return checks.finish();
     } catch (const std::exception& error) { std::cerr << "FAIL: " << error.what() << '\n'; return 1; }

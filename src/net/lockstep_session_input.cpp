@@ -159,7 +159,7 @@ core::Result<void> LockstepSession::seal() {
     return core::Result<void>::success();
 }
 
-core::Result<void> LockstepSession::pump_galactic_recovery(bool obsolete_owner, bool published_owner) {
+core::Result<void> LockstepSession::pump_galactic_recovery(bool obsolete_owner, bool published_owner, std::optional<PeerIndex> needed) {
     if (!galactic_recovery_handler_ || (!obsolete_owner && !published_owner && !failure_ && (!encode_departure_ || !departed_[self_])))
         return core::Result<void>::success();
     // Preserve the old active owner on a pre-commit refusal, and give the
@@ -168,47 +168,62 @@ core::Result<void> LockstepSession::pump_galactic_recovery(bool obsolete_owner, 
     for (std::size_t count = 0; count < budget; ++count) {
         auto frame = transport_->poll();
         if (!frame) break;
-        if (frame->from < seats_.size() && frame->from != self_ && !frame->frame.empty()
-            && frame->frame.front() >= 90 && frame->frame.front() <= 98)
+        const auto from = frame->from;
+        if (from >= seats_.size() || from == self_) continue;
+        if (!frame->frame.empty() && frame->frame.front() >= 90 && frame->frame.front() <= 98)
             galactic_recovery_handler_(std::move(*frame));
         else if (!frame->frame.empty() && frame->frame.front() == busy_notice_kind) continue; // nothing to retain
         else if (published_owner || (obsolete_owner && !failure_ && (!encode_departure_ || !departed_[self_]))) {
+            if (rejected_[from]) { // what was still under way from a connection that was refused
+                const auto edge = transport_->edge_identity(from);
+                if (edge == 0 || edge == *rejected_[from]) continue;
+            }
             constexpr std::size_t byte_limit = 8 * max_batch_bytes;
             const auto frame_limit = departure_frame_limit(input_horizon(), seats_.size() - 1);
-            if (frame->frame.size() > max_batch_bytes + 5 || frame->frame.size() > byte_limit - galactic_recovery_input_bytes_
-                || galactic_recovery_input_.size() >= frame_limit)
-                return refused<void>(session_errors::resource_limit, "retained recovery input exceeds its bound");
-            galactic_recovery_input_bytes_ += frame->frame.size();
-            galactic_recovery_input_.push_back(std::move(*frame));
+            if (frame->frame.size() <= max_batch_bytes + 5
+                && galactic_recovery_usage_[from].reserve(frame->frame.size(), frame_limit, byte_limit)) {
+                galactic_recovery_input_.push_back(std::move(*frame));
+                continue;
+            }
+            // Too much costs the player who sent it, never this one, unless this one cannot go on without that player.
+            if (needed == from) return refused<void>(session_errors::resource_limit, "retained recovery input exceeds its bound");
+            std::erase_if(galactic_recovery_input_, [&](const Received& kept) { return kept.from == from; });
+            galactic_recovery_usage_[from] = {};
+            rejected_[from].reset(); // an earlier refusal was of another connection: this one is closed as well
+            static_cast<void>(reject_frame(from, session_errors::resource_limit, "retained recovery input exceeds its bound"));
         }
     }
     return core::Result<void>::success();
 }
 void LockstepSession::adopt_galactic_recovery_input(LockstepSession& replaced) {
-    for (auto& frame : replaced.galactic_recovery_input_) {
-        galactic_recovery_input_bytes_ += frame.frame.size();
-        galactic_recovery_input_.push_back(std::move(frame));
+    for (auto& frame : replaced.galactic_recovery_input_) galactic_recovery_input_.push_back(std::move(frame));
+    for (std::size_t peer = 0; peer < galactic_recovery_usage_.size(); ++peer) {
+        galactic_recovery_usage_[peer].frames += replaced.galactic_recovery_usage_[peer].frames;
+        galactic_recovery_usage_[peer].bytes += replaced.galactic_recovery_usage_[peer].bytes;
     }
     replaced.galactic_recovery_input_.clear();
-    replaced.galactic_recovery_input_bytes_ = 0;
+    replaced.galactic_recovery_usage_ = {};
 }
 core::Result<void> LockstepSession::receive(Received received) {
     const auto from = received.from;
     if (from >= seats_.size() || from == self_)
         return refused<void>(session_errors::malformed, "invalid transport sender");
     if (rejected_[from]) {
-        // Only a new authenticated stream can try to reclaim a held seat.
         const auto edge = transport_->edge_identity(from);
+        if (edge == 0 || edge == *rejected_[from]) return core::Result<void>::success();
         // A campaign's return comes over a new stream too. Only the recovery's own messages pass: the seat stays out of this session,
         // and the one that replaces it at the return begins with a clean record.
-        if (edge != 0 && edge != *rejected_[from] && galactic_recovery_handler_ && !received.frame.empty()
+        if (galactic_recovery_handler_ && !received.frame.empty()
             && received.frame.front() >= 90 && received.frame.front() <= 98) {
             galactic_recovery_handler_(std::move(received));
             return core::Result<void>::success();
         }
-        if (!held_ || held_->target != from || edge == 0 || edge == *rejected_[from]
-            || received.frame.empty() || received.frame.front() != rejoin_hello_kind)
-            return core::Result<void>::success();
+        // A replacement stream for an active seat must be able to exchange mesh votes and replay
+        // its sealed tail. Once removal is confirmed, only the held-seat handshake can admit it.
+        const bool repair = mesh_ && mesh_->owns_closed_link(from) && (mesh_active() & mesh_seat(from))
+            && !mesh_->removal_confirmed(from);
+        const bool rejoin = held_ && held_->target == from && !received.frame.empty() && received.frame.front() == rejoin_hello_kind;
+        if (!repair && !rejoin) return core::Result<void>::success();
         rejected_[from].reset();
     }
     heard_ms_[from] = last_now_.value_or(0);
@@ -374,6 +389,7 @@ core::Result<void> LockstepSession::receive_batch(const Received& received, bool
         stage_observer_("receive", input, adapter_->completed_tick());
     ready_[batch.tick].emplace(sender, std::move(decoded).value());
     ++received_through_[sender];
+    if (!recovery) drop_overtaken_vote(sender);
     return core::Result<void>::success();
 }
 
@@ -464,9 +480,9 @@ core::Result<void> LockstepSession::abort_checkpoint(std::string message, bool b
             checkpoint_->refusal_requested = true;
             Bytes frame{checkpoint_release_kind}; append(frame, epoch, 8); append(frame, 0, 1);
             const auto host = checkpoint_->leader;
-            if (transport_->link(host) != LinkState::closed) {
+            if (!stream_closed(host)) {
                 auto sent = transport_->send(host, frame);
-                if (!sent && transport_->link(host) != LinkState::closed && !(mesh_ && mesh_->owns_closed_link(host))) return sent;
+                if (!sent && !send_lost(host) && !(mesh_ && mesh_->owns_closed_link(host))) return sent;
             }
         }
         return core::Result<void>::success();
@@ -647,7 +663,7 @@ core::Result<bool> LockstepSession::service_checkpoint() {
     // session via its normal connection-loss route, without a history decision.
     const auto host = barrier.leader;
     if (self_ != host && !barrier.release
-        && (!timing_voter(host) || transport_->link(host) == LinkState::closed))
+        && (!timing_voter(host) || transport_->link(host) == LinkState::closed || lost_peer_ == host))
         return core::Result<bool>::failure(connection_loss(host, "save barrier unresolved: host connection lost"));
     if (!barrier.proofs_matched && barrier.captured
         && barrier.proofs.size() == static_cast<std::size_t>(std::count(barrier.voters.begin(), barrier.voters.end(), true))) {
@@ -718,6 +734,12 @@ core::Result<bool> LockstepSession::service_checkpoint() {
         if (adapter_->completed_tick() >= cutoff) return core::Result<bool>::success(true);
     }
     const auto limit = barrier.cutoff.value_or(*barrier.drains[self_]);
+    // #11426: a player's return holds everybody at the fence, and its last log waits for this save, so a cutoff after the fence would
+    // leave the two waiting for each other. Only the leader decides, and the answer does not depend on when it heard of the fence:
+    // nobody passes the fence, so such a save cannot have been captured by anybody. A cutoff up to the fence goes first.
+    if (self_ == barrier.leader && galactic_recovery_fence_)
+        if (const auto fence = galactic_recovery_fence_(); fence && limit > *fence)
+            return refuse_save("a player's return holds the match before the save tick", true);
     if (adapter_->completed_tick() < limit) return core::Result<bool>::success(false);
     if (!barrier.cutoff) return core::Result<bool>::success(true);
     if (adapter_->completed_tick() != limit || !pending_.empty()) return refuse_save("accepted input remains beyond the save barrier");

@@ -15,6 +15,37 @@ namespace formation_test_support {
 // Nebulon-B's 112.428 and 2.64 / 0.6 degrees = 252.101).
 void test_occupation_radius() {
     const auto table = foc_table();
+    auto large = table;
+    auto& hull = large.footprints.front();
+    hull.x_extent = hull.y_extent = units(200);
+    hull.hull_sweep = units(2664);
+    eawr::core::LoadNoteBuffer notes;
+    tactical::normalize_motion(large, notes);
+    expect(tactical::occupation_radius(hull, units(100), decimal("0.01"), *large.avoidance).value() == units(2664)
+        && tactical::occupation_radius(hull, {}, {}, *large.avoidance).value() == units(2664),
+        "the sweep wins over a short route box regardless of turn allowance");
+    tactical::TrackingLayerView view;
+    tactical::TrackedLeaf held{9, {}, {}, {units(1), {}}, units(200), units(200), units(200),
+        tactical::collision_static, hull.parking_room};
+    view.windows = {{held}};
+    tactical::CollisionWorld world{90, {}, nullptr};
+    world.layers[2] = &view;
+    const auto open = tactical::nearest_open_position(*large.avoidance, hull, world, 1, 0, {}, {});
+    expect(open && open.value().x >= units(5328), "two large rooms clear even from a coincident start");
+    std::vector<tactical::FormationMember> ships;
+    for (unsigned id = 1; id <= 3; ++id) {
+        auto ship = member(id, corvette_type, at(-9000, id * 20, -20));
+        ship.parking = true;
+        ship.occupation_radius = hull.parking_room;
+        ships.push_back(ship);
+    }
+    const auto mapped = tactical::map_group_move(ships, {}, world, 0, *large.avoidance);
+    expect(mapped && mapped.value().size() == 3, "three crowded slots near a held ship");
+    if (mapped) for (const auto& a : mapped.value()) {
+        expect(distance(a.destination, {}) >= units(5328), "a held room stays clear");
+        for (const auto& b : mapped.value()) if (a.entity != b.entity)
+            expect(distance(a.destination, b.destination) >= units(5328), "placed rooms stay clear");
+    }
     const auto corvette_radius = tactical::occupation_radius(
         *table.footprint(corvette_type), decimal("3.72"), decimal("1.5"), *table.avoidance);
     const auto frigate_radius = tactical::occupation_radius(

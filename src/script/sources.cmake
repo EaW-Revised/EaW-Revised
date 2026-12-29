@@ -84,6 +84,7 @@ set(EAWR_SCRIPT_FOC_SOURCES
     "${CMAKE_CURRENT_LIST_DIR}/foc/galactic_ai_selection.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/foc/galactic_ai_selector_runtime.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/foc/galactic_ai_assembly.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/foc/galactic_ai_build_queue.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/foc/galactic_ai_selection_content.cpp"
     "${CMAKE_CURRENT_LIST_DIR}/foc/galactic_ai_plan_materialization.cpp"
     # WGA-25/38/42: stock plan definition and pacing data.

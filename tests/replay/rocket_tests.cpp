@@ -697,7 +697,9 @@ void refusal_session_case(const bool oversized_allowance) {
         if (!created) continue;
         auto session = std::move(created).value(); eawr::platform::ThreadWorkerAdapter pool(workers);
         std::size_t diagnostics{}; bool survivor = false, stopped_source = false; std::vector<std::string> hashes;
-        for (unsigned tick = 0; tick < 8; ++tick) {
+        // Both sources open fire at their first scans (FC-06).
+        const auto opened = std::max(session.combat_state(1)->next_scan_frame, session.combat_state(2)->next_scan_frame);
+        for (std::uint64_t tick = 0; tick < opened + 8; ++tick) {
             const auto stepped = session.step(pool);
             expect(static_cast<bool>(stepped), "RFL-09: one numerical refusal does not stop later battle ticks");
             if (!stepped) break;

@@ -424,6 +424,15 @@ retry immediately. A timeout has already spent the whole STUN retransmit chain (
 need a first permission do not outlast another 30 s: `net_gns_turn_timeout` answers no CreatePermission for 6.5 s and
 requires the pair to open and exchange frames. The IP that has waited longest is asked first, so one that keeps timing
 out cannot hold the interface's single request slot.
+
+**Checks repeated after a late permission (legacy EAWR-12881).** The TURN server drops every ICE check that needs a missing
+permission. The pinned client sends a check five times in about 5.3 s, then marks the candidate pair failed and never
+checks it again, so the permission that the 2 s retry obtained later had no user: a relay-only pair whose server answered
+no CreatePermission for about 3.5 s or longer stayed dead until its deadline (EAWR-NET-1762 in a room). `eawr_gns_patch_turn_permission_recheck`
+(patch id `tpr8`) repeats the checks when a permission is granted while no pair is selected: failed relayed pairs to that IP wait for
+a check again, and a check in flight restarts its send schedule. `net_gns_turn_timeout` covers it. An Allocate that no
+listed server answers is a different case and still leaves that interface without a relay for the whole ICE session.
+
 The former ten-address sweep limit no longer omits later candidates. A warning names any failure, marks a failure for
 the selected local relay as `ACTIVE RELAY`, and retains the error-code reply diagnostic. LAN relay support remains.
 `net_gns_turn_denied` adds a CGNAT candidate to the real GNS ICE exchange, rejects any request containing it atomically
@@ -459,7 +468,7 @@ server that stops forwarding for good.
 TURN allocation failed, because upstream logs the Allocate outcome only at verbose level. The pinned client allocates once
 per local interface on the first listed TURN server. It moves to the next server only when one does not answer (five sends
 over about 5.3 s). An error reply ends relay discovery on that interface. A third, log-only carried patch
-(`eawr_gns_patch_turn_allocate_diagnostics`, patch id `tpr7`) adds one line per outcome:
+(`eawr_gns_patch_turn_allocate_diagnostics`, since patch id `tpr7`) adds one line per outcome:
 `ICE: TURN server <addr> (n of m) allocated a relay`, `... refused the allocation (error N); no relay on this interface`, and
 `... did not answer the allocation`. The position `n of m` matches the `EAWR net event=turn-list` line. Every online
 link logs that line when it starts: a two-peer link, and each room pair link with its `peer=`, with the list that link's

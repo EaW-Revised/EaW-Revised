@@ -4,6 +4,7 @@
 #include "eawr/script/authoritative/galactic_bridge.hpp"
 #include "eawr/script/numeric/binary64.hpp"
 
+#include <array>
 #include <optional>
 #include <limits>
 #include <stdexcept>
@@ -1566,10 +1567,56 @@ void binding_upgrade_restore() {
     expect(!wrong && wrong.error().message.find("script barrier digest differs") != std::string::npos,
         "a wrong saved digest is refused after a binding upgrade");
 }
+
+// A human who joined a loaded save has a seat above every seat of the setup. Once that player has given an order, the routing cursors
+// name the seat, and the next save must load all the same.
+void joined_seat_cursor() {
+    const eawr::sim::InlineExecutor executor;
+    galactic::SyntheticGalaxyOptions options; options.players = 2; options.debug_commands = true;
+    auto config = galactic::synthetic_galaxy(options); config.seats.clear();
+    config.seats.push_back({{1}, 1, galactic::SeatKind::human, 0, true, 1});
+    config.seats.push_back({{9}, 1, galactic::SeatKind::ai, 0, false, 0});
+    config.seats.push_back({{10}, 2, galactic::SeatKind::ai, 1, true, 0});
+    config.seats.push_back({{99}, 1, galactic::SeatKind::script, 0, true, 0});
+    config.seat_control.emplace();
+    config.seat_control->teams.push_back({1, {1}, false});
+    config.seat_control->controllers.push_back({1, galactic::FactionControl::human, galactic::FactionControl::ai, {}, {}});
+    config.seat_control->controllers.push_back({2, galactic::FactionControl::ai, galactic::FactionControl::ai, {}, {}});
+    config.networked_transport = true;
+    auto world = galactic::GalacticSession::create(config);
+    expect(bool(world), "galaxy with seat control");
+    if (!world) return;
+    const std::array<galactic::PlayerId, 1> joining{2};
+    const auto admission = galactic::plan_seat_admissions(world.value().seats(), joining, 0);
+    expect(admission.size() == 1 && bool(world.value().apply_session_controls(admission)), "a human joins the AI's faction");
+    const auto joiner = admission.front().key.seat;
+    auto host = auth::ScriptedGalacticSession::create(std::move(world).value(),
+        scheduler(1, std::string(loop)), scheduler(2, std::string(loop))).value();
+    wire(host);
+    const std::vector<galactic::GameCommand> order{{{0, joiner, 1}, galactic::PauseGalaxy{}}};
+    expect(bool(host.step(executor, order)), "the joined player's order is accepted");
+    const auto world_bytes = host.world().save_checkpoint_state();
+    const auto scripts = host.save_scripts();
+    expect(world_bytes && scripts && scripts.value().next_sequence.contains(joiner), "the save has a routing cursor of the joined seat");
+    if (!world_bytes || !scripts) return;
+    const auto restore = [&](const auth::GalacticScriptSave& saved) {
+        auto restored = galactic::GalacticSession::create(config).value();
+        expect(bool(restored.load_checkpoint_state(world_bytes.value())), "the world with the joined seat restores");
+        return auth::ScriptedGalacticSession::restore(std::move(restored),
+            scheduler(1, std::string(loop)), scheduler(2, std::string(loop)), saved);
+    };
+    const auto resumed = restore(scripts.value());
+    expect(bool(resumed), "a save with an order of the joined player loads" + (resumed ? std::string{} : ": " + resumed.error().message));
+    auto unknown = scripts.value();
+    unknown.next_sequence[{joiner.value + 1}] = 1;
+    const auto refused = restore(unknown);
+    expect(!refused && refused.error().message.find("unknown seat") != std::string::npos, "a cursor of a seat the game does not have is refused");
+}
 } // namespace
 
 int main() {
     scoring_precedes_mode();
+    joined_seat_cursor();
     binding_upgrade_restore();
     hash_reuse_mutations();
     hash_reuse_mutator_misses();

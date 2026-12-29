@@ -49,9 +49,10 @@ def load_lock(path: Path = LOCK) -> dict:
     return lock
 
 
-def pe_imports(path: Path) -> list[str]:
+def pe_imports(path: Path, late: bool = False) -> list[str]:
     """Read PE32+ import names independently of dumpbin/objdump output formatting. Every record and name has to lie in the part of
-    a section that the file really holds, so a file that was cut short is refused and never looks as if it needed less."""
+    a section that the file really holds, so a file that was cut short is refused and never looks as if it needed less.
+    `late`: the program may load more at its first use; those names are not returned."""
     data = path.read_bytes()
     def u16(offset):
         return struct.unpack_from("<H", data, offset)[0]
@@ -77,7 +78,7 @@ def pe_imports(path: Path) -> list[str]:
             raise ValueError("its import table points outside the file")
         # Late loaded imports would need their own closure audit. These recipes
         # do not produce any; reject rather than silently ignore a future change.
-        if u32(optional + 112 + 13 * 8):
+        if u32(optional + 112 + 13 * 8) and not late:
             raise ValueError("it has late loaded imports, which are not supported here")
         table, size = u32(optional + 120), u32(optional + 124)
         if not table and not size:

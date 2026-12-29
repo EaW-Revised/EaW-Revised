@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cmath>
 #include <limits>
 #include <map>
 #include <set>
@@ -403,6 +405,11 @@ class Planner final {
                 if (constant.defaults.size() != count * 4U)
                     fail(diagnostic_codes::descriptor, "compiler default size disagrees with register count");
                 for (std::size_t i = 0U; i < count; ++i) binding.default_words.push_back(word(constant.defaults, i * 4U));
+                // S-40 leaves the zero rule out of a product with a uniform, because no value from outside is infinite.
+                if (constant.register_set == EffectRegisterSet::floating4
+                    && std::any_of(binding.default_words.begin(), binding.default_words.end(),
+                                   [](const std::uint32_t bits) { return !std::isfinite(std::bit_cast<float>(bits)); }))
+                    fail(diagnostic_codes::unsupported, "compiler default must be finite");
             } else {
                 binding.source = ConstantSource::effect_parameter;
                 binding.update = UpdateDomain::material;

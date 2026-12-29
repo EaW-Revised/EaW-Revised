@@ -14,8 +14,6 @@ using math::Fixed;
 using math::Vec2;
 constexpr Fixed zero{};
 constexpr auto one = Fixed::from_raw(Fixed::scale);
-// WLPA-54: the authored repush distance (data evidence): how far past touching a pushed container is sent.
-constexpr auto repush_distance = Fixed::from_raw(6 * Fixed::scale);
 struct Arithmetic {
     bool valid{true};
     Fixed add(Fixed a, Fixed b) { Fixed r; valid &= math::try_add(a, b, r); return r; }
@@ -30,6 +28,14 @@ struct Arithmetic {
 };
 auto key(const LandContact& c) { return std::pair{c.first, c.second}; }
 bool soft_group(units::LandCollisionGroup group) { return land_soft_collision_class(group); }
+// A pair already touching may separate. Otherwise the closest point of the
+// segment must stay clear, including when both endpoints are outside the disc.
+bool enters_disc(Arithmetic& geo, Vec2 offset, Vec2 leg, Fixed length_squared, Fixed reach) {
+    const auto along = geo.dot(offset, leg);
+    if (along <= zero) return false;
+    const auto t = along >= length_squared ? one : geo.div(along, length_squared);
+    return geo.length(geo.sub(offset, geo.mul(leg, t))) < reach;
+}
 bool deploying_state(LandWalkState state) {
     return state == LandWalkState::deploying || state == LandWalkState::deployed || state == LandWalkState::undeploying;
 }
@@ -59,13 +65,17 @@ bool LandMovement::configure_contacts(LandContactSettings settings) {
 }
 
 core::Result<void> LandMovement::service_contacts(const LandOccupancy& grid,
-    const PartitionExecutor& executor, std::uint64_t frame, std::span<const std::int64_t> squad_sides) {
+    const PartitionExecutor& executor, std::uint64_t frame, std::span<const std::int64_t> squad_sides,
+    std::span<const Fixed> team_gaps) {
     const auto overflow = [] { return core::Result<void>::failure(core::Diagnostic{
         std::string(math::diagnostic_codes::overflow), core::Severity::error,
         "Land contact prediction is outside fixed-point range.", {}, {}, {}, {}}); };
     if (!squad_sides.empty() && squad_sides.size() != state_.squads.size()) return core::Result<void>::failure(core::Diagnostic{
         std::string(math::diagnostic_codes::overflow), core::Severity::error,
         "Land contact sides do not match the squads.", {}, {}, {}, {}});
+    if (!team_gaps.empty() && team_gaps.size() != state_.squads.size()) return core::Result<void>::failure(core::Diagnostic{
+        std::string(math::diagnostic_codes::overflow), core::Severity::error,
+        "Land contact team spacings do not match the squads.", {}, {}, {}, {}});
     // Calling the same late barrier twice cannot reset a quota or service a deadlock twice.
     if (state_.contacts_serviced && frame <= state_.last_contact_frame) return core::Result<void>::success();
     const auto& settings = state_.contact_settings;
@@ -134,6 +144,15 @@ core::Result<void> LandMovement::service_contacts(const LandOccupancy& grid,
     // entries below are cleaned before discovery, preserving LR1-09's late discovery boundary.
     for (auto& c : state_.contacts) if (c.state == LandContactState::resolved) release(c);
     std::erase_if(state_.contacts, [](const auto& c) { return c.state == LandContactState::resolved; });
+    // WLPA-105: a row whose restart is due drops its maneuver and its holds and starts its resolution again; its failed
+    // attempts and its search budget stay.
+    for (auto& c : state_.contacts) if (c.restart_tick && frame >= c.restart_tick) {
+        c.restart_tick = 0;
+        release(c);
+        c.state = LandContactState::initial; c.search = LandContactSearch::none;
+        c.installed = false; c.search_succeeded = false; c.motion_observed = false; c.route_actor = 0;
+        c.deadlock_remaining = 30; c.recorded_member = 0; c.retry_remaining = land_contact_retry_visits;
+    }
 
     // WLPA-82: where a body is heading in the prediction window. A container walks its squad route; a generic member its own.
     const auto predict = [this](Arithmetic& a, const Body& body, const LandContactSettings& config) -> Vec2 {
@@ -188,6 +207,7 @@ core::Result<void> LandMovement::service_contacts(const LandOccupancy& grid,
     };
     // What the contact rules see: two bodies that pass through each other have no row, except the pair above.
     const auto meets = [&](Arithmetic& a, const Body& x, const Body& y, const LandContactSettings& config) {
+        if (airborne(x) || airborne(y)) return false;
         return passes_through(x, y) ? endangers(a, x, y) : collides(a, x, y, config);
     };
     // WLPA-57/83: the repulsion row completes when the peer is strictly behind the mover's facing plane by the summed
@@ -367,6 +387,55 @@ core::Result<void> LandMovement::service_contacts(const LandOccupancy& grid,
         return a.valid ? std::optional(query) : std::nullopt;
     };
 
+    // WLPA-70/97: the two radius footprints can close even the neighbours of
+    // the exempt start. Leave that overlap on a swept leg to an open centre
+    // before the relaxed search. The rest of the graph keeps its hard cells.
+    const auto leave_occupation = [&](LandPathRequest& request, const Body& body,
+                                      const std::vector<std::uint32_t>& closed) {
+        const auto pitch = grid.terrain().spacing();
+        const auto columns = grid.terrain().width(), rows = grid.terrain().height();
+        const auto sx = land_cell_of(request.start.x, pitch, columns);
+        const auto sy = land_cell_of(request.start.y, pitch, rows);
+        if (!sx || !sy) return;
+        const auto footprint = land_footprint(request.radius, pitch);
+        const auto occupied = [&](std::int64_t x, std::int64_t y) {
+            return std::any_of(request.blocked_cells.begin(), request.blocked_cells.end(), [&](std::uint32_t cell) {
+                const auto dx = cell % columns - x, dy = cell / columns - y;
+                return dx >= footprint.low && dx <= footprint.high && dy >= footprint.low && dy <= footprint.high;
+            });
+        };
+        if (!occupied(*sx, *sy)) return;
+        // Two one-cell fringes plus the first free cell. Prefer the shortest
+        // remaining trip through an exit, with row order breaking ties.
+        constexpr std::int64_t span = 3;
+        auto best = land_contact_no_gap;
+        auto exit_point = request.start;
+        for (auto y = std::max<std::int64_t>(0, *sy - span); y <= std::min<std::int64_t>(rows - 1, *sy + span); ++y) {
+            for (auto x = std::max<std::int64_t>(0, *sx - span); x <= std::min<std::int64_t>(columns - 1, *sx + span); ++x) {
+                if (occupied(x, y) || std::binary_search(closed.begin(), closed.end(),
+                        static_cast<std::uint32_t>(y * columns + x))) continue;
+                const Vec2 point{land_cell_centre(static_cast<std::uint32_t>(x), pitch),
+                                 land_cell_centre(static_cast<std::uint32_t>(y), pitch)};
+                Arithmetic geo;
+                const auto leg = geo.sub(point, request.start);
+                const auto squared = geo.dot(leg, leg);
+                const auto cost = geo.add(geo.length(leg), geo.length(geo.sub(request.end, point)));
+                if (!geo.valid || squared <= zero || cost >= best || point == request.end) continue;
+                const auto obstructed = [&](const Body& peer) {
+                    if (peer.squad == body.squad || peer.radius <= zero || passes_through(body, peer)) return false;
+                    const auto off = geo.sub(peer.position, request.start);
+                    return enters_disc(geo, off, leg, squared, geo.add(body.radius, peer.radius));
+                };
+                if (std::any_of(bodies_.begin(), bodies_.end(), obstructed) || !geo.valid
+                    || !land_segment_admitted(grid, request.start, point, request.radius, request.mask,
+                                              request.occupation_width)) continue;
+                best = cost;
+                exit_point = point;
+            }
+        }
+        request.start = exit_point;
+    };
+
     // LR3-13: graph construction and search are event work. Ordinary retained service has no search
     // allocations. A successful L4 search alone never installs or displaces a body.
     const auto path_around = [&](LandContact& c, std::size_t actor, std::size_t blocker) {
@@ -426,19 +495,22 @@ core::Result<void> LandMovement::service_contacts(const LandOccupancy& grid,
         // The planner searches around the blocker's whole body, not just its soldiers' cells (the pair sweep holds at the
         // summed box radii): every cell whose centre lies within the summed radii of the blocker is closed, which is where
         // a body centred on that cell would be held. The actor's own start cell stays open (the planner exempts it).
-        // An idle crowd can block alternate sides of a detour. Keep other
-        // stopped contacts in the search so clearing one does not walk the
-        // mover straight back through another.
+        const bool vehicle_retry = c.retry_failed && c.kind == LandContactKind::moving_stopped && blocker < body_count
+            && body.container && body.moving && squad_members_[body.squad].size() == 1
+            && !soft_group(body.group) && bodies_[blocker].container && !bodies_[blocker].moving
+            && !soft_group(bodies_[blocker].group);
+        // Keep other parked contacts clear after the first leg too. An idle
+        // body has no active order: requiring active and stationary together
+        // used to exclude every such neighbour from the relaxed search.
         for (auto index = std::size_t{}; blocker < body_count && index < body_count; ++index) {
             const auto& other = bodies_[index];
             if (index != blocker) {
-                if (c.kind != LandContactKind::moving_stopped || other.moving || other.pad
-                    || other.squad == body.squad || !other.active || !body.container
-                    || (soft_group(body.group) && soft_group(other.group))) continue;
-                if (std::none_of(state_.contacts.begin(), state_.contacts.end(), [&](const LandContact& row) {
-                    return row.state != LandContactState::resolved && ((row.first == body.object && row.second == other.object)
-                        || (row.second == body.object && row.first == other.object));
-                })) continue;
+                if (!vehicle_retry || other.moving || !other.container || other.terrain_only
+                    || other.squad == body.squad || soft_group(other.group)) continue;
+                const auto pair = std::pair{std::min(body.object, other.object), std::max(body.object, other.object)};
+                const auto row = std::lower_bound(state_.contacts.begin(), state_.contacts.end(), pair,
+                    [](const auto& entry, const auto& value) { return key(entry) < value; });
+                if (row == state_.contacts.end() || key(*row) != pair || row->state == LandContactState::resolved) continue;
             }
             Arithmetic geo;
             const auto reach = geo.add(other.radius, body.radius);
@@ -497,13 +569,20 @@ core::Result<void> LandMovement::service_contacts(const LandOccupancy& grid,
             const auto cx = land_cell_of(other.position.x, pitch, columns), cy = land_cell_of(other.position.y, pitch, rows);
             if (!geo.valid) { c.search = LandContactSearch::no_route; return false; }
             if (!lane && cx && cy) {
-                const auto span = geo.div(reach, pitch).ceil_to_integer() + 1;
+                // Another parked contact closes no cell that is as far from it as the destination's own. The order may end nearer
+                // to it than the summed radii, and only the blocker's cells decide below whether the destination is taken.
+                auto closes = reach;
+                const auto goal_x = land_cell_of(request.end.x, pitch, columns), goal_y = land_cell_of(request.end.y, pitch, rows);
+                if (index != blocker && goal_x && goal_y)
+                    closes = std::min(closes, geo.length(geo.sub(
+                        Vec2{land_cell_centre(*goal_x, pitch), land_cell_centre(*goal_y, pitch)}, other.position)));
+                const auto span = geo.div(closes, pitch).ceil_to_integer() + 1;
                 for (auto row = std::max<std::int64_t>(0, static_cast<std::int64_t>(*cy) - span);
                     row <= std::min<std::int64_t>(rows - 1, static_cast<std::int64_t>(*cy) + span); ++row)
                     for (auto col = std::max<std::int64_t>(0, static_cast<std::int64_t>(*cx) - span);
                         col <= std::min<std::int64_t>(columns - 1, static_cast<std::int64_t>(*cx) + span); ++col) {
                         const Vec2 centre{Fixed::from_raw(col * pitch.raw()), Fixed::from_raw(row * pitch.raw())};
-                        if (geo.length(geo.sub(centre, other.position)) < reach)
+                        if (geo.length(geo.sub(centre, other.position)) < closes)
                             blocked_centres.push_back(static_cast<std::uint32_t>(row * columns + col));
                     }
                 if (!geo.valid) { c.search = LandContactSearch::no_route; return false; }
@@ -592,6 +671,7 @@ core::Result<void> LandMovement::service_contacts(const LandOccupancy& grid,
             charge();
             if (body.maximum_speed <= zero || (!squad.generic_team && squad.speed_limit() <= zero)) continue;
             request.allow_collision_edges = pass != 0;
+            if (pass && vehicle_retry && request.start == origin) leave_occupation(request, body, blocked_centres);
             // Only the start cell is exempt from the blocked centres. If the
             // team starts inside that ring it can have no legal first cell.
             // On the relaxed attempt, walk outwards to start the detour.
@@ -744,8 +824,125 @@ core::Result<void> LandMovement::service_contacts(const LandOccupancy& grid,
         }
         return false;
     };
-    // WLPA-57: send the idle container to a nearby open spot clear of the other body: the landing point is the stopped
-    // body's own position moved away from the other body by the missing separation plus the repush distance.
+    // WLPA-25: the nearest-open search asks about the spot alone, never about the way to it. It refuses a spot that any other body
+    // on the ground covers, standing or walking, of any class and side (only the pushed body is left out): within the pushed
+    // body's hard radius and padding plus the other box's extent toward the spot. It also refuses a spot on the way ahead of a
+    // mover that already meets the pushed body.
+    // The last test, held_on_the_way, is a remake guard and not part of that rule. The swept pair guard holds a pushed infantry team at a hard
+    // standing body on its way, and its soldiers walk about while the push is tried again; the original's idle pair has no such
+    // hold to plan around. Infantry teams only: vehicles of one company start close together and then stop short of their orders.
+    struct PushLane { std::vector<Vec2> nodes; Fixed reach; };
+    struct PushFilter final : LandPlacementFilter {
+        const LandMovement& movement;
+        const Body& pushed; const Body& pusher;
+        Fixed room; // the pushed body's hard radius and padding
+        std::span<const PushLane> lanes;
+        PushFilter(const LandMovement& all, const Body& moves, const Body& from, Fixed padded, std::span<const PushLane> walks)
+            : movement(all), pushed(moves), pusher(from), room(padded), lanes(walks) {}
+        [[nodiscard]] static bool covers(const Body& other, Vec2 at, Fixed room) {
+            Arithmetic a;
+            const auto offset = a.sub(other.position, at);
+            const auto bound = a.add(room, std::max(other.half_x, other.half_y));
+            const auto low = a.sub(zero, bound);
+            if (a.valid && (offset.x > bound || offset.x < low || offset.y > bound || offset.y < low)) return false;
+            const auto length = a.length(offset);
+            auto share = one; // the squared cosine between the other body's facing and the line to the spot
+            if (length > zero) {
+                const auto axis = math::sin_cos_turn(other.facing);
+                const auto along = a.div(a.dot(offset, {axis.cosine, axis.sine}), length);
+                share = std::min(one, a.mul(along, along));
+            }
+            const auto extent = a.add(a.mul(share, other.half_x), a.mul(a.sub(one, share), other.half_y));
+            return length <= a.add(room, extent) || !a.valid;
+        }
+        [[nodiscard]] bool held_on_the_way(Vec2 at) const {
+            for (const auto& other : movement.bodies_) {
+                if (&other == &pushed || other.moving || other.radius <= zero || movement.passes_through(pushed, other)
+                    // The sweep does not hold a soft body at a standing soft one.
+                    || (movement.straggler_repulsion_ && !other.pad && soft_group(other.group))) continue;
+                Arithmetic a;
+                const auto reach = a.add(pushed.radius, other.radius);
+                const auto offset = a.sub(pushed.position, other.position), leg = a.sub(at, pushed.position);
+                const auto along = a.dot(offset, leg), length = a.dot(leg, leg);
+                // An overlap may only open on the way. The push checks what it gains on the pusher.
+                const bool inside = a.length(offset) < reach;
+                if (&other == &pusher) {
+                    if (!a.valid || (inside && along <= zero)) return true;
+                    continue;
+                }
+                const auto t = length > zero ? std::clamp(a.div(a.sub(zero, along), length), zero, one) : zero;
+                const auto closest = a.length(a.add(offset, a.mul(leg, t)));
+                if (!a.valid || (inside ? along <= zero || a.length(a.sub(at, other.position)) < reach : closest < reach)) return true;
+            }
+            return false;
+        }
+        [[nodiscard]] static bool on_lane(const PushLane& lane, Vec2 at) {
+            for (std::size_t node = 1; node < lane.nodes.size(); ++node) {
+                Arithmetic a;
+                const auto leg = a.sub(lane.nodes[node], lane.nodes[node - 1]), offset = a.sub(at, lane.nodes[node - 1]);
+                const auto length = a.dot(leg, leg);
+                const auto t = length > zero ? std::clamp(a.div(a.dot(offset, leg), length), zero, one) : zero;
+                if (a.length(a.sub(offset, a.mul(leg, t))) <= lane.reach || !a.valid) return true;
+            }
+            return false;
+        }
+        [[nodiscard]] bool rejects(Vec2 at) const override {
+            for (const auto& other : movement.bodies_)
+                if (&other != &pushed && other.radius > zero && !movement.airborne(other) && covers(other, at, room)) return true;
+            if (std::any_of(lanes.begin(), lanes.end(), [at](const PushLane& lane) { return on_lane(lane, at); })) return true;
+            return !pushed.single && soft_group(pushed.group) && held_on_the_way(at);
+        }
+    };
+    struct PushRoute { const LandPath& path; std::size_t next; };
+    const auto route_for_push = [this](const Body& body) {
+        const auto& s = state_.squads[body.squad];
+        const auto next = body.container ? (s.temporary_first ? s.temporary_next : s.next_node)
+            : (s.temporary_first ? state_.members[body.member].temporary_next : state_.members[body.member].next_node);
+        return PushRoute{s.temporary_first ? s.temporary_path : s.path, next};
+    };
+    // WLPA-57: the walker may still be turning or stand off the line of the leg.
+    const auto leg_heading = [&](Arithmetic& a, const Body& body) {
+        auto [path, next] = route_for_push(body);
+        for (; next < path.nodes.size(); ++next) {
+            const auto leg = a.sub(path.nodes[next], next == 0 ? body.position : path.nodes[next - 1]);
+            if (leg == Vec2{}) continue;
+            if (const auto heading = math::atan2_turn(leg.y, leg.x)) return heading.value();
+        }
+        return body.facing;
+    };
+    // The way ahead of a walking body, kept clear by its half width plus `clearance`: what is left of its route, as far as it gets
+    // at full speed in the prediction time plus four seconds, at most twice that time, and at least the minimum prediction
+    // distance. A body that stands, as after a failed push, has no way ahead: only its own place counts, and its half width grows
+    // to its larger half extent with up to a quarter turn left to its next heading.
+    const auto way_ahead = [&](Arithmetic& a, const Body& body, const Fixed clearance) {
+        std::vector<Vec2> nodes{body.position};
+        if (body.speed <= zero) {
+            auto half = body.half_y;
+            const auto left = math::wrap_turn(a.sub(leg_heading(a, body), body.facing));
+            const auto share = std::min(one, a.mul(left < zero ? a.sub(zero, left) : left, Fixed::from_raw(4 * Fixed::scale)));
+            half = a.add(half, a.mul(share, a.sub(std::max(body.half_x, body.half_y), half)));
+            nodes.push_back(body.position);
+            return PushLane{std::move(nodes), a.add(half, clearance)};
+        }
+        auto [path, next] = route_for_push(body);
+        const auto seconds = a.add(settings.prediction_seconds,
+            std::min(settings.prediction_seconds, Fixed::from_raw(4 * Fixed::scale)));
+        auto left = std::max(settings.minimum_prediction_distance, a.mul(body.maximum_speed, seconds));
+        for (; next < path.nodes.size() && left > zero && a.valid; ++next) {
+            const auto leg = a.sub(path.nodes[next], nodes.back());
+            const auto length = a.length(leg);
+            if (length > left) { nodes.push_back(a.add(nodes.back(), a.mul(leg, a.div(left, length)))); break; }
+            nodes.push_back(path.nodes[next]);
+            left = a.sub(left, length);
+        }
+        if (nodes.size() == 1) nodes.push_back(nodes.front());
+        return PushLane{std::move(nodes), a.add(body.half_y, clearance)};
+    };
+    // WLPA-57: send the idle container to a nearby open spot. The original looks around the body itself. Between two idle
+    // bodies it starts straight away from the other one and goes on for half a turn (infantry) or 135 degrees. A lighter vehicle
+    // that already faces away from a heavier one starts from its own facing. Before a walking body it starts 45 degrees off that
+    // body's heading and goes on for 45 degrees: outwards for a body on the left, towards the heading for one on the right.
+    // Without a place there the body stays. A body whose own place is clear already stays too.
     const auto push = [&](LandContact& c, std::size_t pushed_index, std::size_t other_index) {
         const auto& pushed = bodies_[pushed_index]; const auto& other = bodies_[other_index];
         auto& squad = state_.squads[pushed.squad];
@@ -755,44 +952,70 @@ core::Result<void> LandMovement::service_contacts(const LandOccupancy& grid,
             || squad.temporary_first != 0 || pushed.maximum_speed <= zero) { c.search = LandContactSearch::no_route; return false; }
         Arithmetic a;
         auto direction = a.sub(pushed.position, other.position);
-        auto length = a.length(direction);
-        if (length == zero) {
+        if (!other.moving && direction == Vec2{}) {
             const auto axis = math::sin_cos_turn(other.facing);
-            direction = {axis.cosine, axis.sine}; length = one;
+            direction = {axis.cosine, axis.sine};
         }
-        const auto sum = a.add(pushed.radius, other.radius);
-        auto distance = a.add(a.sub(sum, std::min(length, sum)), repush_distance);
-        const auto desired = a.add(pushed.position, a.mul(direction, a.div(distance, length)));
-        if (!a.valid) { c.search = LandContactSearch::no_route; return false; }
         LandPlacementQuery query;
-        query.mask = terrain_mask(pushed); query.from = pushed.position; query.desired = desired;
-        query.radius = terrain_radius(pushed);
-        const auto placement = land_find_open_position(grid, query);
-        if (placement.status == LandPlacementStatus::none || placement.position == pushed.position) {
-            c.search = LandContactSearch::no_route; return false;
+        query.mask = terrain_mask(pushed); query.from = pushed.position; query.desired = pushed.position;
+        const auto hard = hard_radius(a, pushed);
+        query.radius = hard; query.occupation_width = terrain_width(pushed); query.footprint = terrain_radius(pushed);
+        contact_zones_.prepare(grid, std::span{&query.mask, 1}, query.occupation_width);
+        query.zones = contact_zones_.find(query.mask, query.occupation_width);
+        // WLPA-24/25: the pushed body's hard radius, and a quarter of 20 times its type's formation spacing: a team reads its
+        // container type, not its soldiers; a single object's own is its member gap.
+        const auto spacing = pushed.single ? state_.members[pushed.holder].gap
+            : team_gaps.empty() ? Fixed{} : team_gaps[pushed.squad];
+        const auto room = a.add(hard, Fixed::from_raw(spacing.raw() / 4));
+        // The movers that already meet the pushed body, each along its way ahead; 4 is the original's code margin.
+        std::vector<PushLane> lanes;
+        for (const auto& row : state_.contacts) {
+            if (row.kind != LandContactKind::moving_stopped || row.state == LandContactState::resolved
+                || (row.first != pushed.object && row.second != pushed.object)) continue;
+            const auto at = body_index(row.first == pushed.object ? row.second : row.first);
+            if (at == body_count || !bodies_[at].moving) continue;
+            lanes.push_back(way_ahead(a, bodies_[at], a.add(hard, Fixed::from_raw(4 * Fixed::scale))));
         }
-        // The open-position search rings around the desired point and tries the mover's side first, so when the desired
-        // point is closed the ring that reaches back to the mover lands on the mover's own spot (give or take a rounding
-        // step). A spot that does not leave the other body by at least a unit is no push: no route, no zero-length escape
-        // that completes at once and is installed again (#6115).
-        {
-            Arithmetic gap;
-            const auto before = gap.length(gap.sub(pushed.position, other.position));
-            const auto after = gap.length(gap.sub(placement.position, other.position));
-            if (!gap.valid || after < gap.add(before, one)) { c.search = LandContactSearch::no_route; return false; }
+        const auto eighth = Fixed::scale / 8;
+        if (other.moving) {
+            const auto wanted = leg_heading(a, other);
+            const auto heading = math::sin_cos_turn(wanted);
+            const auto side = a.sub(a.mul(direction.y, heading.cosine), a.mul(direction.x, heading.sine));
+            query.facing = Fixed::from_raw(wanted.raw() + (side > zero ? eighth : -eighth));
+            query.sweep = Fixed::from_raw(eighth);
+        } else {
+            const auto own = math::sin_cos_turn(pushed.facing);
+            const bool lighter = pushed.group >= units::LandCollisionGroup::vehicle && pushed.group < other.group;
+            const auto away = math::atan2_turn(direction.y, direction.x);
+            query.facing = lighter && a.add(a.mul(direction.x, own.cosine), a.mul(direction.y, own.sine)) > zero
+                ? pushed.facing : away ? away.value() : pushed.facing;
+            query.sweep = Fixed::from_raw(pushed.group == units::LandCollisionGroup::infantry ? 4 * eighth : 3 * eighth);
+        }
+        if (!a.valid) { c.search = LandContactSearch::no_route; return false; }
+        const PushFilter filter(*this, pushed, other, room, lanes);
+        query.filter = &filter;
+        const auto placement = land_find_open_position(grid, query);
+        if (placement.status == LandPlacementStatus::none) {
+            c.search = LandContactSearch::no_route; return false;
         }
         // As in the path-around: a lock that refuses the install is known before the search is charged (B2).
         for (const auto index : squad_members_[pushed.squad])
             if (state_.members[index].collision_lock != 0 && state_.members[index].collision_lock != other.object) {
                 c.search = LandContactSearch::install_rejected; return false;
             }
+        // WLPA-57: the body's own clear place resolves a walker's push without a route. Two idle bodies retry instead
+        // (#6115). The nearest ring lies a unit out.
+        if (a.length(a.sub(placement.position, pushed.position)) < Fixed::from_raw(Fixed::scale / 2)) {
+            c.search_succeeded = other.moving;
+            c.search = LandContactSearch::no_route; return false;
+        }
         LandPathRequest request;
-        request.entity = pushed.object; request.mask = query.mask; request.radius = query.radius;
+        request.entity = pushed.object; request.mask = query.mask; request.radius = query.footprint;
         request.occupation_width = terrain_width(pushed);
         request.start = pushed.position; request.end = placement.position;
         const auto nodes = static_cast<std::uint64_t>(grid.cells().size());
-        const auto room = std::numeric_limits<std::uint64_t>::max() - state_.contact_complexity;
-        state_.contact_complexity += std::min(nodes, room);
+        const auto unspent = std::numeric_limits<std::uint64_t>::max() - state_.contact_complexity;
+        state_.contact_complexity += std::min(nodes, unspent);
         c.charged_nodes += std::min(nodes, std::numeric_limits<std::uint64_t>::max() - c.charged_nodes);
         if (!contact_arena_) contact_arena_ = std::make_unique<LandPathArena>();
         auto route = LandPathService::plan(grid, *contact_arena_, request);
@@ -814,14 +1037,14 @@ core::Result<void> LandMovement::service_contacts(const LandOccupancy& grid,
     // installed; `initial` for a body that needs no run or cannot start one now, which the next service looks at again, since
     // the crusher may turn onto a leg that does threaten it; `no_action` when there was no place to run to.
     struct FleeFilter final : LandPlacementFilter {
-        const std::vector<Body>& bodies;
+        const LandMovement& movement;
         const Body& prey; const Body& crusher;
         Fixed room;
-        FleeFilter(const std::vector<Body>& all, const Body& runs, const Body& from, Fixed padded)
-            : bodies(all), prey(runs), crusher(from), room(padded) {}
+        FleeFilter(const LandMovement& all, const Body& runs, const Body& from, Fixed padded)
+            : movement(all), prey(runs), crusher(from), room(padded) {}
         [[nodiscard]] bool rejects(Vec2 at) const override {
-            for (const auto& other : bodies) {
-                if (&other == &prey || &other == &crusher || other.moving || other.squad == prey.squad) continue;
+            for (const auto& other : movement.bodies_) {
+                if (&other == &prey || &other == &crusher || other.moving || other.squad == prey.squad || movement.airborne(other)) continue;
                 Arithmetic a;
                 if (a.length(a.sub(at, other.position)) < a.add(other.radius, room) || !a.valid) return true;
             }
@@ -842,9 +1065,8 @@ core::Result<void> LandMovement::service_contacts(const LandOccupancy& grid,
         // The crusher is past it already.
         if (a.dot(a.sub(query.from, query.leg_start), a.sub(query.leg_end, query.leg_start)) <= zero || !a.valid) return LandContactState::initial;
         // WLPA-24: the padding against other bodies; the saved gap is the authored spacing times 20.
-        const auto spaced = a.mul(state_.members[prey.holder].gap, Fixed::from_ratio(3, 10).value());
-        const FleeFilter filter(bodies_, prey, crusher,
-            a.add(query.radius, std::max(spaced, Fixed::from_raw(query.radius.raw() / 4))));
+        const auto spacing = Fixed::from_raw(state_.members[prey.holder].gap.raw() / land_formation_spacing_scale);
+        const FleeFilter filter(*this, prey, crusher, a.add(query.radius, land_placement_padding(query.radius, spacing)));
         query.filter = &filter;
         if (!a.valid) return LandContactState::no_action;
         for (const auto index : squad_members_[prey.squad])
@@ -1029,6 +1251,10 @@ core::Result<void> LandMovement::service_contacts(const LandOccupancy& grid,
                 const auto& m = state_.members[member];
                 actor_progressed |= m.collision_speed > zero || m.state == LandWalkState::turning;
             }
+            // A lone body's container walks ahead of its turn in place until the lag holds it (WLPA-30). The rest of the turn is
+            // progress too, so the route is not released before the body has turned towards it (#12893).
+            else if (!route_squad.has_formation && squad_members_[route_index].size() == 1)
+                actor_progressed |= state_.members[squad_members_[route_index].front()].state == LandWalkState::turning;
             c.motion_observed |= actor_progressed;
             const bool owned = route_squad.temporary_first == c.first && route_squad.temporary_second == c.second;
             if (!owned || route_squad.temporary_next == route_squad.temporary_path.nodes.size()) {
@@ -1538,8 +1764,9 @@ core::Result<void> LandMovement::service_contacts(const LandOccupancy& grid,
         // WLPA-57: a moving body never pushes a hostile idle body aside (#6062); the pair goes on to retry and then the terminal rung.
         if (c.kind == LandContactKind::moving_stopped && !hostile(a, b)) {
             const auto mover = a.moving ? x : y, stopped = a.moving ? y : x;
-            if (!infantry_passing_walker(bodies_[mover], bodies_[stopped]) && push(c, stopped, mover)) {
-                c.state = LandContactState::infantry_push; return;
+            if (!infantry_passing_walker(bodies_[mover], bodies_[stopped])) {
+                if (push(c, stopped, mover)) { c.state = LandContactState::infantry_push; return; }
+                if (c.search_succeeded) { c.state = LandContactState::resolved; release(c); return; }
             }
         }
         // WLPA-57: after path-around and push fail, two soft classes go to repulsion (the mover walks on and the soldiers

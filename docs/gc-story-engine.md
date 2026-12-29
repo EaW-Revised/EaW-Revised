@@ -21,11 +21,19 @@ records what the engine runs today and the decisions it makes while rules are op
   refusal is also published once per reward type and reason as an `EAWR-STORY-0001` diagnostic. The applied rewards are
   `src/campaign/story_rewards_live.cpp`:
   - `SPAWN_HERO`, `UNIQUE_UNIT` (type, planet, count, default 1): units created for the owning player through the due-hero
-    placement path (`place_due_hero`, the original-type builder of the hero returns). Planet: the named planet's first
-    instance; when the galaxy has no such planet, the first planet the owner holds (ascending planet id; the enumeration order
-    is unverified, WST-U15, **interim**); the anchor gives way to the nearest planet the owner holds; an enemy fleet at that
-    orbit sends the unit to the nearest planet whose orbit has none. An event that names no planet is refused (a plot trigger
-    carries no object). Heroes of an AI owner reach its free store, and the human's 1.5 s flash is presentation: both are seams.
+    placement path (`place_due_hero`, the original-type builder of the hero returns).
+    The first instance of the named planet is the anchor. If that planet is absent, the anchor is the first planet the
+    player holds in ascending planet ID order (WST-U15, **interim**, order unverified). An event that names no planet
+    is refused because a plot trigger carries no object.
+    The unit goes to the anchor if the player keeps it, otherwise to the nearest planet the player keeps. The player
+    must own the planet now and also be its target owner when a control record exists. If no planet qualifies, the
+    reward is refused.
+    The station owner occupies the orbit regardless of fleets. Without a station, the first fleet in orbit order decides
+    (fleets that skip combat count only if all fleets skip combat). If another player occupies the chosen orbit, the unit
+    moves to the planet nearest the original anchor that the player keeps and whose orbit is empty or occupied by that
+    player. If none qualifies, the unit stays at the contested planet. Both searches use squared distance and break ties
+    in favor of the planet created last.
+    Heroes of an AI owner reach its free store, and the human's 1.5 s flash is presentation: both are seams.
   - `BUILDABLE_UNIT` (unlock type, lock type): the unlock removes the build lock and lists the type as unlocked, then the lock is
     listed; an absent or unresolved type skips its half. Then, for the faction named by `Good_Side_Name` only, the post-check:
     when no affiliated, initially locked, slicer-unlockable type at or below the current level is left off the unlocked list,
@@ -113,13 +121,26 @@ records what the engine runs today and the decisions it makes while rules are op
   the original counts them; an unpause never takes a pending battle's or an open battle summary's level. The player's play
   button ends a story pause too. In multiplayer no movie end is sent, so a chain that pauses and waits for a movie stays
   paused until a player resumes.
-- **Camera (WST-76).** `POSITION_CAMERA` (object, x,y,z offset), `SELECT_PLANET` (planet) and `ZOOM_OUT` are local screen
-  requests, never saved or hashed, for the plot owner's seat, or the local screen when no human holds that seat. The viewer moves
-  the galaxy camera (only x and y of the offset), selects the planet through the ordinary selection, or zooms out. An empty
-  `POSITION_CAMERA` object uses the event's `Reward_Position` (the origin without one). Not handled: objects that are no planet,
-  `SCROLL_CAMERA`, `ZOOM_IN`.
+- **Camera (WST-76, WST-142).** `POSITION_CAMERA` (object, x,y,z offset), `SELECT_PLANET` (planet), `ZOOM_OUT` and `ZOOM_IN`
+  are local screen requests, never saved or hashed, for the plot owner's seat, or the local screen when no human holds that seat.
+  The viewer moves the galaxy camera (only x and y of the offset), selects the planet through the ordinary selection, zooms out,
+  or zooms in on the selected planet. An empty `POSITION_CAMERA` object uses the event's `Reward_Position` (the origin without
+  one). Not handled: objects that are no planet, `SCROLL_CAMERA`.
+- **Fleet combining (WST-142).** `ENABLE_FLEET_COMBINE` is a request to the plot owner's HUD, like `LOCK_CONTROLS`: while it is
+  off, the HUD refuses the owner's fleet merges, its ground forces' lift-off into their planet's orbit and its landings on
+  planets it owns.
+- **Planet-selection lock (WST-147).** `LOCK_PLANET_SELECTION` is a request to the plot owner's HUD: while it holds, the
+  viewer's selection lock keeps the human from selecting planets (map, radar, summaries, hero buttons, next/previous own
+  planet), while drags, landings and ability drops go on.
+- **Tutorial player (WST-146).** `TUTORIAL_PLAYER` marks a galaxy player (saved, journaled): its galactic and battle
+  queue items take 5 s, and the local tutorial player gets no auto-resolve choice, no sandbox objectives and no time
+  buttons.
+- **Forced ability slot (WST-145).** `SHOW_SPECIAL_SLOT` is a request to the plot owner's HUD: the planet's display shows
+  the named ability slot at rest and during any drag until a plot clears it.
+- **Forced respawn (WST-143).** `FORCE_RESPAWN` makes every queued return of the hero type due now; the campaign's return
+  service brings the hero back at its next pass. It changes the return queue in a replay too.
 - **Not applied, declined by name.** `SET_HEALTH`,
-  `CHANGE_OWNER`, `FORCE_RESPAWN`, `STATISTIC_CHANGE`, the
+  `CHANGE_OWNER`, `STATISTIC_CHANGE`, the
   victory movie, other camera, dialog and sound rewards, `ENABLE_GALACTIC_REVEAL`, `SET_PLANET_VISIBILITY_LEVEL` and every other type outside the list above: the record is published
   with `refused: this reward type has no live owner yet`.
 - **Waiting rewards.** A step without a story service (a battle holds the galaxy, or returns) leaves the rewards and script calls of
@@ -192,7 +213,10 @@ movies, reports the end itself for the next step. A game without a human seat en
 - **The battle side (WST-45, WST-55).** A battle with a mission plot (a story battle or a corruption mission) in a solo game
   carries a story (the battle setup's `story` marker, replay tag 23). When its child is made the session builds the
   mission's plot for the local player with a copy of the flag table, and the child's script engine runs it each battle tick
-  (`StoryBattleRuntime`): the plot's first service follows the start of its Lua script (`Base_Definitions`, then `main`),
+  (`StoryBattleRuntime`): the plot's first service is on the battle's first tick (WST-11), whose script service starts
+  its Lua script (`Base_Definitions`, then `main`); the trigger calls of that tick (its service's, then those of its
+  `Story_Event` notices) and an Escape wait for the second tick and follow the script's first pump there, which is tested
+  and stamped at mode time 0 like the original's first pump,
   `Story_Event` and the plot API reach the plot in the scripts' command order, the triggered events call the script's
   `Story_Event_Trigger`, and the decided battle sends `STORY_VICTORY` for the winner's faction. The script itself is paced
   like any engine-serviced script (L-29, WST-54): its threads run only on a pump, which comes when it has a numeric
@@ -202,8 +226,9 @@ movies, reports the end itself for the next step. A game without a human seat en
   Escape come first, then the pump, then the plot's own service and the calls it asks for.
   - The original checks the elapsed events before the pump (WST-11), but an elapsed clock there starts at the event's
     first check (WST-12), one service after ours, which starts when the event becomes active. So a trigger they fire
-    reaches the same pump in both. The mission's Begin event (`STORY_ELAPSED` 0) arrives after the first pump has entered
-    the state machine's first state, and the Begin state starts with the pump 0.2 s later.
+    reaches the same pump in both. The mission's Begin event (`STORY_ELAPSED` 0) fires on the battle's first tick, as in the
+    original's mode frame 1; its call arrives after the first pump has entered the state machine's first state, and the
+    Begin state starts with the next pump, on frame 6 as in the original.
   - Retail, M09 Carida: the Begin state's spawns appear at frames 6 and 7, after the Empire AI's first sweep proposals at
     frames 0 to 5.
   - Our elapsed clock starting at activation is a known difference for the galactic plots too (one service early);
@@ -211,7 +236,8 @@ movies, reports the end itself for the next step. A game without a human seat en
 
   Of the plot's rewards, `VICTORY`, `ENABLE_VICTORY` and `DISABLE_RETREAT` become story commands on the battle world (the victory waits of WGS-18/32
   and the story-forced victory of WGS-130, and the tutorial's retreat refusal), the text, speech and objective rewards go to
-  the battle presentation (`verb_story_presentation`). The speech lines join the battle's own speech queue, which the
+  the battle presentation (`verb_story_presentation`; `ENABLE_OBJECTIVE_DISPLAY` too). An ordinary battle runs the battle objectives
+  plot the same way without being a story battle (WGT-31). The speech lines join the battle's own speech queue, which the
   battle's audio plays and reports line by line (`StoryBattleSpeechDone`, WST-121); Escape during the battle's story
   cinematic reaches the script's `Story_Handle_Esc` (`StoryEscape`, WST-122). The plot's state is saved with the child's
   script engine.
@@ -237,7 +263,9 @@ movies, reports the end itself for the next step. A game without a human seat en
   places is loaded for the lookups only when the tables hold it as a unit anyway (a damageable prop, say); then a story
   battle on another map finds it, and its own map keeps it as its placed object. A story battle's replay loads the same list.
   `FogOfWar.Reveal` and its `Undo_Reveal` hold and release a circle of fog cells for the player (V-25, space-visibility.md);
-  `Enable_As_Actor` and `Select_Object` are checked and noted but have no effect yet; `Cancel_Fast_Forward` and
+  `Select_Object` is checked and noted but has no effect yet; `Enable_As_Actor` finds a computer side's battle AI always
+  kept, notes that it creates none for another player with an AI player type, and refuses a player without a type (TL-27,
+  foc-tactical-ai.md); `Cancel_Fast_Forward` and
   `Mark_Parent_Mode_Object_For_Death` have nothing to act on in a battle.
 - **The end of a story battle (WST-51, WST-62, WST-114).** The plot's flags come back to the one flag table; a mission the
   local player did not win sends `STORY_MISSION_LOST` with the plot's name to the galactic plots; a linked battle, whose
@@ -332,8 +360,9 @@ movies, reports the end itself for the next step. A game without a human seat en
   makes of it (CGS-09), so a base clears neither a ground structure that also has the orbital behaviour nor a structure that a
   squadron holds. The planet is still neutral then; the multiplayer
   campaign heroes follow at planets that have their owners (WGS-14). Whether a hero was created is decided again at its own turn;
-  all that a created hero's record made is told, also what a later hero cleared. Nothing of this is saved: a load or a replay
-  walks the same plan. `STORY_DESTROY`
+  all that a created hero's record made is told, also what a later hero cleared. When the object budget cut the start off, the
+  walk ends at the first record that was left out (`first_omitted_start_record` in the setup), so bases and structures listed
+  after the cut are not told. Nothing else of this is saved: a load or a replay walks the same plan. `STORY_DESTROY`
   runs from the battle-loss commit (tactical return and auto-resolve): each lost object is announced after the commit in
   ascending object id, once for its type and once more for the original type when they differ
   (`set_loss_story_handler`). The world hooks are installed only when a loaded plot holds one of these events, so other games

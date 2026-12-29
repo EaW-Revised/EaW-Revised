@@ -164,6 +164,65 @@ void test_complete_replay_and_workers() {
     expect(completes == 2, "both complete commands round-trip through the replay");
 }
 
+// #13444: the standing form of `complete`. From the tick after the switch every build of the issuer finishes at once, one entry
+// per queue and tick, with no further command; the other side's builds and a build after `off` take their normal time.
+tactical::PlayerCommand instant_build(const std::uint64_t tick, const tactical::PlayerId issuer, const std::uint64_t sequence,
+    const std::uint32_t value) {
+    tactical::PlayerCommand command{{tick, issuer, sequence}, {}, tactical::BattleCheatPayload{tactical::BattleCheatKind::instant_build, value, 0}};
+    command.debug = true;
+    return command;
+}
+
+void test_instant_build() {
+    std::vector<std::vector<std::string>> hashes;
+    for (const unsigned workers : {1U, 2U, 4U, 8U}) {
+        auto world = debug_session();
+        if (!world) return;
+        expect(static_cast<bool>(world->submit(instant_build(0, human, 0, 1)))
+            && static_cast<bool>(world->submit(buy(10, human, 1, human_station, ship_type)))
+            && static_cast<bool>(world->submit(buy(10, human, 2, human_station, ship_type)))
+            && static_cast<bool>(world->submit(buy(10, human, 3, human_station, queued_upgrade)))
+            && static_cast<bool>(world->submit(buy(10, ai, 0, ai_station, ship_type)))
+            && static_cast<bool>(world->submit(instant_build(20, human, 4, tactical::battle_cheat_flip)))
+            && static_cast<bool>(world->submit(buy(30, human, 5, human_station, ship_type))), "the instant build script submits");
+        const eawr::platform::ThreadWorkerAdapter executor(workers);
+        std::vector<std::string> row;
+        while (world->completed_tick() < 40) {
+            const auto stepped = world->step(executor);
+            expect(static_cast<bool>(stepped), "the instant build script steps");
+            if (!stepped) return;
+            row.push_back(stepped.value().state_sha256);
+            const auto* account = ledger(*world, human);
+            if (world->completed_tick() == 11)
+                expect(account->pool.size() == 1 && account->queues[0].size() == 1 && account->completed.size() == 1,
+                    "the front of each queue finishes in the tick it is bought");
+            if (world->completed_tick() == 12)
+                expect(account->pool.size() == 2 && account->queues[0].empty(), "the next entry finishes one tick later");
+        }
+        expect(ledger(*world, ai)->pool.empty() && ledger(*world, ai)->queues[0].size() == 1, "the other side builds at its normal pace");
+        expect(world->debug_use().instant_build.empty() && ledger(*world, human)->pool.size() == 2
+            && ledger(*world, human)->queues[0].size() == 1, "after the flip off a build takes its normal time again");
+        const auto records = world->debug_use_records(0, 4);
+        expect(records.size() == 2 && records.front().verb == "instantbuild" && records.front().accepted, "both switches are announced");
+        hashes.push_back(std::move(row));
+        const auto bytes = tactical::write_replay(world->record());
+        const auto parsed = bytes ? tactical::parse_replay(bytes.value()) : eawr::core::Result<tactical::TacticalReplay>::failure({});
+        expect(parsed && parsed.value() == world->record(), "the switch survives the replay format");
+    }
+    for (std::size_t index = 1; index < hashes.size(); ++index)
+        expect(hashes[index] == hashes[0], "instant build gives the same hashes at 1/2/4/8 workers");
+
+    // A side the computer plays gains nothing from a switch that is on for it.
+    auto played = debug_session();
+    if (!played) return;
+    const auto policy = played->economy().player_at(ai, 0);
+    expect(policy && policy->ai, "the fixture's second side is an AI");
+    expect(static_cast<bool>(played->submit(instant_build(0, ai, 0, 1)))
+        && static_cast<bool>(played->submit(buy(10, ai, 1, ai_station, ship_type))), "the AI side's switch submits");
+    step_to(*played, 20);
+    expect(ledger(*played, ai)->pool.empty() && ledger(*played, ai)->queues[0].size() == 1, "an AI's builds keep their normal time");
+}
+
 } // namespace
 
 void test_battle_complete() {
@@ -173,6 +232,7 @@ void test_battle_complete() {
     test_complete_nothing_pending();
     test_complete_refusals();
     test_complete_replay_and_workers();
+    test_instant_build();
 }
 
 } // namespace economy_test_support

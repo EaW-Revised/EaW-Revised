@@ -113,11 +113,11 @@ core::Result<Input> decode_input(const checkpoint::Checkpoint& saved) {
     return core::Result<Input>::success(std::move(input));
 }
 std::optional<LiveSaveCampaign> save_campaign(const LiveSaveOptions& options,
-    const gc::GalacticSetup& setup, const gc::SeatId seat) {
+    const std::span<const gc::Seat> seats, const gc::SeatId seat) {
     if (!options.campaign) return std::nullopt;
     const auto& source = *options.campaign;
-    const auto row = std::find_if(setup.seats.begin(), setup.seats.end(), [&](const auto& s) { return s.seat_id == seat; });
-    if (row == setup.seats.end()) return std::nullopt;
+    const auto row = std::find_if(seats.begin(), seats.end(), [&](const auto& s) { return s.seat_id == seat; });
+    if (row == seats.end()) return std::nullopt;
     const auto faction = std::find_if(source.factions.begin(), source.factions.end(),
         [&](const auto& f) { return f.player == row->player; });
     if (faction == source.factions.end() || faction->name.empty()) return std::nullopt;

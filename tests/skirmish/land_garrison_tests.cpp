@@ -210,6 +210,55 @@ std::optional<LandMovingSquad> squad_of(const TacticalSession& session, const si
     return std::nullopt;
 }
 
+void hidden_script_switch(const bool capture_switch) {
+    const sim::InlineExecutor serial;
+    auto fx = bunker_fixture(1, entrant_rule(1), host_rule(5, 100, 40), false);
+    fx.tables.fog = take(skirmish::land_fog_rules(fx.field.terrain->width(), fx.field.terrain->height(),
+        fx.field.terrain->spacing(), whole(20), whole(6)));
+    SensorProfile sensor;
+    sensor.type_id = squad_member; sensor.reveal_range = whole(60);
+    fx.tables.sensors.push_back(sensor);
+    const auto enter = [&](const bool disabled) {
+        auto session = take(TacticalSession::create(fx.initial, fx.tables));
+        std::uint64_t sequence = 1;
+        for (const auto& member : session.land_movement()->members()) {
+            const CommandPayload payload = capture_switch ? CommandPayload{ScriptCaptureDisablePayload{disabled}}
+                : CommandPayload{ScriptEnableBehaviorPayload{script_behavior_reveal, !disabled}};
+            must(session.submit({{0, 1, sequence++}, {member.object}, payload}));
+        }
+        must(session.submit({{1, 1, sequence}, {1}, LandGarrisonPayload{fx.host, 0}}));
+        testing::require(run_until(session, serial, 700, [&] { return !live(session, 1); }), "the squad enters");
+        for (int i = 0; i < 300; ++i) take(session.step(serial));
+        return session;
+    };
+    auto off = enter(true);
+    auto on = enter(false);
+    expect(take(off.step(serial)).state_sha256 != take(on.step(serial)).state_sha256,
+        capture_switch ? "hidden capture switch affects the state hash" : "hidden reveal switch affects the state hash");
+    expect(take(off.save_land_checkpoint_state()) != take(on.save_land_checkpoint_state()),
+        "the land checkpoint distinguishes hidden script switches");
+
+    auto loaded = take(checkpoint::load_tactical_checkpoint(checkpoint_bytes(off),
+        checkpoint::tactical_identities(fx.initial.content_identity), factory(fx.tables), serial));
+    for (auto* session : {&off, &loaded.session})
+        must(session->submit({{session->completed_tick(), 1, 50}, {fx.host}, LandUnloadPayload{0, true}}));
+    bool same_hashes = true;
+    for (int i = 0; i < 700; ++i) {
+        if (i == 30) for (auto* session : {&off, &loaded.session})
+            must(session->submit({{session->completed_tick(), 1, 51}, {1}, MovePayload{{whole(1000), whole(600), {}}}}));
+        if (take(off.step(serial)).state_sha256 != take(loaded.session.step(serial)).state_sha256) same_hashes = false;
+    }
+    expect(same_hashes, capture_switch ? "capture switch survives unloading and walking"
+                                      : "reveal switch survives unloading and walking");
+    for (const auto* session : {&off, &loaded.session}) {
+        testing::require(live(*session, 1) && !session->land_movement()->members().empty(), "the squad exits");
+        const auto place = session->unit_state(session->land_movement()->members().front().object)->position;
+        expect(place.x > whole(900), "the squad walks away from the bunker");
+        expect(session->fog_cells()->revealed(0, place) == capture_switch,
+            "only disabling reveal keeps the new position fogged");
+    }
+}
+
 // G-03: the cost is the container's value, charged per entering squad (never per company or per member), and pending entrants
 // reserve nothing: the squad that arrives when the host is full is cleared and keeps standing where it is.
 void capacity_contracts() {
@@ -235,6 +284,12 @@ void capacity_contracts() {
         expect(passengers.size() == 2 && passengers[0].host == fx.host && passengers[1].host == fx.host
             && passengers[0].entrant != passengers[1].entrant && passengers[0].slots == 2 && passengers[1].slots == 2,
             "G-03: six bodies give two passenger cards occupying four slots");
+        const auto loaded = take(checkpoint::load_tactical_checkpoint(checkpoint_bytes(session),
+            checkpoint::tactical_identities(fx.initial.content_identity), factory(fx.tables), serial));
+        const auto again = loaded.session.snapshot()->land_passengers();
+        expect(std::equal(again.begin(), again.end(), passengers.begin(), passengers.end(), [](const auto& a, const auto& b) {
+            return a.host == b.host && a.entrant == b.entrant && a.type == b.type && a.slots == b.slots && a.owner == b.owner;
+        }), "G-05: the first snapshot after a load names the passengers");
         expect(hidden_count(session, {1, 2, 3}) == 2 && carried(session, fx.host) == 6,
             "G-03: a two-slot squad uses two slots; four of five are used and the third squad does not fit");
     }
@@ -313,6 +368,24 @@ void ally_host_contracts() {
         expect(passengers.size() == 2 && passengers[0].entrant == 2 && passengers[1].entrant == 1
             && passengers[0].owner == 1 && passengers[1].owner == 1,
             "LC-98: occupants are published newest first, with their owner");
+    }
+    {
+        // #13622 (WTA-46): an occupant's maximum is its own, so an untouched squad of a scaled player shows full health.
+        auto fx = bunker_fixture(1, entrant_rule(1), host_rule(5, 100, 40), false);
+        DurabilityProfile health;
+        health.type_id = squad_member; health.max_hull = whole(40); health.allow_diminishing_firepower = false;
+        fx.tables.durability.profiles.insert(fx.tables.durability.profiles.begin(), health);
+        fx.tables.durability.difficulty = {{1, Fixed::from_ratio(1, 2).value()}};
+        auto session = take(TacticalSession::create(fx.initial, fx.tables));
+        must(session.submit({{0, 1, 1}, {1}, LandGarrisonPayload{fx.host, 0}}));
+        expect(run_until(session, serial, 700, [&] { return !live(session, 1); }), "WTA-46: the scaled squad boards");
+        const auto passengers = session.snapshot()->land_passengers();
+        expect(passengers.size() == 1 && !passengers[0].bodies.empty()
+            && std::all_of(passengers[0].bodies.begin(), passengers[0].bodies.end(), [&](const auto& body) {
+                const auto* profile = fx.tables.durability.find(body.type);
+                return profile != nullptr && body.max_hull > Fixed{} && body.max_hull < profile->max_hull
+                    && body.hull == body.max_hull;
+            }), "WTA-46: an untouched occupant is at its own scaled maximum");
     }
 }
 
@@ -473,6 +546,45 @@ void fade_contracts() {
         if (tick > 60) roundtrip(session, fx, serial, "G-05: a walking or fading entrant restores byte for byte");
     }
     expect(!live(session, 1), "G-05: the restored session still completes the entrance");
+}
+
+// LC-38 (legacy #12467): a squad walking to bunker A takes one order for bunker B, which replaces the walk; the enter pointer
+// shows over B meanwhile. A refused second order (a vehicle-only host C) leaves the walk to A as it was, and an order for A
+// again only renews it.
+void second_host_contracts() {
+    const sim::InlineExecutor serial;
+    constexpr TypeId vehicle_bunker = 23;
+    auto fx = bunker_fixture(1, entrant_rule(1), host_rule(2, 100, 40), false);
+    const auto a = fx.host, b = fx.host + 1, c = fx.host + 2;
+    auto second = fx.initial.units.back();
+    second.entity_id = b; second.position = {whole(500), whole(600), {}};
+    auto third = second;
+    third.entity_id = c; third.type_id = vehicle_bunker; third.position = {whole(300), whole(600), {}};
+    fx.initial.units.push_back(second);
+    fx.initial.units.push_back(third);
+    fx.tables.land.static_objects.push_back(vehicle_bunker);
+    for (const auto id : {b, c}) { LandOccupation body; body.object = id; fx.tables.land.occupations.push_back(body); }
+    fx.tables.land.garrisons.push_back({vehicle_bunker, host_rule(5, 100, 40, false, "Vehicle")});
+    const std::vector<sim::EntityId> squad{1};
+    const auto walk_then = [&](const sim::EntityId next, const char* message) {
+        auto session = take(TacticalSession::create(fx.initial, fx.tables));
+        must(session.submit({{0, 1, 1}, squad, LandGarrisonPayload{a, 0}}));
+        for (int i = 0; i < 30; ++i) static_cast<void>(take(session.step(serial)));
+        expect(live(session, 1) && carried(session, a) == 0, "LC-38: the squad is still walking to A");
+        const bool offered = session.land_garrison_pointer(1, next, squad) == LandGarrisonPointer::enter;
+        expect(offered == (next != c), message);
+        must(session.submit({{session.completed_tick(), 1, 2}, squad, LandGarrisonPayload{next, 0}}));
+        static_cast<void>(take(session.step(serial)));
+        roundtrip(session, fx, serial, "LC-38: the walk a second order leaves restores byte for byte");
+        expect(run_until(session, serial, 1500, [&] { return !live(session, 1); }), "LC-38: the squad enters a host");
+        return std::pair{carried(session, a), carried(session, b)};
+    };
+    const auto to_b = walk_then(b, "LC-38: the enter pointer shows over B while the squad walks to A");
+    expect(to_b.first == 0 && to_b.second > 0, "LC-38: the squad enters the bunker it was sent to last");
+    const auto refused = walk_then(c, "LC-37: a vehicle-only host offers no entry to the walking squad");
+    expect(refused.first > 0, "LC-38: a refused second order leaves the walk to A untouched");
+    const auto again = walk_then(a, "LC-38: the enter pointer shows over A again while the squad walks to it");
+    expect(again.first > 0 && again.second == 0, "LC-38: a second order for the same host still ends inside it");
 }
 
 Fixture transport_fixture() {
@@ -752,15 +864,22 @@ void member_slope_contracts() {
         const auto ground = fx.tables.land_terrain->height_at(initial.position.x, initial.position.y).value();
         expect((length ? initial.rotation.y < Fixed{} : initial.rotation.y == Fixed{})
             && (width ? initial.rotation.x > Fixed{} : initial.rotation.x == Fixed{})
-            && initial.position.z.raw() == ground.raw() + whole(raised + lift).raw(), message);
+            && initial.position.z.raw() == ground.raw() + whole(lift).raw(), message);
         static_cast<void>(take(session.step(serial)));
         expect(session.unit_state(host)->rotation == initial.rotation && session.unit_state(host)->position == initial.position,
             "slope does not accumulate at rest");
         roundtrip(session, fx, serial, "the tilted physical pose survives restore");
+        if (!raised) return;
+        must(session.submit({{session.completed_tick(), 1, 1}, {2}, MovePayload{{whole(900), whole(300), {}}}}));
+        expect(run_until(session, serial, 200, [&] { return transport_host(session).hover == whole(raised); }),
+            "LR13-26: the first move raises the walker");
+        const auto up = session.unit_state(host).value();
+        const auto base = fx.tables.land_terrain->height_at(up.position.x, up.position.y).value();
+        expect(up.position.z.raw() == base.raw() + whole(raised + lift).raw(), "hover clearance stacks with terrain lift");
     };
     check(40, 20, 0, 2, "tracked tank pitches and rolls");
     check(80, 40, 0, 4, "long wheeled chassis uses its own longitudinal span");
-    check(40, 40, 7, 2, "hover clearance stacks with terrain lift");
+    check(40, 40, 7, 2, "a hovering walker stands on the slope before its first move");
     check(40, 0, 0, 2, "zero-width walker pitches without rolling");
     check(0, 0, 0, 0, "infantry without sampling spans stays upright");
     check(0, 40, 0, 0, "modded width-only body rolls without lift");
@@ -820,6 +939,19 @@ void member_clearance_contracts() {
     // LR6-21: without an order a flyer stays put; after a move it keeps flying around its end point.
     // As the stock speeder, a single object without a team; a generic team's members do not loiter.
     auto wing_fx = fx;
+    {
+        LandMovingMember slowing;
+        slowing.profile.maximum_speed = whole(60);
+        slowing.profile.deceleration = whole(300);
+        const auto step = land_flight_step(slowing, whole(90), {});
+        expect(step && step->speed == whole(80)
+            && std::abs(step->distance.raw() - Fixed::from_ratio(85, 30).value().raw()) <= 2,
+            "MV-13: a lower flight speed uses the braking ramp through the frame");
+        const auto partial = land_flight_step(slowing, whole(65), {});
+        expect(partial && partial->speed == whole(60)
+            && std::abs(partial->distance.raw() - Fixed::from_ratio(245, 120).value().raw()) <= 2,
+            "MV-13: braking ends partway through the frame and the rest cruises");
+    }
     wing_fx.tables.land.flight_expansion = whole(75);
     auto& craft = wing_fx.tables.land.companies.back().company;
     craft.team_locomotor.clear();
@@ -908,6 +1040,52 @@ void member_clearance_contracts() {
     fighter.company.locomotion.front().flight_lift = whole(2);
     fighter.company.locomotion.front().strafe_distance = whole(300);
     strike_fx.tables.land.companies.back().company.locomotion.front().prepare_strafe_height = whole(150);
+    {
+        LandMovingMember pilot;
+        pilot.profile = fighter.members.front().locomotion;
+        const auto below = land_flight_step(pilot, whole(234), whole(39));
+        const auto boundary = land_flight_step(pilot, whole(234), whole(40));
+        expect(below && below->speed == whole(234) && boundary && boundary->speed == whole(229),
+            "LR6-18: the speed search starts at 40 units and brakes at the authored rate");
+
+        // Three independent flyers at 84-unit intervals fly to one point.
+        // Their path lengths of 130, 155 and 212 (rounded) require four,
+        // three and one speed reductions, respectively.
+        auto trio = strike_fx;
+        auto& wing = trio.tables.land.companies.back();
+        wing.formation_spacing = whole(4);
+        wing.members.resize(3, fighter.members.front());
+        wing.company.members.resize(3, fighter.company.members.front());
+        wing.company.locomotion.resize(3, fighter.company.locomotion.front());
+        auto game = take(TacticalSession::create(trio.initial, trio.tables));
+        std::vector<sim::EntityId> pilots;
+        for (const auto& member : game.land_movement()->members()) {
+            if (!member.flying()) continue;
+            pilots.push_back(game.land_movement()->squads()[member.squad].object);
+        }
+        expect(pilots.size() == 3, "LR6-18: the wing expands into three flyers");
+        must(game.submit({{0, 1, 1}, pilots, MovePayload{{whole(630), whole(300), {}}}}));
+        const auto speeds = [&] {
+            std::vector<double> values;
+            for (const auto& member : game.land_movement()->members())
+                if (member.flying()) values.push_back(static_cast<double>(member.speed.raw()) / Fixed::scale);
+            return values;
+        };
+        for (int tick = 0; tick < 26; ++tick) static_cast<void>(take(game.step(serial)));
+        const auto cruise = speeds();
+        expect(cruise.size() == 3 && std::abs(cruise[0] - 153.5274) < .001
+            && std::abs(cruise[1] - 170.586) < .001 && std::abs(cruise[2] - 210.6) < .001,
+            "LR6-18: each short move retains the limit for its own original distance");
+        bool braking = false;
+        for (int tick = 0; tick < 150; ++tick) {
+            static_cast<void>(take(game.step(serial)));
+            const auto& lead = transport_host(game);
+            if (squad_of(game, 2)->order == LandMoveOrder::reached && lead.speed > whole(60) && lead.speed < whole(150))
+                braking = true;
+        }
+        expect(braking && speeds() == std::vector<double>{60, 60, 60},
+            "LR6-18: the wing brakes into recovery and all three continue at loiter speed");
+    }
     UnitState enemy; enemy.entity_id = 3; enemy.type_id = squad_company; enemy.owner = 2;
     enemy.position = {whole(700), whole(300), {}};
     strike_fx.initial.units.push_back(enemy);
@@ -927,24 +1105,65 @@ void member_clearance_contracts() {
     aircraft.type_id = vehicle_member;
     aircraft.max_attack_distance = whole(100);
     strike_fx.tables.combat.profiles.push_back(aircraft);
+    {
+        auto scene = strike_fx;
+        scene.initial.units.back().position.x = whole(630);
+        scene.tables.land.companies.front() = infantry_binding(squad_company, squad_member, "synthetic-company", 1);
+        scene.tables.combat.profiles.front().ranged_target_z_adjust = whole(30);
+        auto game = take(TacticalSession::create(scene.initial, scene.tables));
+        sim::EntityId victim{};
+        for (const auto& member : game.land_movement()->members())
+            if (game.land_movement()->squads()[member.squad].object == enemy.entity_id) victim = member.object;
+        const auto initial_z = game.unit_state(victim).value().position.z;
+        must(game.submit({{0, 1, 1}, {2}, AttackPayload{enemy.entity_id, attack_hull}}));
+        must(game.submit({{0, 2, 1}, {enemy.entity_id}, MovePayload{{whole(900), whole(300), {}}}}));
+        for (int tick = 0; tick < 27; ++tick) {
+            if (tick == 12) roundtrip(game, scene, serial, "LR6-18: restore the original approach length during acceleration");
+            const auto height = game.unit_state(victim)->position.z;
+            static_cast<void>(take(game.step(serial)));
+            const auto& plane = transport_host(game);
+            expect(plane.strafe_leg == LandStrafeLeg::inbound && plane.strafe_height == height,
+                "LR6-18: follow the target up the slope without its ranged adjustment");
+        }
+        const auto& plane = transport_host(game);
+        expect(plane.strafe_height > initial_z
+            && std::abs(static_cast<double>(plane.speed.raw()) / Fixed::scale - 153.5274) < .001,
+            "LR6-18: a close attack retains the short path limit while the target moves uphill");
+    }
     auto strike = take(TacticalSession::create(strike_fx.initial, strike_fx.tables));
     const auto striker = transport_host(strike).object;
     must(strike.submit({{0, 1, 1}, {2}, AttackPayload{enemy.entity_id, attack_hull}}));
     last = strike.unit_state(striker)->position;
     const auto anchored = squad_of(strike, 2)->position;
+    int approaches = 0, extensions = 0;
+    auto leg = LandStrafeLeg::none;
     for (int tick = 1; tick <= 300; ++tick) {
         static_cast<void>(take(strike.step(serial)));
+        const auto& plane = transport_host(strike);
+        const auto& movement = *strike.land_movement();
+        const auto index = static_cast<std::size_t>(&plane - movement.members().data());
+        const auto& cue = movement.member_motion_inputs()[index];
+        expect(cue.flight_path_started == (leg != plane.strafe_leg) && !cue.recovery_started,
+            "SND-46: exactly one start on approach, straight extension and return, independent of bank");
+        leg = plane.strafe_leg;
+        if (cue.flight_path_started && leg == LandStrafeLeg::inbound) ++approaches;
+        if (cue.flight_path_started && leg == LandStrafeLeg::outbound) ++extensions;
         expect(squad_of(strike, 2)->position == anchored, "LR6-18, LC-29: the attack order does not walk a strafing squad's anchor");
         const auto now = strike.unit_state(striker)->position;
         if (tick <= 27) {
             const auto travel = std::hypot(static_cast<double>(now.x.raw() - last.x.raw()),
                 static_cast<double>(now.y.raw() - last.y.raw())) / Fixed::scale;
-            // The arc chord is slightly shorter than the commanded stride.
-            const auto stride = std::min(7.8, 0.3 * tick);
+            // MV-13. Displacement integrates the ramp. Speed at frame end
+            // is higher than the frame average up to the cruise node.
+            // The 200-unit approach admits two reductions to 189.54.
+            const auto stride = std::min(189.54 / 30, 0.3 * (tick - 0.5));
             expect(std::abs(travel - stride) < 0.02, "LR6-18: accelerate from rest to attack speed");
+            expect(std::abs(static_cast<double>(plane.speed.raw()) / Fixed::scale - std::min(189.54, 9.0 * tick)) < .001,
+                "LR6-18: retain terminal speed across ticks");
         }
         last = now;
     }
+    expect(approaches >= 3 && extensions >= 2, "SND-46: repeated passes request both paths");
     int passes = 0, aimed = 0;
     std::vector<double> clearances;
     bool inside = false, stayed = true, climbed = false;
@@ -972,7 +1191,104 @@ void member_clearance_contracts() {
     expect(clearances.size() > 20 && clearances[clearances.size() / 2] < 90,
         "LR6-15: repeated passes descend toward hover height within 50 units of the target");
     expect(aimed > 225, "LR6-18: and heads at the target on the way in");
-    roundtrip(strike, strike_fx, serial, "LR6-18: a flyer in its attack run restores without new saved fields");
+    roundtrip(strike, strike_fx, serial, "LR6-18: a flyer restores the committed attack leg and height");
+
+    // A structure has no movement member. Its soft radius differs from
+    // both hard extents, and the ramp separates the two centres in Z.
+    {
+        auto scene = strike_fx;
+        auto& building = scene.initial.units.back();
+        building.type_id = bunker_type;
+        building.position = {whole(700), whole(450), whole(35)};
+        scene.tables.land.static_objects.push_back(bunker_type);
+        LandOccupation occupation; occupation.object = building.entity_id;
+        scene.tables.land.occupations.push_back(occupation);
+        auto health = body_health; health.type_id = bunker_type;
+        scene.tables.durability.profiles.push_back(health);
+        auto target = body; target.type_id = bunker_type;
+        scene.tables.combat.profiles.insert(scene.tables.combat.profiles.begin() + 1, target);
+        scene.tables.combat.footprints.push_back({bunker_type, whole(60), whole(40), whole(20), {}, {}});
+        auto game = take(TacticalSession::create(scene.initial, scene.tables));
+        const auto heading = transport_host(game).facing;
+        const auto start = game.unit_state(transport_host(game).object)->position;
+        const auto end = game.unit_state(building.entity_id)->position;
+        const auto units = [](Fixed value) { return static_cast<double>(value.raw()) / Fixed::scale; };
+        const double dx = units(end.x) - units(start.x), dy = units(end.y) - units(start.y);
+        const auto factor = 60.0 / std::hypot(dx, dy, units(end.z) - units(start.z));
+        must(game.submit({{0, 1, 1}, {2}, AttackPayload{building.entity_id, attack_hull}}));
+        for (int tick = 0; tick < 26; ++tick) {
+            static_cast<void>(take(game.step(serial)));
+            const auto& plane = transport_host(game);
+            expect(plane.facing == heading, "MV-13: finish the straight departure before banking");
+            expect(std::abs(units(plane.terrain_target.x) - units(end.x) - factor * dx) < 0.001
+                && std::abs(units(plane.terrain_target.y) - units(end.y) - factor * dy) < 0.001,
+                "LR6-18: commit one soft radius beyond the structure along the original spatial bearing");
+        }
+    }
+
+    // The target moves by more than a frame of flight. Its motion cannot
+    // retract a leg already sent across the ground squad.
+    auto moving = take(TacticalSession::create(strike_fx.initial, strike_fx.tables));
+    must(moving.submit({{0, 1, 1}, {2}, AttackPayload{enemy.entity_id, attack_hull}}));
+    for (int tick = 0; tick < 120 && transport_host(moving).strafe_leg != LandStrafeLeg::outbound; ++tick)
+        static_cast<void>(take(moving.step(serial)));
+    const auto departure = transport_host(moving).terrain_target;
+    const auto departure_height = transport_host(moving).strafe_height;
+    const auto prior_target = squad_of(moving, enemy.entity_id)->position;
+    must(moving.submit({{moving.completed_tick(), 2, 1}, {enemy.entity_id}, MovePayload{{whole(500), whole(300), {}}}}));
+    for (int tick = 0; tick < 22; ++tick) {
+        static_cast<void>(take(moving.step(serial)));
+        const auto& plane = transport_host(moving);
+        expect(plane.strafe_leg == LandStrafeLeg::outbound && plane.terrain_target == departure
+            && plane.strafe_height == departure_height,
+            "LR6-18: a moving ground squad cannot pull the outbound waypoint back");
+    }
+    expect(squad_of(moving, enemy.entity_id)->position.x < prior_target.x,
+        "LR6-18: the ground squad moved during the extension");
+    const auto stop_point = transport_host(moving).position;
+    must(moving.submit({{moving.completed_tick(), 1, 2}, {2}, StopPayload{}}));
+    static_cast<void>(take(moving.step(serial)));
+    expect(transport_host(moving).strafe_leg == LandStrafeLeg::none && squad_of(moving, 2)->position == stop_point
+        && transport_host(moving).terrain_target != departure, "LR6-18: Stop centers recovery on the aircraft");
+
+    auto divided = wing_fx;
+    auto barrier = ramp;
+    for (std::size_t row = 0; row < barrier.height; ++row) barrier.passability[row * barrier.width + 30] = 0;
+    divided.tables.land_terrain = std::make_shared<const LandTerrain>(take(LandTerrain::build(barrier)));
+    auto crossing = take(TacticalSession::create(divided.initial, divided.tables));
+    must(crossing.submit({{0, 1, 1}, {2}, MovePayload{{whole(700), whole(300), {}}}}));
+    must(crossing.submit({{10, 1, 2}, {2}, MovePayload{{whole(740), whole(300), {}}}}));
+    int starts = 0;
+    for (int tick = 0; tick < 240; ++tick) {
+        static_cast<void>(take(crossing.step(serial)));
+        const auto& movement = *crossing.land_movement();
+        const auto index = static_cast<std::size_t>(&transport_host(crossing) - movement.members().data());
+        if (movement.member_motion_inputs()[index].flight_path_started) ++starts;
+    }
+    expect(starts == 2 && squad_of(crossing, 2)->position.x == whole(740),
+        "LR6-18, SND-46: the aircraft crosses a closed ground strip and a redirect starts a new path");
+
+    // The same pass with an intersecting roof, a clear parallel roof and
+    // an ordinary ground obstacle. Only the first changes altitude.
+    const auto overflight = [&](int y, bool tracked) {
+        auto scene = strike_fx;
+        UnitState roof;
+        roof.entity_id = 4; roof.type_id = bunker_type; roof.owner = 1;
+        roof.position = {whole(680), whole(y), whole(34)};
+        scene.initial.units.push_back(roof);
+        scene.tables.land.static_objects.push_back(bunker_type);
+        LandOccupation occupation; occupation.object = roof.entity_id;
+        scene.tables.land.occupations.push_back(occupation);
+        if (tracked) scene.tables.land.flight_obstacles[bunker_type] = {whole(50), whole(45), whole(150)};
+        auto game = take(TacticalSession::create(scene.initial, scene.tables));
+        const auto id = transport_host(game).object;
+        must(game.submit({{0, 1, 1}, {2}, AttackPayload{enemy.entity_id, attack_hull}}));
+        for (int tick = 0; tick < 36; ++tick) static_cast<void>(take(game.step(serial)));
+        return game.unit_state(id)->position;
+    };
+    const auto crossed = overflight(300, true), clear_path = overflight(560, true), ground = overflight(300, false);
+    expect(crossed.x == ground.x && crossed.y == ground.y && clear_path == ground && crossed.z > ground.z,
+        "LR6-16: look ahead over a tracked building without steering around it or climbing for a ground-only body");
 
     company.members.front().locomotor = "WALK_LOCOMOTOR";
     company.locomotion.front().clearance = whole(27);
@@ -980,22 +1296,94 @@ void member_clearance_contracts() {
     auto& riders = fx.tables.land.companies.front().company;
     riders.locomotion.resize(riders.members.size());
     for (auto& member : riders.members) member.locomotor = "WALK_LOCOMOTOR";
-    for (auto& row : riders.locomotion) row.clearance = whole(5);
     session = take(TacticalSession::create(fx.initial, fx.tables));
-    const auto passenger = session.land_movement()->members().front().object;
-    expect(above(host, whole(27)) && above(passenger, whole(5)), "walk locomotors carry separate hover heights");
-    must(session.submit({{0, 1, 1}, {1}, LandGarrisonPayload{host, 0}}));
+    const auto carrier = [&] { return transport_host(session); };
+    // LR13-26: the rise takes the walker's top speed per frame, on the spot; the walk starts once it is up.
+    expect(above(host, Fixed{}), "LR13-26: a hovering walker starts on the ground");
+    for (int tick = 0; tick < 10; ++tick) static_cast<void>(take(session.step(serial)));
+    expect(above(host, Fixed{}) && carrier().hover == Fixed{}, "LR13-26: and stays there without an order");
+    must(session.submit({{session.completed_tick(), 1, 1}, {2}, MovePayload{{whole(560), whole(300), {}}}}));
+    const auto parked = session.unit_state(host)->position;
+    Fixed step; // rounded as the simulation does
+    expect(sim::math::try_multiply(carrier().speed_limit(), Fixed::from_raw(Fixed::scale / logical_frames_per_second), step),
+        "the rise per frame fits");
+    expect(run_until(session, serial, 60, [&] { return carrier().hover > Fixed{}; }), "LR13-26: the first move raises it");
+    bool still = true, even = true;
+    int rise = 1;
+    for (auto last = carrier().hover; carrier().hover < whole(27) && rise < 2000; ++rise) {
+        if (rise == 3) roundtrip(session, fx, serial, "LR13-26: a half-risen walker restores");
+        static_cast<void>(take(session.step(serial)));
+        const auto now = session.unit_state(host)->position;
+        still = still && now.x == parked.x && now.y == parked.y && above(host, carrier().hover);
+        const auto gained = carrier().hover.raw() - last.raw();
+        even = even && (carrier().hover == whole(27) ? gained <= step.raw() + 1 : std::abs(gained - step.raw()) <= 1);
+        last = carrier().hover;
+    }
+    expect(still, "LR13-26: it rises on the spot");
+    expect(even, "LR13-26: it rises by its top speed each frame");
+    expect(above(host, whole(27)), "LR13-26: it rises to its hover height");
+    expect(run_until(session, serial, 60, [&] { return session.unit_state(host)->position.x != parked.x; }),
+        "LR13-26: and walks once it is up");
+    must(session.submit({{session.completed_tick(), 1, 2}, {2}, StopPayload{}}));
+    for (int tick = 0; tick < 90; ++tick) static_cast<void>(take(session.step(serial)));
+    expect(above(host, whole(27)) && carrier().state == LandWalkState::stopped, "LR13-26: it stays up when it stops");
+
+    must(session.submit({{session.completed_tick(), 1, 3}, {1}, LandGarrisonPayload{host, 0}}));
     static_cast<void>(take(session.step(serial)));
-    expect(above(host, Fixed{}) && above(passenger, Fixed{}), "boarding takes place on the ground");
+    expect(!above(host, whole(27)) && carrier().settling, "LR13-26: a hovering transport comes down for passengers");
+    roundtrip(session, fx, serial, "LR13-26: a sinking transport restores");
     expect(run_until(session, serial, 900, [&] { return carried(session, host) == 3; })
-        && above(host, Fixed{}), "the host stays grounded through the boarding commit");
-    static_cast<void>(take(session.step(serial)));
-    expect(above(host, whole(27)) && !live(session, 1), "carried passengers do not keep the transport grounded");
-    must(session.submit({{session.completed_tick(), 1, 2}, {host}, LandUnloadPayload{0, true}}));
-    expect(run_until(session, serial, 300, [&] { return live(session, 1); }) && above(host, Fixed{}),
-        "unload grounds the host through release");
+        && above(host, Fixed{}), "the host is on the ground through the boarding commit");
+    for (int tick = 0; tick < 30; ++tick) static_cast<void>(take(session.step(serial)));
+    expect(above(host, Fixed{}) && !live(session, 1), "LR13-26: a loaded transport stays down until it moves");
+    must(session.submit({{session.completed_tick(), 1, 4}, {2}, MovePayload{{whole(700), whole(300), {}}}}));
+    expect(run_until(session, serial, 200, [&] { return carrier().hover == whole(27); }), "LR13-26: its next move raises it again");
+    must(session.submit({{session.completed_tick(), 1, 5}, {host}, LandUnloadPayload{0, true}}));
+    expect(run_until(session, serial, 600, [&] { return live(session, 1); }) && above(host, Fixed{}),
+        "unload grounds the host before release");
     for (const auto& member : session.land_movement()->members())
         if (member.object != host) expect(above(member.object, Fixed{}), "released members stand on their own terrain");
+
+    // LR13-26, LR8-08: the boarding order lowers the transport once. Sent on while the squad still walks, it rises first.
+    session = take(TacticalSession::create(fx.initial, fx.tables));
+    must(session.submit({{session.completed_tick(), 1, 1}, {1}, LandGarrisonPayload{host, 0}}));
+    for (int tick = 0; tick < 5; ++tick) static_cast<void>(take(session.step(serial)));
+    expect(above(host, Fixed{}) && live(session, 1), "a transport on the ground waits there for a squad on its way");
+    const auto waiting = session.unit_state(host)->position;
+    must(session.submit({{session.completed_tick(), 1, 2}, {2}, MovePayload{{whole(560), whole(300), {}}}}));
+    bool drove = false;
+    expect(run_until(session, serial, 90, [&] {
+        const auto now = session.unit_state(host)->position;
+        drove = drove || (carrier().hover < whole(27) && (now.x != waiting.x || now.y != waiting.y));
+        return carrier().hover == whole(27);
+    }) && live(session, 1), "LR13-26: a move raises the transport while a squad is still on its way");
+    expect(!drove, "LR13-26: and it does not drive off on the ground");
+    roundtrip(session, fx, serial, "LR13-26: a raised transport with a squad on its way restores");
+    expect(run_until(session, serial, 60, [&] { return session.unit_state(host)->position.x != waiting.x; }),
+        "LR13-26: it moves once it is up");
+    expect(run_until(session, serial, 900, [&] { return carried(session, host) == 3; }) && above(host, whole(27)),
+        "LR8-08: the arriving squad does not lower it again");
+
+    // The same for an unload order that cannot be carried out where it was given: from the middle of the map every exit spot
+    // lies outside. The passengers wait, the next move raises the transport, and they leave where it can let them out.
+    auto far_exit = fx;
+    far_exit.tables.land.garrisons.back().data.exit_distance = whole(800);
+    session = take(TacticalSession::create(far_exit.initial, far_exit.tables));
+    must(session.submit({{session.completed_tick(), 1, 1}, {1}, LandGarrisonPayload{host, 0}}));
+    expect(run_until(session, serial, 900, [&] { return carried(session, host) == 3; }), "the squad boards");
+    must(session.submit({{session.completed_tick(), 1, 2}, {2}, MovePayload{{whole(640), whole(400), {}}}}));
+    expect(run_until(session, serial, 900, [&] {
+        return carrier().hover == whole(27) && session.unit_state(host)->position.y > whole(390)
+            && carrier().state == LandWalkState::stopped; }), "the loaded transport reaches the middle of the map");
+    must(session.submit({{session.completed_tick(), 1, 3}, {host}, LandUnloadPayload{0, true}}));
+    for (int tick = 0; tick < 90; ++tick) static_cast<void>(take(session.step(serial)));
+    expect(above(host, Fixed{}) && !live(session, 1), "it comes down, and the passengers wait for a legal exit");
+    must(session.submit({{session.completed_tick(), 1, 4}, {2}, MovePayload{{whole(100), whole(400), {}}}}));
+    expect(run_until(session, serial, 900, [&] { return session.unit_state(host)->position.x < whole(110); })
+        && above(host, whole(27)) && !live(session, 1), "LR13-26: waiting passengers do not keep it on the ground");
+    must(session.submit({{session.completed_tick(), 1, 5}, {2}, MovePayload{{whole(200), whole(400), {}}}}));
+    expect(run_until(session, serial, 900, [&] { return live(session, 1); }) && above(host, whole(27)),
+        "LR8-11: they leave a transport that has stopped, also when it stays up");
 
     // At x=500 the submerged ground is 25. Distinguish a raised base from a final floor.
     ramp.water = LandWaterPlane{whole(60), 1};
@@ -1021,7 +1409,15 @@ void member_clearance_contracts() {
                 return;
             }
         } else {
-            expect(wet.unit_state(id)->position.z == expected, "initial clearance respects the member's water rule");
+            expect(wet.unit_state(id)->position.z.raw() == expected.raw() - clearance.raw(),
+                "LR13-26: an unordered walker stands on the ground or the water its member rule admits");
+            if (clearance == Fixed{}) return;
+            must(wet.submit({{wet.completed_tick(), 1, 1}, {2}, MovePayload{{whole(900), whole(300), {}}}}));
+            const auto origin = wet.unit_state(id)->position;
+            expect(run_until(wet, serial, 60, [&] { return transport_host(wet).hover == clearance; })
+                && wet.unit_state(id)->position.x == origin.x && wet.unit_state(id)->position.z == expected,
+                "clearance stacks on the member's water rule");
+            return;
         }
         static_cast<void>(take(wet.step(serial)));
         expect(wet.unit_state(id)->position.z == expected, "publication preserves the water rule");
@@ -2258,8 +2654,11 @@ int main() {
         category_contracts();
         console_garrison_contracts();
         console_kill_contracts();
+        hidden_script_switch(false);
+        hidden_script_switch(true);
         exit_contracts();
         fade_contracts();
+        second_host_contracts();
         resident_host_contracts();
         member_slope_contracts();
         member_clearance_contracts();

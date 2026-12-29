@@ -339,6 +339,15 @@ core::Result<void> session_detail::Tick::prepare_formation_lanes(std::vector<Liv
                 member.lane = *frame.state->lane;
                 member.max_speed = leader->profile->max_speed;
                 member.min_speed = formation_member_minimum(squadron_table, frame.profile, leader->profile->min_speed);
+                // SMS-02: a team's own speed override, scaled and held to the speed interval like a ship's (SMS-01), is its
+                // formation speed; zero stays zero.
+                if (unit != nullptr && unit->script_view && unit->script_view->max_speed_override) {
+                    const auto requested = *unit->script_view->max_speed_override;
+                    const auto paced = math::multiply(requested, impl_->motion.rules.speed_multiplier);
+                    member.max_speed = requested.raw() == 0 ? math::Fixed{}
+                        : normalized_max_speed(paced ? paced.value() : math::Fixed::from_raw(INT64_MAX));
+                    member.paced = true;
+                }
                 if (frame.profile != nullptr) {
                     // WMV-48: disabled engines scale the floor; ability and upgrade speed
                     // multipliers do not.
@@ -874,7 +883,10 @@ core::Result<void> session_detail::Tick::movement() {
             if (const auto arriving = impl_->arrivals.find(unit.state.entity_id); arriving != impl_->arrivals.end()) {
                 auto next = arriving->second;
                 // OA-05: a held arrival (not a scripted one) keeps its frame until the release.
-                if (next.scripted || !impl_->arrivals_held()) next.frame = std::min(next.frame + 1, arrival_frames);
+                if (next.scripted || !impl_->arrivals_held()) {
+                    advance_arrival(next);
+                    next.frame = std::min(next.frame, arrival_frames);
+                }
                 auto placed = arrival_position(next);
                 if (!placed) {
                     move_errors[index] = detail::diagnostic(diagnostic_codes::worker_failure,
@@ -1060,7 +1072,7 @@ core::Result<void> session_detail::Tick::open_staging() {
     for (auto iterator = arrivals.begin(); iterator != arrivals.end();) {
         if (held && !iterator->second.scripted) {
             ++iterator;
-        } else if (++iterator->second.frame >= arrival_frames) {
+        } else if (advance_arrival(iterator->second); iterator->second.frame >= arrival_frames) {
             unloaded.push_back(iterator->first); // WR-40: ordered completion notification
             iterator = arrivals.erase(iterator);
         } else {

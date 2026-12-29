@@ -797,6 +797,7 @@ core::Result<GalacticSession::NativeInvasionReceipt> GalacticSession::NativeActi
     auto result = session_detail::admit_native_invasion_rows(owner, player, fleet, transports, pending);
     owner.finish(); data_->publication = published; // invasion records have no snapshot publication
     if (!result) return result;
+    if (result.value().admitted) data_->invasion_rows.at(result.value().request)->origin = NativeInvasion::Origin::ai_plan;
     ++data_->work.requests;
     data_->record_request(Data::InvasionRequest{
         false, player, fleet, std::vector<EntityId>(transports.begin(), transports.end()), pending, result.value(), 0});
@@ -828,8 +829,7 @@ core::Result<void> GalacticSession::NativeActionShadow::stage_script_removal(Ent
         && std::all_of(fleet->members.begin(), fleet->members.end(), [&](const auto& member) { return script_removed(member.id); })) {
         detach(); data_->script_removed.insert(id); return core::Result<void>::success();
     }
-    if (!id || planet(id) || data_->player || !data_->script_launch_planets.empty() || data_->script_fleet_orders
-        || data_->work.requests >= data_->max_requests
+    if (!id || planet(id) || data_->player || !script_removals_open()
         || !actor || actor->dead || actor->delete_pending)
         return invalid<void>("script removal requires a live object in the current batch");
     detach();
@@ -958,6 +958,30 @@ std::function<bool(EntityId)> GalacticSession::NativeActionShadow::script_remove
     };
 }
 bool GalacticSession::NativeActionShadow::has_script_removals() const noexcept { return !data_->script_removed.empty(); }
+bool GalacticSession::NativeActionShadow::script_removals_open() const noexcept {
+    return data_->script_launch_planets.empty() && !data_->script_fleet_orders && data_->work.requests < data_->max_requests;
+}
+bool GalacticSession::NativeActionShadow::script_orders_open() const noexcept {
+    return data_->script_removed.empty() && data_->work.requests < data_->max_requests;
+}
+bool GalacticSession::NativeActionShadow::script_creations_open(const PlanetId at) const noexcept {
+    return !data_->script_launch_planets.contains(at) && data_->work.requests < data_->max_requests;
+}
+void GalacticSession::NativeActionShadow::repeat_script_request() { detach(); ++data_->work.requests; }
+void GalacticSession::NativeActionShadow::repeat_script_lift(const PlanetId from) {
+    repeat_script_request(); data_->script_launch_planets.insert(from);
+}
+void GalacticSession::NativeActionShadow::repeat_script_fleet_order() {
+    repeat_script_request(); data_->script_fleet_orders = true;
+}
+void GalacticSession::NativeActionShadow::repeat_script_removal(const std::span<const EntityId> removed) {
+    detach(); data_->script_removed.insert(removed.begin(), removed.end());
+}
+void GalacticSession::NativeActionShadow::repeat_script_planet_owner(const PlanetId id, const PlayerId owner,
+    const std::span<const EntityId> destroyed) {
+    repeat_script_request(); data_->script_owners[id] = owner;
+    data_->script_destroyed.insert(destroyed.begin(), destroyed.end());
+}
 std::size_t GalacticSession::NativeActionShadow::script_journal_entries() const noexcept { return data_->script_journal_count; }
 std::size_t GalacticSession::NativeActionShadow::script_usage_entries() const noexcept { return data_->script_usage_count; }
 void GalacticSession::NativeActionShadow::stage_script_journal(NativeEffectKind kind, std::vector<std::uint8_t> payload) {
@@ -1015,7 +1039,7 @@ core::Result<GalacticSession::NativeFleetReceipt> GalacticSession::NativeActionS
     PlayerId player, const CommandPayload& payload) {
     if (!std::holds_alternative<MergeFleets>(payload) && !std::holds_alternative<MoveFleet>(payload))
         return invalid<NativeFleetReceipt>("a story batch stages only fleet merges and moves");
-    if (data_->player || !data_->script_removed.empty() || data_->work.requests >= data_->max_requests
+    if (data_->player || !script_orders_open()
         || encode_payload(payload).size() > galactic_replay_max_payload - 38)
         return invalid<NativeFleetReceipt>("a script fleet order requires a story batch without removals and with request budget");
     if (const auto* merge = std::get_if<MergeFleets>(&payload); merge && (!fleet(merge->target) || !fleet(merge->source)
@@ -1067,7 +1091,7 @@ core::Result<GalacticSession::NativeFleetReceipt> GalacticSession::NativeActionS
 // commit as the world's own launch (one launch journal entry). Only an admitted launch becomes a step.
 core::Result<GalacticSession::NativeFleetReceipt> GalacticSession::NativeActionShadow::stage_script_launch(
     PlayerId player, EntityId id, FleetId target) {
-    if (data_->player || !data_->script_removed.empty() || data_->work.requests >= data_->max_requests)
+    if (data_->player || !script_orders_open())
         return invalid<NativeFleetReceipt>("a script lift requires a story batch without removals and with request budget");
     const auto* actor = data_->actor(id);
     if (!actor || script_removed(id)) return invalid<NativeFleetReceipt>("a script lift requires a live object");
@@ -1220,7 +1244,8 @@ core::Result<GalacticSession::NativeProductionReceipt> GalacticSession::NativeAc
     }
     auto checked = session_detail::prepare_native_production(request, *current->production(), *current->player_economy(), current->planets(),
         current->fleets(), current->population(), bool(data_->population_schema), sources ? &*sources : nullptr,
-        data_->next_id, data_->live_objects, local_unlocks);
+        data_->next_id, data_->live_objects, local_unlocks,
+        current->control() ? std::span<const ControlPlayer>(current->control()->players) : std::span<const ControlPlayer>{});
     // A refused offer retains the refreshed private census, but no publication.
     data_->publication = before;
     if (!checked) return Result::failure(checked.error());
@@ -1288,7 +1313,7 @@ core::Result<GalacticSession::NativeActionShadow> GalacticSession::NativeActionS
     state->player = player; state->first_id = state->next_id = data_->next_id;
     state->range_end = data_->range_end; state->invasion_range_end = data_->invasion_range_end;
     state->intent_sink = data_->intent_sink; state->free_players = data_->free_players;
-    state->live_objects = data_->live_objects; state->max_requests = max_requests;
+    state->live_objects = data_->live_objects; state->live_object_bound = data_->live_object_bound; state->max_requests = max_requests;
     state->can_create = data_->can_create; state->victory = data_->victory;
     state->graph = data_->graph; state->movement = data_->movement; state->movement_listener = data_->movement_listener;
     state->population_schema = data_->population_schema; state->income_schema = data_->income_schema;
@@ -1316,7 +1341,7 @@ core::Result<GalacticSession::NativeActionShadow> GalacticSession::NativeActionS
     state->inherit_reads(data_);
     state->player = player; state->first_id = state->next_id = first_id;
     state->range_end = first_id + galactic_max_objects; state->independent_player = true;
-    state->live_objects = data_->live_objects; state->max_requests = max_requests;
+    state->live_objects = data_->live_objects; state->live_object_bound = data_->live_object_bound; state->max_requests = max_requests;
     state->can_create = data_->can_create; state->victory = data_->victory;
     state->graph = data_->graph; state->movement = data_->movement; state->movement_listener = data_->movement_listener;
     state->population_schema = data_->population_schema; state->income_schema = data_->income_schema;
@@ -1583,7 +1608,7 @@ core::Result<std::vector<EntityId>> GalacticSession::NativeActionShadow::create_
         *base.production()->nested_creation, [&](EntityId id) {
             const auto* private_actor = created_object(id);
             return private_actor ? private_actor->current_type != 0 : bool(base.current_type(id));
-        });
+        }, data_->live_object_bound);
     if (!actors) return actors;
     const auto& placement = made.value();
     auto orbit = std::make_shared<std::vector<Fleet>>(*location->orbit);
@@ -1611,7 +1636,7 @@ core::Result<std::vector<EntityId>> GalacticSession::NativeActionShadow::create_
         production.starbase_owner = placement.starbase->owner; production.starbase_type = placement.starbase_type; }
     ++data_->work.requests; ++data_->work.copied_planets;
     data_->work.prepared_objects += placement.next_id - data_->next_id;
-    data_->live_objects += static_cast<std::size_t>(placement.next_id - data_->next_id);
+    data_->live_objects += placement.originals.size(); // without what the creation itself cleared again (CGS-10)
     data_->next_id = placement.next_id;
     if (data_->player) {
         data_->control_rows.insert_or_assign(request.planet, location->presence);

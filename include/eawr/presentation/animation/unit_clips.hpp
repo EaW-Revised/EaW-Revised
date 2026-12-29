@@ -60,6 +60,8 @@ inline constexpr std::size_t turn_left_quarter = 22;
 inline constexpr std::size_t turn_right_half = 23;
 inline constexpr std::size_t turn_right_quarter = 24;
 inline constexpr std::size_t walk_move = 66;
+inline constexpr std::size_t walk = clip_type_names.size() - 4;
+static_assert(clip_type_names[walk] == "WALK");
 inline constexpr std::size_t crouch_move = 67;
 inline constexpr std::size_t crouch_idle = 71;
 inline constexpr std::size_t attack = 5;
@@ -67,6 +69,9 @@ inline constexpr std::size_t attack_idle = 6;
 inline constexpr std::size_t die = 7;
 inline constexpr std::size_t deploy = 25;
 inline constexpr std::size_t undeploy = 26;
+inline constexpr std::size_t force_lightning_attack = 40;
+inline constexpr std::size_t hacking = 90;
+inline constexpr std::size_t repairing = 91;
 inline constexpr std::size_t troopdrop = 94;
 inline constexpr std::size_t ropeslide = 95;
 inline constexpr std::size_t ropeland = 96;
@@ -87,6 +92,8 @@ static_assert(clip_type_names[clip_types::turn_left] == "TURNL" && clip_type_nam
     && clip_type_names[clip_types::turn_right_quarter] == "TURNR_QUARTER" && clip_type_names[clip_types::walk_move] == "WALKMOVE"
     && clip_type_names[clip_types::crouch_move] == "CROUCHMOVE" && clip_type_names[clip_types::crouch_idle] == "CROUCHIDLE",
     "the land clip type constants name the table's types");
+static_assert(clip_type_names[clip_types::force_lightning_attack] == "FL_ATTACK"
+    && clip_type_names[clip_types::hacking] == "HACKING" && clip_type_names[clip_types::repairing] == "REPAIRING");
 static_assert(clip_type_names[clip_types::transition] == "TRANS" && clip_type_names[clip_types::power_down] == "POWERDOWN"
     && clip_type_names[clip_types::power_up] == "POWERUP");
 
@@ -119,9 +126,13 @@ struct ClipName final {
 // type. `damage` is the blow's kind as a Death_Clone entry names it
 // ("Damage_Fire"). Empty when the simulation does not know the kind (UA-P1):
 // the Damage_Normal entry stands in. Nullopt when neither entry is listed.
-// `entries` are the Death_Clone values, "<damage type>, <object type>".
+// `entries` are the Death_Clone values, "<damage type>, <object type>". Several entries of one damage
+// type are alternatives with equal chances: `draw` modulo their count picks one.
 [[nodiscard]] std::optional<std::string> death_clone_type(std::span<const std::string> entries,
-                                                          std::string_view damage = {});
+                                                          std::string_view damage = {}, std::uint64_t draw = 0);
+// Every alternative death_clone_type draws from, in entry order; empty when neither entry is listed.
+[[nodiscard]] std::vector<std::string> death_clone_types(std::span<const std::string> entries,
+                                                         std::string_view damage = {});
 
 // The object type a destroyed unit leaves behind (UA-07, UA-13): its
 // death_clone_type entry, else its own type. Land infantry always leave their
@@ -132,7 +143,8 @@ struct ClipName final {
 [[nodiscard]] std::optional<std::string> death_leftover_type(std::span<const std::string> entries,
                                                              std::string_view own_type, bool infantry,
                                                              bool remove_upon_death, bool has_model,
-                                                             bool super_weapon, std::string_view damage = {});
+                                                             bool super_weapon, std::string_view damage = {},
+                                                             std::uint64_t draw = 0);
 
 // A clip type name's index in clip_type_names (ASCII case-insensitive,
 // surrounding blanks ignored), as Specific_Death_Anim_Type names one; nullopt
@@ -196,6 +208,12 @@ struct DeathFrame final {
 [[nodiscard]] std::optional<DeathFrame> death_frame(const DeathPlayback& playback, std::uint32_t playable_frames,
                                                     std::uint32_t frames_per_second, std::uint64_t tick,
                                                     std::uint32_t ticks_per_second) noexcept;
+
+// The tick from which death_frame() no longer shows the clone; nullopt when it never leaves or the
+// values do not fit.
+[[nodiscard]] std::optional<std::uint64_t> death_end_tick(const DeathPlayback& playback, std::uint32_t playable_frames,
+                                                          std::uint32_t frames_per_second,
+                                                          std::uint32_t ticks_per_second) noexcept;
 
 // The pose of `player`'s death clip at `frame`: the clip sampled at the
 // frame's position by Player::sample_position, blended in from the bind pose

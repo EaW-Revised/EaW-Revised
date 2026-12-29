@@ -12,6 +12,7 @@ from __future__ import annotations
 import math
 import os
 import pathlib
+import re
 import struct
 import sys
 import tempfile
@@ -41,7 +42,7 @@ def _texel(value: float) -> int:
     return round((value + 1.0) / 2.0 * 255.0)
 
 
-def ted_bytes(green_marked: bool, reliefs=()) -> bytes:
+def ted_bytes(green_marked: bool, reliefs=(), highlight=None) -> bytes:
     width, height = base.TERRAIN_WIDTH, base.TERRAIN_HEIGHT
     root = base._mini(0, struct.pack("<I", 0x0201)) + base._mini(1, struct.pack("<I", 1))
     header = (base._mini(0, struct.pack("<I", width)) + base._mini(1, struct.pack("<I", height))
@@ -49,7 +50,8 @@ def ted_bytes(green_marked: bool, reliefs=()) -> bytes:
     materials = b"".join(base._chunk(3, base._mini(0x0C, base._cstring(name + ".tga"))
                                      + base._mini(0x12, bytes([green_marked and slot == 1]))
                                      + (base._mini(0x13, base._cstring(reliefs[slot] + ".tga"))
-                                        if reliefs and reliefs[slot] else b""))
+                                        if reliefs and reliefs[slot] else b"")
+                                     + (base._mini(0x0B, struct.pack("<3f", *highlight)) if highlight else b""))
                          for slot, (name, _) in enumerate(TEXTURES))
     line = b"".join(struct.pack("<hBB", 0, (column >= GREEN_FROM) + (column >= BLUE_FROM), 255) for column in range(width))
     plane = line * height
@@ -82,13 +84,13 @@ def bc3_bytes(rgba, edge: int = 16) -> bytes:
     return header + b"".join(block * max(1, (edge >> level) // 4) ** 2 for level in range(levels))
 
 
-def write_relief_root(root: pathlib.Path, relief_bytes=base.dds_bytes) -> pathlib.Path:
-    """Three grey textures without a highlight (alpha 0), told apart by their relief alone."""
+def write_relief_root(root: pathlib.Path, relief_bytes=base.dds_bytes, highlight=None, alpha: int = 0) -> pathlib.Path:
+    """Three grey textures, told apart by their relief alone. Their alpha is the strength of the highlight."""
     star.write_fixture_root(root)
     art = root / "GameData" / "Data" / "Art"
-    (art / "Maps" / "EAWR_SCENE_SYNTHETIC.TED").write_bytes(ted_bytes(False, RELIEFS))
+    (art / "Maps" / "EAWR_SCENE_SYNTHETIC.TED").write_bytes(ted_bytes(False, RELIEFS, highlight))
     for name, _ in TEXTURES:
-        (art / "Textures" / f"{name}.dds").write_bytes(base.dds_bytes((GREY, GREY, GREY, 0)))
+        (art / "Textures" / f"{name}.dds").write_bytes(base.dds_bytes((GREY, GREY, GREY, alpha)))
     for name, lean in zip(RELIEFS, (LEAN, -LEAN)):
         (art / "Textures" / f"{name}.dds").write_bytes(relief_bytes((_texel(lean), 128, _texel(0.8), 255)))
     return root
@@ -126,6 +128,24 @@ class GroundLayerStructure(unittest.TestCase):
         plain, marked = ted_bytes(False), ted_bytes(True)
         self.assertEqual(len(plain), len(marked))
         self.assertEqual(sum(a != b for a, b in zip(plain, marked)), 1)
+
+    def test_every_ground_leaves_a_texture_for_the_fog_of_war(self):
+        """#13228: a material may have five textures, and the live fog of war is one of them."""
+        read = lambda path: (ROOT / path).read_text(encoding="utf-8")  # noqa: E731
+        look, shaders = read("apps/viewer/src/land_look.cpp"), read("apps/viewer/src/land_look_shaders.hpp")
+        piece = lambda name: re.search(rf'{name} = R"GODOT\((.*?)\)GODOT"', shaders, re.DOTALL).group(1)  # noqa: E731
+        samplers = lambda text: re.findall(r"^\s*uniform sampler2D(?:Array)? (\w+)", text, re.MULTILINE)  # noqa: E731
+        limit = int(re.search(r"portable_material_samplers = (\d+)U", read("include/eawr/presentation/renderer.hpp")).group(1))
+        self.assertEqual(samplers(read("src/presentation/godot/land_fog_shader.hpp")), ["eawr_fog_texture"])
+        body = look[look.index("std::string terrain_shader("):look.index("std::string track_shader(")]
+        grounds = [branch for branch in re.split(r"shader = \"shader_type spatial", body)[1:]]
+        self.assertEqual(len(grounds), 3)
+        for ground in grounds:
+            pieces = re.findall(r"shader \+= (\w+);", ground)
+            self.assertEqual("relief_functions" in pieces, "relief_layer_table" in pieces)
+            used = samplers(ground) + [name for part in pieces for name in samplers(piece(part))]
+            self.assertEqual(len(used), len(set(used)), used)
+            self.assertLess(len(used), limit, used)
 
     def test_relief_shader_follows_the_rules(self):
         shaders = (ROOT / "apps/viewer/src/land_look_shaders.hpp").read_text(encoding="utf-8")
@@ -185,20 +205,17 @@ class GroundLayerGraphical(unittest.TestCase):
         self.assertEqual(on["terrain"]["blend"]["relief"],
                          {"drawn": True, "textures": 3, "edge": 4, "flat_layers": 1, "compressed": False, "refused": ""})
         # A card that refuses one of the relief's two textures gets the ground of the switch off, the map loads, and both are
-        # gone from the card, also the one that was made. Only the layer table keeps the relief's two rows, one RGBA8 texel per
-        # layer in each: they are in it before the card is asked.
+        # gone from the card, also the one that was made.
         held = lambda report: [(kind, report["gpu_memory"]["current"][kind]["live"],  # noqa: E731
                                 report["gpu_memory"]["current"][kind]["live_bytes"]) for kind in ("textures", "texture_arrays")]
         self.assertNotEqual(held(on), held(off), "the counters see the relief")
-        (kind, count, size), arrays = held(off)
-        gone = [(kind, count, size + 2 * 3 * 4), arrays]
         for value, name in (("refused", "terrain-reliefs"), ("refused-normals", "terrain-corner-normals")):
             with self.subTest(value):
                 without, refused = self.draw(write_relief_root, cells, *lit, "--eawr-ground-relief", value)
                 self.assertFalse(refused["terrain"]["blend"]["relief"]["drawn"])
                 self.assertIn(name, refused["terrain"]["blend"]["relief"]["refused"])
                 self.assertEqual(without, plain)
-                self.assertEqual(held(refused), gone)
+                self.assertEqual(held(refused), held(off))
         # GRL-02: between two pieces of flat ground only n . L differs, so their difference is the sun's part alone.
         light = on["lighting"]["environment"]["lights"][0]
         toward = on["lighting"]["toward_light_render_basis"]  # U runs along render +x, the ground's normal along +y
@@ -211,6 +228,27 @@ class GroundLayerGraphical(unittest.TestCase):
                 expected = 2.0 * GREY * (facing[0] - facing[other]) * min(1.0, light["color"][channel] * light["intensity"])
                 self.assertAlmostEqual(seen[cells[0]][channel] - seen[cells[other]][channel], expected, delta=3.0,
                                        msg=f"{seen} {facing}")
+
+    def test_the_highlight_has_the_strength_of_the_rule(self):
+        """GRL-02 and GRL-07: the texture's alpha x saturate(n . H)^16 x the sun's highlight colour, ended at 1, x the layer's."""
+        lit = ("--eawr-environment", "map", "--eawr-lighting", "sh", "--eawr-shadows", "off", "--eawr-bloom", "off", "--eawr-ground-relief", "on")
+        cells, colour = (7.5, 17.5, 27.5), (0.5, 0.35, 0.2)
+        dull, _ = self.draw(lambda root: write_relief_root(root, highlight=colour), cells, *lit)
+        shiny, report = self.draw(lambda root: write_relief_root(root, highlight=colour, alpha=255), cells, *lit)
+        self.assertTrue(report["terrain"]["blend"]["relief"]["drawn"])
+        toward, eye = report["lighting"]["toward_light_render_basis"], report["capture_identity"]["camera"]["position"]
+        unit = lambda a: [value / math.sqrt(sum(part * part for part in a)) for value in a]  # noqa: E731
+        middle, strengths = (base.TERRAIN_HEIGHT - 1) / 2 * CELL, []
+        for cell, (lean, upward) in zip(cells, ((LEAN, 0.8), (-LEAN, 0.8), (0.0, 1.0))):
+            to_eye = unit([eye[0] - cell * CELL, eye[1], eye[2] + middle])
+            half = unit([a + b for a, b in zip(to_eye, unit(toward))])  # U runs along render +x, the ground's normal along +y
+            strengths.append(max(0.0, lean * half[0] + upward * half[1]) ** 16)
+            for channel in range(3):
+                # The fixture's sun has a highlight colour of 2, which counts as 1.
+                expected = 255.0 * strengths[-1] * colour[channel]
+                self.assertAlmostEqual(shiny[cell][channel] - dull[cell][channel], expected, delta=4.0, msg=f"{cell} {shiny} {dull} {strengths}")
+        self.assertGreater(max(strengths), 0.3, "one of the three grounds shines")
+        self.assertLess(min(strengths), 0.5 * max(strengths), "and the relief decides which")
 
     def test_a_compressed_relief_draws_what_the_unpacked_one_draws(self):
         lit = ("--eawr-environment", "map", "--eawr-lighting", "sh", "--eawr-shadows", "off", "--eawr-bloom", "off")

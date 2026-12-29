@@ -6,7 +6,9 @@ import pathlib
 import subprocess
 import tempfile
 import shutil
+import types
 import unittest
+from unittest import mock
 import xml.etree.ElementTree as ET
 
 from tests.presentation.renderer import test_viewer_galactic_command_bar_runtime as support
@@ -79,6 +81,7 @@ func _process(delta):
 '''
 
 CAMPAIGN_FILE = "campaigns_underworld_gc.xml"
+STRIP_CAMPAIGN = "Sandbox_Equal_Footing_Empire"
 STRIP_SLOTS = 11  # the authored hero frame slots; heroes past them fill rows below
 STRIP_BASE = 4  # heroes the stock sandbox already shows (Emperor, Boba Fett, Veers, Tarkin) before any company is added
 # Stock hero companies (FoC data) that each add one more distinct portrait to the strip (measured with a per-company
@@ -114,11 +117,19 @@ def strip_overlay(directory, count):
     """A data overlay that stations `count` distinct stock hero companies of the active faction on its first planet."""
     from tools.inventory.corpus import Corpus
     source = Corpus(pathlib.Path(GAME_ROOT)).read_effective("foc", "data/xml/" + CAMPAIGN_FILE)
+    if source is None:
+        raise AssertionError("the installed game has no " + CAMPAIGN_FILE)
     tree = ET.fromstring(source.data)
-    node = next(row for row in tree if row.get("Name") == "Sandbox_Equal_Footing_Empire")
-    active = node.findtext("Starting_Active_Player").strip()
+    node = next((row for row in tree if row.get("Name") == STRIP_CAMPAIGN), None)
+    if node is None:
+        raise AssertionError("%s has no campaign %s" % (CAMPAIGN_FILE, STRIP_CAMPAIGN))
+    active = (node.findtext("Starting_Active_Player") or "").strip()
+    if not active:
+        raise AssertionError("%s names no Starting_Active_Player" % STRIP_CAMPAIGN)
     rows = [[value.strip() for value in row.text.split(",")] for row in node.iter("Starting_Forces")]
-    home = next(row[1] for row in rows if row[0] == active)
+    home = next((row[1] for row in rows if row[0] == active), None)
+    if home is None:
+        raise AssertionError("%s has no Starting_Forces row of %s" % (STRIP_CAMPAIGN, active))
     for row in list(node.iter("Starting_Forces")):  # the stock sandbox's own heroes would add to the count
         fields = [value.strip() for value in row.text.split(",")]
         if fields[0] == active and fields[-1] in STRIP_COMPANIES:
@@ -129,6 +140,38 @@ def strip_overlay(directory, count):
     xml.mkdir(parents=True)
     (xml / CAMPAIGN_FILE).write_bytes(ET.tostring(tree, encoding="utf-8"))
     return directory / "mod"
+
+
+class StripOverlay(unittest.TestCase):
+    """The strip's data overlay on synthetic campaign data: needs neither the viewer nor the game."""
+
+    def overlay(self, campaigns):
+        source = None if campaigns is None else types.SimpleNamespace(
+            data=("<Campaigns>%s</Campaigns>" % campaigns).encode("utf-8"))
+        with tempfile.TemporaryDirectory() as directory, \
+                mock.patch("tools.inventory.corpus.Corpus") as corpus, \
+                mock.patch(__name__ + ".GAME_ROOT", directory):
+            corpus.return_value.read_effective.return_value = source
+            mod = strip_overlay(pathlib.Path(directory), STRIP_BASE + 1)
+            return ET.parse(mod / "Data" / "XML" / CAMPAIGN_FILE).getroot()
+
+    def test_missing_node_is_a_test_failure_that_names_it(self):
+        campaign = '<Campaign Name="%s">%%s</Campaign>' % STRIP_CAMPAIGN
+        player = "<Starting_Active_Player> A </Starting_Active_Player>"
+        for campaigns, message in ((None, CAMPAIGN_FILE), ('<Campaign Name="Other"/>', STRIP_CAMPAIGN),
+                                   (campaign % "", "Starting_Active_Player"),
+                                   (campaign % "<Starting_Active_Player/>", "Starting_Active_Player"),
+                                   (campaign % (player + "<Starting_Forces>B, P, U</Starting_Forces>"),
+                                    "Starting_Forces row of A")):
+            with self.subTest(campaigns=campaigns), self.assertRaisesRegex(AssertionError, message):
+                self.overlay(campaigns)
+
+    def test_complete_campaign_gets_the_added_company_at_the_first_own_planet(self):
+        root = self.overlay('<Campaign Name="%s"><Starting_Active_Player> A </Starting_Active_Player>'
+                            "<Starting_Forces>B, P, U</Starting_Forces><Starting_Forces>A, Q, U</Starting_Forces>"
+                            "</Campaign>" % STRIP_CAMPAIGN)
+        self.assertEqual([row.text for row in root.iter("Starting_Forces")],
+                         ["B, P, U", "A, Q, U", "A, Q, " + STRIP_COMPANIES[0]])
 
 
 @unittest.skipUnless(RUNTIME and GAME_ROOT, "requires GPU viewer and installed FoC")
@@ -226,7 +269,8 @@ class GalacticHeroBarRuntime(unittest.TestCase):
         self.assertEqual(bar["selected_type"], entry["type"])
         self.assertEqual(clicked["map_input"]["selected"], entry["planet"])
         self.assertTrue(clicked["paused"], "the hero click must not leak through the HUD")
-        planet = next(row for row in clicked["planets"] if row["id"] == entry["planet"])
+        planet = next((row for row in clicked["planets"] if row["id"] == entry["planet"]), None)
+        self.assertIsNotNone(planet, "the report has no planet %s, where the clicked hero stands" % entry["planet"])
         target = clicked["camera"]["target"]
         self.assertAlmostEqual(target[0], planet["position"][0], delta=0.1)
         self.assertAlmostEqual(target[2], -planet["position"][1], delta=0.1)

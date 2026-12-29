@@ -30,6 +30,27 @@ inline void release_lost_duels(LandSession& land, const std::vector<LiveUnit>& l
     });
 }
 
+// LDU-04, LR7-18: a participant's death ends the clash with the other one as winner. A pair released for another
+// reason (a changed type, a body that left its squad) or by two deaths in one tick has none.
+[[nodiscard]] inline std::vector<LandDuelWin> land_duel_wins(const LandSession& land, const std::vector<LiveUnit>& live,
+    const std::vector<Event>& events) {
+    std::vector<LandDuelWin> wins;
+    for (const auto& pair : land.duels) {
+        const auto died = [&](const EntityId body) {
+            return std::any_of(events.begin(), events.end(),
+                [&](const Event& event) { return event.kind == EventKind::unit_destroyed && event.unit == body; });
+        };
+        const std::array<bool, 2> dead{died(pair.bodies[0]), died(pair.bodies[1])};
+        if (dead[0] == dead[1]) continue;
+        const std::size_t winner = dead[0] ? 1 : 0;
+        const auto& types = land.content.duels[pair.rule].types;
+        const auto* survivor = land_live_unit(live, pair.bodies[winner]);
+        if (!survivor || survivor->state.type_id != types[winner]) continue;
+        wins.push_back({pair.bodies[winner], pair.bodies[1 - winner], types[winner], types[1 - winner]});
+    }
+    return wins;
+}
+
 // LR1-02, LR7-22. U-R7-02: tick zero and ordering against same-frame commands are unverified.
 inline core::Result<void> land_duel_prefix(const auto& session, LandSession& land,
     std::vector<LiveUnit>& live, const PartitionExecutor& executor) {

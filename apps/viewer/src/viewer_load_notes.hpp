@@ -10,6 +10,7 @@
 #include "eawr/vfs/vfs.hpp"
 #include "viewer_path.hpp"
 #include "viewer_profile_arguments.hpp"
+#include "viewer_log_path.hpp"
 
 #include <godot_cpp/classes/os.hpp>
 #include <godot_cpp/classes/project_settings.hpp>
@@ -62,10 +63,10 @@ inline ViewerLoadNoteContext& viewer_load_note_context() {
 inline void report_viewer_load_note_writes(platform::LoadNoteWriter& writer) {
     for (const auto& result : writer.take_reports()) {
         if (result.failure)
-            godot::UtilityFunctions::printerr(godot::String::utf8(("load notes: " + result.failure->message).c_str()));
+            godot::UtilityFunctions::printerr(viewer_log_text("load notes: " + result.failure->message));
         // A per-session copy that could not be written (or any file a publish left behind) is a warning, never a failure.
         for (const auto& leftover : result.leftovers)
-            godot::UtilityFunctions::printerr(godot::String::utf8(("load notes (warning): " + leftover.message).c_str()));
+            godot::UtilityFunctions::printerr(viewer_log_text("load notes (warning): " + leftover.message));
     }
 }
 // Writes what is still pending and ends the writer. Call from the viewer host's destructor, before the degradation summary

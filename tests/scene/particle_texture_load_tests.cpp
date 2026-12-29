@@ -230,11 +230,101 @@ void blue_first_texels_upload_red_first() {
         "block-compressed data is never swapped");
 }
 
+// A DDS with 8 bits per texel: alpha-only (pixel format flag 0x2) or luminance (0x20000). `texels`: its levels, one after the other.
+std::vector<std::byte> dds_8bit(const std::uint32_t edge, const std::uint32_t levels, const std::uint32_t flag, const std::vector<int>& texels) {
+    std::vector<std::byte> bytes(128, std::byte{0});
+    const auto word = [&](const std::size_t at, const std::uint32_t value) {
+        for (std::size_t i = 0; i < 4U; ++i) bytes[at + i] = static_cast<std::byte>(value >> (8U * i));
+    };
+    word(0, 0x20534444U); word(4, 124U); word(8, 0x1007U); word(12, edge); word(16, edge); word(28, levels);
+    word(76, 32U); word(80, flag); word(88, 8U); word(flag == 0x2U ? 104U : 92U, 0xFFU);
+    for (const int texel : texels) bytes.push_back(static_cast<std::byte>(texel));
+    return bytes;
+}
+
+// #13161: an alpha-only file reaches Godot as luminance and alpha, two bytes per texel: black on models at every level, white in
+// the user interface. Colour and alpha are checked apart, so a failure says which one is wrong.
+void alpha_only_texels_are_black_on_models_and_white_in_the_interface() {
+    using namespace eawr::presentation::godot_backend::detail;
+    using eawr::assets::PixelFormat;
+    using Values = std::vector<int>;
+    const auto values = [](const std::vector<std::byte>& bytes) {
+        Values result;
+        for (const auto byte : bytes) result.push_back(std::to_integer<int>(byte));
+        return result;
+    };
+    const auto upload = [&](const eawr::assets::Texture& texture, const std::uint32_t drop) {
+        const auto tail = texture_upload_tail(texture);
+        std::vector<std::byte> bytes(upload_chain_bytes(texture, drop, tail));
+        write_upload_chain(texture, drop, tail, bytes);
+        return values(bytes);
+    };
+    const auto pairs = [](const Values& bytes, const int colour, const Values& alpha, const std::string& what) {
+        expect(bytes.size() == alpha.size() * 2U, what + ": two bytes per texel");
+        Values colours, alphas;
+        for (std::size_t at = 0; at < bytes.size(); ++at) (at % 2U == 0U ? colours : alphas).push_back(bytes[at]);
+        expect(colours == Values(alpha.size(), colour), what + (colour == 0 ? ": the colour is black" : ": the colour is white"));
+        expect(alphas == alpha, what + ": the alpha is the stored one");
+    };
+    const auto model = [&](const eawr::assets::Texture& texture, const std::uint32_t drop, const Values& alpha, const std::string& what) {
+        pairs(upload(texture, drop), 0, alpha, "model, " + what);
+    };
+    const auto decoded = [](const std::vector<std::byte>& file) {
+        auto loaded = eawr::assets::load_texture(file, eawr::assets::Source{});
+        expect(static_cast<bool>(loaded), "the 8-bit DDS decodes");
+        return loaded ? std::move(loaded).value() : eawr::assets::Texture{};
+    };
+    const Values top{0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 255}, middle{10, 20, 30, 41};
+    const auto joined = [](Values first, const Values& second) { first.insert(first.end(), second.begin(), second.end()); return first; };
+
+    auto single = decoded(dds_8bit(2, 1, 0x2U, {0, 85, 170, 255}));
+    expect(single.format == PixelFormat::a8, "the file is alpha-only");
+    model(single, 0, {0, 85, 170, 255}, "a single level");
+    expect(values(single.mips.at(0).bytes) == Values{0, 85, 170, 255}, "the decoded bytes stay one per texel");
+    single.source_origin = eawr::assets::ImageOrigin::bottom_left;
+    model(single, 0, {170, 255, 0, 85}, "bottom-left rows");
+
+    const auto authored = decoded(dds_8bit(4, 3, 0x2U, joined(joined(top, middle), {7})));
+    expect(authored.mips.size() == 3U, "the file has three levels");
+    model(authored, 0, joined(joined(top, middle), {7}), "a chain of the file");
+    model(authored, 1, joined(middle, {7}), "a chain of the file without its top level");
+    const auto partial = decoded(dds_8bit(4, 2, 0x2U, joined(top, middle)));
+    model(partial, 0, joined(joined(top, middle), {25}), "a generated tail");
+    model(partial, 1, joined(middle, {25}), "a generated tail without the top level");
+
+    // The user interface uploads the first level alone, through the same step with the other colour.
+    const Values shown{0, 85, 170, 255};
+    std::vector<std::byte> picture(static_cast<std::size_t>(texture_upload_bytes(PixelFormat::a8, shown.size())));
+    for (std::size_t at = 0; at < shown.size(); ++at) picture[at] = static_cast<std::byte>(shown[at]);
+    to_upload_texels(PixelFormat::a8, AlphaOnlyColour::interface_white, picture);
+    pairs(values(picture), 255, shown, "user interface");
+    for (const auto side : {AlphaOnlyColour::model_black, AlphaOnlyColour::interface_white}) {
+        std::vector<std::byte> grey_row{std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}};
+        to_upload_texels(PixelFormat::l8, side, grey_row);
+        expect(values(grey_row) == Values{1, 2, 3, 4}, "the choice counts for alpha-only texels alone");
+    }
+
+    // What was right before stays byte for byte.
+    const auto grey = decoded(dds_8bit(4, 2, 0x20000U, joined(top, middle)));
+    expect(grey.format == PixelFormat::l8 && upload(grey, 0) == joined(joined(top, middle), {25}), "luminance stays one byte per texel");
+    eawr::assets::Texture colour;
+    colour.format = PixelFormat::bgra8; colour.width = 2; colour.height = 1;
+    colour.mips.push_back({2, 1, 8, {std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}, std::byte{5}, std::byte{6}, std::byte{7}, std::byte{8}}});
+    expect(upload(colour, 0) == Values{3, 2, 1, 4, 7, 6, 5, 8}, "BGRA swaps red and blue only");
+    const auto blocks = eawr::testing::single_level_bc3(4);
+    expect(upload(blocks, 0) == values(blocks.mips.at(0).bytes), "BC3 blocks are copied");
+    expect(texture_device_bytes(PixelFormat::a8, 16) == 32U && texture_device_bytes(PixelFormat::l8, 16) == 16U
+            && texture_device_bytes(PixelFormat::bgra8, 16) == 16U && texture_device_bytes(PixelFormat::bc3, 16) == 16U
+            && texture_device_bytes(PixelFormat::bgr8, 12) == 16U && texture_upload_bytes(PixelFormat::bgr8, 12) == 12U,
+        "only alpha-only data grows for the upload, and three channels take four on the device");
+}
+
 int main() {
     particle_textures_reach_the_upload_with_a_full_chain();
     authored_particle_names_pick_one_file();
     bottom_origin_tga_uploads_top_row_first();
     blue_first_texels_upload_red_first();
+    alpha_only_texels_are_black_on_models_and_white_in_the_interface();
     if (failures != 0) {
         std::cerr << failures << " particle_texture_load check(s) failed\n";
         return 1;

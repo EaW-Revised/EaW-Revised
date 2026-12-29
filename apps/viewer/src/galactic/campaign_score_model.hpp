@@ -1,6 +1,7 @@
 #pragma once
 
 #include "eawr/platform/campaign_end_view.hpp"
+#include "eawr/presentation/ui/cheat_notice.hpp"
 
 #include <array>
 #include <cstdint>
@@ -50,6 +51,13 @@ struct CampaignScoreCaptions {
     for (std::size_t index = 0; index < values.size(); ++index)
         captions.efficiencies[index] = platform::campaign_efficiency_text(values[index]);
     return captions;
+}
+
+// The score list's cheats line (DC-3 #8377, DC-7 #8374); empty for a clean game or no result.
+[[nodiscard]] inline presentation::ui::CheatText campaign_score_cheats(const platform::CampaignEndView* view) noexcept {
+    if (view == nullptr) return {};
+    return presentation::ui::cheat_campaign_result(
+        presentation::ui::cheat_notice(view->cheats_allowed, view->cheats_allowed, view->cheated));
 }
 
 // WGP-111, WGS-116/117: Escape or the quit button only act while the score is the

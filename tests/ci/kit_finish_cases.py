@@ -51,6 +51,34 @@ class FinishKitTests(unittest.TestCase):
                 self.assertIn('owner rule: releases require land skirmish disabled', (root / 'finish-report.txt').read_text())
                 self.assertFalse((root / 'out').exists())
 
+    def test_every_program_must_report_the_label_of_the_kit_or_preview(self):
+        source = (ROOT / module.release_version.BUILD_LABEL).read_text(encoding='utf-8')
+        kit = {'release_version': '0.3.16', 'label': '0.3.16-preview.2.kit.6'}
+        programs = {'eawr_mods_service.exe': {kit['label']}, 'eawr_loadcheck.exe': {kit['label']}}
+        self.assertEqual(module.label_problems('kit', kit, programs, source), [])
+        plain = module.label_problems('kit', kit, {**programs, 'eawr_mods_service.exe': {'0.3.16'}}, source)
+        self.assertEqual(plain, ['eawr_mods_service.exe calls itself 0.3.16, not 0.3.16-preview.2.kit.6'])
+        self.assertIn('reports a plain version', module.label_problems('kit', kit, programs, 'kPreview = "-preview."')[0])
+        for label in ('0.3.16', '0.3.16c', '0.3.16-kit.6', '0.3.16-preview.2'):
+            with self.subTest(label=label):
+                found = module.label_problems('kit', {**kit, 'label': label}, {'eawr_mods_service.exe': {label}}, source)
+                self.assertIn('is refused: a kit is 0.3.16-preview.<P>.kit.<N>', found[0])
+        preview = {'release_version': '0.3.16', 'label': '0.3.16-preview.2'}
+        self.assertEqual(module.label_problems('release', preview, {'a.exe': {'0.3.16-preview.2'}}, ''), [])
+        self.assertEqual(len(module.label_problems('release', preview, {'a.exe': {'0.3.16'}}, '')), 1)
+        self.assertEqual(module.label_problems('release', {**preview, 'label': '0.3.16'}, {'a.exe': {'0.3.16'}}, ''), [])
+        self.assertEqual(module.LABEL_RE.findall(b'0123456789abcdef0.3.16-preview.2.kit.6+' + b'a' * 40), [b'0.3.16-preview.2.kit.6'])
+
+    def test_the_launcher_programs_carry_the_label_as_their_product_version(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            top = pathlib.Path(tmp)
+            for name, value in zip(module.PRODUCT_VERSION_FILES, ('0.3.16-preview.2.kit.6', '0.3.16')):
+                (top / name).write_bytes(b'MZ..' + 'ProductVersion\0\0{}\0'.format(value).encode('utf-16-le') + b'tail')
+            self.assertEqual(module.product_version_problems(top, '0.3.16-preview.2.kit.6'),
+                             ['Revised Launcher.exe has the product version 0.3.16, not 0.3.16-preview.2.kit.6'])
+            (top / 'EAWR.exe').unlink()
+            self.assertEqual(len(module.product_version_problems(top, '0.3.16')), 1)
+
     def test_manifest_additions_are_reported_but_unlisted_and_removed_fail(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
@@ -122,8 +150,7 @@ class FinishKitTests(unittest.TestCase):
         (top / 'shader-runtime/manifest.json').write_bytes(data)
         (top / module.SHADER_RUNTIME_OFFER).write_bytes(b'invented SOURCE-OFFER.md')
         asked = module.kit_manifest.sha256_bytes(data)
-        (top / module.SHADER_HELPER).parent.mkdir(parents=True)
-        (top / module.SHADER_HELPER).write_bytes(b'invented helper')
+        (top / module.HELPER).write_bytes(b'invented launcher')
         (top / 'runtime.json').write_text(json.dumps({'shader_runtime_manifest_sha256': asked}))
         return top, data, asked
 
@@ -140,10 +167,10 @@ class FinishKitTests(unittest.TestCase):
                     (top / name).write_bytes(data + b'x')
                     self.assertEqual(module.shader_runtime_problems(top, lock, asked), [f'other bytes than the lock: {name}'])
                     (top / name).write_bytes(data)
-            (top / module.SHADER_HELPER).rename(top / 'helper')
+            (top / module.HELPER).rename(top / 'helper')
             self.assertEqual(module.shader_runtime_problems(top, lock, asked),
-                             [f"the translator's helper program is missing: {module.SHADER_HELPER}"])
-            (top / 'helper').rename(top / module.SHADER_HELPER)
+                             [f"the translator's helper program is missing: {module.HELPER}"])
+            (top / 'helper').rename(top / module.HELPER)
             (top / 'shader-runtime/extra.dll').write_bytes(b'x')
             self.assertEqual(module.shader_runtime_problems(top, lock, asked), ['not in the lock: shader-runtime/extra.dll'])
             (top / 'shader-runtime/extra.dll').unlink()
@@ -155,7 +182,7 @@ class FinishKitTests(unittest.TestCase):
             ref.mkdir()
             (ref / 'SHA256SUMS').write_text('')
             result = module.compare_layout(top, ref, ['SHA256SUMS'], manifest_files=set(files))
-            self.assertEqual((result['added'], result['added_by_manifest']), ([module.SHADER_HELPER, 'runtime.json'], sorted(files)))
+            self.assertEqual((result['added'], result['added_by_manifest']), ([module.HELPER, 'runtime.json'], sorted(files)))
 
     def test_the_exemptions_for_the_shader_translator_come_from_the_kits_own_lock(self):
         lock = json.dumps({'files': [{'path': 'new-library.dll', 'sha256': '0' * 64}, {'path': 'SOURCE-OFFER.md', 'sha256': '1' * 64}]}).encode()
@@ -183,9 +210,9 @@ class FinishKitTests(unittest.TestCase):
     def test_a_program_that_reads_effect_source_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             top = pathlib.Path(tmp)
-            names = ('project/bin/libeawr_viewer.windows.template_release.x86_64.dll', 'project/common/eawr_shader_helper.exe')
+            names = ('EAWR.exe', 'project/bin/libeawr_viewer.windows.template_release.x86_64.dll', *module.OLD_HELPERS)
             for name in names:
-                (top / name).parent.mkdir(parents=True)
+                (top / name).parent.mkdir(parents=True, exist_ok=True)
                 (top / name).write_bytes(b'MZ vkd3d_shader_compile')
             self.assertEqual(module.source_translation_problems(top), [])
             for name in names:
@@ -196,48 +223,89 @@ class FinishKitTests(unittest.TestCase):
                  if 'vkd3d_shader_preprocess' in path.read_text(encoding='utf-8', errors='replace')]
         self.assertEqual(found, ['src/presentation/shader_stage/source.cpp'])
 
-    def test_a_helper_that_needs_more_than_every_windows_has_is_refused(self):
+    def test_the_launcher_must_offer_the_helper_role_for_this_kit(self):
+        label, commit = '0.3.16-preview.2.kit.8', 'a' * 40
+        build = f'{label}+{commit}+gcsync12'
+
+        def record(build, role=module.HELPER_ROLE_VERSION):
+            return module.HELPER_ROLE.pack(module.HELPER_ROLE_MARK, role, 1, 1, 2, len(build), build.encode())
+
+        def problems():
+            return module.helper_role_problems(top, label, commit, ROOT / 'tools')
+
         with tempfile.TemporaryDirectory() as tmp:
             top = pathlib.Path(tmp)
-            self.assertEqual(module.helper_problems(top, ROOT / 'tools'), [])
-            for name in module.HELPERS:
-                (top / name).parent.mkdir(parents=True, exist_ok=True)
-                (top / name).write_bytes(windows_program('KERNEL32.dll'))
-            self.assertEqual(module.helper_problems(top, ROOT / 'tools'), [])
-            for name in module.HELPERS:
+            self.assertEqual(problems(), ['EAWR.exe is missing'])
+            plain = windows_program('KERNEL32.dll', loads_late=True)
+            (top / 'EAWR.exe').write_bytes(plain + record(build))
+            self.assertEqual(problems(), [])
+            viewer = top / 'project/bin/libeawr_viewer.windows.template_release.x86_64.dll'
+            viewer.parent.mkdir(parents=True)
+            for text, right in ((build, True), (build + '0', False), (build.replace('gcsync12', 'gcsync13'), False)):
+                with self.subTest(viewer=text):
+                    viewer.write_bytes(b'MZ 0123456789abcdef' + text.encode() + b'\0')
+                    self.assertEqual(problems(), [] if right else [f'{viewer.name} belongs to another build than the helper role of EAWR.exe: {build}'])
+            viewer.unlink()
+            others = [label, build.replace(commit, 'b' * 40), build.replace('kit.8', 'kit.9'), build.replace('+gcsync', '+dirty+gcsync')]
+            for data, found in ((plain, 'no build'), (plain + record(build)[:-1], 'no build'), (plain + record(build, 1), [(1, build)]),
+                                (plain + record(build) + record(others[1]), sorted([(2, build), (2, others[1])])),
+                                *((plain + record(other), [(2, other)]) for other in others)):
+                with self.subTest(found=found):
+                    (top / 'EAWR.exe').write_bytes(data)
+                    self.assertEqual(problems(), [f'EAWR.exe offers the helper role for {found}, not for {label}+{commit}'])
+            (top / 'EAWR.exe').write_bytes(windows_program('KERNEL32.dll', 'USER32.dll') + record(build))
+            self.assertEqual(problems(), ['EAWR.exe loads user32.dll at its start; the helper role may need kernel32.dll only'])
+            (top / 'EAWR.exe').write_bytes(b'MZ damaged' + record(build))
+            self.assertEqual(problems(), ['EAWR.exe is refused: it is not a Windows x64 program or library'])
+            (top / 'EAWR.exe').write_bytes(b'MZ cut short')
+            self.assertEqual(problems(), [f'EAWR.exe offers the helper role for no build, not for {label}+{commit}',
+                                          'EAWR.exe is refused: it is cut short or malformed'])
+            (top / 'EAWR.exe').write_bytes(windows_program('KERNEL32.dll', ends=False) + record(build))
+            self.assertEqual(problems(), ['EAWR.exe is refused: its import table has no end'])
+            (top / 'EAWR.exe').write_bytes(plain + record(build))
+            for name in module.OLD_HELPERS:
                 with self.subTest(name=name):
-                    (top / name).write_bytes(windows_program('KERNEL32.dll', 'VCRUNTIME140.dll', 'MSVCP140.dll'))
-                    self.assertEqual(module.helper_problems(top, ROOT / 'tools'),
-                                     [f'{name} needs msvcp140.dll, vcruntime140.dll, which is not reviewed as part of every Windows'])
-                    (top / name).write_bytes(b'MZ cut short')
-                    self.assertEqual(module.helper_problems(top, ROOT / 'tools'), [f'{name} is refused: it is cut short or malformed'])
-                    (top / name).write_bytes(windows_program('KERNEL32.dll', loads_late=True))
-                    self.assertEqual(module.helper_problems(top, ROOT / 'tools'),
-                                     [f'{name} is refused: it has late loaded imports, which are not supported here'])
-                    (top / name).write_bytes(windows_program('KERNEL32.dll', ends=False))
-                    self.assertEqual(module.helper_problems(top, ROOT / 'tools'), [f'{name} is refused: its import table has no end'])
-                    (top / name).write_bytes(windows_program('KERNEL32.dll'))
+                    (top / name).parent.mkdir(parents=True, exist_ok=True)
+                    (top / name).write_bytes(b'MZ')
+                    self.assertEqual(problems(), [f'{name} belongs into a source tree only'])
+                    (top / name).unlink()
+        # Both sides read the same record.
+        source = (ROOT / 'src/presentation/shader_stage/helper_role.hpp').read_text(encoding='utf-8')
+        self.assertIn(f'role_version = {module.HELPER_ROLE_VERSION}U;', source)
+        self.assertIn(f'sizeof(RoleRecord) == {module.HELPER_ROLE.size}U', source)
+        self.assertIn(', '.join(f"'{letter}'" for letter in module.HELPER_ROLE_MARK.rstrip(b'\0').decode()), source)
 
-    def test_a_helper_cut_short_anywhere_is_refused(self):
+    def test_the_separate_helpers_may_be_gone_against_an_older_kit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            top, ref = pathlib.Path(tmp) / 'top', pathlib.Path(tmp) / 'ref'
+            for folder, names in ((top, ['a.txt']), (ref, ['a.txt', *module.OLD_HELPERS, 'other.exe'])):
+                for name in names:
+                    (folder / name).parent.mkdir(parents=True, exist_ok=True)
+                    (folder / name).write_bytes(b'x')
+            self.assertEqual(module.compare_layout(top, ref, [])['removed'], ['other.exe'])
+
+    def test_a_program_cut_short_anywhere_is_refused(self):
         # Two records, the empty last one and two names. Cut inside a record, it must not look like the end of the table.
         whole = windows_program('KERNEL32.dll', 'MSVCP140.dll')
         end = 0x200 + 3 * 20 + len('KERNEL32.dll') + len('MSVCP140.dll') + 2
+        label = '0.3.16'
+
+        def last(top):
+            return module.helper_role_problems(top, label, 'a' * 40, ROOT / 'tools')[-1]
+
         with tempfile.TemporaryDirectory() as tmp:
-            helper = pathlib.Path(tmp) / module.HELPERS[0]
-            helper.parent.mkdir(parents=True)
+            program = pathlib.Path(tmp) / module.HELPER
             for size in range(end):
-                helper.write_bytes(whole[:size])
-                problems = module.helper_problems(tmp, ROOT / 'tools')
-                self.assertTrue(problems and 'is refused: ' in problems[0], (size, problems))
-            helper.write_bytes(whole[:end])
-            self.assertIn('needs msvcp140.dll', module.helper_problems(tmp, ROOT / 'tools')[0])
+                program.write_bytes(whole[:size])
+                self.assertIn('is refused: ', last(tmp), size)
+            program.write_bytes(whole[:end])
+            self.assertIn('loads msvcp140.dll at its start', last(tmp))
             # The file is whole, but its section says that it ends earlier.
             for size in range(end - 0x200 + 1):
                 shorter = bytearray(whole)
                 struct.pack_into('<I', shorter, 64 + 24 + 240 + 16, size)
-                helper.write_bytes(shorter)
-                problems = module.helper_problems(tmp, ROOT / 'tools')
-                self.assertIn('needs msvcp140.dll' if size == end - 0x200 else 'is refused: its import table points outside the file', problems[0], size)
+                program.write_bytes(shorter)
+                self.assertIn('loads msvcp140.dll at its start' if size == end - 0x200 else 'is refused: its import table points outside the file', last(tmp), size)
 
     def test_a_lost_or_unnamed_shader_translator_is_refused_and_a_plain_kit_passes(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -249,7 +317,7 @@ class FinishKitTests(unittest.TestCase):
             self.assertEqual(module.shader_runtime_problems(plain, lock, None), [])
             lost = module.shader_runtime_problems(plain, lock, asked)
             self.assertEqual(lost[0], 'runtime.json does not name the package of the cut')
-            self.assertIn(module.SHADER_HELPER, lost[1])
+            self.assertIn(module.HELPER, lost[1])
             for name in ('shader-runtime/libvkd3d-shader-1.dll', 'shader-runtime/licenses/vkd3d-LICENSE', 'shader-runtime/sources/vkd3d-2.1.tar.xz'):
                 self.assertIn(name, lost[2])
 

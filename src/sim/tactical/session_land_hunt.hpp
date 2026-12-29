@@ -86,7 +86,7 @@ inline core::Result<void> land_hunt_service(const auto& session, LandSession& la
             // LC-83: the final stop signal can be absent even after braking.
             const bool at_rest = leader->profile.walk_transition && leader->state == LandWalkState::stopping
                 && leader->speed == Fixed{} && !leader->gates.stop_point && !leader->gates.stop_almost_finished;
-            if (leader->state != LandWalkState::stopped && !at_rest) continue;
+            if (leader->state != LandWalkState::stopped && leader->state != LandWalkState::deployed && !at_rest) continue;
             const auto* holder = land_live_unit(roster, leader->object);
             if (!holder || !holder->abilities) continue;
             const auto* profile = abilities.find(holder->state.type_id);

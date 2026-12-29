@@ -37,6 +37,7 @@ struct LaunchInputs {
     std::optional<fs::path> save_dir;    // instance n >= 2: --eawr-save-dir (the primary's saves, shared)
     std::optional<fs::path> digest_cache; // instance n >= 2: shared content digest cache
     std::optional<fs::path> shader_store; // instance n >= 2: --eawr-shader-store (the primary's user folder: a mod's prepared shaders, shared)
+    std::optional<fs::path> helper_program; // --eawr-helper-program: this launcher's own file, which the game starts as its helper for shaders and films (Windows)
     std::optional<fs::path> font_cache;  // instance n >= 2: --eawr-font-cache (the primary's fonts, shared)
     std::optional<unsigned> lan_game_port; // instance n >= 2: --eawr-lan-game-port (47624 + 2*(n-1))
     std::optional<int> quit_after; // smoke checks: Godot --quit-after N frames

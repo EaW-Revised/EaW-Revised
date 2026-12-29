@@ -788,13 +788,46 @@ core::Result<void> GalacticSession::Impl::recheck_live_orbit(GalacticSession& wo
     if (auto checked = recheck_movement_orbit(id, completed_tick, events); !checked) return checked;
     // One battle per planet: a second conflict there is the same battle, still waiting for the next step.
     if (carry && std::any_of(events.begin() + static_cast<std::ptrdiff_t>(before), events.end(),
-            [](const auto& event) { return event.kind == GalacticEventKind::movement_conflict; })
-        && std::none_of(carried_conflicts.begin(), carried_conflicts.end(), [&](const auto& row) { return row.planet == planet; }))
-        carried_conflicts.push_back({planet, player});
+            [](const auto& event) { return event.kind == GalacticEventKind::movement_conflict; }))
+        carry_conflict(planet, player);
     snapshot = publish_native_snapshot(std::move(events));
     if (!native_applying) if (auto delivered = deliver_actor_changes(); !delivered) return delivered;
     // The journal names the planet of a carried recheck, so a replay carries its conflict too.
     return journal_native_receipt(world, NativeEffectKind::orbit_recheck, player, id, carry ? planet : 0, false, nullptr, {true, id});
+}
+void GalacticSession::Impl::carry_conflict(const PlanetId planet, const PlayerId invader) {
+    if (std::none_of(carried_conflicts.begin(), carried_conflicts.end(), [&](const auto& row) { return row.planet == planet; }))
+        carried_conflicts.push_back({planet, invader});
+}
+core::Result<void> GalacticSession::Impl::end_waiting_raid(const FleetId id, const PlanetId planet, const std::uint64_t tick,
+    std::vector<GalacticEvent>& events) {
+    const auto at = fleets.find(id);
+    if (at == fleets.end()) return core::Result<void>::success();
+    auto& fleet = registry.get<session_detail::FleetData>(at->second);
+    if (fleet.raid_destination != planet || fleet.orbit != planet || fleet.motion.transit) return core::Result<void>::success();
+    fleet.raid_destination.reset();
+    dirty[static_cast<std::size_t>(StateSection::fleets)] = true;
+    invalidate_observer_projection();
+    // Outside the movement phase the access rows can be older than what is in orbit now. The rows do not depend on the executor.
+    const InlineExecutor executor;
+    if (auto refreshed = refresh_movement_access(executor); !refreshed) return refreshed;
+    try {
+        const auto actors = actor_inputs();
+        const bool conflict = checked(session_detail::native_orbit_conflict(Fleet{id, fleet.owner, fleet.orbit, fleet.members},
+            actors.empty() ? std::nullopt : std::optional<std::span<const CensusObject>>(actors), *movement_inputs));
+        if (conflict) {
+            // As the arrival whose raid landing is refused; the battle itself waits for the next step, which a load prologue or a
+            // running battle may leave far off.
+            const auto owner = fleet.owner;
+            gather_movement_orbit(id, planet, tick, events);
+            if (native_movement_listener) native_movement_listener({tick, GalacticEventKind::movement_conflict, {}, id, 0, planet, GalacticRejectReason::none});
+            carry_conflict(planet, owner);
+            invalidate_observer_projection();
+        }
+    } catch (const InvalidMovement& error) { return core::Result<void>::failure(error.diagnostic); }
+    reconcile_income_source_order();
+    dirty[static_cast<std::size_t>(StateSection::fleet_control)] = true;
+    return core::Result<void>::success();
 }
 std::vector<GalacticEvent> GalacticSession::Impl::carried_conflict_events(
     const std::span<const CarriedConflict> conflicts, const std::uint64_t tick) const {
@@ -811,8 +844,9 @@ std::vector<GalacticEvent> GalacticSession::Impl::carried_conflict_events(
     }
     return events;
 }
-core::Result<void> GalacticSession::refresh_movement_access(const PartitionExecutor& executor) {
-    auto& impl = *impl_;
+core::Result<void> GalacticSession::refresh_movement_access(const PartitionExecutor& executor) { return impl_->refresh_movement_access(executor); }
+core::Result<void> GalacticSession::Impl::refresh_movement_access(const PartitionExecutor& executor) {
+    auto& impl = *this;
     if (!impl.movement_access_provider || !impl.movement_inputs) return core::Result<void>::success();
     if (impl.movement_access_generation == impl.observer_input_generation) return core::Result<void>::success();
     // Current immutable presence, without observer/forecast publication work.
@@ -963,7 +997,13 @@ core::Result<void> GalacticSession::Impl::service_movement(std::span<const sessi
                 }
                 // The retained explicit list is consumed by the campaign land owner;
                 // no orbital conflict or gather/merge runs for this destination.
-                native_invasions.at(admitted.value().request).reader_released = true;
+                {
+                    auto& request = native_invasions.at(admitted.value().request);
+                    request.reader_released = true;
+                    // The AI orders through its faction's active seat, which is the AI's own only while the AI plays; a person's raid names
+                    // the person's seat, and no story order is a raid.
+                    if (const auto* orderer = seat(completed.producer); orderer && orderer->kind == SeatKind::ai) request.origin = NativeInvasion::Origin::ai_raid;
+                }
                 if (!admitted.value().queued) {
                     native_invasions.erase(admitted.value().request);
                     f.raid_destination.reset();

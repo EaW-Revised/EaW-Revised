@@ -43,6 +43,7 @@
 #include "ui/theme_builder.hpp"
 #include "ui/staging_preview.hpp"
 #include "land_map_preload.hpp"
+#include "viewer_log_path.hpp"
 #include <map>
 #include "eawr/skirmish/land_flag.hpp"
 #include "eawr/data/ui/dialog_catalog.hpp"
@@ -1275,7 +1276,7 @@ void SkirmishSetupMode::State::record_profile() {
     model::keep_front_end_fields(player_profile, profile_store.load().profile);
     std::string error;
     if (!profile_store.save(player_profile, error))
-        UtilityFunctions::printerr(text("EAWR setup profile not saved: " + error));
+        UtilityFunctions::printerr(viewer_log_text("EAWR setup profile not saved: " + error));
 }
 
 void SkirmishSetupMode::State::filter_maps() {
@@ -1558,7 +1559,7 @@ void SkirmishSetupMode::State::process_lan() {
                 std::ofstream output(gc_acceptance_out / "report.json");
                 output << json << '\n';
             }
-            UtilityFunctions::printerr(text("EAWR GC acceptance setup failed: " + reason));
+            UtilityFunctions::printerr(viewer_log_text("EAWR GC acceptance setup failed: " + reason));
             host->get_tree()->quit(3);
         };
         if (!failure.empty()) { fail_setup(failure); return; }
@@ -2046,11 +2047,11 @@ void SkirmishSetupMode::resize_startup() {
 
 bool SkirmishSetupMode::ready(Node3D& host) {
     state_->host = &host;
-    if (!state_->filesystem && !state_->mount()) { UtilityFunctions::printerr(text(state_->failure)); return false; }
-    if (!state_->load()) { UtilityFunctions::printerr(text(state_->failure)); return false; }
+    if (!state_->filesystem && !state_->mount()) { UtilityFunctions::printerr(viewer_log_text(state_->failure)); return false; }
+    if (!state_->load()) { UtilityFunctions::printerr(viewer_log_text(state_->failure)); return false; }
     MenuTimeline::mark("setup_loaded");
     if (state_->test) host.get_viewport()->set_embedding_subwindows(true);
-    if (!state_->build()) { UtilityFunctions::printerr(text(state_->failure)); return false; }
+    if (!state_->build()) { UtilityFunctions::printerr(viewer_log_text(state_->failure)); return false; }
     MenuTimeline::mark("setup_built");
     // Probe for the GPU report: how many of the screen's own captions the installed text database lacks.
     std::int64_t missing_captions = 0;
@@ -2074,7 +2075,7 @@ void SkirmishSetupMode::State::record_online_profile() {
             online_saved_name = name;
             online_saved_colour = colour;
         } else {
-            UtilityFunctions::printerr(text("EAWR online profile not saved: " + error));
+            UtilityFunctions::printerr(viewer_log_text("EAWR online profile not saved: " + error));
         }
     }
 }
@@ -2203,7 +2204,7 @@ void SkirmishSetupMode::process() {
             && image->save_png(text(ViewerPath::utf8(state.options.capture_path))) == OK;
         if (!state.captured && !state.capture_error_reported) {
             state.capture_error_reported = true;
-            UtilityFunctions::printerr("EAWR setup capture failed: ", text(ViewerPath::utf8(state.options.capture_path)));
+            UtilityFunctions::printerr("EAWR setup capture failed: ", viewer_log_path(ViewerPath::utf8(state.options.capture_path)));
         }
     }
     if (!state.lan_test.empty() && state.frames >= 34 && state.captured) {
@@ -2585,7 +2586,7 @@ void SkirmishSetupMode::show(std::string message) {
 
 void SkirmishSetupMode::show_refusal(const std::string& reason, const std::string_view headline) {
     const auto refusal = model::setup_start_refusal(reason, headline);
-    UtilityFunctions::printerr(String::utf8(("EAWR skirmish start refused: " + refusal.first_line).c_str()));
+    UtilityFunctions::printerr(viewer_log_text("EAWR skirmish start refused: " + refusal.first_line));
     // The status line carries only the headline and code; the box below carries all three lines (headline and code,
     // the first line of the error, where the full text is).
     show(refusal.lines[0]);

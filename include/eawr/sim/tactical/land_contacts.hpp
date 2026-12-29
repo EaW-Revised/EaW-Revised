@@ -53,6 +53,9 @@ struct LandContact {
     // second failure takes the terminal rung. Also LR3-07: the deadlock-entry visit escapes as ordinary service; an escape
     // retry after a failure waits the retry count and joins quota admission.
     bool retry_failed{};
+    // WLPA-105: the tick at which this row starts its resolution again (zero: none). Set when the body that a moving pair's
+    // route goes round takes a new order path; a later order moves it on.
+    std::uint64_t restart_tick{};
     friend bool operator==(const LandContact&, const LandContact&) = default;
 };
 

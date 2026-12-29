@@ -73,11 +73,13 @@ struct CommandBonusProfile {
     math::Fixed stealth_delta{}, capture_delta{}; // WBR-02: (multiplier - 1) player ledger entries
     bool special_weapons{}; // WBR-03: an Enable_Special_Weapons source
     math::Fixed deploy_delta{}; // LR5-10: held land unload-wait modifier (multiplier - 1)
+    bool base_shield_upgrade{}; // LBS-01: held land base shield card
     // WBR-05: the authored ability name in lower case, the key a hardpoint lock or an Enable_Ability upgrade switches it by.
     // Empty (campaign, land and held rows) is always on.
     std::string ability_name{};
     bool initially_enabled{true};
     bool reverse{}; // WBR-04: the entries belong to the time after the ability ended
+    bool spares_landed_squads{}; // LR5-23: the holder's unloaded squads get no landing vulnerability
     friend bool operator==(const CommandBonusProfile&, const CommandBonusProfile&) = default;
 };
 struct IncomeModifier {
@@ -143,7 +145,11 @@ struct UpgradeProfile {
     std::vector<SpecialUnlock> special_unlocks{};
     bool consume_after_special_fire{};
     std::vector<Bounty> bounties{};
+    // LC-68: a held card's Enable_Planetary_Bombardment term, for its owner or (all_allies) each ally of the owner.
+    bool bombard_term{}, bombard_all_allies{};
+    bool consume_after_bombard{}; // LC-68: removed from its owner when that player's bombardment ends
     bool weatherproof{}; // WLEN-21: the owner's units ignore the land weather
+    bool loss_lowers_tech{}; // WPR-87: its destruction costs its owner one tech level
     friend bool operator==(const UpgradeProfile&, const UpgradeProfile&) = default;
 };
 
@@ -236,7 +242,7 @@ struct PadSaleProfile {
 };
 
 // WTA-45: an AI player's production time under its difficulty's Space_Build_Time_Multiplier. A queue entry's
-// frames round to nearest (PU-13) and stay at least 1; a pad's whole seconds truncate (WBP-15). A multiplier of
+// ticks round to nearest (PU-13) and stay at least 1; a pad's whole seconds truncate (WBP-15). A multiplier of
 // 1 returns the authored value unchanged.
 [[nodiscard]] std::uint32_t scaled_ai_frames(std::uint32_t frames, math::Fixed multiplier) noexcept;
 [[nodiscard]] std::uint32_t scaled_ai_seconds(std::uint32_t seconds, math::Fixed multiplier) noexcept;
@@ -255,6 +261,7 @@ struct EconomyPlayer {
     math::Fixed ai_build_time_multiplier{math::Fixed::from_raw(math::Fixed::scale)};
     std::optional<math::Fixed> credit_cap{}; // WGT-27: absent in skirmish
     std::optional<math::Fixed> strategic_credits{}; // WGA-53/54: retained AI balance
+    bool tutorial{}; // WST-146: the galaxy's tutorial player builds every queued item in 5 s
     friend constexpr bool operator==(const EconomyPlayer&, const EconomyPlayer&) noexcept = default;
 };
 
@@ -327,8 +334,10 @@ struct EconomyRules {
     bool pay_as_you_go{};                      // PU-15: GameConstants Pay_As_You_Go; bills a human's front entry as it builds
     // PU-31: the playable bounds in the plane, when the map declares them.
     std::optional<std::array<math::Fixed, 4>> bounds; // min x, min y, max x, max y
-    math::Fixed vulnerability{};               // PU-38: the arrival's defense modifier (FoC -3)
-    std::uint32_t vulnerability_frames{};      // PU-38: its duration in frames (FoC 150)
+    // The defense modifier of a unit that just arrived and its duration in frames: the Space_ pair in space (PU-38, FoC -3
+    // for 150), the plain pair on land (LR5-22, FoC -2 for 90).
+    math::Fixed vulnerability{};
+    std::uint32_t vulnerability_frames{};
     math::Fixed collision_distance{};          // WR-25: Space_Reinforcement_Collision_Check_Distance
     std::vector<UpgradeProfile> upgrades; // WPR-22, WPR-51, WPR-52, increasing type
     std::vector<CommandBonusProfile> command_bonuses; // WHE-53: sorted (type, declared slot)
@@ -359,8 +368,10 @@ struct EconomyRules {
     }
     [[nodiscard]] const UpgradeProfile* upgrade(TypeId type) const noexcept;
     [[nodiscard]] const CommandBonusProfile* capture_upgrade(TypeId type) const noexcept;
-    // LR5-10: a held upgrade whose whole effect is the land unload wait.
+    // LR5-10/23: a held upgrade whose whole effect is the land unload wait, the landing vulnerability of squads, or both.
     [[nodiscard]] const CommandBonusProfile* deploy_upgrade(TypeId type) const noexcept;
+    // LBS-01: a held upgrade whose whole effect is the upgraded base shield.
+    [[nodiscard]] const CommandBonusProfile* base_shield_upgrade(TypeId type) const noexcept;
     // WBR-01, WST-03: a held upgrade whose whole effect is its player's reveal range.
     [[nodiscard]] const CommandBonusProfile* reveal_upgrade(TypeId type) const noexcept;
     friend bool operator==(const EconomyRules&, const EconomyRules&) = default;
@@ -620,8 +631,20 @@ struct ArrivalState {
     bool scripted{};
     // OA-01..07: the campaign attacker's battle-opening arrival. Derived from the setup's opening set (never saved).
     bool opening{};
+    // TL-16: the frames a scripted arrival still waits at frame 0 before its frame runs on. A delay past 25 starts the
+    // original's counter that far below 0, and below its flight frame (25) the object stays hidden and in place.
+    std::uint32_t hold{};
     friend constexpr bool operator==(const ArrivalState&, const ArrivalState&) noexcept = default;
 };
+
+// TL-16: the longest Cinematic_Hyperspace_In delay (the original's arrival counter is a signed 32-bit number).
+inline constexpr std::uint32_t script_arrival_delay_max = 2147483647U;
+
+// One frame of an arrival: a hold counts down first, then the frame runs on.
+constexpr void advance_arrival(ArrivalState& state) noexcept {
+    if (state.hold > 0) --state.hold;
+    else ++state.frame;
+}
 
 // TL-22: a unit a script sent away flies straight on for this many frames, then leaves the battle.
 inline constexpr std::uint32_t departure_frames = 90;

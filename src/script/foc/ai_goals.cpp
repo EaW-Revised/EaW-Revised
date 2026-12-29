@@ -163,6 +163,23 @@ bool Engine::galactic_culled(const PlayerAi& player, std::size_t function_index,
     return staged.has_value() && !*staged;
 }
 
+// WGA-515, DEV-8: a campaign can begin with the AI's planets unrevealed and let its story reveal them after a frame or two. The
+// original's proposal pass runs on into the revealed galaxy; our first decision window would spend all its frames on the few
+// targets of the unrevealed one and pass the goals on the rest for free. So in that window the pass waits while the player holds
+// planets and may use none. A campaign that reveals them later, or never, goes on after the window.
+bool Engine::start_unrevealed(const PlayerAi& player) const {
+    if (frame_ > static_cast<std::int64_t>(galactic_ai::lane_async_schedule.batch_ticks) || !galactic_stage_usability_) return false;
+    static const std::set<std::string> own{"FRIENDLY"};
+    bool holds = false;
+    for (const auto id : player.targets) {
+        const Target* at = target(id);
+        if (!at || !at->object || !host_->ai_world->target_matches(player.player, own, at)) continue;
+        if (target_matches(player.player, own, at)) return false;
+        holds = true;
+    }
+    return holds;
+}
+
 std::int64_t Engine::recent_failures(const History* history) const {
     if (history == nullptr) return 0;
     std::int64_t count = 0;
@@ -215,6 +232,38 @@ void Engine::initialize_goals(PlayerAi& player) {
     player.per_frame = proposal_budget(estimate);
     // The pass's count starts from the estimate: the first maintenance budgets both (GS-05).
     player.nontrivial = estimate;
+}
+
+// PE-06: the first hostile, non-neutral player by ID that owns an object; a later one that is the conflict's attacker or
+// defender replaces it. Kept for the rest of the battle, whatever alliances and losses follow.
+void Engine::choose_enemy(PlayerAi& player) {
+    const auto native_record_write = native_record_scope();
+    native_records_changed(player.player, {1});
+    mark_native_state_changed();
+    player.enemy_chosen = true;
+    player.enemy = first_enemy(player.player);
+}
+
+const std::optional<tactical::PlayerId>* Engine::kept_enemy(const tactical::PlayerId player) const {
+    if (const PlayerAi* own = player_ai(player)) return own->enemy_chosen ? &own->enemy : nullptr;
+    const auto seat = seat_enemies_.find(player);
+    return seat == seat_enemies_.end() ? nullptr : &seat->second;
+}
+
+std::optional<tactical::PlayerId> Engine::first_enemy(const tactical::PlayerId player) const {
+    std::optional<tactical::PlayerId> enemy;
+    const auto& perception = host_->setup.perception;
+    std::vector<const AiPlayer*> others;
+    for (const AiPlayer& other : host_->setup.players) others.push_back(&other);
+    std::sort(others.begin(), others.end(), [](const AiPlayer* a, const AiPlayer* b) { return a->player < b->player; });
+    for (const AiPlayer* other : others) {
+        if (other->player == player || other->neutral || host_->allied(other->player, player)) continue;
+        if (std::none_of(host_->view->units.begin(), host_->view->units.end(),
+                [&](const ViewUnit& unit) { return unit.owner == other->player; })) continue;
+        if (!enemy || other->player == perception.campaign_defender || other->player == perception.campaign_attacker)
+            enemy = other->player;
+    }
+    return enemy;
 }
 
 // GS-02 to GS-05.
@@ -311,6 +360,7 @@ void Engine::propose(PlayerAi& player) {
             continue;
         }
         if (player.galactic) {
+            if (start_unrevealed(player)) return; // the cursor stays: the next window evaluates this pair
             ++player.nontrivial;
             ++work().goals_evaluated;
             const auto function_index = player.next_function;
@@ -463,8 +513,10 @@ void Engine::reserve(PlayerAi& player, Goal& goal) {
                     throw std::runtime_error(reserved ? "galactic actor is already reserved" : reserved.error().message);
             }
         }
-        const auto result = player.galactic_funding->reserve({player.player, galactic_funding_request(player, goal), true});
+        const auto request = galactic_funding_request(player, goal);
+        const auto result = player.galactic_funding->reserve({player.player, request, true});
         if (!result) throw std::runtime_error(result.error().message);
+        if (!goal.plan) goal.time_estimate = numeric::from_fixed(request.estimated_seconds); // WGA-524: kept while the plan runs
         if (staged_pool) actions->qualified_freestore().replace(*staged_pool);
         for (auto object : goal.potential->freestore) if (object) player.reserved[object] = goal.id;
         if (!goal.exclusions_registered) {
@@ -934,14 +986,20 @@ void Engine::maintain_category(PlayerAi& player, const std::string& category, st
         keep.push_back(goal);
         return true;
     };
+    // GS-31 / WGA-75: the galactic pass 1 also ends when the category has no capital left; income does not count.
+    const auto capital_spent = [&] {
+        return player.galactic && player.galactic_funding && !(Real{} < category_budget(player, category));
+    };
     // Pass 1: in desire order until a goal cannot go in.
-    while (!pool.empty() && keep.size() < limit) {
+    while (!pool.empty() && keep.size() < limit && !capital_spent()) {
         Goal goal = pool.front();
         if (!proposable(player, player.functions[goal.function]) || like_kept(goal)) break;
         if (goal.potential && !test_valid(player, goal)) {
             register_activation(player, goal, false);
-            // GS-31: a failed check stays failed for the pass, so a pass 2 draw fails without a new selection.
-            pool.front().potential->valid = false;
+            // GS-31: a failed selection stays failed for the pass, so a pass 2 draw fails without a new one. The galactic goal
+            // that only money or time refused keeps its new plan, whose cost decides whether pass 2 can draw it.
+            if (player.galactic && goal.plan == 0 && goal.potential->valid) pool.front() = std::move(goal);
+            else pool.front().potential->valid = false;
             break;
         }
         pool.erase(pool.begin());
@@ -954,6 +1012,8 @@ void Engine::maintain_category(PlayerAi& player, const std::string& category, st
         Real total{};
         for (std::size_t index = 0; index < pool.size(); ++index) {
             if (!proposable(player, player.functions[pool[index].function]) || like_kept(pool[index])) continue;
+            // WGA-21: a goal the money left cannot cover is not in the draw and is no activation failure.
+            if (player.galactic && !galactic_budgetable(player, pool[index])) continue;
             eligible.push_back(index);
             total = to_single(total + maintenance_priority(player, pool[index]));
         }
@@ -1085,6 +1145,8 @@ core::Result<void> Engine::attach_plan(PlayerAi& player, Goal& goal, authoritati
                                          : std::nullopt);
     std::int64_t thread = 0;
     std::vector<std::string> empty_taskforces;
+    std::vector<bool> stored(goal.potential->units.size());
+    std::vector<std::vector<std::size_t>> members; // per made TaskForce of `plan.taskforces`, the units of its entries
     for (std::size_t index = 0; index < definition.taskforces.size(); ++index) {
         const TaskForceDef& tf_def = definition.taskforces[index];
         auto thread_function = scripts.read_global(instance, tf_def.name + "_Thread");
@@ -1098,12 +1160,28 @@ core::Result<void> Engine::attach_plan(PlayerAi& player, Goal& goal, authoritati
         // PL-40: TaskForce types follow authored team order, retaining selection
         // order within each team. Produce_Force queues purchases in this order.
         std::vector<std::size_t> selected;
-        for (std::size_t unit = 0; unit < goal.potential->units.size(); ++unit) {
-            if (goal.potential->taskforce_of_unit[unit] == index) selected.push_back(unit);
+        if (!goal.potential->places) {
+            for (std::size_t unit = 0; unit < goal.potential->units.size(); ++unit) {
+                if (goal.potential->taskforce_of_unit[unit] == index) selected.push_back(unit);
+            }
+            std::stable_sort(selected.begin(), selected.end(), [&](const auto left, const auto right) {
+                return goal.potential->team_of_unit[left] < goal.potential->team_of_unit[right];
+            });
+        } else {
+            // WGA-443: the places a galactic selection filled decide, team by team, in the order they were filled. Each TaskForce
+            // takes a unit once, so a ship whose squadrons filled places of two stands in both and each asks for its type; the
+            // execution gives a living object to one of them only. A unit without a place goes to none.
+            std::vector<bool> taken(goal.potential->units.size());
+            for (std::size_t team = 0; team < tf_def.teams.size(); ++team) for (const auto& place : *goal.potential->places) {
+                if (place.taskforce != index || place.team != team || taken[place.unit]) continue;
+                taken[place.unit] = true;
+                selected.push_back(place.unit);
+                if (stored[place.unit]) continue;
+                stored[place.unit] = true; // the plan keeps the first TaskForce with the unit
+                goal.potential->taskforce_of_unit[place.unit] = index;
+                goal.potential->team_of_unit[place.unit] = team;
+            }
         }
-        std::stable_sort(selected.begin(), selected.end(), [&](const auto left, const auto right) {
-            return goal.potential->team_of_unit[left] < goal.potential->team_of_unit[right];
-        });
         for (const std::size_t unit : selected) {
             tf.types.push_back(goal.potential->units[unit]);
             tf.sources.push_back(goal.potential->sources[unit]);
@@ -1123,7 +1201,21 @@ core::Result<void> Engine::attach_plan(PlayerAi& player, Goal& goal, authoritati
         const auto id = tf.id;
         if (player.taskforces.emplace(id, std::move(tf)).second)
             index_runtime(runtime_index_.taskforces, id, player.player);
+        members.push_back(std::move(selected));
     }
+    if (goal.potential->places) {
+        // WGA-341: a ship to buy that stands in several TaskForces is asked for by each; their entries say so (SharedShip). For one
+        // that is there each task counts its chances when it is made.
+        const auto& units = *goal.potential;
+        std::vector<std::size_t> stands(units.units.size());
+        for (const auto& force : members) for (const auto unit : force) ++stands[unit];
+        for (std::size_t force = 0; force < members.size(); ++force) for (std::size_t entry = 0; entry < members[force].size(); ++entry) {
+            const auto unit = members[force][entry];
+            if (units.sources[unit] == 2 && stands[unit] > 1)
+                player.taskforces.at(plan.taskforces[force]).pool_tokens[entry] = SharedShip::bought(unit);
+        }
+    }
+    goal.potential->places.reset();
     assign("PlayerObject", Value{authoritative::Handle{handle_player, player.player}});
     if (player.galactic) assign("Budget", Value{authoritative::Handle{handle_galactic_budget, plan.id}});
     for (const std::uint64_t tf_id : plan.taskforces) {

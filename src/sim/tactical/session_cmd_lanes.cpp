@@ -15,6 +15,7 @@
 #include "orders_internal.hpp"
 #include "staging.hpp"
 #include "session_cmd.hpp"
+#include "session_land_internal.hpp"
 #include "session_services.hpp"
 #include "tactical_internal.hpp"
 
@@ -49,6 +50,7 @@ core::Result<void> session_detail::Tick::PlanLanes::submit(const EntityId unit_i
     auto& rebuilt = phase.tracked_.value().rebuilt.value();
     auto& tracking = phase.tracked_.value().tracking.value();
     core::tick_profile::Scope submit_scope("serial.commands.submit");
+    if (phase.impl_->motion.special_submit(live.state.type_id)) return core::Result<void>::success(); // AV-24
     rebuilt[layer] = true;
     if (!tracking) return core::Result<void>::success();
     tracking->views[layer].reset();
@@ -77,7 +79,7 @@ core::Result<void> session_detail::Tick::PlanLanes::publish(const EntityId unit_
     const auto& table = phase.impl_->motion;
     core::tick_profile::Scope publish_scope("serial.commands.publish");
     if (!tracking) return core::Result<void>::success();
-    const auto* footprint = tracked_footprint(table, live.state.type_id);
+    const auto* footprint = held_footprint(table, live.state.type_id);
     const auto layer = footprint != nullptr ? dynamic_layer_index(footprint->layer) : std::nullopt;
     if (!layer) return core::Result<void>::success();
     tracking->views[*layer].reset();
@@ -104,7 +106,7 @@ core::Result<void> session_detail::Tick::PlanLanes::publish(const EntityId unit_
 }
 
 // The collision world a move in dynamic layer `layer` plans against (AV-01).
-core::Result<void> session_detail::Tick::PlanLanes::world_for(const std::size_t layer, CollisionWorld& collisions) {
+core::Result<void> session_detail::Tick::PlanLanes::world_for(const std::size_t layer, CollisionWorld& collisions, const EntityId mover) {
     auto& rebuilt = phase.tracked_.value().rebuilt.value();
     auto& tracking = phase.tracked_.value().tracking.value();
     auto& staged = phase.tracked_.value().staged.value();
@@ -112,6 +114,19 @@ core::Result<void> session_detail::Tick::PlanLanes::world_for(const std::size_t 
     core::tick_profile::Scope collision_scope("serial.commands.collision-view");
     if (auto ensured = ensure_view(*tracking, table, staged, rebuilt, layer); !ensured) return ensured;
     if (auto statics = ensure_statics(*tracking, table, staged); !statics) return statics;
+    const auto& rules = phase.impl_->movement_rules;
+    if (mover != invalid_entity_id && (rules.no_group_dodging || rules.keep_formation)) {
+        const auto& route = staged.at(mover).waypoints;
+        if (route && route->fleet) {
+            for (const auto& [id, other] : staged) {
+                if (other.waypoints && other.waypoints->fleet == route->fleet
+                    && (other.formation || (other.motion && other.motion->kind == MotionKind::path)))
+                    collisions.fleet.push_back(id);
+            }
+            std::sort(collisions.fleet.begin(), collisions.fleet.end());
+            collisions.ignore_fleet_in_transit = rules.no_group_dodging;
+        }
+    }
     collisions.interval = tracking->interval;
     collisions.layers[layer] = &*tracking->views[layer];
     collisions.statics = &*tracking->statics;
@@ -126,17 +141,20 @@ core::Result<void> session_detail::Tick::PlanLanes::unit_failure(const EntityId 
 }
 
 // PC-08: `job`'s search runs in slices from now on; its unit waits for the landing.
-core::Result<void> session_detail::Tick::PlanLanes::start_sliced(const PlanJob& job) {
+core::Result<void> session_detail::Tick::PlanLanes::start_sliced(const PlanJob& job, const CollisionWorld* snapshot) {
     const auto& frame = phase.tracked_.value().frame.value();
     auto& staged = phase.tracked_.value().staged.value();
     const auto& table = phase.impl_->motion;
     core::tick_profile::Scope sliced_scope("serial.commands.start-sliced");
     auto& live = staged.at(job.unit);
     CollisionWorld world;
-    if (auto built = world_for(job.layer, world); !built) return built;
+    if (!snapshot) {
+        if (auto built = world_for(job.layer, world, job.unit); !built) return built;
+        snapshot = &world;
+    }
     const auto landing = frame + table.avoidance->search_delay;
     const auto destination = clamp_move_destination(job.destination, phase.impl_->map_box); // MV-51
-    auto sliced = phase.impl_->start_sliced(live, destination, job.max_speed, frame, landing, world);
+    auto sliced = phase.impl_->start_sliced(live, destination, job.max_speed, frame, landing, *snapshot);
     if (!sliced) return core::Result<void>::failure(sliced.error());
     // The wait's maximum speed is hashed only: a unit's own caps nothing it would not cap itself.
     auto max_speed = job.max_speed;
@@ -172,7 +190,7 @@ core::Result<void> session_detail::Tick::PlanLanes::land(const PlanJob& job) {
         }
     } else {
         CollisionWorld world;
-        if (auto built = world_for(job.layer, world); !built) return built;
+        if (auto built = world_for(job.layer, world, job.unit); !built) return built;
         if (auto planned = phase.impl_->plan_path(live, found->second.target, frame, &world, found->second.max_speed, nullptr);
             !planned) {
             return planned;
@@ -226,7 +244,7 @@ std::optional<std::pair<EntityId, core::Diagnostic>> session_detail::Tick::PlanL
         for (const auto index : searching) {
             const auto& job = pending[round[index]];
             units[index] = &staged.at(job.unit);
-            if (auto built = world_for(job.layer, worlds[index]); !built) errors[index] = built.error();
+            if (auto built = world_for(job.layer, worlds[index], job.unit); !built) errors[index] = built.error();
         }
         const auto search = [&](const std::size_t index) {
             if (errors[index]) return;
@@ -309,6 +327,40 @@ std::optional<std::pair<EntityId, core::Diagnostic>> session_detail::Tick::PlanL
             if (auto sliced = start_sliced(job); !sliced) return std::pair{job.unit, sliced.error()};
         }
     }
+    // A real path already includes acceleration, turns and the braking leg. Reduce
+    // finish times in command order, retime disjoint paths together, then republish.
+    std::map<CommandKey, math::Fixed> finishes;
+    std::vector<std::pair<LiveUnit*, std::size_t>> paced;
+    std::vector<MotionProfile> pacing_limits;
+    for (const auto& job : pending) {
+        if (!job.landing) continue;
+        auto& live = staged.at(job.unit);
+        auto& route = live.waypoints;
+        if (!route || route->fleet != job.order || !route->fleet_pacing) continue;
+        route->fleet_pacing = false;
+        if (!live.motion || live.motion->kind != MotionKind::path || live.motion->nodes.empty()) continue;
+        auto& finish = finishes[job.order];
+        finish = std::max(finish, live.motion->nodes.back().frame);
+        const auto limits = phase.impl_->limits_of(live);
+        if (!limits) return std::pair{job.unit, limits.error()};
+        pacing_limits.push_back(limits.value());
+        paced.emplace_back(&live, job.layer);
+    }
+    if (!paced.empty()) {
+        const auto& deadlines = std::as_const(finishes);
+        const auto adjusted = phase.executor.execute_phase("fleet-pacing", tick_partition_count, [&](const std::size_t partition) {
+            const auto range = partition_range(partition, paced.size());
+            for (auto index = range.begin; index < range.end; ++index) {
+                auto& live = *paced[index].first;
+                pace_fleet_path(*live.motion, pacing_limits[index], deadlines.at(*live.waypoints->fleet));
+            }
+        });
+        if (!adjusted) return std::pair{paced.front().first->state.entity_id, adjusted.error()};
+        for (const auto& [live, layer] : paced) {
+            const auto id = live->state.entity_id;
+            if (auto result = submit(id, *live, layer, std::nullopt); !result) return std::pair{id, result.error()};
+        }
+    }
     pending.clear();
     return std::nullopt;
 }
@@ -382,6 +434,13 @@ core::Result<void> session_detail::Tick::PlanLanes::plan_group(const PlayerComma
     const auto layer_of = [&](const LiveUnit& live) {
         return *dynamic_layer_index(tracked_footprint(table, live.state.type_id)->layer);
     };
+    const auto& rules = phase.impl_->movement_rules;
+    const auto* move = std::get_if<MovePayload>(&command.payload);
+    const bool fleet_order = move && group.size() <= max_units_per_command
+        && (rules.keep_formation || rules.no_group_dodging || rules.arrive_together);
+    if (group.size() == 1 || !fleet_order) {
+        for (const auto id : group) if (auto& route = staged.at(id).waypoints) route->fleet.reset();
+    }
     if (group.size() == 1) {
         pending.push_back({group.front(), destination, std::nullopt, layer_of(staged.at(group.front())), command.key, 0,
             false, {}});
@@ -398,6 +457,7 @@ core::Result<void> session_detail::Tick::PlanLanes::plan_group(const PlayerComma
         const auto limits = phase.impl_->limits_of(live);
         if (!limits) return core::Result<void>::failure(limits.error());
         if (limits.value().max_speed.raw() <= 0) {
+            if (live.waypoints) live.waypoints->fleet.reset();
             // FM-09a: no slot for a ship with no speed. Its order is accepted (MV-03) and
             // its old path cleared, so it stays as a stationary obstacle.
             if (auto planned = phase.impl_->plan_path(live, destination, frame, nullptr, math::Fixed{}, nullptr); !planned) {
@@ -415,8 +475,82 @@ core::Result<void> session_detail::Tick::PlanLanes::plan_group(const PlayerComma
         if (!radius) return core::Result<void>::failure(radius.error());
         members.push_back(FormationMember{unit_id, live.state.position, yaw.value(), footprint->layer,
             radius.value(), limits.value().max_speed, limits.value().rate_of_turn, footprint->radius,
-            footprint->asteroid_damage, live.state.order.through_hazards});
+            footprint->asteroid_damage, live.state.order.through_hazards, footprint->parking_room.raw() > 0,
+            fleet_order && rules.keep_formation ? fleet_hull(table, *footprint) : math::Vec2{}});
         if (auto built = world_for(layer_of(live), mapping); !built) return built;
+    }
+    if (fleet_order && members.size() >= 2) {
+        const auto& prior = staged.at(members.front().entity).waypoints;
+        // A synthesized waypoint command has today's tick and may collide with
+        // another leg of the same sequence. Keep the original queued key.
+        const auto fleet_key = prior && prior->active && !prior->points.empty()
+            ? prior->points.front().key : command.key;
+        std::optional<math::Fixed> heading;
+        if (prior && prior->fleet && rules.keep_formation) {
+            std::size_t peers = 0;
+            for (const auto& entry : staged)
+                if (entry.second.waypoints && entry.second.waypoints->fleet == prior->fleet) ++peers;
+            if (peers == members.size() && std::all_of(members.begin(), members.end(), [&](const auto& m) {
+                const auto& route = staged.at(m.entity).waypoints;
+                return route && route->fleet == prior->fleet;
+            })) {
+                heading = prior->fleet_heading;
+                for (auto& m : members) m.offset = staged.at(m.entity).waypoints->fleet_offset;
+            }
+        }
+        const auto next = rules.keep_formation ? fleet_layout(members, destination, heading, move->final_yaw, rules) : std::nullopt;
+        std::vector<FormationSlot> mapped;
+        if (!next || !rules.arrive_together) {
+            auto parking = map_group_move(members, destination, mapping, frame, *table.avoidance);
+            if (!parking) return core::Result<void>::failure(parking.error());
+            mapped = std::move(parking).value();
+        }
+        std::vector<PlanJob> jobs;
+        for (auto& m : members) {
+            auto& live = staged.at(m.entity);
+            if (!live.waypoints) live.waypoints.emplace();
+            auto& route = *live.waypoints;
+            route.fleet = fleet_key;
+            route.fleet_pacing = rules.arrive_together;
+            route.fleet_heading = next.value_or(math::Fixed{});
+            const auto slot = std::find_if(mapped.begin(), mapped.end(), [&](const auto& s) { return s.entity == m.entity; });
+            const auto target = next ? fleet_destination(destination, m.offset, *next) : slot->destination;
+            route.fleet_offset = next ? m.offset : math::Vec2{
+                math::Fixed::from_raw(target.x.raw() - destination.x.raw()),
+                math::Fixed::from_raw(target.y.raw() - destination.y.raw())};
+            const auto cap = rules.arrive_together ? m.max_speed : slot->max_speed;
+            const auto rank = static_cast<std::uint32_t>(rules.arrive_together ? jobs.size()
+                : static_cast<std::size_t>(slot - mapped.begin()));
+            if (!rules.arrive_together && slot->delay) {
+                live.formation = FormationWait{frame + slot->delay, target, cap, fleet_key, rank, false};
+            } else jobs.push_back({m.entity, target, cap, layer_of(live), fleet_key, rank, false, {}});
+            if (rules.keep_formation || rules.no_group_dodging) mapping.fleet.push_back(m.entity);
+        }
+        if (rules.arrive_together) {
+            // One PC-08 search per ship, sharing the landing tick. Capture each layer before
+            // the first submission invalidates the live view.
+            std::sort(mapping.fleet.begin(), mapping.fleet.end());
+            mapping.ignore_fleet_in_transit = rules.no_group_dodging;
+            std::array<TrackingLayerView, 4> frozen;
+            for (std::size_t layer = 0; layer < frozen.size(); ++layer) if (mapping.layers[layer]) {
+                frozen[layer] = *mapping.layers[layer];
+                mapping.layers[layer] = &frozen[layer];
+            }
+            for (const auto& job : jobs) if (auto result = start_sliced(job, &mapping); !result) return result;
+        } else {
+            for (const auto& m : members) {
+                auto& live = staged.at(m.entity);
+                if (live.formation) {
+                    if (auto result = submit(m.entity, live, layer_of(live), live.formation->frame); !result) return result;
+                }
+            }
+            pending.insert(pending.end(), jobs.begin(), jobs.end());
+        }
+        return core::Result<void>::success();
+    }
+    for (const auto& member : members) {
+        auto& route = staged.at(member.entity).waypoints;
+        if (route) route->fleet.reset();
     }
     const auto slots = [&] {
         core::tick_profile::Scope mapping_scope("serial.commands.group-mapping");
@@ -691,6 +825,10 @@ core::Result<void> session_detail::Tick::PlanLanes::prepare_paths() {
             if (search.plan || !SpacePathService::ended(search.search)) continue;
             const auto found = staged.find(unit_id);
             if (found == staged.end() || !found->second.formation || !found->second.formation->sliced) continue;
+            // The fleet publishes its paced plans at the common landing. Publishing
+            // an unpaced member early would make neighbours depend on slice size.
+            const auto& route = found->second.waypoints;
+            if (route && route->fleet && route->fleet_pacing) continue;
             auto plan = SpacePathService::result(search.search);
             if (!plan) continue; // the landing reports it
             search.plan = std::move(plan).value();
@@ -1154,6 +1292,7 @@ core::Result<void> session_detail::Tick::PlanLanes::scripted_damage(const Player
         hit.ability_armor = live.ability_armor;
         DamageOutcome redirected;
         if (damage_rules) {
+            if (phase.impl_->land) hit.shield_stowed = phase.impl_->land->shield_stowed(live.state);
             const auto applied = apply_hit(*recipient_profile, *damage_rules, *live.durability, hit, phase.tick);
             if (!applied) return core::Result<void>::failure(applied.error());
             redirected = applied.value().damage;
@@ -1171,7 +1310,7 @@ core::Result<void> session_detail::Tick::PlanLanes::scripted_damage(const Player
             events.push_back(phase.destruction_event(phase.tick, EventKind::unit_destroyed, live.state, 0, command.key.player_id));
             events.back().damage_kind = kind;
             killed.push_back(live.state);
-            if (const auto* footprint = table.avoidance ? tracked_footprint(table, live.state.type_id) : nullptr) {
+            if (const auto* footprint = table.avoidance ? held_footprint(table, live.state.type_id) : nullptr) {
                 if (const auto layer = dynamic_layer_index(footprint->layer)) {
                     rebuilt[*layer] = true;
                     if (tracking) tracking->views[*layer].reset();
@@ -1197,6 +1336,7 @@ core::Result<void> session_detail::Tick::PlanLanes::scripted_damage(const Player
         if (console_kill) hit.bypass_take_damage_mode = true;
         hit.ability_armor = unit->second.ability_armor;
         hit.target_cannot_be_killed = unit->second.script_view && unit->second.script_view->cannot_be_killed; // SCK-01
+        if (phase.impl_->land) hit.shield_stowed = phase.impl_->land->shield_stowed(unit->second.state);
         auto applied = apply_hit(*profile, *damage_rules, *unit->second.durability, hit, phase.tick);
         if (!applied) {
             const auto code = applied.error().code == diagnostic_codes::invalid_setup
@@ -1232,7 +1372,7 @@ core::Result<void> session_detail::Tick::PlanLanes::scripted_damage(const Player
         killed.push_back(unit->second.state);
         // A tracked unit leaving its layer rebuilds it (AV-03): a later order this tick
         // plans without it (AV-15).
-        if (const auto* footprint = table.avoidance ? tracked_footprint(table, unit->second.state.type_id) : nullptr) {
+        if (const auto* footprint = table.avoidance ? held_footprint(table, unit->second.state.type_id) : nullptr) {
             if (const auto layer = dynamic_layer_index(footprint->layer)) {
                 rebuilt[*layer] = true;
                 if (tracking) tracking->views[*layer].reset();
@@ -1440,7 +1580,7 @@ core::Result<void> session_detail::Tick::PlanLanes::place_scripted(const EntityI
         if (auto stopped = phase.impl_->plan_order(live, StopPayload{}, frame); !stopped) return stopped;
     }
     // The unit's predicted path is gone: its avoidance layer rebuilds from this frame.
-    if (const auto* footprint = table.avoidance ? tracked_footprint(table, live.state.type_id) : nullptr) {
+    if (const auto* footprint = table.avoidance ? held_footprint(table, live.state.type_id) : nullptr) {
         if (const auto layer = dynamic_layer_index(footprint->layer)) {
             auto& rebuilt = phase.tracked_.value().rebuilt.value();
             auto& tracking = phase.tracked_.value().tracking.value();
@@ -1459,9 +1599,10 @@ core::Result<void> session_detail::Tick::PlanLanes::place_scripted(const EntityI
 
 // Lua Cinematic_Hyperspace_In(frames): the unit joins the hyperspace arrival lane at its own position and facing. The
 // retail locomotor starts its arrival sequence with its move counter at 25 minus the argument and advances it a frame at
-// a time to the sequence's end at 150; the shared arrival state is that sequence, so the unit starts at arrival frame
-// 25 minus the rounded argument (0 for 25 or more). A dead unit, an object that cannot move, a unit already arriving,
-// a squadron container and a craft (which fly by their squadron) are skipped.
+// a time to the sequence's end at 150; below 25 the object stays hidden and in place. The shared arrival state is that
+// sequence, so the unit starts at arrival frame 25 minus the rounded argument, and an argument past 25 holds it at frame 0
+// for the rest. A dead unit, an object that cannot move, a unit already arriving, a squadron container and a craft (which
+// fly by their squadron) are skipped.
 core::Result<void> session_detail::Tick::PlanLanes::scripted_hyperspace_in(const ScriptHyperspaceInPayload& hyperspace, const EntityId unit_id) {
     auto& staged = phase.tracked_.value().staged.value();
     auto& arrivals = phase.staging_.value().arrivals.value();
@@ -1474,8 +1615,9 @@ core::Result<void> session_detail::Tick::PlanLanes::scripted_hyperspace_in(const
     auto& live = found->second;
     const auto direction = facing_direction(live.state.rotation);
     if (!direction) return core::Result<void>::failure(direction.error());
-    const auto frames = std::min<std::uint32_t>(hyperspace.frames, arrival_frames);
-    const ArrivalState arrival{frames >= 25U ? 0U : 25U - frames, live.state.position, direction.value(), true};
+    const auto frames = std::min(hyperspace.frames, script_arrival_delay_max);
+    auto arrival = ArrivalState{frames >= 25U ? 0U : 25U - frames, live.state.position, direction.value(), true};
+    arrival.hold = frames > 25U ? frames - 25U : 0U;
     const auto start = arrival_position(arrival);
     if (!start) return core::Result<void>::failure(start.error());
     live.state.position = start.value();
@@ -1495,13 +1637,16 @@ core::Result<void> session_detail::Tick::PlanLanes::scripted_hyperspace_in(const
 
 // Lua Hyperspace_Away (TL-22): the unit drops its order and its path, leaves an arrival it is still flying, and flies out; a
 // second call starts the flight again. A link once cut stays cut. A dead unit and a squadron container (whose locomotor does
-// nothing with the call; its craft each take their own) are skipped.
+// nothing with the call; its craft each take their own) are skipped. A solo fighter's flight group (WHE-SQ-02) is the craft itself,
+// whose own locomotor flies out.
 core::Result<void> session_detail::Tick::PlanLanes::scripted_hyperspace_away(const ScriptDespawnPayload& despawn, const EntityId unit_id) {
     auto& staged = phase.tracked_.value().staged.value();
     auto& staging = phase.staging_.value();
     const auto found = staged.find(unit_id);
     if (found == staged.end()) return core::Result<void>::success();
-    const auto is_container = [&](const auto& row) { return row.container == unit_id; };
+    const auto is_container = [&](const auto& row) {
+        return row.container == unit_id && !(row.members.size() == 1 && row.members.front() == unit_id);
+    };
     if (std::any_of(phase.impl_->squadrons.begin(), phase.impl_->squadrons.end(), is_container)
         || std::any_of(staging.arrived_squadrons->begin(), staging.arrived_squadrons->end(), is_container))
         return core::Result<void>::success();

@@ -60,6 +60,14 @@ struct SessionStoreCommands {
                 const auto next = [&](const bool current) { return cheat->value == battle_cheat_flip ? !current : cheat->value != 0U; };
                 if (cheat->kind == BattleCheatKind::objects_damaged) debug_use.objects_off = !next(!debug_use.objects_off);
                 else if (cheat->kind == BattleCheatKind::cease_fire) debug_use.cease_fire = next(debug_use.cease_fire);
+                else if (cheat->kind == BattleCheatKind::instant_recharge || cheat->kind == BattleCheatKind::instant_build) {
+                    // A switch of the issuing player only.
+                    auto& on = cheat->kind == BattleCheatKind::instant_recharge ? debug_use.instant_recharge : debug_use.instant_build;
+                    const auto at = std::lower_bound(on.begin(), on.end(), command.key.player_id);
+                    const bool held = at != on.end() && *at == command.key.player_id;
+                    if (const bool wanted = next(held); wanted && !held) on.insert(at, command.key.player_id);
+                    else if (!wanted && held) on.erase(at);
+                }
             }
             ++debug_use.count;
         }

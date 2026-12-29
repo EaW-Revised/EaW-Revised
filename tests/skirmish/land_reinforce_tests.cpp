@@ -18,10 +18,12 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <iostream>
 #include <map>
 #include <optional>
 #include <string>
+#include <utility>
 
 namespace {
 using namespace eawr;
@@ -463,6 +465,38 @@ void live_landing_contracts(const std::shared_ptr<const LandTerrain>& terrain) {
     missing.takeoff_clip_frames = 0;
     expect(!land_transport_pose({sample.front().state, &missing}, 1, 282, 282, nullptr, true),
         "no substitute pose for an absent takeoff clip");
+    // AnimationSFXMaps.txt rows of the two clips: each once, on the tick its clip passes it, and only in sight.
+    {
+        namespace audio = presentation::audio;
+        const auto rows = audio::parse_animation_sfx_maps(
+            "SOUND\tship_land_00\t74\tLanding\nSOUND\tship_land_00\t6000\tTouch\nSOUND\tship_takeoff_00\t32\tTakeoff\n");
+        struct Heard { std::uint64_t tick; std::string name; bool operator==(const Heard&) const = default; };
+        const auto listen = [&](const std::uint64_t from, const std::uint64_t to, const auto& sees) {
+            std::vector<Heard> heard;
+            presentation::live::LandTransportClips clips;
+            for (auto tick = from; tick <= to; ++tick) {
+                through(tick);
+                const auto sight = live->fog_at(tick);
+                testing::require(sight != nullptr, "the arrival has local fog");
+                auto dark = *sight;
+                dark.values.clear();
+                clips.advance(sample, 1, tick, sees(tick) ? sight.get() : &dark, false, [&](const auto& clip) {
+                    expect(clip.transport == &transport && clip.position == sim::math::Vec3{whole(480), whole(300), whole(7)},
+                        "the sound comes from the ship");
+                    audio::animation_sfx_crossed(rows.at(clip.takeoff ? "ship_takeoff_00" : "ship_land_00"), clip.span, parts,
+                        [&](const auto& row) { heard.push_back({tick, row.name}); });
+                });
+            }
+            return heard;
+        };
+        const auto always = [](std::uint64_t) { return true; };
+        expect(listen(160, 283, always) == (std::vector<Heard>{{164, "Landing"}, {193, "Touch"}, {254, "Takeoff"}}),
+            "waiting is silent, each clip sounds once, and the unload hold repeats nothing");
+        expect(listen(160, 283, [](const std::uint64_t tick) { return tick >= 170; })
+            == (std::vector<Heard>{{193, "Touch"}, {254, "Takeoff"}}), "a row passed in the fog is not replayed in sight");
+        expect(listen(200, 283, always) == (std::vector<Heard>{{254, "Takeoff"}}),
+            "a battle joined during the unload does not replay the landing");
+    }
     through(330);
     expect(sample.empty(), "the first reused output slot cannot retain a removed transport");
     // A one-tick refresh after catch-up leaves a real departure in the unused tail.
@@ -703,7 +737,7 @@ void console_company_contracts() {
     }
 
     // Owner 12-22, Naboo: nothing near the point is free (there an AT-AT, here a blocked patch 480 wide). The original's
-    // creation search reaches 2500 (PL-03, SSU-13), far past the 132 of a move destination's search (LP-21).
+    // creation search reaches 2500 (PL-03, SSU-13), far past the 135 of a move destination's search (LP-21).
     {
         auto picture = std::vector<std::string>(80, std::string(48, '.'));
         for (std::size_t row = 49; row < 73; ++row) picture[row].replace(10, 24, std::string(24, '#'));
@@ -1091,15 +1125,15 @@ void check_decision_control(TacticalSession& session, const std::vector<sim::Ent
     const auto instances = session.snapshot()->instances();
     const auto members = session.land_movement()->members();
     const auto squads = session.land_movement()->squads();
-    const auto survivor = std::find_if(members.begin(), members.end(), [&](const auto& row) { return row.object == deployed[2]; });
+    const auto survivor = std::find_if(members.begin(), members.end(), [&](const auto& row) { return row.object == deployed[1]; });
     expect(survivor != members.end() && survivor->squad < squads.size() && squads[survivor->squad].object == deployed[0]
-            && std::none_of(members.begin(), members.end(), [&](const auto& row) { return row.object == deployed[1]; }),
+            && std::none_of(members.begin(), members.end(), [&](const auto& row) { return row.object == deployed[2]; }),
         "LR5-17: movement retains the surviving member on the original wrapper and removes the casualty");
     for (const auto id : deployed) {
         const auto matches = [&](const auto& row) { return row.entity_id == id; };
         const auto unit = std::find_if(units.begin(), units.end(), matches);
         const auto instance = std::find_if(instances.begin(), instances.end(), matches);
-        if (id == deployed[1]) {
+        if (id == deployed[2]) {
             expect(unit == units.end() && instance == instances.end(), "LR5-17: the casualty stays absent from both views");
             continue;
         }
@@ -1236,9 +1270,12 @@ void check_unload(const Scene& scene, const std::string& order, const std::vecto
         const auto root = row.deployed[deployed.size()];
         const auto members = session.land_movement()->members();
         const auto squads = session.land_movement()->squads();
-        // LR5-12: the group faces its squad's bearing from the drop point (the transport's heading without a turn).
-        const auto heading = sim::math::wrap_turn(Fixed::from_raw(take(sim::math::divide(row.yaw, whole(360))).raw()
-            + spots[begin].bearing.raw()));
+        // LR5-12: a group faces as the transport does, but a later squad its bearing from the drop point (zero on the point).
+        const bool later_squad = call > 0 && order[begin] == 'A';
+        const sim::math::Vec2 drop{row.position.x, row.position.y};
+        const auto heading = later_squad && spots[begin].centre == drop ? Fixed{}
+            : sim::math::wrap_turn(Fixed::from_raw(take(sim::math::divide(row.yaw, whole(360))).raw()
+                + (later_squad ? spots[begin].bearing.raw() : 0)));
         const auto faces = [&](Fixed facing) {
             const auto error = sim::math::wrap_turn(Fixed::from_raw(facing.raw() - heading.raw())).raw();
             return error <= Fixed::scale / 100000 && error >= -Fixed::scale / 100000;
@@ -1247,11 +1284,16 @@ void check_unload(const Scene& scene, const std::string& order, const std::vecto
             const auto id = row.deployed[i + call + 1];
             const auto member = std::find_if(members.begin(), members.end(), [id](const auto& m) { return m.object == id; });
             const auto unit = session.unit_state(id);
-            expect(unit && unit->position.x == spots[i].position.x && unit->position.y == spots[i].position.y,
-                "LR5-12: each timed unload keeps its source member's whole-company unload position");
+            expect(unit && unit->position.x == drop.x && unit->position.y == drop.y,
+                "LR5-13: every member is created where the transport stands");
             expect(member != members.end() && faces(member->facing) && member->squad < squads.size()
                     && faces(squads[member->squad].facing),
-                "LR5-12: every member of a group and its squad face the group's bearing");
+                "LR5-12: every member of a group and its squad are created with the group's heading");
+            const auto& state = checkpoint_detail::Access::state_for_testing(session);
+            const auto spot = order[begin] == 'A' ? drop : spots[i].position; // these squads' spots lie within 40 units
+            expect(state.land->requests.at(root).start == drop && state.land->requests.at(root).end == spot
+                    && state.land->searches.contains(root) == (spot != drop),
+                "LR5-12/14: a lone unit is sent to its whole-company unload position, a squad with a near spot stays");
             expect(unit && unit->type_id == binding.members[i].type && member != members.end()
                     && member->source == binding.company.members[i] && member->squad < squads.size()
                     && squads[member->squad].object == root && squads[member->squad].has_formation == (order[begin] == 'A'),
@@ -1287,6 +1329,73 @@ void check_unload(const Scene& scene, const std::string& order, const std::vecto
                 "LR5-19: the second hold cannot already contain the fourth body");
         }
     }
+}
+
+// LR5-14/16: every group already on the ground refuses each order until the hold after the last group hands the company
+// over. A refused order is dropped, not kept, and the other squad of the same selection obeys it.
+void unloading_takes_no_order(const Scene& scene, const std::size_t groups) {
+    const sim::InlineExecutor serial;
+    auto session = begin_mixed_drop(scene);
+    const auto hold = scene.content.land.reinforcement.unload_frames;
+    const auto roots_of = [&](const std::vector<sim::EntityId>& ids) {
+        std::vector<sim::EntityId> roots;
+        for (const auto& squad : session.land_movement()->squads())
+            if (std::binary_search(ids.begin(), ids.end(), squad.object)) roots.push_back(squad.object);
+        std::sort(roots.begin(), roots.end());
+        return roots;
+    };
+    const auto unselectable = [](const TacticalSession& game) {
+        presentation::space::SnapshotIndex index;
+        index.refresh(game.snapshot(), 1);
+        return index.script_unselectable();
+    };
+    const auto kind_of = [&](const sim::EntityId id) { return session.unit_state(id)->order.kind; };
+    std::uint64_t sequence = 200;
+    std::vector<sim::EntityId> deployed, roots;
+    for (std::size_t group = 1; group <= groups; ++group) {
+        const auto due = 72 + 90 + 30 + group * hold;
+        while (session.completed_tick() <= due) take(session.step(serial));
+        testing::require(session.land_landings().size() == 1 && session.land_landings().front().groups_done == group,
+            "LR5-14: the company is still unloading");
+        deployed = session.land_landings().front().deployed;
+        roots = roots_of(deployed);
+        expect(roots.size() == group && unselectable(session) == deployed,
+            "LR5-14: every squad and body of the unloading company is unselectable, and nothing else is");
+        if (group == 1) {
+            auto loaded = take(checkpoint::load_tactical_checkpoint(checkpoint_bytes(session),
+                checkpoint::tactical_identities(scene.setup.content_identity), factory(scene.content), serial));
+            take(loaded.session.step(serial));
+            expect(unselectable(loaded.session) == deployed, "LR5-19: a restored unloading company stays unselectable");
+        }
+        auto selection = roots;
+        selection.insert(selection.begin(), 1); // the starting squad
+        const auto y = whole(group % 2 == 0 ? 200 : 240);
+        for (const CommandPayload& payload : {CommandPayload{MovePayload{{whole(200), y, {}}}}, CommandPayload{AttackPayload{2}},
+                CommandPayload{StopPayload{}}}) {
+            must(session.submit({{session.completed_tick(), 1, sequence++}, selection, payload}));
+            const auto step = take(session.step(serial));
+            expect(std::any_of(step.diagnostics.begin(), step.diagnostics.end(), [](const auto& row) {
+                return row.message.find("still unloading") != std::string::npos;
+            }), "LR5-14: the refusal is reported");
+            expect(std::all_of(roots.begin(), roots.end(), [&](auto id) { return kind_of(id) == OrderKind::none; }),
+                "LR5-14: an unloading squad takes no move, attack or stop");
+            // This scene has no weapons, so the attack finds no valid target for the other squad either.
+            if (!std::holds_alternative<AttackPayload>(payload))
+                expect(kind_of(1) == order_kind(payload), "LR5-14: the other squad of the selection obeys");
+            expect(!session.executed_commands().empty() && session.executed_commands().back().units == selection,
+                "LR5-14: the replay keeps the selection as issued");
+        }
+    }
+    const auto due = 72 + 90 + 30 + (groups + 1) * hold;
+    while (session.completed_tick() <= due) take(session.step(serial));
+    expect(unselectable(session).empty(), "LR5-16: one finalize step makes the whole company selectable");
+    for (int i = 0; i < 5; ++i) take(session.step(serial));
+    expect(std::all_of(roots.begin(), roots.end(), [&](auto id) { return kind_of(id) == OrderKind::none; }),
+        "LR5-16: an order given during the unloading does not run afterwards");
+    must(session.submit({{session.completed_tick(), 1, sequence}, roots, MovePayload{{whole(480), whole(450), {}}}}));
+    take(session.step(serial));
+    expect(std::all_of(roots.begin(), roots.end(), [&](auto id) { return kind_of(id) == OrderKind::move; }),
+        "LR5-16: every squad of the unloaded company takes the next order");
 }
 
 void mixed_unload(const std::shared_ptr<const LandTerrain>& terrain, const std::string& order,
@@ -1345,6 +1454,248 @@ void deploy_card_unload(const std::shared_ptr<const LandTerrain>& terrain) {
     expect(seen == 2, "the drop reaches two shortened waits");
 }
 
+// LR5-22..24: an unloaded unit takes an ordinary hit harder until its last vulnerable frame, also across a save. The card
+// spares squads, not lone units, and nothing that was there from the start is affected.
+void landing_vulnerability(const std::shared_ptr<const LandTerrain>& terrain) {
+    const sim::InlineExecutor serial;
+    constexpr TypeId card = 9100;
+    constexpr std::uint32_t frames = 10;
+    for (const bool lone : {false, true}) for (const bool held : {false, true}) {
+        auto scene = mixed_scene(terrain, lone ? "BB" : "AA", lone ? 1U : 2U);
+        DamageRules damage;
+        damage.shield_recharge_frames = 30; damage.damage_types = damage.armor_types = 1;
+        damage.armor_mods = {whole(1)};
+        scene.content.durability.damage = damage;
+        for (const auto type : {member_type, solo_type}) {
+            DurabilityProfile health;
+            health.type_id = type; health.max_hull = whole(100); health.allow_diminishing_firepower = false;
+            scene.content.durability.profiles.push_back(health);
+        }
+        auto& economy = scene.content.economy;
+        economy.vulnerability = whole(-2); economy.vulnerability_frames = frames;
+        CommandBonusProfile effect;
+        effect.type = card; effect.battlefield = true; effect.all_allies = true; effect.spares_landed_squads = true;
+        economy.command_bonuses = {effect};
+        UpgradeProfile upgrade; upgrade.type = card;
+        economy.upgrades = {upgrade};
+        expect(economy.deploy_upgrade(card) && !economy.capture_upgrade(card), "LR5-23: the switch alone is a deployment card");
+        BuildOption option;
+        option.type = card; option.kind = BuildKind::upgrade; option.queue = BuildQueue::upgrades;
+        option.price = whole(200); option.build_frames = option.ai_build_frames = 10; option.available = true;
+        option.requirements.current_allies = 1;
+        economy.menus.front().options.push_back(option);
+
+        auto session = take(TacticalSession::create(scene.setup, scene.content));
+        if (held) must(session.submit({{0, 1, 1}, {4}, BuyPayload{card}}));
+        must(session.submit({{0, 1, 2}, {4}, BuyPayload{company_type}}));
+        must(session.submit({{72, 1, 103}, {}, ReinforcePayload{company_type, {whole(480), whole(300), {}}}}));
+        const auto starting = session.land_movement()->members().front().object;
+        while (session.completed_tick() < 400
+            && (session.land_landings().empty() || session.land_landings().front().groups_done == 0)) take(session.step(serial));
+        const auto rows = session.land_landings();
+        testing::require(!rows.empty() && rows.front().groups_done == 1, "LR5-22: the first group is unloaded");
+        expect((session.ledgers().front().completed.size() == 1) == held, "LR5-23: the card is held before the drop");
+        const auto created = session.completed_tick() - 1;
+        sim::EntityId landed{};
+        for (const auto id : rows.front().deployed) if (session.durability_state(id)) { landed = id; break; }
+        testing::require(landed != sim::EntityId{}, "LR5-22: the group has a physical member");
+
+        // One ordinary hit of 4 on each body in the given frame; the hull it costs them.
+        const auto hit = [&](TacticalSession& battle, const std::uint64_t frame) {
+            while (battle.completed_tick() < frame) take(battle.step(serial));
+            auto& state = checkpoint_detail::Access::state_for_testing(battle);
+            const auto before = std::pair{battle.durability_state(landed)->hull, battle.durability_state(starting)->hull};
+            battle.set_commit_observer([&](const std::string_view, const bool begin) {
+                if (!begin) return;
+                Hit shot; shot.amount = whole(4); shot.damage_type = 0; shot.projectile = true;
+                for (const auto id : {landed, starting}) state.land->attack_hits.push_back({id, 2, shot.amount, shot});
+            });
+            take(battle.step(serial));
+            battle.set_commit_observer({});
+            const auto lost = [](const Fixed was, const Fixed is) { return Fixed::from_raw(was.raw() - is.raw()); };
+            return std::pair{lost(before.first, battle.durability_state(landed)->hull),
+                lost(before.second, battle.durability_state(starting)->hull)};
+        };
+        const auto saved = checkpoint_bytes(session);
+        auto loaded = take(checkpoint::load_tactical_checkpoint(saved,
+            checkpoint::tactical_identities(scene.setup.content_identity), factory(scene.content), serial));
+        expect(checkpoint_bytes(loaded.session) == saved, "LR5-22: the running time restores byte for byte");
+        const auto during = whole(held && !lone ? 4 : 12);
+        for (auto* battle : {&session, &loaded.session}) {
+            expect(hit(*battle, created + 1) == std::pair{during, whole(4)},
+                "LR5-22/23: three times the damage after landing, unless the card spares a squad; none for a starting unit");
+            expect(hit(*battle, created + frames) == std::pair{during, whole(4)}, "LR5-22: the last frame still counts");
+            expect(hit(*battle, created + frames + 1) == std::pair{whole(4), whole(4)}, "LR5-22: the frame after it does not");
+        }
+    }
+}
+
+constexpr TypeId bombard_card = 9200;
+
+// LC-64..68: a held orbital bombardment card, its recharge, a two-salvo bombardment with scatter, and its save state.
+struct BombardRun {
+    std::map<std::uint64_t, RejectReason> outcome; // by command sequence
+    std::vector<std::pair<std::uint64_t, Projectile>> shots; // completed tick, the new strike projectile
+    bool card_after{};
+    Bytes end;
+};
+
+Scene bombard_scene(const std::shared_ptr<const LandTerrain>& terrain) {
+    auto scene = make_scene(terrain, Mode{.fight = true});
+    auto& bombard = scene.content.land.bombardment;
+    LandBombardmentRules::Player row;
+    row.player = 1; row.salvos = 2; row.shots_per_salvo = 3;
+    row.initial_frames = 4; row.shot_frames = 2; row.salvo_frames = 5; row.blob_size = whole(200);
+    for (const auto damage : {7, 9}) {
+        LandBombardmentRules::Shot shot;
+        shot.profile.damage = whole(damage); shot.profile.speed = whole(20); shot.profile.max_travel = whole(2000);
+        shot.blast_range = whole(20);
+        row.shots.push_back(shot);
+    }
+    bombard.players = {row};
+    bombard.recharge_frames = 50;
+    bombard.offset = {{}, {}, whole(600)};
+    bombard.distribution = {0, 3, 1, 2};
+    UpgradeProfile card; card.type = bombard_card; card.bombard_term = true; card.consume_after_bombard = true;
+    scene.content.economy.upgrades = {card};
+    BuildOption option;
+    option.type = bombard_card; option.kind = BuildKind::upgrade; option.queue = BuildQueue::upgrades;
+    option.price = whole(200); option.build_frames = option.ai_build_frames = 10; option.available = true;
+    scene.content.economy.menus.front().options.push_back(option);
+    return scene;
+}
+
+PlayerCommand strike(std::uint64_t tick, std::uint64_t sequence, LandStrikeKind kind = LandStrikeKind::bombardment) {
+    return {{tick, 1, sequence}, {}, LandStrikePayload{kind, {whole(500), whole(500), {}}}};
+}
+
+BombardRun bombard_run(const Scene& scene, const std::vector<PlayerCommand>& script, std::uint64_t frames,
+    const sim::PartitionExecutor& executor, std::optional<std::uint64_t> restore_at = std::nullopt) {
+    auto session = take(TacticalSession::create(scene.setup, scene.content));
+    must(session.submit({{0, 1, 1}, {4}, BuyPayload{bombard_card}}));
+    for (const auto& command : script) must(session.submit(command));
+    BombardRun result;
+    std::uint64_t seen = 0;
+    for (std::uint64_t tick = 0; tick < frames; ++tick) {
+        const auto stepped = take(session.step(executor));
+        for (const auto& event : stepped.snapshot->events())
+            if (event.order == OrderKind::land_strike) result.outcome[event.sequence] = event.reason;
+        for (const auto& projectile : session.projectiles()) {
+            if (projectile.id <= seen) continue;
+            seen = projectile.id;
+            if (projectile.shooter == sim::invalid_entity_id) result.shots.emplace_back(tick, projectile);
+        }
+        if (restore_at && *restore_at == tick) {
+            const auto saved = checkpoint_bytes(session);
+            auto resumed = take(checkpoint::load_tactical_checkpoint(saved,
+                checkpoint::tactical_identities(scene.setup.content_identity), factory(scene.content), executor));
+            expect(checkpoint_bytes(resumed.session) == saved, "LC-66: a bombardment under way restores byte for byte");
+            session = std::move(resumed.session);
+        }
+    }
+    const auto& ledger = session.ledgers().front();
+    result.card_after = std::any_of(ledger.completed.begin(), ledger.completed.end(),
+        [](const CompletedBuild& held) { return held.type == bombard_card; });
+    result.end = checkpoint_bytes(session);
+    return result;
+}
+
+double horizontal(const sim::math::Vec3& a, const sim::math::Vec3& b) {
+    const auto dx = static_cast<double>(a.x.raw() - b.x.raw()) / static_cast<double>(Fixed::scale);
+    const auto dy = static_cast<double>(a.y.raw() - b.y.raw()) / static_cast<double>(Fixed::scale);
+    return std::hypot(dx, dy);
+}
+
+void orbital_bombardment(const std::shared_ptr<const LandTerrain>& terrain) {
+    const sim::InlineExecutor serial;
+    const auto scene = bombard_scene(terrain);
+    // The card completes at tick 11; the recharge from the start ends at tick 50, read by that tick's service.
+    const std::vector<PlayerCommand> script{strike(5, 100), strike(30, 101), strike(50, 102),
+        strike(51, 103, LandStrikeKind::bombing_run), strike(51, 104), strike(52, 105), strike(80, 106)};
+    const auto run = bombard_run(scene, script, 140, serial);
+    expect(run.outcome.at(100) == RejectReason::ability_unavailable && run.outcome.at(101) == RejectReason::ability_unavailable
+        && run.outcome.at(102) == RejectReason::ability_unavailable,
+        "LC-68: no bombardment before the card is held and the recharge from the start has passed");
+    expect(run.outcome.at(103) == RejectReason::ability_unavailable, "LC-60: the bombing run is not offered yet");
+    expect(run.outcome.at(104) == RejectReason::none, "LC-64: an available bombardment accepts a revealed point");
+    expect(run.outcome.at(105) == RejectReason::ability_unavailable, "LC-64: a bombardment under way refuses another call");
+    expect(run.outcome.at(106) == RejectReason::ability_unavailable, "LC-68: the used card no longer allows a bombardment");
+    const std::vector<std::uint64_t> due{58, 60, 62, 67, 69, 71};
+    std::vector<std::uint64_t> fired;
+    for (const auto& [tick, shot] : run.shots) fired.push_back(tick);
+    expect(fired == due, "LC-66: initial plus shot delay, then shot and salvo delays, each strictly after its due frame");
+    const sim::math::Vec3 target{whole(500), whole(500), {}};
+    bool placed = run.shots.size() == due.size();
+    for (std::size_t i = 0; placed && i < run.shots.size(); ++i) {
+        const auto& shot = run.shots[i].second;
+        placed = shot.owner == 1 && shot.position.z == whole(600)
+            && shot.damage == whole(i < 3 ? 7 : 9);
+        const auto spread = horizontal(shot.position, target);
+        placed = placed && (i == 0 ? spread == 0.0 : spread >= 19.99 && spread <= 200.01);
+    }
+    expect(placed, "LC-66/67: the first shot is on the point, later ones scattered from blast range to blob size, "
+        "600 above, the last projectile repeating");
+    expect(!run.card_after, "LC-68: the bombardment card is used up at the last shot");
+
+    const auto resumed = bombard_run(scene, script, 140, serial, 60);
+    expect(resumed.end == run.end && resumed.shots.size() == run.shots.size(), "LC-66: a restore mid-bombardment stays in step");
+    test_support::ReverseOrderExecutor reverse(4);
+    expect(bombard_run(scene, script, 140, reverse).end == run.end, "LC-67: the scatter does not depend on partition order");
+    {
+        auto session = take(TacticalSession::create(scene.setup, scene.content));
+        must(session.submit(strike(5, 100)));
+        for (int tick = 0; tick < 6; ++tick) take(session.step(serial));
+        const auto parsed = take(parse_replay(take(write_replay(session.record()))));
+        expect(parsed.commands.size() == 1 && parsed.commands.front() == strike(5, 100),
+            "replay opcode 74 carries the strike kind and point");
+        auto bad = session.record();
+        expect(!bad.commands.empty(), "the record holds the executed strike");
+        if (!bad.commands.empty()) {
+            bad.commands.front().units = {1};
+            expect(!write_replay(bad), "a land strike names no units");
+        }
+    }
+
+    // A network game needs no recharge (LC-68); a match without superweapons refuses (LC-64).
+    auto network = scene;
+    network.setup.departure_policy = MultiplayerDeparturePolicy{{1, 2}};
+    const auto quick = bombard_run(network, {strike(13, 100)}, 30, serial);
+    expect(quick.outcome.at(100) == RejectReason::none, "LC-68: a network game bombards as soon as the card is held");
+    auto barred = scene;
+    barred.setup.match_policy = SkirmishMatchPolicy{.allow_superweapons = false};
+    expect(bombard_run(barred, {strike(51, 100)}, 60, serial).outcome.at(100) == RejectReason::ability_unavailable,
+        "LC-64: a match without superweapons offers no bombardment");
+
+    // LC-65: a fogged point is refused before availability is read.
+    auto fogged = scene;
+    fogged.content.fog = take(skirmish::land_fog_rules(terrain->width(), terrain->height(), terrain->spacing(),
+        terrain->spacing(), whole(6)));
+    SensorProfile sensor; sensor.type_id = member_type; sensor.reveal_range = whole(100);
+    fogged.content.sensors.push_back(sensor);
+    const auto hidden = bombard_run(fogged, {strike(5, 100), strike(51, 101)}, 60, serial);
+    expect(hidden.outcome.at(100) == RejectReason::invalid_position && hidden.outcome.at(101) == RejectReason::invalid_position,
+        "LC-65: a fogged point is refused as a position, before availability is read");
+
+    // LC-65, LBS-06: player 2's raised base shield, about 224 from the point, refuses it only inside its radius.
+    for (const int radius : {300, 200}) {
+        auto shielded = scene;
+        shielded.content.land.base_shields = {{shield_type, whole(radius), false}};
+        const auto covered = bombard_run(shielded, {strike(5, 100), strike(51, 101)}, 60, serial);
+        expect(covered.outcome.at(100) == (radius == 300 ? RejectReason::invalid_position : RejectReason::ability_unavailable)
+            && covered.outcome.at(101) == (radius == 300 ? RejectReason::invalid_position : RejectReason::none),
+            "LC-65: a point inside a raised base shield is refused as a position; one outside its radius is not");
+    }
+
+    // The saved records must match the battle's bombardment rows.
+    auto plain = scene;
+    plain.content.land.bombardment = {};
+    auto session = take(TacticalSession::create(scene.setup, scene.content));
+    take(session.step(serial));
+    expect(!checkpoint::load_tactical_checkpoint(checkpoint_bytes(session),
+        checkpoint::tactical_identities(scene.setup.content_identity), factory(plain.content), serial),
+        "a save with bombardment records does not load into a battle without them");
+}
+
 bool near(const sim::math::Vec3& position, const std::int64_t x, const std::int64_t y) {
     constexpr std::int64_t tolerance = Fixed::scale / 50;
     const auto close = [&](const Fixed value, const std::int64_t expected) {
@@ -1352,6 +1703,126 @@ bool near(const sim::math::Vec3& position, const std::int64_t x, const std::int6
         return (difference < 0 ? -difference : difference) <= tolerance;
     };
     return close(position.x, x) && close(position.y, y);
+}
+
+bool near(const sim::math::Vec3& position, const sim::math::Vec2 expected, const Fixed tolerance) {
+    const auto close = [&](const Fixed a, const Fixed b) {
+        const auto difference = a.raw() - b.raw();
+        return (difference < 0 ? -difference : difference) <= tolerance.raw();
+    };
+    const bool result = close(position.x, expected.x) && close(position.y, expected.y);
+    if (!result) std::cerr << "at " << position.x.raw() << ',' << position.y.raw() << " instead of "
+        << expected.x.raw() << ',' << expected.y.raw() << '\n';
+    return result;
+}
+
+// LR5-12..14 (#12885): the walk from the transport to the unload spots.
+void walk_out(const std::shared_ptr<const LandTerrain>& terrain) {
+    const sim::InlineExecutor serial;
+    const sim::math::Vec2 drop{whole(480), whole(300)};
+    const auto passengers = [](const TacticalSession& session, const std::size_t starting) {
+        std::vector<LandMovingMember> rows(session.land_movement()->members().begin(), session.land_movement()->members().end());
+        rows.erase(rows.begin(), rows.begin() + static_cast<std::ptrdiff_t>(starting));
+        return rows;
+    };
+    const auto faces = [](const Fixed facing, const Fixed heading) {
+        const auto error = sim::math::wrap_turn(Fixed::from_raw(facing.raw() - heading.raw())).raw();
+        return error <= Fixed::scale / 1000 && error >= -Fixed::scale / 1000;
+    };
+    const auto restored = [&](const TacticalSession& session, const Scene& scene, const char* message) {
+        const auto saved = checkpoint_bytes(session);
+        const auto loaded = take(checkpoint::load_tactical_checkpoint(saved,
+            checkpoint::tactical_identities(scene.setup.content_identity), factory(scene.content), serial));
+        expect(checkpoint_bytes(loaded.session) == saved, message);
+    };
+    auto scene = mixed_scene(terrain, "BBB", 1U);
+    scene.content.land.reinforcement.unload_frames = 90;
+    scene.content.economy.players.front().reinforcement_yaw = whole(90);
+    auto& binding = scene.content.land.companies.front();
+    for (auto& source : binding.company.members) source.kind = units::LandObjectKind::vehicle;
+    for (auto& body : binding.members) {
+        body.hard_x = whole(12); body.hard_y = whole(10); body.formation_spacing = whole(1);
+    }
+    const auto quarter = Fixed::from_ratio(1, 4).value();
+    const auto spots = take(land_company_placement_slots(binding, drop, whole(90), LandSlotUse::unload));
+    {
+        // Each unit leaves the transport as it is created and turns back to the transport's heading at its spot.
+        auto session = begin_mixed_drop(scene);
+        const auto starting = session.land_movement()->members().size();
+        for (std::size_t i = 0; i < spots.size(); ++i) {
+            const auto created = 72 + 90 + 30 + (i + 1) * 90;
+            while (session.completed_tick() <= created) take(session.step(serial));
+            auto rows = passengers(session, starting);
+            testing::require(rows.size() == i + 1, "LR5-11: one unit per hold");
+            expect(rows.back().position == drop && faces(rows.back().facing, quarter), "LR5-13: a unit is created at the transport");
+            while (session.completed_tick() <= created + 10) take(session.step(serial));
+            rows = passengers(session, starting);
+            expect(rows.back().position != drop, "LR5-14: it walks at once");
+            if (i == 1) restored(session, scene, "LR5-14: a walk off the transport restores byte for byte");
+            while (session.completed_tick() < created + 90) take(session.step(serial));
+            rows = passengers(session, starting);
+            expect(near({rows[i].position.x, rows[i].position.y, {}}, spots[i].position, whole(3)), "LR5-14: it stops at its spot");
+            expect(faces(rows[i].facing, quarter), "LR5-14: it ends with the transport's heading");
+        }
+    }
+    {
+        // Should_Reinforcements_Move off, and a flying locomotor: on the spot at once, also across blocked ground.
+        std::vector<std::string> ground(40, std::string(48, '.'));
+        for (std::size_t y = 12; y <= 18; ++y) for (std::size_t x = 23; x <= 25; ++x) ground[y][x] = '#';
+        for (const bool flying : {false, true}) {
+            auto fixed = scene;
+            fixed.content.land_terrain = make_field(ground).terrain;
+            auto& row = fixed.content.land.companies.front().company;
+            row.locomotion.resize(row.members.size());
+            for (std::size_t i = 0; i < row.members.size(); ++i) {
+                if (flying) row.members[i].locomotor = "FLYING_LOCOMOTOR";
+                else row.locomotion[i].reinforcements_move = false;
+            }
+            auto session = begin_mixed_drop(fixed);
+            const auto starting = session.land_movement()->members().size();
+            while (session.completed_tick() <= 72 + 90 + 30 + 3 * 90) take(session.step(serial));
+            const auto rows = passengers(session, starting);
+            testing::require(rows.size() == spots.size(), "LR5-14: three units stand on the ground");
+            for (std::size_t i = 0; i < rows.size(); ++i)
+                expect(rows[i].position != drop && faces(rows[i].facing, quarter)
+                        && !checkpoint_detail::Access::state_for_testing(session).land->searches.contains(
+                            session.land_movement()->squads()[rows[i].squad].object),
+                    "LR5-14: a unit that does not move off never stands at the transport");
+        }
+    }
+    // Three squads of five, 81 units apart: the outer ones walk, the middle one's spot is the transport.
+    const std::string order(15, 'A');
+    auto troops = mixed_scene(terrain, order, 5U);
+    troops.content.land.reinforcement.use_points = false; // the front rank reaches past the captured point's circle
+    auto& squads = troops.content.land.companies.front();
+    squads.company.team_type_authored = true;
+    squads.company.team_locomotor = "LAND_TEAM_CONTAINER_LOCOMOTOR";
+    squads.formation_spacing = Fixed::from_ratio(1, 2).value();
+    for (auto& body : squads.members) {
+        body.hard_x = body.hard_y = whole(11);
+        body.locomotion.radius = Fixed::from_ratio(9, 2).value();
+    }
+    const auto rows = take(land_company_placement_slots(squads, drop, {}, LandSlotUse::unload));
+    testing::require(rows.size() == 15 && rows[0].centre && rows[5].centre == drop && rows[10].centre,
+        "LR5-12: the middle squad's spot is the drop point");
+    auto session = begin_mixed_drop(troops);
+    const auto starting = session.land_movement()->members().size();
+    while (session.completed_tick() <= 212) take(session.step(serial));
+    auto landed = passengers(session, starting);
+    expect(landed.size() == 5 && std::all_of(landed.begin(), landed.end(), [&](const auto& row) { return row.position == drop; }),
+        "LR5-13: a squad is created at the transport");
+    while (session.completed_tick() <= 225) take(session.step(serial));
+    restored(session, troops, "LR5-14: a squad on its way restores byte for byte");
+    while (session.completed_tick() < 600) take(session.step(serial));
+    landed = passengers(session, starting);
+    testing::require(landed.size() == 15 && session.land_landings().empty(), "LR5-15: every soldier is delivered");
+    for (const std::size_t first : {0U, 5U, 10U}) {
+        const auto& squad = session.land_movement()->squads()[landed[first].squad];
+        expect(near({squad.position.x, squad.position.y, {}}, *rows[first].centre, whole(3)), "LR5-12: each squad stands at its centre");
+        for (std::size_t i = first; i < first + 5; ++i)
+            for (std::size_t j = first; j < i; ++j)
+                expect(landed[i].position != landed[j].position, "WLPA-84: its soldiers have spread out in rows");
+    }
 }
 
 void whole_company_fit(const std::shared_ptr<const LandTerrain>& terrain) {
@@ -1451,14 +1922,16 @@ void whole_company_fit(const std::shared_ptr<const LandTerrain>& terrain) {
         auto game = begin_mixed_drop(cliff);
         while (game.completed_tick() < 72) take(game.step(serial));
         expect(take(game.reinforcement_point(1, company_type, clear_site)), "LC-43: impassable ground under a slot refuses nothing");
-        while (game.completed_tick() < 292) take(game.step(serial));
+        while (game.completed_tick() < 500) take(game.step(serial));
         const auto slots = take(land_company_placement_slots(binding, {clear_site.x, clear_site.y}, {}));
         std::vector<LandMovingMember> landed;
         for (const auto& member : game.land_movement()->members())
             if (member.source.type == "synthetic-launcher" || member.source.type == "synthetic-spotter") landed.push_back(member);
         testing::require(landed.size() == 4, "LR5-14: every member lands although one slot is impassable");
         for (std::size_t i = 0; i < 3; ++i)
-            expect(landed[i].position == slots[i].position, "LR5-14: the members on open ground keep their slots");
+            // The front launchers' slots are 72 apart and their circles need 76, so they end a few units outside them.
+            expect(near({landed[i].position.x, landed[i].position.y, {}}, slots[i].position, whole(8)),
+                "LR5-14: the members on open ground walk to their slots");
         expect(landed[3].position == sim::math::Vec2{clear_site.x, clear_site.y},
             "LR5-14: the member without a reachable slot stays at the transport");
     }
@@ -1702,7 +2175,9 @@ void decision_between_groups(const std::shared_ptr<const LandTerrain>& terrain, 
     if (landings.size() != 1 || landings.front().deployed.size() != 3)
         throw std::runtime_error("LR-OUTCOME: expected one pending squad and its two members");
     const auto& pending = landings.front();
-    must(initial.submit({{first + 1, 2, 1}, {2}, AttackPayload{pending.deployed[1]}}));
+    // Both soldiers still stand at the transport when the shot arrives, and it strikes the later one.
+    const auto casualty = pending.deployed[2], squadmate = pending.deployed[1];
+    must(initial.submit({{first + 1, 2, 1}, {2}, AttackPayload{casualty}}));
     const auto& before = checkpoint_detail::Access::state_for_testing(initial);
     const auto token = before.land->landings.front().pool_token;
     const auto next_id = before.next_id;
@@ -1791,17 +2266,17 @@ void decision_between_groups(const std::shared_ptr<const LandTerrain>& terrain, 
         bool detached = false;
         while (session.completed_tick() <= first + 120) {
             const auto stepped = take(session.step(executor));
-            if (!detached && !session.unit_state(pending.deployed[1]) && !session.outcome()) {
+            if (!detached && !session.unit_state(casualty) && !session.outcome()) {
                 const auto records = session.land_landings();
                 detached = records.size() == 1 && records.front().groups_done == 1
-                    && records.front().deployed == std::vector<sim::EntityId>{pending.deployed[0], pending.deployed[2]};
+                    && records.front().deployed == std::vector<sim::EntityId>{pending.deployed[0], squadmate};
                 if (detached && (mode == Continuation::resumed || (controlled && ai))) {
                     session = restore(checkpoint_bytes(session), executor);
                     const auto survivors = session.land_landings();
                     expect(survivors.size() == 1 && survivors.front().owner == 1
                             && survivors.front().deployed == records.front().deployed
                             && pending_locked(session, survivors.front().deployed) && session.land_purchase_pending(1, token)
-                            && !session.unit_state(pending.deployed[1]),
+                            && !session.unit_state(casualty),
                         "LR5-19: restored survivors retain the pending purchaser and exclude the casualty");
                 }
                 if (detached && controlled) {
@@ -1822,9 +2297,9 @@ void decision_between_groups(const std::shared_ptr<const LandTerrain>& terrain, 
                         && event.unit == pending.deployed.front() && session.land_landings().empty(),
                     "LR-OUTCOME: the decision itself completes the pending squad and clears the landing");
                 check_handoff(session, pending.deployed);
-                expect(!session.land_purchase_pending(1, token) && !session.unit_state(pending.deployed[1]),
+                expect(!session.land_purchase_pending(1, token) && !session.unit_state(casualty),
                     "WLAI-24: decision retires the landing without restoring a casualty");
-                for (const auto id : {pending.deployed.front(), pending.deployed.back()}) {
+                for (const auto id : {pending.deployed.front(), squadmate}) {
                     const auto unit = session.unit_state(id);
                     expect(unit && unit->purchase_token == (ai ? token : 0),
                         "WLAI-24: only AI survivors carry the purchase on the unload frame");
@@ -1842,7 +2317,7 @@ void decision_between_groups(const std::shared_ptr<const LandTerrain>& terrain, 
                     && state.free_garrisons.front().pending.empty() && !state.free_garrisons.front().due_frame,
                 "LC-105: the surviving members register exactly once without starting another refill");
         }
-        expect(detached && session.unit_state(pending.deployed[2]), "LR5-17: the casualty detaches before victory and its squadmate survives");
+        expect(detached && session.unit_state(squadmate), "LR5-17: the casualty detaches before victory and its squadmate survives");
         expect(session.outcome() && session.outcome()->winner == 1 && victories == 1 && completions == 1
                 && state.next_id == next_id && state.land->landed == pending.deployed && session.land_landings().empty()
                 && session.ledgers().front().pool.empty() && session.ledgers().front().pool_tokens.empty()
@@ -2939,8 +3414,17 @@ void garrison_handoff(Scene scene) {
         throw std::runtime_error("expected a pending wrapper and one member");
     const auto root = pending.front().deployed.front();
     const auto body = pending.front().deployed.back();
+    // LR5-14/16: an order cannot take the squad inside before the handoff. A save can still hold such a squad, so open the
+    // lock for the walk and close it again.
     must(session.submit({{first + 1, 1, 104}, {root}, LandGarrisonPayload{4, 0}}));
+    for (int i = 0; i < 2; ++i) take(session.step(serial));
+    expect(session.unit_state(root) && session.unit_state(root)->order.kind == OrderKind::none && session.unit_state(4)->contained.empty(),
+        "LR5-14: a garrison order during the unload hold is refused");
+    auto& landing = checkpoint_detail::Access::state_for_testing(session).land->landings.front();
+    const auto locked = std::exchange(landing.deployed, {});
+    must(session.submit({{session.completed_tick(), 1, 105}, {root}, LandGarrisonPayload{4, 0}}));
     for (int i = 0; i < 10; ++i) take(session.step(serial));
+    checkpoint_detail::Access::state_for_testing(session).land->landings.front().deployed = locked;
     const auto station = session.unit_state(4);
     expect(station && station->contained.size() == 1 && station->contained.front().entity_id == body
         && !session.unit_state(root) && !session.land_landings().empty(), "the squad enters during the final hold");
@@ -2981,10 +3465,10 @@ void garrison_handoff(Scene scene) {
         // LC-52: four more frames include the next capture-point economy service.
         for (int i = 0; i < 4; ++i) take(game->step(serial));
         expect(!game->unit_state(body) && charged(), "the sweep keeps the contained member's share");
-        must(game->submit({{game->completed_tick(), 1, 105}, {4}, LandUnloadPayload{0, true}}));
+        must(game->submit({{game->completed_tick(), 1, 106}, {4}, LandUnloadPayload{0, true}}));
         for (int i = 0; i < 4; ++i) take(game->step(serial));
         expect(game->unit_state(root) && game->unit_state(body) && charged(), "the member exits with its charge");
-        must(game->submit({{game->completed_tick(), 1, 106}, {root}, LandGarrisonPayload{4, 0}}));
+        must(game->submit({{game->completed_tick(), 1, 107}, {root}, LandGarrisonPayload{4, 0}}));
         for (int i = 0; i < 10; ++i) take(game->step(serial));
         const auto carrier = game->unit_state(4);
         expect(carrier && carrier->contained.size() == 1 && carrier->contained.front().entity_id == body
@@ -3262,8 +3746,11 @@ void contracts() {
         expect(unloaded == first_group + 20 && gone_with_event, "LR5-15/16: one more hold finalizes; with no takeoff clip the record ends then");
         expect(locked_while_pending, "LR5-14: created objects are locked until the finalize step");
     }
+    walk_out(field.terrain);
     whole_company_fit(field.terrain);
     deploy_card_unload(field.terrain);
+    landing_vulnerability(field.terrain);
+    orbital_bombardment(field.terrain);
     auto vehicles = mixed_scene(field.terrain, "BBB", 1U);
     for (auto& source : vehicles.content.land.companies.front().company.members) source.kind = units::LandObjectKind::vehicle;
     auto& vehicle = vehicles.content.land.companies.front();
@@ -3271,6 +3758,9 @@ void contracts() {
         body.hard_x = whole(12); body.hard_y = whole(10); body.formation_spacing = whole(1);
     }
     check_unload(vehicles, "BBB", {1, 2, 3});
+    unloading_takes_no_order(vehicles, 3);
+    unloading_takes_no_order(mixed_scene(field.terrain, "AAAA", 2U), 2);
+    unloading_takes_no_order(mixed_scene(field.terrain, "AAB", 2U), 2);
     mixed_unload(field.terrain, "AABAA", {2, 3, 5});
     mixed_unload(field.terrain, "AABA", {2, 3, 4});
     mixed_unload(field.terrain, "BAA", {1, 3});

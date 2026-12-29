@@ -154,9 +154,9 @@ struct Tick::PlanLanes final {
 
     core::Result<void> submit(const EntityId unit_id, const LiveUnit& live, const std::size_t layer, const std::optional<std::uint64_t> clip);
     core::Result<void> publish(const EntityId unit_id, const LiveUnit& live, const Impl::SlicedSearch& search);
-    core::Result<void> world_for(const std::size_t layer, CollisionWorld& collisions);
+    core::Result<void> world_for(const std::size_t layer, CollisionWorld& collisions, EntityId mover = invalid_entity_id);
     core::Result<void> unit_failure(const EntityId unit_id, const core::Diagnostic& error);
-    core::Result<void> start_sliced(const PlanJob& job);
+    core::Result<void> start_sliced(const PlanJob& job, const CollisionWorld* snapshot = nullptr);
     core::Result<void> land(const PlanJob& job);
     std::optional<std::pair<EntityId, core::Diagnostic>> plan_pending();
     core::Result<void> spread_squadrons(const std::vector<EntityId>& squadrons, bool lanes = true);

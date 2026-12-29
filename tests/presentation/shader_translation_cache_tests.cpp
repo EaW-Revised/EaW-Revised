@@ -305,6 +305,77 @@ void concurrent_writers() {
     check(!fs::exists(root / ".pending"), "concurrent writers leave no partial publication");
 }
 
+// STC-09: a start that is asked to prepare everything again.
+void cleared_directory() {
+    Directory temporary;
+    const auto root = temporary.path / "cache";
+    const cache::Cache disk(root, {8192, 1024, 8, 32});
+    auto changed = identity(); changed.logical = "second.fxo";
+    const auto a = key(identity()), b = key(changed);
+    check(disk.clear() == cache::Status::miss && !fs::exists(root), "a directory that is not there is not made");
+    check(disk.store(a, true, program, p1) == cache::Status::stored && disk.store(b, true, program, p1) == cache::Status::stored, "two entries");
+    write(root / "notes.eawrshader", program);
+    write(root / (a.sha256 + ".txt"), program);
+    fs::create_directory(root / (std::string(64, 'f') + ".eawrshader"));
+    {
+        WriterHandle holder(root / ".writer");
+        check(disk.clear() == cache::Status::busy && disk.lookup(a, true, p1).status == cache::Status::hit, "a writer at work is left alone");
+    }
+    check(disk.clear() == cache::Status::invalidated, "the entries go");
+    check(disk.lookup(a, true, p1).status == cache::Status::miss && disk.lookup(b, true, p1).status == cache::Status::miss, "all of them");
+    check(fs::exists(root / "notes.eawrshader") && fs::exists(root / (a.sha256 + ".txt"))
+        && fs::is_directory(root / (std::string(64, 'f') + ".eawrshader")), "and nothing else");
+    fs::remove(root / (std::string(64, 'f') + ".eawrshader")); // a store refuses such a folder
+    check(disk.store(a, true, program, p1) == cache::Status::stored, "the directory works on");
+    check(cache::Cache("invented-relative-cache", {8192, 1024, 8, 32}).clear() == cache::Status::io_error, "a relative root is refused");
+}
+
+// STC-10: the directory of an older version.
+void adopted_directory() {
+    Directory temporary;
+    const auto old_root = temporary.path / "old", root = temporary.path / "new";
+    const cache::Limits limits{8192, 1024, 8, 32};
+    const cache::Cache old(old_root, limits), disk(root, limits);
+    constexpr std::chrono::milliseconds long_enough{60000};
+    auto changed = identity(); changed.logical = "second.fxo";
+    const auto a = key(identity()), b = key(changed);
+    const auto fill = [&] {
+        check(old.store(a, true, program, p1) == cache::Status::stored && old.store(b, true, program, p1) == cache::Status::stored, "two old entries");
+    };
+    check(disk.adopt(old_root, long_enough) == 0 && !fs::exists(root) && !fs::exists(old_root), "without an old directory nothing is made");
+    fill();
+    check(disk.adopt(old_root, std::chrono::milliseconds(0)) == 0 && old.lookup(a, true, p1).status == cache::Status::hit, "no time: the next call goes on");
+    for (const auto& busy : {old_root, root}) {
+        WriterHandle holder(busy / ".writer");
+        check(disk.adopt(old_root, long_enough) == 0 && old.lookup(a, true, p1).status == cache::Status::hit, "a writer at work is left alone");
+    }
+    write(old_root / ".pending", program);
+    check(disk.adopt(old_root, long_enough) == 2 && !fs::exists(old_root), "both move and the old directory goes");
+    check(disk.lookup(a, true, p1).status == cache::Status::hit && disk.lookup(b, true, p1).status == cache::Status::hit, "and are found");
+    fill();
+    const auto record = read(file(root, a));
+    write(file(old_root, a), {1, 2, 3});
+    write(old_root / "notes.eawrshader", program);
+    fs::create_directory(old_root / (std::string(64, 'f') + ".eawrshader"));
+    check(disk.adopt(old_root, long_enough) == 0 && read(file(root, a)) == record, "an entry that is there already is not replaced");
+    check(!fs::exists(file(old_root, a)) && !fs::exists(file(old_root, b)) && read(old_root / "notes.eawrshader") == program
+        && fs::is_directory(old_root / (std::string(64, 'f') + ".eawrshader")), "anything unknown stays, and the old directory with it");
+    fs::remove_all(old_root);
+    const cache::Cache single(temporary.path / "small", {8192, 1024, 1, 32});
+    fill();
+    fs::last_write_time(file(old_root, a), fs::file_time_type::clock::now() - std::chrono::hours(1));
+    check(single.adopt(old_root, long_enough) == 1 && !fs::exists(old_root), "no more entries move than the limit");
+    check(single.lookup(a, true, p1).status == cache::Status::miss && single.lookup(b, true, p1).status == cache::Status::hit, "the one used last does");
+    fill();
+    const cache::Cache light(temporary.path / "light", {fs::file_size(file(old_root, a)) * 2 - 1, 1024, 8, 32});
+    check(light.adopt(old_root, long_enough) == 1 && !fs::exists(old_root), "nor more bytes");
+    fill();
+    const cache::Cache unread(temporary.path / "unread", {8192, 1024, 8, 1});
+    check(unread.adopt(old_root, long_enough) <= 1 && fs::exists(old_root), "a directory is read up to the limit only");
+    check(cache::Cache(old_root, {8192, 1024, 8, 1}).clear() == cache::Status::io_error, "and one that was not read to its end is not empty");
+    check(disk.adopt("invented-relative-cache", long_enough) == 0, "a relative directory is refused");
+}
+
 void symlink_refusals() {
     Directory temporary;
     const cache::Limits limits{8192, 1024, 8, 32};
@@ -324,6 +395,12 @@ void symlink_refusals() {
         check(disk.lookup(k, true, p1).status == cache::Status::io_error, "root link lookup refused");
         check(disk.store(k, true, program, p1) == cache::Status::io_error, "root link store refused");
         check(disk.invalidate(k, true) == cache::Status::io_error, "root link invalidation refused");
+        check(disk.clear() == cache::Status::io_error, "root link is not emptied");
+        write(file(target_directory, k), program);
+        const cache::Cache fresh(temporary.path / "fresh", limits);
+        check(fresh.adopt(root_link, std::chrono::seconds(60)) == 0 && fs::exists(file(target_directory, k)) && eawr::testing::is_link(root_link),
+            "an old directory that is a link is not taken over");
+        fs::remove(file(target_directory, k));
         check(untouched() && !fs::exists(target_directory / ".writer") && !fs::exists(file(target_directory, k)),
             "root link target untouched");
         remove_link(root_link);
@@ -335,6 +412,7 @@ void symlink_refusals() {
         check(disk.lookup(k, true, p1).status == cache::Status::io_error, "entry link lookup refused");
         check(disk.store(k, true, program, p1) == cache::Status::io_error, "entry link store refused");
         check(disk.invalidate(k, true) == cache::Status::io_error, "entry link invalidation refused");
+        check(disk.clear() == cache::Status::invalidated, "an entry link is passed over");
         check(untouched() && is_link(file(root, k)), "entry link target untouched");
         remove_link(file(root, k));
     }
@@ -357,7 +435,7 @@ void symlink_refusals() {
 } // namespace
 
 int main() {
-    try { key_contracts(); storage_contracts(); budgets_and_eviction(); concurrent_writers(); symlink_refusals(); }
+    try { key_contracts(); storage_contracts(); budgets_and_eviction(); concurrent_writers(); cleared_directory(); adopted_directory(); symlink_refusals(); }
     catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
     return checks.finish();
 }

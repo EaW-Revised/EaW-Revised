@@ -155,6 +155,20 @@ std::vector<LiveStoryPresentationRequest> story_battle(std::span<const script::a
             movie(8, 9);
             continue;
         }
+        if (type == "ENABLE_OBJECTIVE_DISPLAY") { // as on the galaxy map: empty shows, integer zero hides, another integer shows
+            st::ObjectiveReward reward;
+            reward.action = st::ObjectiveAction::display;
+            if (const auto text = param(0); !text.empty()) {
+                std::int64_t value{};
+                const auto* end = text.data() + text.size();
+                const auto [stop, error] = std::from_chars(text.data() + (text.front() == '+' ? 1 : 0), end, value);
+                if (error != std::errc{} || stop != end) continue;
+                reward.visible = value != 0;
+            }
+            if (!goals) goals.emplace(st::Player{});
+            static_cast<void>(goals->apply(reward, sink));
+            continue;
+        }
         if (param(0).empty()) continue;
         if (type == "SCREEN_TEXT") {
             std::vector<std::string> text;

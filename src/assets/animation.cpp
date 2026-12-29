@@ -49,9 +49,9 @@ core::Result<TrackInfo> parse_track(const Chunk& group, const Source& source, co
     const Mini* name=require(4);const Mini* index=require(5);if(!name||!index||!read_string(*name,info.track.bone_name))return fail<TrackInfo>(source,"animation track lacks valid name/index",group.children[0].header_offset);
     {Reader r(index->payload);if(!r.u32(info.track.bone_index)||r.remaining()!=0)return fail<TrackInfo>(source,"invalid animation bone index",index->offset);}
     if(pos<minis.value().size()&&minis.value()[pos].type==10){
-        // Optional bone flags. A short payload keeps its missing bytes at zero, as before nothing here refuses a clip.
+        // UA-15: both track layouts can mark bones that a layer leaves to the base clip.
         const auto& flags=minis.value()[pos++].payload;
-        info.track.rests_in_base_pose=version==AnimationVersion::v2&&!flags.empty()&&(std::to_integer<unsigned>(flags[0])&1U)!=0;
+        info.track.rests_in_base_pose=!flags.empty()&&(std::to_integer<unsigned>(flags[0])&1U)!=0;
     }
     const Mini* to=require(6);const Mini* ts=require(7);const Mini* so=require(8);const Mini* ss=require(9);
     auto read_vec=[](const Mini* m,Vec3f& value){if(!m)return false;Reader r(m->payload);return r.vec3(value)&&r.remaining()==0;};

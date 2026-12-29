@@ -19,8 +19,8 @@ void ViewerHost::refresh_console_settings() {
     static const presentation::ui::PlayerSettings defaults{};
     const presentation::ui::PlayerSettings* saved = ActiveSettings::get();
     const presentation::ui::PlayerSettings& settings = saved != nullptr ? *saved : defaults;
-    // DC-11: the launcher's switch can take the console away for this run; it never turns it on over Options > Tweaks.
-    console_enabled_ = viewer::debug_console_available(viewer_profile_options().arguments, settings.gameplay.developer_console);
+    // DC-11: only the command line can take the console away, for this one run.
+    console_enabled_ = viewer::debug_console_available(viewer_profile_options().arguments);
     const std::string key(presentation::ui::console_key(settings));
     console_key_code_ = static_cast<std::int64_t>(OS::get_singleton()->find_keycode_from_string(String::utf8(key.c_str())));
     if (console_ != nullptr) console_->configure(console_key_code_, console_enabled_);

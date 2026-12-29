@@ -8,6 +8,7 @@
 #include "eawr/vfs/vfs.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cstddef>
 #include <map>
 #include <set>
@@ -91,6 +92,13 @@ std::optional<assets::EffectVersion> read_effect_version(const vfs::Vfs& filesys
     return file.canonical_path.ends_with(".fx") ? assets::effect_source_version(*bytes) : assets::effect_version(*bytes);
 }
 
+// Effects that no surface needs from the translation: the two for the outline of hidden units, which our own code draws, and the
+// one the game measures the graphics card with. They look like effects for models, so the file alone does not tell.
+static bool never_prepared(const std::string_view shader) noexcept {
+    constexpr std::array<std::string_view, 3> names{"MeshOccludedUnit.fx", "RSkinOccludedUnit.fx", "FillRateTest.fx"};
+    return std::any_of(names.begin(), names.end(), [shader](const std::string_view name) { return assets::same_effect(shader, name); });
+}
+
 EffectSurvey survey_effects(const vfs::Vfs& filesystem) {
     EffectSurvey result;
     const auto files = filesystem.enumerate(assets::effect_folder);
@@ -124,7 +132,7 @@ EffectSurvey survey_effects(const vfs::Vfs& filesystem) {
                     result.filters.emplace(selector->program, effect.version->anisotropic_textures);
             }
             if (!effect.checked()) result.unchecked.push_back(std::move(effect));
-        } else if (route == ShaderRoute::unhandled && modded) {
+        } else if (route == ShaderRoute::unhandled && modded && !never_prepared(shader)) {
             // An effect only a mod has is there for its models. One the game has too may be one the engine keeps for itself.
             const auto copies = filesystem.candidates(file.canonical_path);
             bool usable = copies && std::none_of(copies.value().begin(), copies.value().end(),

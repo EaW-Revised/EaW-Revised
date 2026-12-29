@@ -117,6 +117,21 @@ struct Angles {
 
 } // namespace
 
+bool wind_disturbance_behavior(const std::string_view behavior, const std::string_view land_behavior) noexcept {
+    for (auto list : {behavior, land_behavior}) {
+        while (!list.empty()) {
+            const auto first = list.find_first_not_of(" ,\t\r\n");
+            if (first == std::string_view::npos) break;
+            list.remove_prefix(first);
+            const auto end = list.find_first_of(" ,\t\r\n");
+            if (core::iequals(list.substr(0, end), "WIND_DISTURBANCE")) return true;
+            if (end == std::string_view::npos) break;
+            list.remove_prefix(end);
+        }
+    }
+    return false;
+}
+
 bool map_prop_fog_bound(const std::string_view behavior,
                         const std::string_view space_behavior) noexcept {
     const auto fog_bound = [](const std::string_view entry) {

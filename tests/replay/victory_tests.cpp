@@ -398,10 +398,11 @@ void test_pending_damage() {
             battle.units.push_back(unit(5, protected_ship_type, 2, 300));
             battle.units.back().position.y = units(100);
         }
-        const tactical::TacticalReplay replay{battle, 8,
+        // FC-06: no scan is due yet, so the shooters fire only at their ordered targets, which they lock in tick 1.
+        const tactical::TacticalReplay replay{battle, 9,
             {{{0, 1, 0}, {4}, tactical::AttackPayload{protected_target}}, {{0, 2, 0}, {2}, tactical::AttackPayload{1}},
-                {{1, 1, 1}, {4}, tactical::StopPayload{}}, damage(1, 1, 2, {protected_target}, 10),
-                {{1, 2, 1}, {2}, tactical::StopPayload{}}, damage(4, 1, 3, {protected_target})}};
+                {{2, 1, 1}, {4}, tactical::StopPayload{}}, damage(2, 1, 2, {protected_target}, 10),
+                {{2, 2, 1}, {2}, tactical::StopPayload{}}, damage(5, 1, 3, {protected_target})}};
         auto created = tactical::TacticalSession::from_replay(replay, sensors, health, {}, {}, combat, selected);
         expect(static_cast<bool>(created), "pending projectile fixture creates");
         std::vector<std::string> hashes;
@@ -417,7 +418,7 @@ void test_pending_damage() {
             hashes.push_back(stepped.value().state_sha256 + ',' + stepped.value().snapshot->sha256());
             const auto& snapshot = *stepped.value().snapshot;
             for (const auto& event : snapshot.events()) losses += event.kind == tactical::EventKind::unit_destroyed;
-            if (frame == 0) {
+            if (frame == 1) {
                 std::string volley = "two shooters launch in ID order at their opposite targets; actual";
                 for (const auto& projectile : session.projectiles()) {
                     volley += " id=" + std::to_string(projectile.id) + " shooter=" + std::to_string(projectile.shooter)
@@ -428,14 +429,14 @@ void test_pending_damage() {
                     && session.projectiles()[0].id < session.projectiles()[1].id,
                     volley);
             }
-            if (frame == 1 && !delayed) {
+            if (frame == 2 && !delayed) {
                 expect(losses == (selected.condition == tactical::VictoryCondition::none ? 2U : 1U),
                     "the two projectiles reach both bases in the same deciding tick");
             }
             if (selected.condition == tactical::VictoryCondition::none) continue;
             if (session.outcome()) {
                 expect(session.outcome()->winner == 2 && session.outcome()->deciding_unit == 1
-                    && session.outcome()->decided_tick == 1,
+                    && session.outcome()->decided_tick == 2,
                     "VT-02: the first projectile decides for the Empire");
                 const auto standing = std::find_if(snapshot.instances().begin(), snapshot.instances().end(),
                     [&](const auto& instance) { return instance.entity_id == protected_target; });

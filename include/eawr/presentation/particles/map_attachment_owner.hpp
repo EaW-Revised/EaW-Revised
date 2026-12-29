@@ -5,6 +5,7 @@
 #include "eawr/presentation/animation/animation.hpp"
 #include "eawr/presentation/particles/attachment_lifecycle.hpp"
 #include "eawr/presentation/particles/render.hpp"
+#include "eawr/presentation/particles/step_clock.hpp"
 #include "eawr/sim/math/fixed.hpp"
 #include "eawr/sim/math/geometry.hpp"
 
@@ -75,16 +76,17 @@ using FixedFromBinary32 = core::Result<sim::math::Fixed> (*)(float);
          {value(m[0][2]), value(m[1][2]), value(m[2][2])}}};
 }
 
-// MapMode's presentation particle clock. Sample n is the time n/30 s,
-// computed from n (never accumulated); the first advance of the clock is
-// zero-delta. map_owner_sample_time is that time in binary32, for reports.
+// MapMode's presentation clock. Sample n is the time n/30 s for the poses,
+// computed from n (never accumulated). map_owner_sample_time is that time in
+// binary32, for reports. The particles step by the scene clock instead
+// (PS-42); the first advance is zero-delta.
 inline constexpr std::uint32_t map_owner_ticks_per_second = 30;
 inline constexpr float map_owner_step_seconds = 1.0F / 30.0F;
 [[nodiscard]] constexpr float map_owner_sample_time(const std::uint32_t sample) noexcept {
     return static_cast<float>(sample) * map_owner_step_seconds;
 }
 [[nodiscard]] constexpr float map_owner_delta(const std::uint32_t sample) noexcept {
-    return sample == 0 ? 0.0F : map_owner_step_seconds;
+    return sample == 0 ? 0.0F : step_clock::seconds_per_frame;
 }
 
 // The samples a frame advances the clock by. A view's presentation tick is its

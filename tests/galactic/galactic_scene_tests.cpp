@@ -7,7 +7,9 @@
 #include "eawr/vfs/vfs.hpp"
 #include "eawr/core/diagnostic.hpp"
 #include "eawr/core/text.hpp"
+#include "eawr/campaign/live_setup.hpp"
 #include "eawr/campaign/mp_lobby_catalog.hpp"
+#include "eawr/campaign/setup_plan.hpp"
 #include "../support/env.hpp"
 #include "../support/result.hpp"
 
@@ -24,10 +26,25 @@
 #include <fstream>
 #include <iostream>
 #include <map>
+#include <memory>
+#include <span>
 #include <sstream>
 #include <string>
 #include <string_view>
 #include <vector>
+
+namespace eawr::campaign {
+core::Result<void> test_scene_validate_live_campaign_seats(const data::galactic::GalacticData&,
+    std::span<const CampaignPlayerBinding>, std::span<const sim::galactic::Seat>);
+}
+// The campaign setup's own providers, for corruption_sound_follows_the_setup. The entry points are renamed, so the library's stay.
+#define resolve_structure_requirements test_scene_resolve_structure_requirements
+#define validate_live_campaign_seats test_scene_validate_live_campaign_seats
+#define prepare_live_campaign_services test_scene_prepare_live_campaign_services
+#include "../../src/campaign/live_setup.cpp"
+#undef prepare_live_campaign_services
+#undef validate_live_campaign_seats
+#undef resolve_structure_requirements
 
 using namespace eawr;
 using namespace viewer::galactic;
@@ -55,6 +72,48 @@ void destruction_art_authoring(const Catalog& catalog) {
     } else {
         assert(false && "planet destruction target art must follow authored ability references");
     }
+}
+
+// WGCH-134 (#12966): the sounds a hero neutralization asks for are authored on the two types themselves.
+void type_sounds(const data::Catalog& catalog) {
+    using Sound = presentation::audio::GalacticTypeSound;
+    sim::galactic::GalacticAbilityProfile profile;
+    const Sound activation{Sound::Source::ability_activation, 1, sim::galactic::AbilityKind::hero_neutralization};
+    const Sound death{Sound::Source::death, 1, {}};
+    assert(load_type_sound(catalog, activation, "Mod_Hunter", nullptr).empty());
+    assert(load_type_sound(catalog, activation, "Mod_Hunter", &profile).empty());
+    profile.neutralize.emplace().name = "MOD_SECOND"; // the setup keeps the activated ability's name folded
+    for (const auto type : {"Mod_Hunter", "Mod_Hunter_Variant"}) {
+        assert(load_type_sound(catalog, activation, type, &profile) == "Mod_Second_Cue");
+        assert(load_type_sound(catalog, death, type, &profile) == "Mod_Hunter_Death");
+    }
+    profile.neutralize->name = "MOD_SILENT"; // an ability without the tag stays silent
+    assert(load_type_sound(catalog, activation, "Mod_Hunter", &profile).empty());
+    // WGCH-104 (#13120): the siphon's cue comes from the siphon block, also beside a neutralization of the same name.
+    const Sound siphon{Sound::Source::ability_activation, 1, sim::galactic::AbilityKind::credit_siphon};
+    assert(load_type_sound(catalog, siphon, "Mod_Hunter", &profile).empty());
+    profile.siphon.emplace().name = "MOD_SECOND";
+    for (const auto type : {"Mod_Hunter", "Mod_Hunter_Variant"})
+        assert(load_type_sound(catalog, siphon, type, &profile) == "Mod_Siphon_Cue");
+    assert(load_type_sound(catalog, siphon, "Mod_Weapon", &profile).empty());
+    // WGCH-128 (#13229): only the older corruption block has an activation sound, and the block that the action uses decides.
+    const Sound corruption{Sound::Source::ability_activation, 1, sim::galactic::AbilityKind::corruption, 2};
+    const auto planted = [&](const std::string_view type, std::string routed) {
+        sim::galactic::GalacticAbilityProfile own;
+        own.corruption.emplace().name = std::move(routed);
+        return load_type_sound(catalog, corruption, type, &own);
+    };
+    for (const auto type : {"Mod_Old_Corruptor", "Mod_Old_Corruptor_Variant", "Mod_Both_Corruptor"})
+        assert(planted(type, "MOD_PLANT") == "Mod_Plant_Cue");
+    assert(planted("Mod_Old_Corruptor", "MOD_SILENT").empty()); // no tag
+    assert(planted("Mod_New_Corruptor", "MOD_PLANT").empty()); // the other form never plays its tag
+    assert(planted("Mod_Both_Corruptor", "MOD_NEW").empty()); // both forms on one type, the silent one used
+    // One name for both forms: the last block counts, as in the campaign setup (corruption_sound_follows_the_setup).
+    assert(planted("Mod_Both_Corruptor", "MOD_SAME") == "Mod_Plant_Cue" && planted("Mod_Both_Corruptor", "MOD_SWAPPED").empty());
+    assert(load_type_sound(catalog, corruption, "Mod_Old_Corruptor", nullptr).empty()
+        && load_type_sound(catalog, corruption, "Mod_Old_Corruptor", &profile).empty()); // no corruption ability in the setup
+    assert(load_type_sound(catalog, death, "Mod_Weapon", nullptr).empty()); // so does a hero without a death sound
+    assert(load_type_sound(catalog, death, "Mod_Unknown", nullptr).empty());
 }
 
 namespace {
@@ -239,6 +298,27 @@ void campaign_art_is_data_driven() {
       <SpaceUnit Name="Mod_Weapon"><Abilities><Planet_Destruction_Ability Name="Mod_Destroy">
       <SFXEvent_Target_Affected>Mod_Target_A</SFXEvent_Target_Affected><Target_Particle_Effect>Mod_Base</Target_Particle_Effect>
       </Planet_Destruction_Ability></Abilities></SpaceUnit>
+      <SpaceUnit Name="Mod_Hunter"><Death_SFXEvent_Start_Die> Mod_Hunter_Death </Death_SFXEvent_Start_Die><Abilities>
+        <Neutralize_Hero_Ability Name="Mod_First"><SFXEvent_Activate>Mod_First_Cue</SFXEvent_Activate></Neutralize_Hero_Ability>
+        <Siphon_Credits_Ability Name="Mod_Second"><SFXEvent_Activate>Mod_Siphon_Cue</SFXEvent_Activate></Siphon_Credits_Ability>
+        <Neutralize_Hero_Ability Name="Mod_Second"><SFXEvent_Activate> Mod_Second_Cue </SFXEvent_Activate></Neutralize_Hero_Ability>
+        <Neutralize_Hero_Ability Name="Mod_Silent"></Neutralize_Hero_Ability></Abilities></SpaceUnit>
+      <SpaceUnit Name="Mod_Old_Corruptor"><Abilities>
+        <Corrupt_Planet_Ability Name="Mod_Silent"></Corrupt_Planet_Ability>
+        <Corrupt_Planet_Ability Name="Mod_Plant"><SFXEvent_Activate> Mod_Plant_Cue </SFXEvent_Activate></Corrupt_Planet_Ability>
+        </Abilities></SpaceUnit>
+      <SpaceUnit Name="Mod_Old_Corruptor_Variant"><Variant_Of_Existing_Type>Mod_Old_Corruptor</Variant_Of_Existing_Type></SpaceUnit>
+      <SpaceUnit Name="Mod_New_Corruptor"><Abilities>
+        <Corruption_Ability Name="Mod_Plant"><SFXEvent_Activate>Mod_Unused_Cue</SFXEvent_Activate></Corruption_Ability></Abilities></SpaceUnit>
+      <SpaceUnit Name="Mod_Both_Corruptor"><Abilities>
+        <Corruption_Ability Name="Mod_New"><SFXEvent_Activate>Mod_Unused_Cue</SFXEvent_Activate></Corruption_Ability>
+        <Corrupt_Planet_Ability Name="Mod_Plant"><SFXEvent_Activate>Mod_Plant_Cue</SFXEvent_Activate></Corrupt_Planet_Ability>
+        <Corruption_Ability Name="Mod_Same"></Corruption_Ability>
+        <Corrupt_Planet_Ability Name="Mod_Same"><SFXEvent_Activate>Mod_Plant_Cue</SFXEvent_Activate></Corrupt_Planet_Ability>
+        <Corrupt_Planet_Ability Name="Mod_Swapped"><SFXEvent_Activate>Mod_Plant_Cue</SFXEvent_Activate></Corrupt_Planet_Ability>
+        <Corruption_Ability Name="Mod_Swapped"><SFXEvent_Activate>Mod_Unused_Cue</SFXEvent_Activate></Corruption_Ability>
+        </Abilities></SpaceUnit>
+      <SpaceUnit Name="Mod_Hunter_Variant"><Variant_Of_Existing_Type>Mod_Hunter</Variant_Of_Existing_Type></SpaceUnit>
       <SpaceUnit Name="Mod_Weapon_Variant"><Variant_Of_Existing_Type>Mod_Weapon</Variant_Of_Existing_Type></SpaceUnit>
       <Particle Name="Mod_Base"><In_Midground>Yes</In_Midground><Particle_Lifetime_Frames>60</Particle_Lifetime_Frames>
       <Scale_Factor>1.75</Scale_Factor></Particle>
@@ -300,6 +380,7 @@ void campaign_art_is_data_driven() {
         assert(&switched.map() != &first.map() && switched.size() == first.size());
     }
     destruction_art_authoring(catalog.value().catalog);
+    type_sounds(catalog.value().catalog);
     auto tables = data::galactic::load_galactic_data(filesystem.value(), catalog.value().catalog);
     assert(tables);
     planet_bonus_metadata(tables.value());
@@ -874,6 +955,75 @@ void effect_sampler_anisotropy() {
     assert(program == expected);
 }
 
+// WGCH-128 (#13229): two corruption blocks of one name, in both orders, with their own enabled marks and sounds. The real campaign
+// setup makes the profile, and the sound comes from the same block as the profile's enabled mark.
+void corruption_sound_follows_the_setup() {
+    namespace gc = sim::galactic;
+    const auto root = std::filesystem::temp_directory_path() /
+        ("eawr-corruption-sound-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const std::string older = "<Corrupt_Planet_Ability Name=\"Mod_Twice\"><Initially_Enabled>Yes</Initially_Enabled>"
+        "<SFXEvent_Activate>Mod_Older_Cue</SFXEvent_Activate></Corrupt_Planet_Ability>";
+    const std::string silent = "<Corruption_Ability Name=\"Mod_Twice\"><Initially_Enabled>No</Initially_Enabled>"
+        "<SFXEvent_Activate>Mod_Unused_Cue</SFXEvent_Activate></Corruption_Ability>";
+    const auto unit = [](const std::string& name, const std::string& blocks) {
+        return "<GroundCompany Name=\"" + name + "\"><Behavior>DUMMY_GROUND_COMPANY</Behavior><Affiliation>A</Affiliation>"
+            "<Abilities>" + blocks + "</Abilities></GroundCompany>";
+    };
+    const auto planet = [](const std::string& name, const std::string& position) {
+        return "<Planet Name=\"" + name + "\"><Behavior>PLANET</Behavior><Galactic_Position>" + position + "</Galactic_Position>"
+            "<Planet_Surface_Accessible>Yes</Planet_Surface_Accessible></Planet>";
+    };
+    write(root, "Data/XML/GameObjectFiles.xml", "<Game_Object_Files><File>Objects.xml</File></Game_Object_Files>");
+    write(root, "Data/XML/Objects.xml", "<Objects>" + planet("First", "0, 0, 0") + planet("Second", "100, 0, 0")
+        + unit("Older_Last", silent + older) + unit("Silent_Last", older + silent) + "</Objects>");
+    write(root, "Data/XML/FactionFiles.xml", "<Faction_Files><File>Factions.xml</File></Faction_Files>");
+    write(root, "Data/XML/Factions.xml", R"XML(<Factions><Faction Name="A"><Is_Playable>Yes</Is_Playable>
+      <Benefits_From_Corruption>No</Benefits_From_Corruption></Faction>
+      <Faction Name="Neutral"><Is_Neutral>Yes</Is_Neutral></Faction></Factions>)XML");
+    write(root, "Data/XML/CampaignFiles.xml", "<Campaign_Files><File>Campaigns.xml</File></Campaign_Files>");
+    write(root, "Data/XML/Campaigns.xml", "<Campaigns><Campaign Name=\"Pair\"><Locations>First,Second</Locations></Campaign></Campaigns>");
+    write(root, "Data/XML/HardPointDataFiles.xml", "<Hard_Point_Files/>");
+    write(root, "Data/XML/SFXEventFiles.xml", "<SFXEvent_Files/>");
+    write(root, "Data/XML/AbilityFiles.xml", "<AbilityFiles/>");
+    write(root, "Data/XML/TradeRouteFiles.xml", "<Trade_Route_Files/>");
+    write(root, "Data/XML/GameConstants.xml", "<GameConstants/>");
+    {
+        vfs::MountSpec mount; mount.layer_id = "corruption-sound"; mount.data_root = root / "Data";
+        const auto files = testing::take(vfs::Vfs::mount(std::vector{mount}));
+        const auto owned = std::make_shared<campaign::Prepared>();
+        owned->catalog = testing::take(data::load_catalog(files, data::Profile::foc)).catalog;
+        owned->data = testing::take(data::galactic::load_galactic_data(files, owned->catalog));
+        owned->starting.types = units::galactic_type_table(owned->catalog);
+        owned->starting.bindings = {{1, "Older_Last"}, {2, "Silent_Last"}};
+        data::XmlNode routed; routed.name = "Activated_Corrupt_Planet_Ability_Names"; routed.raw_text = "Mod_Twice";
+        owned->constants.root.children.push_back(std::move(routed));
+        campaign::CampaignSetupOptions options;
+        options.players = {{{1, 1, 0}, "A", true}, {{2, 2, 0}, "Neutral", true}};
+        options.types = owned->starting.bindings;
+        const auto plan = testing::take(campaign::plan_campaign_setup(owned->data, owned->starting.types, "Pair", options));
+        auto setup = plan.galaxy();
+        setup.census.emplace().types = {{1, {}, 0}, {2, {}, 0}};
+        setup.economy_corruption.emplace();
+        auto& control = setup.control.emplace();
+        for (const auto& location : plan.locations()) {
+            gc::ControlPlanet row; row.planet = location.planet->id;
+            control.planets.push_back(std::move(row));
+        }
+        campaign::CampaignSetupServices services;
+        campaign::install_live_ability_services(services, owned);
+        const auto host = testing::take(services.ability_host(plan, setup));
+        assert(host.profiles.size() == 2);
+        for (const auto& profile : host.profiles) {
+            const bool sounds = profile.type == 1; // Older_Last
+            assert(profile.corruption && profile.corruption->name == "MOD_TWICE" && profile.corruption->initially_enabled == sounds);
+            const presentation::audio::GalacticTypeSound asked{presentation::audio::GalacticTypeSound::Source::ability_activation,
+                profile.type, gc::AbilityKind::corruption, 2};
+            assert(load_type_sound(owned->catalog, asked, sounds ? "Older_Last" : "Silent_Last", &profile) == (sounds ? "Mod_Older_Cue" : ""));
+        }
+    }
+    std::filesystem::remove_all(root);
+}
+
 int main(int argc, char** argv) {
     effect_sampler_anisotropy();
     galactic_distance_fade_rule();
@@ -888,6 +1038,7 @@ int main(int argc, char** argv) {
         catch (const std::exception& error) { std::cerr << "stock planet defaults: " << error.what() << std::endl; return 1; }
     }
     campaign_art_is_data_driven();
+    corruption_sound_follows_the_setup();
     const auto light = galaxy_lighting({123, 0, 90});
     const auto same = galaxy_lighting({999, 0, 90});
     assert(light.lights[0].direction.x == same.lights[0].direction.x);

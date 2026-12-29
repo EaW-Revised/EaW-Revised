@@ -18,6 +18,7 @@
 
 namespace eawr::campaign {
 class StoryBattleRuntime;
+class LateCampaignGlobals;
 namespace galactic = sim::galactic;
 namespace tactical = sim::tactical;
 namespace authoritative = script::authoritative;
@@ -139,6 +140,9 @@ public:
     std::vector<std::string> return_notes; // kept reinforcements the galaxy could not place (TL-20); same publication
     std::vector<core::Diagnostic> load_diagnostics; // #10670: what a load-barrier control change reports; published by the next step
     core::Result<void> bring_story_reinforcements(const sim::PartitionExecutor&); // TL-20, as each creation runs
+    [[nodiscard]] bool records_pad_children();
+    [[nodiscard]] core::Result<void> record_pad_children(std::span<const tactical::StandingPadChild> before,
+        std::span<const std::pair<sim::EntityId, tactical::PlayerId>> gone);
     std::vector<std::string> entry_infos; // entry facts worth an info line (the AI slots' difficulty); same publication
     std::vector<std::string> hero_notes; // #10031: one line per hero respawn decision (scheduled, refused, placed, erased); same publication
     // #8171: a multiplayer battle whose entry was refused and went to the auto-resolver. The decision itself is saved state
@@ -177,6 +181,7 @@ public:
     galactic::story::RewardResult apply_victory_reward(const galactic::story::Reward& reward, const sim::PartitionExecutor& workers);
     bool story_hud_request(galactic::story::Triggered& record);
     core::Result<bool> story_select_planet(galactic::story::Triggered& record, bool replaying); // WST-38/76
+    bool story_force_respawn(galactic::story::Triggered& record, bool replaying); // WST-143
     bool story_objective_request(galactic::story::Triggered& record);
     bool story_goal_request(galactic::story::Triggered& record);
     bool story_text_request(galactic::story::Triggered& record);
@@ -302,6 +307,7 @@ public:
     HeroDefeatResolver hero_resolver;
     GameSession::AutoResolveRegistryReset auto_resolve_reset; // #9324
     std::shared_ptr<GameSession::ChildGlobals> child_globals = std::make_shared<GameSession::ChildGlobals>(); // #8532
+    std::shared_ptr<LateCampaignGlobals> late_globals; // #13067: what a battle prepared before the link publishes to
     galactic::HeroPlacement hero_placement;
     galactic::HeroStructureResolver hero_structures;
     LiveHeroReturns live_hero_returns;

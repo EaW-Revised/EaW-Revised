@@ -473,7 +473,8 @@ void test_base_destination_adoption() {
             expect(static_cast<bool>(session.submit({{0, empire, 1}, {10}, command})), "WSQ-41 base adoption order submits");
             const eawr::platform::ThreadWorkerAdapter executor(workers);
             std::vector<std::string> hashes;
-            for (int frame = 0; frame != 5; ++frame) {
+            // The members' own choice waits for their first scans (FC-06).
+            for (int frame = 0; frame != first_scan_done; ++frame) {
                 const auto step = session.step(executor);
                 expect(static_cast<bool>(step), "WSQ-41 base adoption steps");
                 if (!step) return;
@@ -535,7 +536,8 @@ void test_base_destination_lifecycle() {
                 if (result) hashes.push_back(result.value().state_sha256);
                 return static_cast<bool>(result);
             };
-            for (int frame = 0; frame < 5; ++frame) if (!advance()) return;
+            // An idle find waits for the members' first scans (FC-06).
+            for (int frame = 0; frame < first_scan_done; ++frame) if (!advance()) return;
             const auto initial = session.combat_state(12);
             const auto initial_team = session.squadron_state(10);
             expect(initial && initial->attack_target == 20 && initial->direct == (change != Change::idle_acquisition),
@@ -548,22 +550,22 @@ void test_base_destination_lifecycle() {
                     "WSQ-41: an autonomous idle find has no object base to promote");
             const bool moving = change == Change::move || change == Change::move_then_face;
             if (moving)
-                expect(static_cast<bool>(session.submit({{5, empire, 2}, {10}, tactical::MovePayload{at(-900, 0)}})),
+                expect(static_cast<bool>(session.submit({{first_scan_done, empire, 2}, {10}, tactical::MovePayload{at(-900, 0)}})),
                     "FO-03: replacement move submits");
             if (change == Change::face || change == Change::move_then_face)
-                expect(static_cast<bool>(session.submit({{5, empire, 3}, {10}, tactical::FacePayload{at(0, 500)}})),
+                expect(static_cast<bool>(session.submit({{first_scan_done, empire, 3}, {10}, tactical::FacePayload{at(0, 500)}})),
                     "FO-03: face submits without replacing the retained base");
             if (change == Change::attack_move)
-                expect(static_cast<bool>(session.submit({{5, empire, 2}, {10}, tactical::AttackMovePayload{{}, 40}})),
+                expect(static_cast<bool>(session.submit({{first_scan_done, empire, 2}, {10}, tactical::AttackMovePayload{{}, 40}})),
                     "FO-05: replacement object attack-move submits");
             if (change == Change::attack)
-                expect(static_cast<bool>(session.submit({{5, empire, 2}, {10}, tactical::AttackPayload{40}})),
+                expect(static_cast<bool>(session.submit({{first_scan_done, empire, 2}, {10}, tactical::AttackPayload{40}})),
                     "FO-03: explicit attack A-to-B submits");
             if (change == Change::stop)
-                expect(static_cast<bool>(session.submit({{5, empire, 2}, {10}, tactical::StopPayload{}})),
+                expect(static_cast<bool>(session.submit({{first_scan_done, empire, 2}, {10}, tactical::StopPayload{}})),
                     "FO-03: stop after adoption submits");
             if (change == Change::guard)
-                expect(static_cast<bool>(session.submit({{5, empire, 2}, {10}, tactical::GuardPayload{{}, 30}})),
+                expect(static_cast<bool>(session.submit({{first_scan_done, empire, 2}, {10}, tactical::GuardPayload{{}, 30}})),
                     "FO-05: replacement friendly escort submits");
             if (change == Change::death)
                 expect(static_cast<bool>(session.stage_remove(20)), "WSQ-44: adopted base removal stages");
@@ -776,13 +778,13 @@ void test_base_destination_buzz_replacement() {
                 if (result) hashes.push_back(result.value().state_sha256);
                 return static_cast<bool>(result);
             };
-            for (int frame = 0; frame < 5; ++frame) if (!advance()) return;
+            for (int frame = 0; frame < first_scan_done; ++frame) if (!advance()) return;
             const auto initial = session.combat_state(12);
             expect(initial && initial->attack_target == 20 && initial->direct == (origin != 2),
                 "WSQ-41/FS-23: the initial ordinary base determines directness");
             tactical::AbilityPayload request{tactical::AbilityKind::buzz_droids, tactical::AbilityAction::activate};
             request.position = at(600, 0);
-            expect(static_cast<bool>(session.submit({{5, empire, 2}, {10}, request})),
+            expect(static_cast<bool>(session.submit({{first_scan_done, empire, 2}, {10}, request})),
                 "FS-23: a retained out-of-range buzz request submits after adoption");
             bool pending = false, applied = false;
             for (int frame = 0; frame < 150; ++frame) {

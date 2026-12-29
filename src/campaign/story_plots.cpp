@@ -245,6 +245,14 @@ StoryMissions load_story_missions(const vfs::Vfs& files, const std::span<const s
         for (const auto& event : subplot.events)
             if (event.type == "STORY_SPACE_TACTICAL" && !event.params[0].empty()) load(event.params[0].front());
     for (const auto& file : named) load(file);
+    // WGT-31: the objectives plot is one sub-plot file (debug build: read from the story folder like any sub-plot).
+    StoryPlots sandbox;
+    if (auto loaded = load_subplot(files, 0, sandbox_plot_file, true, {}, sandbox); !loaded) {
+        out.notes.push_back(std::string(sandbox_plot_file) + ": battle objectives plot not loaded (" + loaded.error().message + ")");
+        return out;
+    }
+    for (auto& note : sandbox.notes) out.notes.push_back(std::move(note));
+    if (!sandbox.subplots.empty()) out.plots.emplace(story::upper(sandbox_plot_file), std::move(sandbox.subplots));
     return out;
 }
 

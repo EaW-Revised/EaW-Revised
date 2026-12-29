@@ -18,8 +18,7 @@ using namespace godot;
 namespace eawr::presentation::godot_backend {
 // #10014: the debug ID viewer's gate for the galaxy (see the declaration).
 presentation::console::DebugIdContext GalacticMode::State::debug_id_context(const bool visible) const {
-    const auto* settings = ActiveSettings::get();
-    return {debug_ids_on, !settings || settings->gameplay.developer_console, game && game->debug_permitted(),
+    return {debug_ids_on, game && game->debug_permitted(),
         game && galaxy && published_snapshot && tactical == nullptr, visible};
 }
 

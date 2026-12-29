@@ -26,13 +26,13 @@ struct BattleContent;
 // Everything a fresh solo campaign preparation is made from. Start and the early preparation build it with the same function,
 // so equal requests mean equal arguments to PreparedLiveCampaign::create (the seed is drawn once, by whoever prepares).
 struct SoloRequest final {
+    bool space_fleet_grouping{};
     std::shared_ptr<const BattleContent> content; // the mounted chain: one instance, one Vfs and catalog
     std::string campaign;                          // the authored entry, which also names the player's faction
     std::string difficulty_level;
     std::optional<presentation::ui::CampaignStartRequest::Economy> economy;
     std::uint32_t seat{};
     bool coop_preview{};
-    bool debug_spawn_types{};
     bool native_ai{};
     bool all_ai{};
     bool fixed_run{};

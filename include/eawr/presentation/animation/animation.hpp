@@ -155,6 +155,8 @@ public:
     // origin rule attachment() applies. A default/hand-built pose is not.
     [[nodiscard]] bool sampled(const Pose& pose) const noexcept;
     [[nodiscard]] std::size_t bone_count() const noexcept;
+    // The first bone of that name, ASCII case-insensitive.
+    [[nodiscard]] std::optional<std::uint32_t> bone_index(std::string_view name) const noexcept;
     void owner_census(diagnostics::OwnerCensus& output) const noexcept;
     // UA-05: append a procedural local bone transform and rebuild descendants in caller storage.
     [[nodiscard]] core::Result<void> apply_bone_transform(Pose& pose, std::size_t bone, const Matrix& transform) const;

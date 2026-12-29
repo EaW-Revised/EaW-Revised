@@ -17,6 +17,7 @@
 
 #include "../support/env.hpp"
 #include "../support/check.hpp"
+#include "eawr/core/text.hpp"
 #include "eawr/data/xml.hpp"
 #include "eawr/platform/sim_workers.hpp"
 #include "eawr/scene/scene.hpp"
@@ -351,12 +352,16 @@ int main(int argc, char** argv) {
     if (!start) return 1;
     // FH-20/WHZ-50: keep the controlled burn target the Rebel starbase. In the stock
     // scene a nearer Hutt resource's authored Structure category also qualifies.
+    // EX-33: keep the unscouted control unscouted. An Empire DESTROY_UNIT on the neutral
+    // gravity well station refuses its Acclamator, which then keeps the free store's
+    // attack-move toward the Rebels and sees their station before the wipe.
     std::set<eawr::sim::EntityId> omitted;
     for (const auto& unit : start.value().units) {
         const auto owner = std::find_if(start.value().players.begin(), start.value().players.end(),
             [&](const auto& player) { return player.player.player_id == unit.state.owner; });
-        if (unit.role == skirmish::UnitRole::map_object && owner != start.value().players.end()
-            && owner->faction == "Hutts") omitted.insert(unit.state.entity_id);
+        if (unit.role != skirmish::UnitRole::map_object) continue;
+        if ((owner != start.value().players.end() && owner->faction == "Hutts")
+            || eawr::core::iequals(unit.type, "N_Gravity_Well_Station")) omitted.insert(unit.state.entity_id);
     }
     std::erase_if(start.value().units, [&](const auto& unit) { return omitted.contains(unit.state.entity_id); });
     std::erase_if(start.value().setup.units, [&](const auto& unit) { return omitted.contains(unit.entity_id); });

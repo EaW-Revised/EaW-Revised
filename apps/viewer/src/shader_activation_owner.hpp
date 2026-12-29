@@ -5,6 +5,8 @@
 #include "eawr/scene/checked_effects.hpp"
 #include "eawr/scene/shader_routes.hpp"
 #include "eawr/vfs/vfs.hpp"
+#include <atomic>
+#include <memory>
 #include <optional>
 #include <iosfwd>
 #include <span>
@@ -59,6 +61,9 @@ public:
     [[nodiscard]] std::shared_ptr<const shader_activation::Generation> generation() const;
     [[nodiscard]] std::shared_ptr<const ShaderActivationReceipt> receipt() const { return receipt_; }
     [[nodiscard]] shader_material::Work work() const noexcept { return work_; }
+    // Where the time of the last activation went: translating (stored results count too), making the programs, drawing each one.
+    struct Times final { std::atomic<std::uint64_t> translate_us{}; std::uint64_t make_us{}, draw_us{}; std::size_t together{}; };
+    [[nodiscard]] const Times& times() const noexcept { return *times_; }
     // Whether the store beside the user data takes files; else everything is translated at every start.
     [[nodiscard]] bool can_store() const noexcept { return can_store_; }
     // Whether a shader is being translated right now.
@@ -79,6 +84,7 @@ private:
     std::unique_ptr<shader_material::Compiler> compiler_;
     std::unique_ptr<shader_activation::Job> job_;
     shader_material::Work work_;
+    std::shared_ptr<Times> times_{std::make_shared<Times>()};
     std::shared_ptr<const ShaderActivationReceipt> receipt_;
     std::size_t snapshot_bytes_{}, effects_{};
     std::uint64_t started_us_{};

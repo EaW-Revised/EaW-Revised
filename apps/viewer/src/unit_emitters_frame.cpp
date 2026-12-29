@@ -11,6 +11,7 @@
 #include "eawr/presentation/particles/ordered_spread.hpp"
 #include "eawr/presentation/particles/prewarmed_capacity.hpp"
 #include "eawr/presentation/particles/proxy_binding.hpp"
+#include "eawr/presentation/particles/step_clock.hpp"
 #include "eawr/presentation/space/debris.hpp"
 #include "eawr/presentation/live/engine_brightness.hpp"
 #include "eawr/presentation/live/live_units.hpp"
@@ -31,7 +32,7 @@ using namespace unit_emitters_detail;
 
 namespace {
 // BP-65, BP-62: a hidden engine emitter or a finished shot's trail drains for at most this many clock samples (10 s) before it is cut short.
-constexpr std::uint64_t engine_drain_limit_samples = 300;
+constexpr std::uint64_t engine_drain_limit_samples = 334; // of 0.03 s
 // A projectile's pose is drawn between session ticks (PS-42), so its idle clip is sampled on a finer clock:
 // this many steps per session tick keep the Krayt ion shot's 10-degree-per-frame spin smooth at any frame rate.
 constexpr std::uint32_t idle_clip_steps_per_tick = 16;
@@ -537,10 +538,15 @@ void UnitEmitters::collect_visits(const SpacePopulation& population, const bool 
         const auto projectile = [placed_units](const std::size_t index) {
             return index < placed_units.size() && placed_units[index].projectile_slot;
         };
+        const auto wreck = [&](const std::size_t index) {
+            return ships_[index].clone_planned || !ships_[index].clone.empty()
+                || (playing_clone_slots_ && std::ranges::binary_search(*playing_clone_slots_, index));
+        };
         for (std::size_t index = 0; index < ships_.size(); ++index) {
             if (land && !projectile(index) && !population.live_build_clip(index) && !population.live_capture_point(index)
-                && !population.live_damage_effects(index) && ships_[index].running.empty()) continue;
-            if (ships_[index].running.empty() && ships_[index].clone.empty()
+                && !population.live_damage_effects(index) && ships_[index].running.empty() && !wreck(index)) continue;
+            // A land wreck that left is visited once more, so its slot plans the effects of the next wreck.
+            if (ships_[index].running.empty() && ships_[index].clone.empty() && !(land && ships_[index].clone_planned)
                 && !population.live_ship_emitter_visit(index)) continue;
             visit_.push_back(index);
         }
@@ -788,7 +794,7 @@ bool UnitEmitters::advance_projectiles(const double presented_tick, const bool i
         }
         return true;
     }
-    if (!advance_running(static_cast<float>(elapsed * presentation_constants::logical_frame_seconds), true, intermediate)) return false;
+    if (!advance_running(static_cast<float>(elapsed * particles::step_clock::seconds_per_frame), true, intermediate)) return false;
     projectile_clock_tick_ = presented_tick;
     return true;
 }
@@ -988,10 +994,12 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
     camera_frame_.collect_axis_diagnostics = collect_axis_diagnostics_;
     const auto due = static_cast<std::uint64_t>(std::max(0.0, std::floor(presented_tick - *clock_start_ + 1.0e-9)));
     const bool land = population.domain() == tactical::BattleDomain::land;
-    // No land work without a build, a shot in the air or a shown damage-stage effect, once the drains and the last trails have
-    // finished.
+    // No land work without a build, a shot in the air, a wreck or a shown damage-stage effect, once the drains and the last
+    // trails have finished.
     if (land && sampled_slots_.empty() && projectile_slots_.empty() && trails_.empty() && previous.projectiles().empty()
         && latest.projectiles().empty() && !population.any_live_damage_effects()
+        && (!playing_clone_slots_ || playing_clone_slots_->empty()) && clone_orphans_.empty()
+        && std::ranges::none_of(ships_, [](const Ship& ship) { return ship.clone_planned; })
         && std::none_of(latest.pads().begin(), latest.pads().end(),
             [](const tactical::PadView& pad) { return pad.construction.has_value(); })) {
         samples_ = due;
@@ -1020,7 +1028,7 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
     }
     owner_fading.finish();
     FrameTimer owner_catchup(measure_owner_ ? &owner_timings_[2] : nullptr);
-    sample_seconds_ = presentation_constants::logical_frame_seconds;
+    sample_seconds_ = particles::step_clock::seconds_per_frame;
     const bool folded = particles::EffectRegistry::catchup_folding_default() && due > samples_ && due - samples_ > 2;
     if (folded) ++folded_frames_;
     // No deferred scope or registry scan on the ordinary one-sample path; two or more samples upload only the last pass.
@@ -1289,7 +1297,7 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
     }
     // D-ss: a ship that skipped the historical samples steps their time in its final pass.
     if (!skipped_.empty() && samples_ > folded_start) {
-        const float skipped_seconds = static_cast<float>(samples_ - folded_start) * presentation_constants::logical_frame_seconds;
+        const float skipped_seconds = static_cast<float>(samples_ - folded_start) * particles::step_clock::seconds_per_frame;
         for (const std::size_t slot : skipped_) {
             for (Running& running : ships_[slot].running) if (!running.elapsed_clock) running.catchup_seconds += skipped_seconds;
         }
@@ -1298,7 +1306,7 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
     // At most one historical pose plus the drawn pose. Only state transitions
     // for newly visible streams are inspected inside the skipped interval.
     sample_seconds_ = static_cast<float>(due > samples_ ? due - samples_ : 1U)
-        * presentation_constants::logical_frame_seconds;
+        * particles::step_clock::seconds_per_frame;
     // The frame's own sample: the poses just drawn and the latest states.
     // A pooled slot that runs nothing and is neither posed nor a death clone has nothing to do here
     // (the walk below would only stop what it does not run): skip it.
@@ -1370,7 +1378,8 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
         const auto& view = prep.view;
         // WBS-05: a finished building keeps running until the last stage's particles have drained.
         const bool damage_effects = land && view && view->alternate && !view->construction_child;
-        if (land && !land_projectile(index) && !damage_effects && (!view || !view->build_clip)) {
+        const bool wreck = view ? view->death_clone : ship.clone_planned;
+        if (land && !land_projectile(index) && !damage_effects && !wreck && (!view || !view->build_clip)) {
             stop_all(ship, "retired");
             return;
         }
@@ -1404,7 +1413,7 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
                         for (std::size_t effect = 0; effect < pending.handles.size(); ++effect) {
                             if (pending.handles[effect] == *pending.result.spawned)
                                 pending.deltas[effect] = static_cast<float>(due > born + 1U ? due - born - 1U : 0U)
-                                    * presentation_constants::logical_frame_seconds;
+                                    * particles::step_clock::seconds_per_frame;
                         }
                         for (auto row = clone_log_.rbegin(); row != clone_log_.rend(); ++row) {
                             if (row->entity == view->entity && row->proxy == ship.clone[proxy].name && row->born == samples_) {
@@ -1523,7 +1532,7 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
                     // The final batch covers [samples_, due). Its delta is shortened
                     // for a late birth, or extended for an older unseen active state.
                     running->catchup_seconds = (static_cast<float>(born) - static_cast<float>(samples_))
-                        * -presentation_constants::logical_frame_seconds;
+                        * -particles::step_clock::seconds_per_frame;
                     running->born = born;
                     if (running->log < start_log_.size()) {
                         start_log_[running->log].born = born;
@@ -1535,10 +1544,10 @@ bool UnitEmitters::frame(const SpacePopulation& population, const std::span<cons
         if (folded && projectile_birth) {
             const double start = std::max(projectile_birth->first, *clock_start_ + static_cast<double>(folded_start));
             const float delta = static_cast<float>(std::max(0.0, presented_tick - start))
-                * presentation_constants::logical_frame_seconds;
+                * particles::step_clock::seconds_per_frame;
             const float frame_delta = static_cast<float>(std::max(0.0,
                 presented_tick - projectile_clock_tick_.value_or(*clock_start_)))
-                * presentation_constants::logical_frame_seconds;
+                * particles::step_clock::seconds_per_frame;
             for (auto& running : ship.running) if (running.born == samples_ && !running.draining)
                 running.catchup_seconds = delta - frame_delta;
         }

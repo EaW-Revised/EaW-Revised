@@ -323,6 +323,20 @@ public:
     void ship_target(BattleDomain domain = BattleDomain::space);
     void keep_scanned_hardpoint(const CombatUnit& found);
     void hand_off_hardpoint();
+    // T-10/A-02: the target and hardpoint a ship's weapon hardpoint holds, from the last hand-off it took.
+    [[nodiscard]] std::pair<EntityId, std::uint32_t> handed_to(const WeaponProfile& weapon) const noexcept {
+        if (state_.ordered_split && weapon.hardpoint != object_weapon && !weapon.opportunity_when_targeting)
+            return {state_.ordered_target, state_.ordered_hardpoint};
+        return {state_.handed_target, state_.handed_hardpoint};
+    }
+    // T-10: a hand-off to every weapon hardpoint.
+    void hand_all(const EntityId target, const std::uint32_t hardpoint) noexcept {
+        state_.handed_target = target;
+        state_.handed_hardpoint = hardpoint;
+        state_.ordered_split = false;
+        state_.ordered_target = invalid_entity_id;
+        state_.ordered_hardpoint = no_hardpoint;
+    }
     // T-09/T-10 are space rules: a land targeting turn takes a scanned target with no hardpoint.
     [[nodiscard]] bool keeps_hardpoint() const noexcept {
         return (unit_.immobile || unit_.ship) && domain_ == BattleDomain::space;

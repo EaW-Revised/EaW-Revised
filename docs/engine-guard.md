@@ -21,6 +21,10 @@ branch eawr/4.7.2-stable, built with `BUILD_NAME=eawr`.
 - **Override.** `EAWR_ALLOW_UNPATCHED_ENGINE=ab-control` (exact value) is the only bypass. It is meant for a labelled
   control arm of an engine A/B. The run is then labelled (`engineOverride` in rig.json, `ENGINE CONTROL ARM` in bench
   results, `override=ab-control` in preview logs) and never counts as a patched result.
+- **Control run with our own engine.** The viewer hashes the engine exe only when it takes the engine for unpatched, so in an
+  engine A/B only the arm with the other engine would pay for that at the start. `Invoke-RigViewer.ps1 -ControlRun` lets both arms do it. It
+  needs the override above and `--eawr-engine-unverified` in every run of the spec, keeps the pinned hashes of the engine
+  files, and writes `controlRun` and `engineOverride` into rig.json. Use it for both arms.
 - **Adding a new patched engine.**
   1. Build it from the fork (`tools/offload/godot_build.py`) and record the exe and console SHA-256.
   2. Add an entry under `engines` with `commit`, `build`, `role` and `files`. Move `default` only for the shipped

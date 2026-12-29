@@ -23,6 +23,7 @@
 #include "eawr/sim/snapshot.hpp"
 #include "eawr/vfs/vfs_fwd.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <functional>
@@ -82,6 +83,9 @@ public:
         lighting::Policy policy{lighting::Policy::off};
         bool shadows{};
         lighting::Environment environment{lighting::alo_viewer_default_environment()};
+        // Off on a land map: the map owns the light and the shadow settings (the drawn record, a change by a script), and the
+        // units take what the renderer has. A model that is composed during the battle must not set them again.
+        bool sets_light{true};
         std::string environment_source{"default"};
         std::uint32_t animation_frames{60};
         // --eawr-camera-interactive: the idle clock is the view's real time
@@ -138,6 +142,10 @@ public:
         // Staged initial compose on solid state volumes only: the model of each drawn ship and its attached models are read
         // ahead of the ship's own steps, a few ships at a time, inside ModelPrefetch's window. The steps keep their order.
         bool compose_models_ahead{};
+        // Initial space compose only: a type's ship is built once and every other ship of that type, of any player, takes
+        // that build at its own pose. Off builds it once per type and pose (A/B control).
+        bool share_ship_builds{true};
+        bool compose_digest{}; // print one line that covers every composed ship and piece (comparison runs)
     };
 
     explicit SpacePopulation(Options options);
@@ -231,6 +239,7 @@ public:
     [[nodiscard]] const std::string* land_clip_stem(std::size_t ship, std::size_t type) const noexcept override;
     [[nodiscard]] std::size_t land_attack_clips(std::size_t ship) const noexcept override;
     [[nodiscard]] bool land_attack_layered(std::size_t ship) const noexcept override;
+    [[nodiscard]] std::optional<std::size_t> land_holster_bone(std::size_t ship) const noexcept override;
     [[nodiscard]] std::span<const animation::BonePose> land_death_source(sim::EntityId entity,
         std::size_t ship, std::size_t type, std::size_t clone) const noexcept override;
     [[nodiscard]] std::optional<animation::ClipPosition> land_idle_position(std::size_t ship, std::uint64_t tick) const noexcept override;
@@ -343,6 +352,7 @@ public:
         std::optional<std::uint32_t> alternate;
         bool alternate_fell{}, construction_child{}; // WBS-07
         bool land_stage{}; // WBS-05: an alternate in a land battle, where the stage's effects run alone
+        std::optional<std::uint32_t> wreck_alternate; // UA-18: the damage look a land wreck shows
     };
     // #421: the model transform pose_live() gives a drawn live ship at `pose`; nullopt when the
     // ship is not drawn or retired, or the transform leaves the Q24 range.
@@ -363,6 +373,11 @@ public:
     // `retiring` lists ships whose retirement is still owed this frame: they answer nullopt like retired ones.
     [[nodiscard]] std::optional<LiveBoneFrame> live_bone_frame(sim::EntityId entity, std::uint32_t bone,
         std::span<const std::size_t> retiring = {}, const LivePose* root_pose = nullptr) const;
+    // The bone of that name on the death clone drawn for `unit`: where a bolt or smoke stays after its victim died. Without
+    // the bone, the clone's own frame (`named` false). Nullopt: no clone of the unit is drawn.
+    struct CloneBoneFrame final { LiveBoneFrame frame; bool named{}; };
+    [[nodiscard]] std::optional<CloneBoneFrame> clone_bone_frame(sim::EntityId unit, std::string_view bone,
+        std::span<const std::size_t> retiring = {}) const;
     // #427: the entities of a live ship's own model surfaces (hull, engine and damage-decal
     // surfaces), without its hardpoints' attached models and its shield shell: what its
     // light scale reaches (BP-21).
@@ -435,6 +450,11 @@ public:
     // True when the placement is a catalog marker (role marker): editor-only
     // in retail, so it draws neither its hull nor its model's proxies (#284).
     [[nodiscard]] bool is_marker(std::uint64_t scene_ordinal) const;
+    // Whether the environment view draws this record. A ship placed by the caller never is one of them. Before the first compose
+    // the scene is the map alone and nothing is claimed yet: true.
+    [[nodiscard]] bool environment_draws(const std::uint32_t record_ordinal) const noexcept {
+        return !scene_ || std::find(environment_records_.begin(), environment_records_.end(), record_ordinal) != environment_records_.end();
+    }
     [[nodiscard]] bool owns(sim::AssetId asset) const noexcept { return passes_.contains(asset); }
     [[nodiscard]] std::optional<RenderPass> pass(sim::AssetId asset) const;
     [[nodiscard]] const std::string& failure() const noexcept override { return failure_; }
@@ -454,7 +474,7 @@ private:
     // start_texture_prefetch in parts: begin makes the read-ahead, offer_texture_prefetch offers the textures of decisions
     // [first, last) in decision order (the staged load offers them a slice per step).
     void begin_texture_prefetch(ComposeContext& context, ComposeBatch& batch);
-    void offer_texture_prefetch(ComposeBatch& batch, std::size_t first, std::size_t last);
+    void offer_texture_prefetch(ComposeContext& context, ComposeBatch& batch, std::size_t first, std::size_t last);
     // A live append (begin_live_append) runs enqueue_compose_range for the ships past these counts.
     struct AppendRange final {
         std::size_t first_ship{}, ship_count{}, first_decision{}, first_piece{}, first_clip{};
@@ -469,6 +489,7 @@ private:
     void complete_live_append();
     struct SurfaceUpload;
     void prepare_compose_slots(bool appending);
+    void report_compose_digest(const ComposeBatch& batch) const;
     bool classify_arrivals(ComposeContext& context, std::size_t first_ship, std::size_t first_decision);
     // classify_arrivals one ship at a time, then its closing pass (the attract load runs them as separate steps).
     bool classify_arrival(ComposeContext& context, std::size_t ship_index, ComposeBatch* initial = nullptr);
@@ -815,6 +836,7 @@ private:
     std::vector<LandAttack> land_attacks_;
     [[nodiscard]] std::optional<std::size_t> land_clip_index(std::size_t ship, std::size_t selector) const noexcept;
     std::vector<std::optional<IdlePlacement>> land_idle_;
+    std::map<std::size_t, std::size_t> land_holster_bones_; // WLAN-20: ship -> holster bone
     std::map<std::pair<std::string, std::string>, std::size_t> land_clip_bindings_;
     std::map<std::size_t, std::string> land_clip_stems_; // clip index -> lowercase .ala stem, node-stable
     // WBP-55: the faction clips of each capture point ship, by variant (null: that one did not bind).

@@ -1,9 +1,12 @@
+#include "eawr/presentation/audio/land_ability_cues.hpp"
 #include "eawr/presentation/audio/land_sfx.hpp"
 
 #include <cstdint>
 #include <iostream>
 #include <map>
 #include <optional>
+#include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -13,7 +16,7 @@ using Cue = const audio::SfxEvent*;
 using Slots = std::map<std::uint32_t, Cue>;
 struct Sounds final {
     Slots fire, detonate, detonate_armor;
-    Cue engine_idle{}, engine_moving{};
+    Cue engine_idle{}, engine_moving{}, self_destruct_blast{};
 };
 int failures{};
 void expect(const bool condition, const char* message) {
@@ -125,11 +128,104 @@ void movement() {
     expect(starts == std::vector<Cue>{&idle, &moving, &moving} && stops == std::vector<Cue>{&idle, &moving},
         "loops change once, retire and resume");
 }
+
+// WLAB-85: each ability cue sounds once, and a released target slams when it is down again.
+void ability_cues() {
+    using Row = tactical::LandAbilityCue;
+    using Moment = Row::Moment;
+    using Kind = tactical::AbilityKind;
+    using Sound = audio::LandAbilityCues::Sound;
+    using Heard = std::vector<std::pair<Sound, std::uint64_t>>;
+    expect(audio::land_transition_services(0.75) == 23 && audio::land_transition_services(2.0) == 60
+        && audio::land_transition_services(0.0) == 0 && audio::land_transition_services(-1.0) == 0, "authored seconds round up to services");
+
+    std::vector<tactical::TacticalInstance> bodies(2);
+    bodies[0].entity_id = 7;
+    bodies[1].entity_id = 9;
+    const audio::LandAbilityCues::Transitions down{10, 20};
+    std::vector<Row> rows;
+    const auto add = [&](const std::uint64_t tick, const Moment moment, const Kind kind, const std::uint64_t object) {
+        Row row;
+        row.tick = tick;
+        row.moment = moment;
+        row.kind = kind;
+        row.object = object;
+        rows.push_back(row);
+    };
+    audio::LandAbilityCues reader;
+    const auto read = [&](const std::uint64_t completed) {
+        Heard heard;
+        reader.visit(completed, rows, bodies, down, [&](const Sound sound, const Row& cue) { heard.emplace_back(sound, cue.object); });
+        return heard;
+    };
+    add(4, Moment::activated, Kind::stun, 7);
+    expect(read(5).empty(), "a reader that starts late replays nothing");
+    add(5, Moment::activated, Kind::force_telekinesis, 7);
+    add(5, Moment::lifted, Kind::force_telekinesis, 9);
+    expect(read(6) == Heard{{Sound::activate, 7}, {Sound::lift, 9}}, "a cue sounds on the first snapshot that has it");
+    expect(read(6).empty() && read(7).empty(), "a listed cue does not sound again");
+    add(8, Moment::damaged, Kind::force_telekinesis, 9);
+    add(20, Moment::succeeded, Kind::tactical_bribe, 7);
+    add(21, Moment::refused, Kind::tactical_bribe, 7);
+    add(22, Moment::contaminated, Kind::radioactive_contaminate, 0);
+    add(23, Moment::summoned, Kind::summon, 9);
+    expect(read(30) == Heard{{Sound::damage, 9}, {Sound::succeed, 7}, {Sound::refuse, 7}, {Sound::contaminate, 0}, {Sound::summon, 9}},
+        "a stalled frame misses no cue");
+
+    add(30, Moment::released, Kind::force_telekinesis, 9);
+    add(30, Moment::released, Kind::none, 7);
+    expect(read(40).empty(), "a released target is still coming down");
+    expect(read(41) == Heard{{Sound::slam, 9}}, "a held target slams one telekinesis time after its release");
+    expect(read(50).empty() && read(51) == Heard{{Sound::slam, 7}} && read(52).empty(), "a shaken structure uses its own time");
+
+    add(60, Moment::released, Kind::force_telekinesis, 9);
+    add(65, Moment::lifted, Kind::force_telekinesis, 9);
+    expect(read(66).empty() && read(90).empty(), "a target taken again on its way down neither slams nor starts a second loop");
+    add(90, Moment::released, Kind::force_telekinesis, 9);
+    add(100, Moment::lifted, Kind::force_telekinesis, 9);
+    expect(read(101) == Heard{{Sound::slam, 9}, {Sound::lift, 9}}, "a target that is down slams before it is taken again");
+    add(110, Moment::released, Kind::force_telekinesis, 9);
+    bodies.pop_back();
+    expect(read(130).empty(), "a target that is gone does not slam");
+}
+
+void self_destruct() {
+    struct Payload final { std::uint32_t object{}; };
+    struct Ability final { std::string type, spawned_object; std::optional<Payload> land_payload; };
+    struct Type final { std::vector<Ability> abilities; };
+    const auto object = [](std::vector<Ability> abilities) { return std::string(audio::land_self_destruct_object(Type{std::move(abilities)})); };
+    expect(object({{"SPRINT", "Other", Payload{3}}, {"SELF_DESTRUCT", "Blast", Payload{7}}}) == "Blast", "the self-destruct names its own object");
+    expect(object({{"SPRINT", "Other", Payload{3}}}).empty() && object({{"SELF_DESTRUCT", "Steam", {}}}).empty()
+        && object({{"SELF_DESTRUCT", "Steam", Payload{}}}).empty(), "an ability without a blast has no blast object");
+
+    audio::SfxEvent blast;
+    Sounds sounds{};
+    sounds.self_destruct_blast = &blast;
+    tactical::TacticalInstance body{};
+    expect(!audio::land_self_destruct_sound(sounds, body), "a body without the ability");
+    tactical::AbilityStatus sprint{}, countdown{};
+    sprint.kind = tactical::AbilityKind::sprint;
+    sprint.active = true;
+    sprint.total_frames = 60;
+    countdown.kind = tactical::AbilityKind::self_destruct;
+    body.abilities = {sprint, countdown};
+    expect(!audio::land_self_destruct_sound(sounds, body), "a countdown that never started");
+    body.abilities[1].active = true;
+    body.abilities[1].total_frames = 60;
+    body.abilities[1].remaining_frames = 1;
+    expect(!audio::land_self_destruct_sound(sounds, body), "a shot during the countdown is no blast");
+    body.abilities[1].remaining_frames = 0;
+    expect(audio::land_self_destruct_sound(sounds, body) == &blast, "the tick that ends the countdown is the blast");
+    sounds.self_destruct_blast = nullptr;
+    expect(!audio::land_self_destruct_sound(sounds, body), "a silent blast object");
+}
 } // namespace
 
 int main() {
     weapons();
     visibility_and_time();
     movement();
+    ability_cues();
+    self_destruct();
     return failures ? 1 : 0;
 }

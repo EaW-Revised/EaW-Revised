@@ -11,6 +11,7 @@
 #include <array>
 #include <cctype>
 #include <cstddef>
+#include <cstdlib>
 #include <cstdint>
 #include <algorithm>
 #include <filesystem>
@@ -43,7 +44,8 @@ std::string repeat(const std::string_view item, const int count) {
 
 std::string land_xml() {
     return R"xml(
-<Props_Generic Name="Mod_Static"><LandBehavior>LAND_OBSTACLE, GARRISON_STRUCTURE</LandBehavior>
+<Props_Generic Name="Mod_Static"><LandBehavior>LAND_OBSTACLE, GARRISON_STRUCTURE, SPACE_OBSTACLE</LandBehavior>
+  <Space_Layer>Frigate</Space_Layer>
   <Garrison_Category>Infantry, Vehicle</Garrison_Category><Num_Garrison_Slots>7</Num_Garrison_Slots>
   <Num_Garrison_Guns>3</Num_Garrison_Guns><Garrison_Radius>9</Garrison_Radius>
   <Garrison_Enter_Dist>4</Garrison_Enter_Dist><Garrison_Exit_Dist>12</Garrison_Exit_Dist>
@@ -53,7 +55,9 @@ std::string land_xml() {
   <Obstacle_X_Offset>-30</Obstacle_X_Offset><Obstacle_Y_Offset>-50</Obstacle_Y_Offset>
   <Fine_Tune_Occupied_Passability>No</Fine_Tune_Occupied_Passability>
 </Props_Generic>
-<Props_Generic Name="Mod_Proxy_Static"><LandBehavior>LAND_OBSTACLE</LandBehavior><Obstacle_Proxy_Type>Mod_Static</Obstacle_Proxy_Type>
+<Props_Generic Name="Mod_Proxy_Static"><LandBehavior>LAND_OBSTACLE, SPACE_OBSTACLE</LandBehavior><Obstacle_Proxy_Type>Mod_Static</Obstacle_Proxy_Type>
+  <Space_Layer>Frigate | Corvette</Space_Layer>
+  <Custom_Hard_XExtent>9</Custom_Hard_XExtent><Custom_Hard_YExtent>12</Custom_Hard_YExtent>
   <Land_Model_Name>test_frigate</Land_Model_Name><Scale_Factor>4</Scale_Factor></Props_Generic>
 <Props_Generic Name="Mod_Bad_Static"><LandBehavior>LAND_OBSTACLE</LandBehavior><Obstacle_Width>bad</Obstacle_Width></Props_Generic>
 <GroundInfantry Name="Land_Trooper">
@@ -67,7 +71,7 @@ std::string land_xml() {
   <Custom_Hard_XExtent>2</Custom_Hard_XExtent><Custom_Hard_YExtent>4</Custom_Hard_YExtent>
   <UnitCollisionClass> Infantry </UnitCollisionClass><FormationSpacing>.4</FormationSpacing>
 </GroundInfantry>
-<Container Name="Land_Trooper_Team"><OccupationStyle>2x2</OccupationStyle><LandBehavior>LAND_TEAM_CONTAINER_LOCOMOTOR, GARRISON_UNIT</LandBehavior><Garrison_Category>Infantry</Garrison_Category><Garrison_Value>2</Garrison_Value><Max_Speed> .8 </Max_Speed></Container>
+<Container Name="Land_Trooper_Team"><OccupationStyle>1x1</OccupationStyle><LandBehavior>LAND_TEAM_CONTAINER_LOCOMOTOR, GARRISON_UNIT</LandBehavior><Garrison_Category>Infantry</Garrison_Category><Garrison_Value>2</Garrison_Value><Max_Speed> .8 </Max_Speed></Container>
 <GroundVehicle Name="Land_Walker">
   <Tactical_Bribe_Cost>400</Tactical_Bribe_Cost>
   <Create_Team>No</Create_Team>
@@ -129,7 +133,7 @@ std::string land_xml() {
 </GroundCompany>
 <GroundCompany Name="Land_Empty_Company"><Company_Units/></GroundCompany>
 <GroundVehicle Name="Mod_Siege_Tank"><MovementClass>ModHover</MovementClass><LandBehavior>HOVER_LOCOMOTOR</LandBehavior>
-  <OccupationStyle> 3X3 </OccupationStyle>
+  <OccupationStyle> 1X1 </OccupationStyle>
   <Land_Model_Name>test_frigate</Land_Model_Name><Max_Speed>1</Max_Speed><Max_Rate_Of_Turn>2</Max_Rate_Of_Turn>
   <Walk_Animation_Speed>0.3</Walk_Animation_Speed><Crouch_Animation_Speed>0.4</Crouch_Animation_Speed>
   <Rotation_Animation_Speed>0.5</Rotation_Animation_Speed><Max_Rate_Of_Roll>2</Max_Rate_Of_Roll><Bank_Turn_Angle>35</Bank_Turn_Angle>
@@ -140,6 +144,18 @@ std::string land_xml() {
 <GroundVehicle Name="Mod_Bad_Grid"><Variant_Of_Existing_Type>Mod_Siege_Tank</Variant_Of_Existing_Type>
   <OccupationStyle>2x3</OccupationStyle></GroundVehicle>
 <GroundCompany Name="Mod_Bad_Grid_Company"><Company_Units>Mod_Bad_Grid</Company_Units></GroundCompany>
+<GroundVehicle Name="Mod_No_Grid"><Variant_Of_Existing_Type>Mod_Siege_Tank</Variant_Of_Existing_Type>
+  <OccupationStyle>none</OccupationStyle></GroundVehicle>
+<GroundVehicle Name="Mod_Wide_Grid"><Variant_Of_Existing_Type>Mod_No_Grid</Variant_Of_Existing_Type>
+  <OccupationStyle>3x3</OccupationStyle></GroundVehicle>
+<GroundVehicle Name="Mod_Air_Grid"><Variant_Of_Existing_Type>Mod_No_Grid</Variant_Of_Existing_Type>
+  <LandBehavior>FLYING_LOCOMOTOR</LandBehavior></GroundVehicle>
+<GroundCompany Name="Mod_No_Grid_Company"><Company_Units>Mod_No_Grid, Mod_Wide_Grid, Mod_No_Grid</Company_Units>
+  <Max_Squad_Size>1</Max_Squad_Size></GroundCompany>
+<GroundCompany Name="Mod_Air_Grid_Company"><Company_Units>Mod_Air_Grid</Company_Units></GroundCompany>
+<GroundInfantry Name="Mod_Grid_Trooper"><Variant_Of_Existing_Type>Land_Trooper</Variant_Of_Existing_Type>
+  <OccupationStyle>1x1</OccupationStyle></GroundInfantry>
+<GroundCompany Name="Mod_Generic_Grid_Company"><Company_Units>Land_Trooper, Mod_Grid_Trooper</Company_Units></GroundCompany>
 <GroundInfantry Name="Mod_Model_Guard"><MovementClass>Infantry</MovementClass><LandBehavior>IDLE, LAND_TEAM_INFANTRY_LOCOMOTOR</LandBehavior>
   <Land_Model_Name>test_frigate</Land_Model_Name><Max_Speed>0.0</Max_Speed><Max_Rate_Of_Turn>0.0</Max_Rate_Of_Turn>
   <Scale_Factor></Scale_Factor><Custom_Soft_Footprint_Radius>0</Custom_Soft_Footprint_Radius>
@@ -179,7 +195,7 @@ const std::vector<std::string> land_types{"Land_Infantry_Company", "Land_Walker_
     "Land_Direct_Company", "Land_Hero_Company", "Land_Generic_Team_Company", "Land_Unsized_Company", "Land_Mod_Company",
     "Land_Bad_Size_Company", "Land_Fractional_Size_Company", "Land_Bad_Member_Company", "Land_Bad_Team_Company",
     "Land_Empty_Company", "Land_Whitespace_Company", "Land_Class_Company", "Land_Bad_Class_Company",
-    "Mod_Bad_Grid_Company", "Mod_Siege_Tank_Company", "Mod_Model_Guard_Company", "Mod_Blank_Flags_Company", "Land_TBD_Company"};
+    "Mod_Bad_Grid_Company", "Mod_No_Grid_Company", "Mod_Air_Grid_Company", "Mod_Generic_Grid_Company", "Mod_Siege_Tank_Company", "Mod_Model_Guard_Company", "Mod_Blank_Flags_Company", "Land_TBD_Company"};
 
 Loaded load_types(const std::filesystem::path& root, const BattleDomain domain, std::vector<std::string> types,
     std::vector<std::string> obstacles = {"Mod_Static", "Mod_Proxy_Static", "Mod_Bad_Static"},
@@ -333,6 +349,10 @@ std::string combat_xml() {
   <Abilities SubObjectList="Yes">
     <Shield_Flare_Ability Name="Shoot_Pulse"><Activation_Style>User_Input</Activation_Style>
       <Charge_Up_Seconds>0.5</Charge_Up_Seconds><Damage_Radius>42</Damage_Radius>
+      <Owner_Particle_Effect>Shoot_Bubble</Owner_Particle_Effect><Owner_Particle_Bone_Name>Core, Hull</Owner_Particle_Bone_Name>
+      <Owner_Light_Effect_Type>Color_Flash</Owner_Light_Effect_Type><Owner_Light_Effect_Color>0, 0.5, 0.25</Owner_Light_Effect_Color>
+      <Owner_Light_Effect_Duration>1.5</Owner_Light_Effect_Duration><Owner_Light_Effect_Pulse_Count />
+      <SFXEvent_Activate>Shoot_Hum</SFXEvent_Activate>
       <Max_Damage_Per_Victim>6</Max_Damage_Per_Victim></Shield_Flare_Ability>
     <Permanent_Weapon_Swap_Ability Name="Shoot_Swap">
       <Activation_Style>Ground_Automatic</Activation_Style><Weapon_Index>1</Weapon_Index>
@@ -340,6 +360,9 @@ std::string combat_xml() {
     </Permanent_Weapon_Swap_Ability>
   </Abilities>
 </Props_Generic>
+<MiscObject Name="Dummy_Barrage_Target"><LandBehavior>MARKER</LandBehavior>
+  <Ranged_Target_Z_Adjust>4</Ranged_Target_Z_Adjust>
+</MiscObject>
 <Props_Generic Name="Shoot_Bad_Swap_Gun"><LandBehavior>LAND_OBSTACLE</LandBehavior>
   <Land_Model_Name>test_frigate</Land_Model_Name><Scale_Factor>1</Scale_Factor>
   <Tactical_Health>80</Tactical_Health><Armor_Type>Armor_Tank</Armor_Type><Damage_Type>Damage_Blaster</Damage_Type>
@@ -444,8 +467,10 @@ void ability_armor_rows() {
                 && tactical::armor_multiplier(rules, turbolaser, body->armor_type) == Fixed::from_decimal("0.5").value(),
             "AB-73: the active brace meets the turbolaser with its own armor row instead of the frigate's");
     }
-    for (const bool none : {true, false}) {
-        const auto other = space(none ? "Armor_Default" : "Armor_Nowhere");
+    // #12595: names match without case, so any spelling of Armor_Default is none.
+    for (const std::string_view authored : {"Armor_Default", "armor_default", "ARMOR_DEFAULT", "Armor_Nowhere"}) {
+        const bool none = authored != "Armor_Nowhere";
+        const auto other = space(authored);
         std::optional<tactical::AbilityTable> table;
         if (other.tables) if (auto made = eawr::units::ability_table(*other.tables)) table = std::move(made).value();
         const auto* row = table ? table->find(eawr::assets::object_type_crc("Test_Frigate")) : nullptr;
@@ -460,7 +485,8 @@ void ability_armor_rows() {
                     == Fixed::from_decimal("1").value();
         }
         expect(kept,
-            "AB-73: Armor_Default changes nothing; an armor type without a row multiplies by 1");
+            "AB-73: Armor_Default in any case changes nothing; an armor type without a row multiplies by 1: "
+                + std::string(authored));
     }
     auto changed = tables;
     const_cast<eawr::units::UnitType*>(changed.find("Test_Frigate"))->abilities[0].armor_type = "Armor_Test";
@@ -760,6 +786,32 @@ void land_payload_rows() {
   <Projectile_Grenade_Sticks_On_Collision>Yes</Projectile_Grenade_Sticks_On_Collision>
   <Projectile_Blast_Area_Damage>40</Projectile_Blast_Area_Damage><Projectile_Blast_Area_Range>25</Projectile_Blast_Area_Range>
 </Projectile>
+<Projectile Name="Test_Mine_Blast">
+  <Max_Speed>6</Max_Speed><Projectile_Damage>0</Projectile_Damage>
+  <Projectile_Max_Flight_Distance>0</Projectile_Max_Flight_Distance>
+  <Projectile_Blast_Area_Damage>20</Projectile_Blast_Area_Damage><Projectile_Blast_Area_Range>30</Projectile_Blast_Area_Range>
+</Projectile>
+<MiscObject Name="Test_Mine"><Land_Model_Name>test_turret</Land_Model_Name>
+  <Behavior>SELECTABLE, PROXIMITY_MINE</Behavior><LandBehavior>DAMAGE_TRACKING, HIDE_WHEN_FOGGED</LandBehavior>
+  <Tactical_Health>1</Tactical_Health><Death_Explosions> Test_Mine_Blast </Death_Explosions>
+  <Collidable_By_Projectile_Living>Yes</Collidable_By_Projectile_Living></MiscObject>
+<MiscObject Name="Test_Pebble"><Land_Model_Name>test_turret</Land_Model_Name><Tactical_Health>1</Tactical_Health></MiscObject>
+<GroundVehicle Name="Test_Miner"><LandBehavior>HOVER_LOCOMOTOR</LandBehavior>
+  <Unit_Abilities_Data SubObjectList="Yes"><Unit_Ability><Type>PROXIMITY_MINES</Type>
+    <GUI_Activated_Ability_Name>Test_Mines</GUI_Activated_Ability_Name><Recharge_Seconds>80</Recharge_Seconds>
+    <Area_Effect_Decal_Distance>50</Area_Effect_Decal_Distance></Unit_Ability></Unit_Abilities_Data>
+  <Abilities SubObjectList="Yes"><Proximity_Mines_Ability Name="Test_Mines">
+    <Activation_Max_Range>70</Activation_Max_Range><Mine_Type>Test_Mine</Mine_Type><Trigger_Radius>30</Trigger_Radius>
+    <Number_Of_Mines>6</Number_Of_Mines><Activation_Time_In_Seconds>3</Activation_Time_In_Seconds>
+    <Activate_SFX>Test_Mine_Armed</Activate_SFX></Proximity_Mines_Ability></Abilities>
+</GroundVehicle>
+<GroundVehicle Name="Test_Pebbler"><LandBehavior>HOVER_LOCOMOTOR</LandBehavior>
+  <Unit_Abilities_Data SubObjectList="Yes"><Unit_Ability><Type>PROXIMITY_MINES</Type>
+    <GUI_Activated_Ability_Name>Test_Pebbles</GUI_Activated_Ability_Name></Unit_Ability></Unit_Abilities_Data>
+  <Abilities SubObjectList="Yes"><Proximity_Mines_Ability Name="Test_Pebbles">
+    <Mine_Type>Test_Pebble</Mine_Type><Trigger_Radius>30</Trigger_Radius><Number_Of_Mines>6</Number_Of_Mines>
+  </Proximity_Mines_Ability></Abilities>
+</GroundVehicle>
 <GroundVehicle Name="Test_Thrower"><LandBehavior>HOVER_LOCOMOTOR</LandBehavior>
   <Land_Model_Name>test_turret</Land_Model_Name><Scale_Factor>2</Scale_Factor>
   <Unit_Abilities_Data SubObjectList="Yes"><Unit_Ability><Type>STICKY_BOMB</Type>
@@ -771,9 +823,18 @@ void land_payload_rows() {
     <Activation_Max_Range>80</Activation_Max_Range>
   </Grenade_Attack_Ability></Abilities>
 </GroundVehicle>
+<Projectile Name="Test_Drop">
+  <Projectile_Category>STATIC_BOMB</Projectile_Category><Max_Speed>0</Max_Speed><Projectile_Damage>1</Projectile_Damage>
+  <Projectile_Blast_Area_Damage>35</Projectile_Blast_Area_Damage><Projectile_Blast_Area_Range>45</Projectile_Blast_Area_Range>
+</Projectile>
+<GroundVehicle Name="Test_Dropper"><LandBehavior>HOVER_LOCOMOTOR</LandBehavior>
+  <Unit_Abilities_Data SubObjectList="Yes"><Unit_Ability><Type>UNTARGETED_STICKY_BOMB</Type>
+    <Spawned_Object_Type>Test_Drop</Spawned_Object_Type><Bomb_Countdown_Seconds>1.25</Bomb_Countdown_Seconds>
+    <Recharge_Seconds>6</Recharge_Seconds></Unit_Ability></Unit_Abilities_Data>
+</GroundVehicle>
 )xml");
     write_fixture(tree.root, xml);
-    const auto loaded = load_types(tree.root, BattleDomain::land, {"Test_Sprayer", "Test_Thrower"}, {});
+    const auto loaded = load_types(tree.root, BattleDomain::land, {"Test_Sprayer", "Test_Thrower", "Test_Dropper", "Test_Miner", "Test_Pebbler"}, {});
     expect(static_cast<bool>(loaded.tables), "land payload fixture loads");
     if (!loaded.tables) return;
     const auto table = eawr::units::land_ability_table(*loaded.tables);
@@ -796,8 +857,161 @@ void land_payload_rows() {
         && thrower->abilities[*sticky].land_payload && thrower->abilities[*sticky].land_payload->delay == 12
         && thrower->abilities[*sticky].land_payload->fuse == 3 * logical_frames_per_second,
         "WLAB-41, WPJ-44: a sticky bomb binds its projectile's arc, blast and sticking");
+    const auto* dropper = table ? table.value().find(eawr::assets::object_type_crc("Test_Dropper")) : nullptr;
+    const auto drop = dropper ? ability_slot(*dropper, AbilityKind::untargeted_sticky_bomb) : std::nullopt;
+    const auto* charge = drop && dropper->abilities[*drop].spawned ? &*dropper->abilities[*drop].spawned : nullptr;
+    expect(charge && charge->type == eawr::assets::object_type_crc("Test_Drop") && !charge->flight
+        && charge->blast.damage == Fixed::from_integer(35).value() && charge->blast.radius == Fixed::from_integer(45).value()
+        && charge->countdown_frames == 38 && dropper->abilities[*drop].recharge_frames == 6 * logical_frames_per_second,
+        "WLAB-25/26: a dropped bomb binds its own object, blast and rounded countdown");
+    const auto* miner = table ? table.value().find(eawr::assets::object_type_crc("Test_Miner")) : nullptr;
+    const auto field = miner ? ability_slot(*miner, AbilityKind::proximity_mines) : std::nullopt;
+    const auto* mines = field && miner->abilities[*field].land_payload ? &*miner->abilities[*field].land_payload : nullptr;
+    expect(mines && mines->object == eawr::assets::object_type_crc("Test_Mine") && mines->count == 6
+        && mines->delay == 3 * logical_frames_per_second && mines->trigger_radius == Fixed::from_integer(30).value()
+        && mines->scatter == Fixed::from_integer(50).value() && mines->max_range == Fixed::from_integer(70).value(),
+        "WLAB-70: the mine field binds its count, arming time, trigger radius, range and scatter");
+    const auto* mine = loaded.tables->find("Test_Mine");
+    expect(mine && mine->hull == Fixed::from_integer(1).value() && mine->living_projectile_collision
+        && mine->death_projectiles == std::vector<std::string>{"Test_Mine_Blast"}, "WLAB-70: the mine loads as a body with a blast");
+    const auto bodies = eawr::units::combat_table(*loaded.tables);
+    const auto* mine_body = bodies ? bodies.value().find(eawr::assets::object_type_crc("Test_Mine")) : nullptr;
+    expect(mine_body && mine_body->death_projectiles.size() == 1
+        && mine_body->death_projectiles.front().blast.damage == Fixed::from_integer(20).value()
+        && mine_body->death_projectiles.front().blast.radius == Fixed::from_integer(30).value(),
+        "WLAB-70: the mine's death projectile carries the authored blast");
+    const auto* pebbler = table ? table.value().find(eawr::assets::object_type_crc("Test_Pebbler")) : nullptr;
+    const auto pebbles = pebbler ? ability_slot(*pebbler, AbilityKind::proximity_mines) : std::nullopt;
+    expect(pebbles && !pebbler->abilities[*pebbles].land_payload, "WLAB-70: a type without the PROXIMITY_MINE behaviour is no mine");
     // The bone lies 2 along the model's x axis, which is the unit's own side, under a scale of 2.
     expect(bomb && bomb->hand.y == Fixed::from_integer(4).value(), "WLAB-66: the bomb leaves the authored spawn bone");
+}
+
+// WLAB-70: the squad lays its mines from the container's row, so that row alone must move the content identity.
+void land_team_mine_identity() {
+    const auto mines = [](const std::string& count, const std::string& scatter) {
+        return R"xml(
+  <Unit_Abilities_Data SubObjectList="Yes"><Unit_Ability><Type>PROXIMITY_MINES</Type>
+    <GUI_Activated_Ability_Name>Test_Mines</GUI_Activated_Ability_Name><Recharge_Seconds>80</Recharge_Seconds>
+    <Area_Effect_Decal_Distance>)xml" + scatter + R"xml(</Area_Effect_Decal_Distance></Unit_Ability></Unit_Abilities_Data>
+  <Abilities SubObjectList="Yes"><Proximity_Mines_Ability Name="Test_Mines">
+    <Activation_Max_Range>70</Activation_Max_Range><Mine_Type>Test_Mine</Mine_Type><Trigger_Radius>30</Trigger_Radius>
+    <Number_Of_Mines>)xml" + count + R"xml(</Number_Of_Mines><Activation_Time_In_Seconds>3</Activation_Time_In_Seconds>
+  </Proximity_Mines_Ability></Abilities>)xml";
+    };
+    const auto load = [&](const std::string& count, const std::string& scatter) {
+        TempTree tree;
+        auto xml = units_xml("3600", "Unit_Select_Test");
+        xml.insert(xml.rfind("</Objects>"), R"xml(
+<MiscObject Name="Test_Mine"><LandBehavior>PROXIMITY_MINE</LandBehavior><Tactical_Health>1</Tactical_Health></MiscObject>
+<GroundInfantry Name="Test_Merc"><MovementClass>Infantry</MovementClass>
+  <LandBehavior>IDLE, LAND_TEAM_INFANTRY_LOCOMOTOR</LandBehavior><Max_Speed>1</Max_Speed>)xml" + mines("6", "60") + R"xml(
+</GroundInfantry>
+<Container Name="Test_Merc_Team"><LandBehavior>LAND_TEAM_CONTAINER_LOCOMOTOR</LandBehavior><Max_Speed>1</Max_Speed>)xml"
+            + mines(count, scatter) + R"xml(
+</Container>
+<GroundCompany Name="Test_Merc_Company"><Company_Units>Test_Merc, Test_Merc</Company_Units>
+  <Max_Squad_Size>2</Max_Squad_Size><Create_Team_Type>Test_Merc_Team</Create_Team_Type></GroundCompany>
+)xml");
+        write_fixture(tree.root, xml);
+        return load_types(tree.root, BattleDomain::land, {"Test_Merc_Company"}).tables;
+    };
+    const auto stock = load("6", "60"), again = load("6", "60"), more = load("10", "60"), closer = load("6", "40");
+    expect(stock && again && more && closer, "WLAB-70: the squads with their own mine rows load");
+    if (!stock || !again || !more || !closer) return;
+    const auto payload = [](const eawr::units::UnitTables& tables) -> const eawr::sim::tactical::LandPayloadProfile* {
+        if (tables.land_companies.size() != 1 || tables.land_companies.front().team_abilities.size() != 1) return nullptr;
+        const auto& row = tables.land_companies.front().team_abilities.front();
+        return row.land_payload ? &*row.land_payload : nullptr;
+    };
+    const auto *six = payload(*stock), *ten = payload(*more), *tight = payload(*closer);
+    expect(six && ten && tight && six->count == 6 && six->scatter == Fixed::from_integer(60).value()
+            && ten->count == 10 && tight->scatter == Fixed::from_integer(40).value(),
+        "WLAB-70: the container's row binds its own mine count and scatter");
+    expect(stock->units == more->units && stock->units == closer->units, "only the container's row differs between the squads");
+    const auto identity = eawr::units::content_identity(*stock);
+    expect(eawr::units::content_identity(*again) == identity, "WLAB-70: equal squads keep one content identity");
+    expect(eawr::units::content_identity(*more) != identity, "WLAB-70: the container's mine count moves the content identity");
+    expect(eawr::units::content_identity(*closer) != identity, "WLAB-70: the container's mine scatter moves the content identity");
+    if (!six) return;
+    // The company's own rows, and every other field of the payload.
+    auto own = *stock;
+    own.land_companies.front().abilities = own.land_companies.front().team_abilities;
+    const auto own_identity = eawr::units::content_identity(own);
+    const auto moves = [&](const std::string_view field, const auto& change) {
+        for (const bool team : {true, false}) {
+            auto changed = own;
+            auto& company = changed.land_companies.front();
+            change(*(team ? company.team_abilities : company.abilities).front().land_payload);
+            expect(eawr::units::content_identity(changed) != own_identity,
+                std::string("WLAB-70: the content identity covers the ") + (team ? "container's " : "company's ") + std::string(field));
+        }
+    };
+    moves("mine type", [](auto& row) { ++row.object; });
+    moves("least range", [](auto& row) { row.min_range = Fixed::from_raw(row.min_range.raw() + 1); });
+    moves("greatest range", [](auto& row) { row.max_range = Fixed::from_raw(row.max_range.raw() + 1); });
+    moves("trigger radius", [](auto& row) { row.trigger_radius = Fixed::from_raw(row.trigger_radius.raw() + 1); });
+    moves("count", [](auto& row) { ++row.count; });
+    moves("arming time", [](auto& row) { ++row.delay; });
+    moves("scatter", [](auto& row) { row.scatter = Fixed::from_raw(row.scatter.raw() + 1); });
+}
+
+// WLAB-72/73, WSH-06/10 (legacy #3245): the land body keeps the stock healing and hazard shapes with their authored
+// amount, percent, range, single target and interval (trunc(seconds x 30 + 0.5)); a space-only healer stays out.
+void land_healing_rows() {
+    using namespace eawr::sim::tactical;
+    TempTree tree;
+    auto xml = units_xml("3600", "Unit_Select_Test");
+    const auto healer = [](const std::string& name, const std::string& style, const std::string& amount,
+        const std::string& percent, const std::string& range, const std::string& seconds, const std::string& single) {
+        return "<GroundStructure Name=\"" + name + "\"><LandBehavior>TARGETING</LandBehavior><Abilities SubObjectList=\"Yes\">"
+            "<Force_Healing_Ability Name=\"" + name + "_Pulse\"><Activation_Style>" + style + "</Activation_Style>"
+            "<Heal_Amount>" + amount + "</Heal_Amount><Heal_Percent>" + percent + "</Heal_Percent><Heal_Range>" + range
+            + "</Heal_Range><Heal_Interval_In_Secs>" + seconds + "</Heal_Interval_In_Secs><Single_Target_Heal>" + single
+            + "</Single_Target_Heal></Force_Healing_Ability></Abilities></GroundStructure>\n";
+    };
+    xml.insert(xml.rfind("</Objects>"), healer("Heal_Repair_Bay", "Ground_Automatic", "15.0", "0", "150.0", "1.0", "Yes")
+        + healer("Heal_Bacta", "Ground_Automatic", "0.0", "0.20", "150.0", "1.0", "Yes")
+        + healer("Heal_Self_Repair", "Skirmish_Automatic", "0.0", "0.025", "0.0", "2.5", "Yes")
+        + healer("Heal_Burn", "Ground_Automatic", "-2.2", "0", "75.0", ".23", "No")
+        + healer("Heal_Spill", "Ground_Automatic", "-1.8", "0", "125.0", ".10", "No")
+        + healer("Heal_Space_Only", "Space_Automatic", "15.0", "0", "150.0", "1.0", "Yes"));
+    write_fixture(tree.root, xml);
+    const std::vector<std::string> names{"Heal_Repair_Bay", "Heal_Bacta", "Heal_Self_Repair", "Heal_Burn", "Heal_Spill",
+        "Heal_Space_Only"};
+    const auto loaded = load_types(tree.root, BattleDomain::land, names, {});
+    expect(static_cast<bool>(loaded.tables), "land healing fixture loads");
+    if (!loaded.tables) return;
+    const auto table = eawr::units::land_ability_table(*loaded.tables);
+    expect(static_cast<bool>(table), "land healing ability table builds");
+    if (!table) return;
+    const auto pulse = [&](const std::string& name) -> const SpecialAbilityProfile* {
+        const auto* carrier = table.value().find(eawr::assets::object_type_crc(name));
+        if (carrier == nullptr) return nullptr;
+        for (const auto& special : carrier->special) if (special.kind == SpecialAbilityKind::force_healing) return &special;
+        return nullptr;
+    };
+    const auto number = [](const std::int64_t whole, const std::int64_t numerator = 0, const std::int64_t denominator = 1) {
+        using Value = eawr::units::Fixed;
+        return Value::from_raw(whole * Value::scale + numerator * Value::scale / denominator);
+    };
+    const auto* bay = pulse("Heal_Repair_Bay");
+    expect(bay && bay->style == SpecialActivationStyle::ground_automatic && bay->heal_amount == number(15)
+        && bay->heal_range == number(150) && bay->heal_interval_frames == 30 && bay->single_target_heal,
+        "WLAB-72: the repair facility shape keeps 15 hull per 30 frames within 150, single target");
+    const auto* bacta = pulse("Heal_Bacta");
+    expect(bacta && std::abs(bacta->heal_percent.raw() - number(0, 1, 5).raw()) <= 1 && bacta->heal_amount.raw() == 0
+        && bacta->heal_interval_frames == 30, "WLAB-72: the bacta shape keeps a fifth of maximum health per 30 frames");
+    const auto* self = pulse("Heal_Self_Repair");
+    expect(self && self->style == SpecialActivationStyle::skirmish_automatic && self->heal_range.raw() == 0
+        && self->heal_interval_frames == 75, "WLAB-72: the structure self repair is Skirmish_Automatic at range 0, 2.5 s = 75 frames");
+    const auto* burn = pulse("Heal_Burn");
+    expect(burn && std::abs(burn->heal_amount.raw() + number(2, 1, 5).raw()) <= 1 && burn->heal_interval_frames == 7
+        && !burn->single_target_heal, "WLAB-73: the burn hazard keeps -2.2 per trunc(0.23 x 30 + 0.5) = 7 frames");
+    const auto* spill = pulse("Heal_Spill");
+    expect(spill && spill->heal_interval_frames == 3 && spill->heal_range == number(125),
+        "WLAB-73: the contamination hazard keeps 0.1 s = 3 frames within 125");
+    expect(pulse("Heal_Space_Only") == nullptr, "WSH-10: a Space_Automatic healer never reaches the land body");
 }
 
 // LC-86: the land body reads the reveal behaviour and its authored inputs, each from its own tag.
@@ -1083,10 +1297,17 @@ void land_object_turrets() {
   <Projectile_Types>Shoot_Proj_Blaster</Projectile_Types><Projectile_Fire_Recharge_Seconds>1</Projectile_Fire_Recharge_Seconds>
   <Projectile_Fire_Pulse_Count>1</Projectile_Fire_Pulse_Count><Projectile_Fire_Pulse_Delay_Seconds>0</Projectile_Fire_Pulse_Delay_Seconds>
 </GroundStructure>
+<GroundStructure Name="Slow_Tower"><Variant_Of_Existing_Type>Tower</Variant_Of_Existing_Type><Land_Model_Anim_Override_Name>Slow.alo</Land_Model_Anim_Override_Name></GroundStructure>
+<GroundStructure Name="Bare_Tower"><Variant_Of_Existing_Type>Tower</Variant_Of_Existing_Type><Land_Model_Anim_Override_Name>Bare.alo</Land_Model_Anim_Override_Name></GroundStructure>
+<GroundStructure Name="Free_Tower"><Variant_Of_Existing_Type>Tower</Variant_Of_Existing_Type><Requires_Base_Power>No</Requires_Base_Power></GroundStructure>
 )xml");
     write_fixture(tree.root, xml);
+    for (const auto* clip : {"Test_Frigate_PowerDown_00.ala", "Test_Frigate_PowerUp_00.ala", "Slow_PowerDown_00.ala"})
+        write(tree.root / "Art/Models" / clip, socket_clip(41, 0x41f00000U)); // 30 fps
+    write(tree.root / "Art/Models/Slow_PowerUp_00.ala", socket_clip(41, 0x41c00000U)); // 24 fps
+    write(tree.root / "Art/Models/Bare_PowerUp_00.ala", socket_clip(41, 0x41f00000U)); // no power-down clip
     auto loaded = load_types(tree.root, BattleDomain::land,
-        {"Pivot_Tank", "Pivot_Mod", "Tall_Walker", "Space_Only", "No_Pivot", "No_Speed", "Tower", "Generator", "Palace", "Relay"}, {});
+        {"Pivot_Tank", "Pivot_Mod", "Tall_Walker", "Space_Only", "No_Pivot", "No_Speed", "Tower", "Slow_Tower", "Bare_Tower", "Free_Tower", "Generator", "Palace", "Relay"}, {});
     if (!loaded.tables) return;
     const auto& tables = *loaded.tables;
     const auto combat = eawr::units::combat_table(tables);
@@ -1137,6 +1358,10 @@ void land_object_turrets() {
     expect(tower && tower->object_turret_required && tower->object_turret && !tower->object_turret->barrel
         && has_row(tables.unresolved, "Tower", "Barrel_Bone_Name") && eawr::skirmish::land_combat_field("Barrel_Bone_Name"),
         "shared behavior binds a structure pivot and reports the missing optional barrel as a combat field");
+    const auto power_up = [&](const char* id) { const auto* body = gun(id); return body ? std::optional(body->object_turret_power_up_frames) : std::nullopt; };
+    expect(power_up("Tower") == 39U && power_up("Slow_Tower") == 49U,
+        "FC-61: a tower that needs base power waits until its power-up clip stands on its last shown frame");
+    expect(power_up("Bare_Tower") == 0U && power_up("Free_Tower") == 0U, "FC-61: no wait without a power-down clip or without the need for base power");
     for (const auto* id : {"Space_Only", "No_Pivot", "No_Speed"}) {
         const auto* body = gun(id);
         expect(body && !body->object_turret && !body->object_turret_required,
@@ -1172,7 +1397,8 @@ void land_special_attack_rows() {
     body.insert(body.find("<Unit_Abilities_Data ", trooper),
         "<Destroy_When_Stunned_Over_Water>Yes</Destroy_When_Stunned_Over_Water><Is_Combustible>yes</Is_Combustible>"
         "<Burning_Damage_Per_Second>0.5</Burning_Damage_Per_Second><On_Fire_Speed_Modifier>1.25f</On_Fire_Speed_Modifier>"
-        "<Targeting_Allowed_When_Burning>no</Targeting_Allowed_When_Burning>");
+        "<Targeting_Allowed_When_Burning>no</Targeting_Allowed_When_Burning>"
+        "<Converted_To_Enemy_Die_Time_Seconds>45.5</Converted_To_Enemy_Die_Time_Seconds>");
     body.insert(body.find("</Unit_Abilities_Data>", trooper), R"xml(
     <Unit_Ability><Type>AREA_EFFECT_STUN</Type><Spawned_Object_Type>Shoot_Proj_Blaster</Spawned_Object_Type></Unit_Ability>
     <Unit_Ability><Type>LURE</Type><Target_Types>Shoot_Trooper</Target_Types>
@@ -1184,10 +1410,19 @@ void land_special_attack_rows() {
     <Unit_Ability><Type>BERSERKER</Type><GUI_Activated_Ability_Name>Rush</GUI_Activated_Ability_Name></Unit_Ability>
     <Unit_Ability><Type>SABER_THROW</Type><GUI_Activated_Ability_Name>Throw</GUI_Activated_Ability_Name></Unit_Ability>
     <Unit_Ability><Type>INFECTION</Type><GUI_Activated_Ability_Name>Infect</GUI_Activated_Ability_Name></Unit_Ability>
+    <Unit_Ability><Type>RADIOACTIVE_CONTAMINATE</Type><GUI_Activated_Ability_Name>Glow</GUI_Activated_Ability_Name></Unit_Ability>
+    <Unit_Ability><Type>TACTICAL_BRIBE</Type><GUI_Activated_Ability_Name>Buy</GUI_Activated_Ability_Name></Unit_Ability>
+    <Unit_Ability><Type>SUMMON</Type><GUI_Activated_Ability_Name>Call</GUI_Activated_Ability_Name></Unit_Ability>
 )xml");
     body.insert(body.find("</Abilities>", trooper), R"xml(
     <Stun_Ability Name="Shock"><Activation_Style>User_Input</Activation_Style>
-        <Stun_Range>90</Stun_Range><Stun_Time_In_Secs>1.25</Stun_Time_In_Secs></Stun_Ability>
+        <Stun_Range>90</Stun_Range><Stun_Time_In_Secs>1.25</Stun_Time_In_Secs>
+        <SFXEvent_Activate> Shock_Start </SFXEvent_Activate><SFXEvent_Target_Affected>Shock_Hit</SFXEvent_Target_Affected></Stun_Ability>
+    <Stun_Ability Name="Unbound"><SFXEvent_Activate>Never</SFXEvent_Activate></Stun_Ability>
+    <Radioactive_Contaminate_Ability Name="Glow"><SFXEvent_Activate>Glow_Start</SFXEvent_Activate>
+        <SFXEvent_Radioactive>Glow_Ground</SFXEvent_Radioactive><Spray_Time_In_Secs>1.55</Spray_Time_In_Secs></Radioactive_Contaminate_Ability>
+    <Tactical_Bribe_Ability Name="Buy"><SFXEvent_Success>Paid</SFXEvent_Success><SFXEvent_Fail>Poor</SFXEvent_Fail></Tactical_Bribe_Ability>
+    <Summon_Ability Name="Call"><SFXEvent_Unit_Summoned>Arrived</SFXEvent_Unit_Summoned></Summon_Ability>
     <Drain_Life_Ability Name="Gather"><Activation_Style>User_Input</Activation_Style>
         <Drain_Radius>100</Drain_Radius><Duration_In_Seconds>2</Duration_In_Seconds>
         <Damage_Per_Second>15</Damage_Per_Second><Should_Heal>Yes</Should_Heal></Drain_Life_Ability>
@@ -1196,17 +1431,22 @@ void land_special_attack_rows() {
         <Drain_Radius>200</Drain_Radius><Duration_In_Seconds>3</Duration_In_Seconds>
         <Damage_Per_Second>30</Damage_Per_Second><Drain_Effect_Name>Spark</Drain_Effect_Name>
         <Drain_Source_Bone_Name>Muzzle_X</Drain_Source_Bone_Name><Drain_Target_Bone_Name>Hip_X</Drain_Target_Bone_Name>
-        <SFXEvent_Activate>Zap</SFXEvent_Activate></Drain_Life_Ability>
+        <SFXEvent_Activate>Zap</SFXEvent_Activate><SFXEvent_Target_Affected>Ouch</SFXEvent_Target_Affected></Drain_Life_Ability>
     <Drain_Life_Ability Name="Invalid"><Activation_Style>Special_Attack</Activation_Style>
         <Charging_Time_In_Seconds>1</Charging_Time_In_Seconds><Max_Drain_Victims>0</Max_Drain_Victims>
         <Drain_Radius>200</Drain_Radius><Duration_In_Seconds>3</Duration_In_Seconds>
         <Damage_Per_Second>30</Damage_Per_Second></Drain_Life_Ability>
     <Force_Lightning_Ability Name="Bolt"><Activation_Style>User_Input</Activation_Style>
         <Lightning_Targets_Radius>125</Lightning_Targets_Radius><Lightning_Max_Targets>3</Lightning_Max_Targets>
+        <Lightning_Target_Bone_Name></Lightning_Target_Bone_Name><Start_Lightning_Frame_Number>8</Start_Lightning_Frame_Number>
+        <SFXEvent_Activate>Crackle</SFXEvent_Activate><Target_Particle_Effect>Sparks</Target_Particle_Effect>
+        <Target_Particle_Bone_Name>Hip_Y, Hip_Z</Target_Particle_Bone_Name>
+        <Target_Light_Effect_Type>Color_Flash</Target_Light_Effect_Type><Target_Light_Effect_Color>0.5, 0.25, 1.0</Target_Light_Effect_Color>
+        <Target_Light_Effect_Duration>0.5</Target_Light_Effect_Duration>
     </Force_Lightning_Ability>
     <Earthquake_Attack_Ability Name="Quake"><Activation_Style>Special_Attack</Activation_Style>
         <Activation_Chance>0.5</Activation_Chance><Damage_Percentage>0.25</Damage_Percentage>
-        <Damage_Interval_In_Secs>0.5</Damage_Interval_In_Secs></Earthquake_Attack_Ability>
+        <Damage_Interval_In_Secs>0.5</Damage_Interval_In_Secs><SFXEvent_Activate>Rumble</SFXEvent_Activate></Earthquake_Attack_Ability>
     <Generic_Attack_Ability Name="Hit"><Activation_Chance>1</Activation_Chance>
         <Attack_Animation_Speedup>2</Attack_Animation_Speedup><Damage_Frame_Number>5</Damage_Frame_Number>
         <Damage_Amount>42</Damage_Amount></Generic_Attack_Ability>
@@ -1233,11 +1473,15 @@ void land_special_attack_rows() {
         <Projectile_Type>Shoot_Proj_Blaster</Projectile_Type><Distance_To_Infect>25</Distance_To_Infect>
         <Duration_Of_Infection>4</Duration_Of_Infection><Seconds_To_Infect>0.5</Seconds_To_Infect>
         <Shoot_Anim>BOMBTOSS</Shoot_Anim><Spawn_Frame>3</Spawn_Frame><Damage_Per_Second>7</Damage_Per_Second></Infection_Ability>
+    <Arc_Sweep_Attack_Ability Name="Bare"></Arc_Sweep_Attack_Ability>
+    <Generic_Attack_Ability Name="Wild"><Activation_Chance>3</Activation_Chance><Damage_Percentage>2</Damage_Percentage>
+        <Damage_Amount>-5</Damage_Amount><Activation_Min_Range>-4</Activation_Min_Range></Generic_Attack_Ability>
 )xml");
     xml.insert(xml.rfind("</Objects>"), body);
     write_fixture(tree.root, xml);
     write(tree.root / "Art/Models/Test_Frigate_Sword_Throw_00.ala", socket_clip(28, 0x41f00000U));
     write(tree.root / "Art/Models/Test_Frigate_BombToss_00.ala", socket_clip(28, 0x42700000U)); // 60 fps
+    write(tree.root / "Art/Models/Test_Frigate_FL_Attack_00.ala", socket_clip(31, 0x42700000U)); // 30 shown frames at 60 fps
     write(tree.root / "XML" / "MovementClassTypeDefs.xml",
         "<MovementClassType><Infantry>Clear | ModSurface</Infantry><ModHover>Clear | Water</ModHover></MovementClassType>");
     const auto constants = tree.root / "XML" / "GameConstants.xml";
@@ -1245,12 +1489,31 @@ void land_special_attack_rows() {
     respell_file(constants, "Object_Max_Health_Multiplier_Space", "Object_Max_Health_Multiplier_Land");
     const auto land = load_types(tree.root, BattleDomain::land, {"Shoot_Infantry_Company"}, {});
     const auto* unit = land.tables ? land.tables->find("Shoot_Trooper") : nullptr;
-    expect(unit && unit->land_attacks.size() == 13, "the land loader rejects an explicit nonpositive victim cap");
-    if (!unit || unit->land_attacks.size() != 13) return;
+    expect(unit && unit->land_attacks.size() == 15, "the land loader rejects an explicit nonpositive victim cap");
+    if (!unit || unit->land_attacks.size() != 15) return;
+    const auto sounds = [&](const Kind kind) {
+        const auto row = std::find_if(unit->land_ability_sounds.begin(), unit->land_ability_sounds.end(),
+            [&](const auto& item) { return item.kind == kind; });
+        return row == unit->land_ability_sounds.end() ? eawr::units::UnitType::AbilitySounds{} : *row;
+    };
+    expect(unit->land_ability_sounds.size() == 6, "WLAB-85: one row for each bound handler, and none for an unbound one");
+    expect(sounds(Kind::stun).look.activate_sfx == "Shock_Start" && sounds(Kind::stun).look.target_sfx == "Shock_Hit",
+        "WLAB-85: a handler's own caster and target sounds");
+    expect(sounds(Kind::radioactive_contaminate).look.activate_sfx == "Glow_Start"
+        && sounds(Kind::radioactive_contaminate).look.object_sfx == "Glow_Ground"
+        && sounds(Kind::radioactive_contaminate).loop_frames == 46, "WLAB-85: the ground's sound, and the spray time in whole services");
+    expect(sounds(Kind::tactical_bribe).look.success_sfx == "Paid" && sounds(Kind::tactical_bribe).look.fail_sfx == "Poor"
+        && sounds(Kind::summon).look.object_sfx == "Arrived" && sounds(Kind::none).look.activate_sfx == "Rumble",
+        "WLAB-85: the bribe's answers, the creature's arrival and the attack on structures");
+    auto muted = *land.tables;
+    for (auto& row : muted.units) row.land_ability_sounds.clear();
+    expect(eawr::units::content_identity(muted) == eawr::units::content_identity(*land.tables), "WLAB-85: sounds are no content identity");
     expect(unit->destroy_stunned_over_water, "the stun water destruction flag comes from the victim");
+    expect(unit->converted_die_seconds == Fixed::from_ratio(91, 2).value(), "WLAB-83: the converted die time reads as authored");
     expect(unit->burning && unit->burning->damage_per_second == Fixed::from_ratio(1, 2).value()
-        && unit->burning->speed == Fixed::from_ratio(5, 4).value() && !unit->burning->targeting && !unit->burning->can_stop && !unit->burning->walks,
-        "a combustible type keeps its burn rate, speed and targeting rule, and team infantry does not walk alone");
+        && unit->burning->speed == Fixed::from_ratio(5, 4).value() && !unit->burning->targeting && unit->burning->can_stop && !unit->burning->walks,
+        "a combustible type keeps its burn rate, speed and targeting rule, an absent stop flag reads yes (WLEN-52), and team "
+        "infantry does not walk alone");
     const auto& blast = unit->land_attacks.front();
     expect(blast.kind == Kind::area_effect_stun && blast.duration == 45 && blast.radius == Fixed::from_integer(75).value()
         && blast.filter.applicable_types.size() == 1, "area stun resolves its projectile and victim list");
@@ -1264,13 +1527,24 @@ void land_special_attack_rows() {
     expect(rows[1].kind == Kind::drain_life && rows[1].heal && !rows[1].max_victims && !rows[1].charge_frames
         && rows[1].duration == 60 && rows[1].amount == Fixed::from_ratio(1, 2).value(),
         "manual Drain keeps the authored heal, uncapped victims and per-frame damage");
-    expect(rows[2].beam_effect == "Spark" && rows[2].source_bone == "Muzzle_X" && rows[2].target_bone == "Hip_X"
-        && rows[2].activate_sfx == "Zap", "a drain names its lightning, its bones and its start sound");
+    expect(rows[2].look.lightning == "Spark" && rows[2].look.source_bone == "Muzzle_X" && rows[2].look.target_bone == "Hip_X"
+        && rows[2].look.activate_sfx == "Zap" && rows[2].look.target_sfx == "Ouch",
+        "a drain names its lightning, its bones and its two start sounds");
     expect(rows[2].kind == Kind::drain_life && !rows[2].heal && rows[2].max_victims == 1
         && rows[2].charge_frames == 15 && rows[2].duration == 90 && rows[2].amount == Fixed::from_integer(1).value(),
         "directed Drain decodes its own charge, victim limit and default healing policy");
     expect(rows[3].kind == Kind::force_lightning && rows[3].max_victims == 3
         && rows[3].radius == Fixed::from_integer(125).value(), "Lightning decodes the chain radius and cap");
+    expect(rows[3].cast_frames == 15 && rows[3].bolt_frames == 4,
+        "WLAB-42: the clip holds the caster, and the authored start frame counts on the clip");
+    const auto& look = rows[3].look;
+    expect(look.lightning == "Force_Lightning" && look.source_bone == "B_HAND_L" && look.target_bone.empty(),
+        "WLAB-87: an absent tag keeps the handler's own name, an empty one names nothing");
+    using eawr::sim::tactical::HealingLightKind;
+    expect(look.activate_sfx == "Crackle" && look.target_sfx.empty() && look.owner_particle.empty() && look.owner_light.frames == 0
+        && look.target_particle == "Sparks" && look.target_bones == std::vector<std::string>{"Hip_Y", "Hip_Z"}
+        && look.target_light.kind == HealingLightKind::color_flash && look.target_light.frames == 15
+        && look.target_light.colour[1] == Fixed::from_ratio(1, 4).value(), "WLAB-87: the cast's sound, particle and light are read");
     expect(rows[4].kind == Kind::none && rows[4].interval == 15 && rows[4].chance == Fixed::from_ratio(1, 2).value()
         && rows[4].percentage == Fixed::from_ratio(1, 4).value(), "Earthquake decodes its attack roll and cadence");
     using Style = eawr::sim::tactical::LandAttackStyle;
@@ -1280,7 +1554,7 @@ void land_special_attack_rows() {
         && rows[6].heal_amount == Fixed::from_integer(7).value(), "Eat reads attachment, destruction and healing");
     expect(rows[7].style == Style::sweep && rows[7].arc_width == Fixed::from_ratio(1, 2).value()
         && rows[7].arc_min == Fixed::from_integer(10).value() && rows[7].arc_max == Fixed::from_integer(30).value()
-        && rows[7].damage_frame == 36 && rows[7].travel == 15 && rows[7].reverse_sweep,
+        && rows[7].damage_frame == 36 && rows[7].travel == 20 && rows[7].reverse_sweep,
         "sweep reads width in turns, radii, speedup, duration and direction");
     using eawr::sim::tactical::DamageKind;
     expect(rows[5].damage_kind == DamageKind::unspecified && rows[6].damage_kind == DamageKind::eat
@@ -1301,6 +1575,22 @@ void land_special_attack_rows() {
         && rows[11].projectile_damage == "Damage_Blaster"
         && rows[11].interval == 15 && rows[11].radius == Fixed::from_integer(25).value()
         && rows[11].periodic_damage == Fixed::from_integer(7).value(), "Infection resolves projectile and pulse timing");
+    // WLAB-48: 180 degrees x 0.75 / (0.5 s x 30) is 9 degrees a service, twenty slices.
+    expect(rows[7].arc_step.raw() >= Fixed::from_ratio(1, 40).value().raw() - 1
+        && rows[7].arc_step.raw() <= Fixed::from_ratio(1, 40).value().raw() + 1,
+        "the sweep pace scales with the animation speedup");
+    // WLAB-49: the destruction frame deals a fixed amount, whatever the authored share.
+    expect(rows[6].percentage == Fixed{} && rows[6].amount == Fixed::from_integer(999999).value(),
+        "Eat destroys its victim with the fixed amount");
+    // WLAB-48: an unauthored sweep is certain, 90 degrees wide between 10 and 90, one second long and right to left.
+    expect(rows[12].style == Style::sweep && rows[12].chance == Fixed::from_integer(1).value()
+        && rows[12].arc_width == Fixed::from_ratio(1, 4).value() && rows[12].arc_min == Fixed::from_integer(10).value()
+        && rows[12].arc_max == Fixed::from_integer(90).value() && rows[12].travel == 30 && rows[12].reverse_sweep,
+        "an unauthored sweep takes the handler's own defaults");
+    // WLAB-48..50: chance and percentage are bounded to one, a negative amount or range to zero.
+    expect(rows[13].style == Style::generic && rows[13].chance == Fixed::from_integer(1).value()
+        && rows[13].percentage == Fixed::from_integer(1).value() && rows[13].amount == Fixed{}
+        && rows[13].range.activation_min == Fixed{}, "creature attacks bound their chance, share, amount and range");
 }
 
 void land_combat_rows() {
@@ -1408,6 +1698,8 @@ void land_combat_rows() {
     const auto* tank = tables.find("Shoot_Tank");
     const auto* tank_mod = tables.find("Shoot_Tank_Mod");
     const auto* wall = tables.find("Shoot_Wall");
+    expect(wall && wall->ranged_target_z_adjust == Fixed::from_integer(6).value(),
+        "WWP-72: a land type that omits Ranged_Target_Z_Adjust is aimed at 6 above its position");
     expect(trooper && tank && tank_mod && wall, "LS-P1: land members and a damageable static load as unit types");
     if (!trooper || !tank || !tank_mod || !wall) return;
     const auto number = [](const std::int64_t whole) { return Fixed::from_integer(whole).value(); };
@@ -1463,6 +1755,15 @@ void land_combat_rows() {
                 "WLAB-71: the decode keeps the row for a type with one projectile type; the content binding drops it");
         }
     }
+    const auto* flare_gun = tables.find("Shoot_Rocket_Gun"); // the type that holds the ability and its handler
+    const auto flare_sounds = flare_gun ? flare_gun->land_ability_sounds : decltype(flare_gun->land_ability_sounds){};
+    const auto flare = std::find_if(flare_sounds.begin(), flare_sounds.end(),
+        [](const auto& row) { return row.kind == eawr::sim::tactical::AbilityKind::shield_flare; });
+    expect(flare != flare_sounds.end() && flare->look.owner_particle == "Shoot_Bubble"
+            && flare->look.owner_bones == std::vector<std::string>{"Core", "Hull"} && flare->look.activate_sfx == "Shoot_Hum"
+            && flare->look.owner_light.frames == 45 && flare->look.owner_light.pulses == 1
+            && flare->look.owner_light.colour[1] == Fixed::from_ratio(1, 2).value(),
+        "WLAB-86: a flare keeps the particle and the light of its handler beside the sound");
     // A tag change reaches the row: the variant changes tags only.
     expect(tank_mod->hull == number(150) && tank_mod->weapon && tank_mod->weapon->damage == number(6)
             && tank_mod->targeting_max_attack_distance == number(250) && tank_mod->weapon->pulse_count == 4U,
@@ -1519,6 +1820,8 @@ void land_combat_rows() {
             && modes->abilities[1].shield_flare->max_damage == number(6) && modes->abilities[1].expiration_frames == 15
             && modes->abilities[1].recharge_at_activation && modes->abilities[1].recharge_frames == 270,
         "barrage and named flare settings reach the physical carrier");
+    expect(modes && !modes->abilities.empty() && modes->abilities[0].target_z_offset == number(4),
+        "WLAB-35: the Barrage mark's authored aim height reaches the land carrier");
     expect(focus && focus->abilities.size() == 2
             && ability_slot(*focus, eawr::sim::tactical::AbilityKind::maximum_firepower) == 0U
             && ability_slot(*focus, eawr::sim::tactical::AbilityKind::barrage) == 1U
@@ -1779,22 +2082,55 @@ void real_mod_values(const eawr::units::UnitTables& loaded) {
     expect(tank_bound && tank && tank->locomotion.front().collision_x && tank->locomotion.front().collision_y && tank_bound.value().land.companies.front().members.front().hard_x == *tank->locomotion.front().collision_x
         && tank_bound.value().land.companies.front().members.front().hard_y == *tank->locomotion.front().collision_y,
         "LSL-04: RaW Siege_Tank -0.4 hard extents bind with the model collision extents");
-    expect(tank_bound && tank_bound.value().land.companies.front().members.front().locomotion.occupation_width == 3,
-        "WLPA-06: the mod's authored grid reaches its movement profile");
+    expect(tank_bound && tank_bound.value().land.companies.front().members.front().locomotion.occupation_width == 1,
+        "WLPA-06: the authored size class reaches the movement profile, whatever its case and spaces");
     auto resized = tables;
     for (auto& entry : resized.land_companies)
-        if (entry.id == tank_selected.front()) entry.locomotion.front().occupation_width = 1;
+        if (entry.id == tank_selected.front()) entry.locomotion.front().occupation_width = eawr::units::land_occupation_none;
     const auto narrow = eawr::skirmish::build_land_bindings(resized, tank_selected, inputs);
     expect(narrow && tank_bound && narrow.value().identity != tank_bound.value().identity
         && eawr::units::content_identity(resized) != eawr::units::content_identity(tables)
         && narrow.value().land.companies.front().members.front().locomotion.radius
             == tank_bound.value().land.companies.front().members.front().locomotion.radius,
         "grid changes move both identities without changing physical clearance");
+    const auto named = [](const auto& bound, const std::string& type) {
+        return std::count_if(bound.static_notes.begin(), bound.static_notes.end(),
+            [&](const auto& note) { return note.starts_with(type + ": OccupationStyle:"); });
+    };
     const std::array<std::string, 1> malformed{"Mod_Bad_Grid_Company"};
-    expect(has_row(tables.unresolved, "Mod_Bad_Grid", "OccupationStyle")
-        && !eawr::skirmish::build_land_bindings(tables, malformed, inputs), "an unsupported grid cannot silently shrink");
+    const auto kept_class = eawr::skirmish::build_land_bindings(tables, malformed, inputs);
+    expect(has_row(tables.notes, "Mod_Bad_Grid", "OccupationStyle") && !has_row(tables.unresolved, "Mod_Bad_Grid", "OccupationStyle")
+        && kept_class && kept_class.value().land.companies.front().members.front().locomotion.occupation_width == 1
+        && named(kept_class.value(), "Mod_Bad_Grid") == 0,
+        "WLPA-06: an unknown size name leaves a note and a variant keeps the class of its base");
+    const auto* gridless = company(tables, "Mod_No_Grid_Company");
+    const auto* airborne = company(tables, "Mod_Air_Grid_Company");
+    expect(gridless && gridless->locomotion.size() == 3 && airborne && airborne->locomotion.front().occupation_width == 0
+        && gridless->locomotion[0].occupation_width == eawr::units::land_occupation_none
+        && gridless->locomotion[1].occupation_width == eawr::units::land_occupation_none
+        && has_row(tables.notes, "Mod_No_Grid", "OccupationStyle") && has_row(tables.notes, "Mod_Wide_Grid", "OccupationStyle")
+        && !has_row(tables.notes, "Mod_Air_Grid", "OccupationStyle"),
+        "WLPA-06: None and an unknown name on it give no size class; an aircraft needs none");
+    const std::array<std::string, 1> gridless_selected{"Mod_No_Grid_Company"};
+    const auto gridless_bound = eawr::skirmish::build_land_bindings(tables, gridless_selected, inputs);
+    expect(gridless_bound && named(gridless_bound.value(), "Mod_No_Grid") == 1 && named(gridless_bound.value(), "Mod_Wide_Grid") == 1,
+        "WLPA-06: a type without a size class is bound and the start names it once");
+    const auto* untagged = company(tables, "Land_Single_Company");
+    expect(untagged && untagged->locomotion.front().occupation_width == eawr::units::land_occupation_none
+        && has_row(tables.notes, "Land_Walker", "OccupationStyle"), "WLPA-06: a type that authors no size class has none");
+    const auto* shared = company(tables, "Mod_Generic_Grid_Company");
+    const auto* classless = company(tables, "Land_Generic_Team_Company");
+    expect(shared && shared->team_type == "Team" && shared->container_occupation_width == 1
+        && classless && classless->container_occupation_width == eawr::units::land_occupation_none
+        && !has_row(tables.notes, "Team", "OccupationStyle"),
+        "LC-83: the route of a generic team takes the class of its members, not of its container, which authors none");
+    const std::array<std::string, 1> shared_selected{"Mod_Generic_Grid_Company"};
+    const auto shared_bound = eawr::skirmish::build_land_bindings(tables, shared_selected, inputs);
+    expect(shared_bound && named(shared_bound.value(), "Team") == 0 && named(shared_bound.value(), "Land_Trooper") == 1
+        && named(shared_bound.value(), "Mod_Grid_Trooper") == 0, "WLPA-06: the start names the member without a class, never the generic container");
     const auto* team = company(tables, "Mod_Blank_Flags_Company");
-    expect(team && team->container_occupation_width == 2, "the container has its own XML grid");
+    expect(team && team->container_occupation_width == 1
+        && team->locomotion.front().occupation_width == eawr::units::land_occupation_none, "the container has its own size class");
     // WLPA-90/91: the vehicle's authored corner tags reach its movement profile (a quarter minimum fraction, an eighth of a turn).
     expect(tank && tank->locomotion.front().min_speed_fraction_for_turn == Fixed::from_decimal(".25").value()
         && tank->locomotion.front().close_enough_angle == Fixed::from_integer(45).value()
@@ -2116,6 +2452,8 @@ void land_deployed_construction_rows() {
   <Unit_Abilities_Data SubObjectList="Yes"><Unit_Ability><Type>DEPLOY</Type>
     <Expiration_Seconds>3</Expiration_Seconds></Unit_Ability></Unit_Abilities_Data>
 </GroundVehicle>
+<GroundVehicle Name="Manual_Battery"><Variant_Of_Existing_Type>Battery</Variant_Of_Existing_Type>
+  <Auto_Deploys>No</Auto_Deploys></GroundVehicle>
 <GroundVehicle Name="Short_Clip"><Variant_Of_Existing_Type>Battery</Variant_Of_Existing_Type>
   <Land_Model_Anim_Override_Name>Short.ALO</Land_Model_Anim_Override_Name></GroundVehicle>
 <GroundVehicle Name="Siege"><Variant_Of_Existing_Type>Battery</Variant_Of_Existing_Type>
@@ -2210,7 +2548,7 @@ void land_deployed_construction_rows() {
     eawr::units::LoadInput input;
     input.catalog = &catalog;
     input.domain = BattleDomain::land;
-    input.types = {"Pair", "Shared_Pad", "Walking_Site", "Battery", "Short_Clip", "Siege", "Fixed_Siege", "Gun_Mount", "Busy_Mount"};
+    input.types = {"Pair", "Shared_Pad", "Walking_Site", "Battery", "Manual_Battery", "Short_Clip", "Siege", "Fixed_Siege", "Gun_Mount", "Busy_Mount"};
     input.filesystem = &mounted.value();
     input.model = [&](std::string_view path) -> const eawr::assets::Model* {
         return path == actor.source.logical_path ? &actor : path == siege_model.source.logical_path ? &siege_model : nullptr;
@@ -2253,6 +2591,10 @@ void land_deployed_construction_rows() {
             "WLAB-09: XML expiration does not time the DEPLOY slot or replace the mounted clock");
         expect(unsupported && !unsupported->clocks && !unsupported->body.mobile && unsupported->body.deployed,
             "LC-31: a single stored exit sample leaves only the authored gates");
+        const auto* by_hand = rows.find("Manual_Battery");
+        const auto held = by_hand ? eawr::units::load_land_fire_deployment(input, *by_hand) : std::nullopt;
+        expect(valid && valid->auto_deploys && held && held->clocks && !held->auto_deploys,
+            "WLAB-90: Auto_Deploys is Yes unless the type turns it off");
         auto stationary = *battery;
         stationary.locomotion = false;
         const auto gates = eawr::units::load_land_fire_deployment(input, stationary);
@@ -2455,7 +2797,7 @@ void land_producer_rows() {
     xml.insert(xml.rfind("</Objects>"), R"xml(
 <GroundStructure Name="Shoot_Factory"><Land_Model_Name>test_frigate</Land_Model_Name><Tactical_Health>200</Tactical_Health>
   <LandBehavior>CAPTURE_POINT</LandBehavior><Affiliation>Rebel</Affiliation>
-  <Tactical_Buildable_Objects_Multiplayer>Rebel, Shoot_Priced_Company, Shoot_Free_Company, Test_Capture, Test_Mixed, Test_Double, Test_Deploy, Test_Bounty, Test_Weather, Test_Weather_More</Tactical_Buildable_Objects_Multiplayer>
+  <Tactical_Buildable_Objects_Multiplayer>Rebel, Shoot_Priced_Company, Shoot_Free_Company, Test_Capture, Test_Mixed, Test_Double, Test_Deploy, Test_Bounty, Test_Weather, Test_Weather_More, Test_Shield, Test_Shield_Mixed, Test_Bombard</Tactical_Buildable_Objects_Multiplayer>
 </GroundStructure>
 <GroundStructure Name="Other_Point"><Land_Model_Name>test_frigate</Land_Model_Name>
   <LandBehavior>CAPTURE_POINT</LandBehavior>
@@ -2500,6 +2842,31 @@ void land_producer_rows() {
     <Apply_To_All_Allies>Yes</Apply_To_All_Allies>
     <Reinforcement_Deploy_Time_Multiplier>0.75</Reinforcement_Deploy_Time_Multiplier>
     <Disable_Reinforcement_Vulnerability>True</Disable_Reinforcement_Vulnerability>
+  </Battlefield_Modifier_Ability></Abilities>
+</UpgradeObject>
+<UpgradeObject Name="Test_Shield">
+  <Variant_Of_Existing_Type>Test_Capture</Variant_Of_Existing_Type>
+  <Abilities SubObjectList="Yes"><Battlefield_Modifier_Ability Name="Enhanced">
+    <Activation_Style>Ground_Automatic</Activation_Style>
+    <Apply_To_All_Allies>Yes</Apply_To_All_Allies><Stacking_Category>0</Stacking_Category>
+    <Base_Shield_Upgrade>Yes</Base_Shield_Upgrade>
+  </Battlefield_Modifier_Ability></Abilities>
+</UpgradeObject>
+<UpgradeObject Name="Test_Shield_Mixed">
+  <Variant_Of_Existing_Type>Test_Capture</Variant_Of_Existing_Type>
+  <Abilities SubObjectList="Yes"><Battlefield_Modifier_Ability Name="Both">
+    <Activation_Style>Ground_Automatic</Activation_Style>
+    <Base_Shield_Upgrade>Yes</Base_Shield_Upgrade>
+    <Capture_Point_Time_Multiplier>0.5</Capture_Point_Time_Multiplier>
+  </Battlefield_Modifier_Ability></Abilities>
+</UpgradeObject>
+<UpgradeObject Name="Test_Bombard">
+  <Variant_Of_Existing_Type>Test_Capture</Variant_Of_Existing_Type>
+  <Behavior>DUMMY_UPGRADE, DUMMY_DESTROY_AFTER_PLANETARY_BOMBARD</Behavior>
+  <Abilities SubObjectList="Yes"><Battlefield_Modifier_Ability Name="Orbit">
+    <Activation_Style>Ground_Automatic</Activation_Style>
+    <Apply_To_All_Allies>No</Apply_To_All_Allies>
+    <Enable_Planetary_Bombardment>Yes</Enable_Planetary_Bombardment>
   </Battlefield_Modifier_Ability></Abilities>
 </UpgradeObject>
 <UpgradeObject Name="Test_Weather">
@@ -2548,7 +2915,7 @@ void land_producer_rows() {
     const auto& tables = *loaded.tables;
     const auto number = [](const std::int64_t whole) { return Fixed::from_integer(whole).value(); };
     const auto* factory = tables.find("Shoot_Factory");
-    expect(factory && factory->production.buildable.size() == 1 && factory->production.buildable.front().types.size() == 9
+    expect(factory && factory->production.buildable.size() == 1 && factory->production.buildable.front().types.size() == 12
             && factory->production.buildable.front().types.front() == "Shoot_Priced_Company",
         "LR4-01: a completed land structure that authors a menu reads it (it is neither a pad nor a construction child)");
     {
@@ -2579,8 +2946,14 @@ void land_producer_rows() {
         const auto* faster = menu ? menu->find(type_id("Test_Deploy")) : nullptr;
         const auto* deploy = faster ? built.value().deploy_upgrade(faster->type) : nullptr;
         expect(faster && faster->available && deploy && deploy->all_allies && !built.value().capture_upgrade(faster->type)
-                && deploy->deploy_delta == Fixed::from_ratio(-1, 4).value(),
-            "LR5-10: the deployment card binds its signed unload modifier; the vulnerability switch needs no state");
+                && deploy->deploy_delta == Fixed::from_ratio(-1, 4).value() && deploy->spares_landed_squads,
+            "LR5-10/23: the deployment card binds its signed unload modifier and the vulnerability switch");
+        const auto* orbit = menu ? menu->find(type_id("Test_Bombard")) : nullptr;
+        const auto* bombard = orbit ? built.value().upgrade(orbit->type) : nullptr;
+        expect(orbit && orbit->available && bombard && bombard->bombard_term && !bombard->bombard_all_allies
+                && bombard->consume_after_bombard && !built.value().capture_upgrade(orbit->type)
+                && !built.value().deploy_upgrade(orbit->type),
+            "LC-68: the bombardment card is sold on land, adds its owner's term and is used up by the bombardment");
         const auto* bounty = menu ? menu->find(type_id("Test_Bounty")) : nullptr;
         const auto* held = bounty ? built.value().upgrade(bounty->type) : nullptr;
         expect(bounty && bounty->available && held && held->bounties.size() == 1
@@ -2593,6 +2966,15 @@ void land_producer_rows() {
         const auto* proof = dry ? built.value().upgrade(dry->type) : nullptr;
         expect(dry && dry->available && proof && proof->weatherproof, "WLEN-21: the weatherproof card is sold with its effect");
         expect(more && !more->available && !built.value().upgrade(more->type), "a card with a field we do not read is not sold");
+        const auto* enhanced = menu ? menu->find(type_id("Test_Shield")) : nullptr;
+        const auto* shield = enhanced ? built.value().base_shield_upgrade(enhanced->type) : nullptr;
+        expect(enhanced && enhanced->available && shield && shield->all_allies && shield->base_shield_upgrade
+                && !built.value().capture_upgrade(enhanced->type) && !built.value().deploy_upgrade(enhanced->type),
+            "LBS-04: the base shield card binds its held switch for the buyer and its allies");
+        const auto* both = menu ? menu->find(type_id("Test_Shield_Mixed")) : nullptr;
+        expect(both && !both->available && !both->disabled_reason.empty() && !built.value().base_shield_upgrade(both->type)
+                && !built.value().capture_upgrade(both->type),
+            "LBS-04: a handler with the shield switch and a second effect is not sold as either card");
 
         const std::array mounts{eawr::vfs::MountSpec{"base", tree.root, "data", {}}};
         const auto mounted = eawr::vfs::Vfs::mount(mounts);
@@ -2725,6 +3107,95 @@ void land_object_scripts() {
         "an ordinary capture structure carries its health and authored spawn behaviour without a pad menu");
     expect(std::any_of(tables.land_companies.begin(), tables.land_companies.end(),
         [](const auto& company) { return company.id == "Fixture_Prize"; }), "the scripted reward pulls in the company");
+}
+
+// WGT-103 (legacy #3231): a placed spawner reads its list and tags (absent ones take the debug build's defaults) and pulls in the
+// placement company of each listed body; an unplaced type with the behaviour reads nothing.
+void land_indigenous_spawners() {
+    TempTree tree;
+    auto xml = units_xml("3600", "Unit_Select_Test");
+    xml.insert(xml.rfind("</Objects>"), land_xml() + R"xml(
+<SecondaryStructure Name="Fixture_Den">
+  <LandBehavior>SPAWN_INDIGENOUS_UNITS</LandBehavior><Tactical_Health>50</Tactical_Health>
+  <Spawned_Indigenous_Units_Type>Land_Trooper</Spawned_Indigenous_Units_Type>
+  <Spawned_Indigenous_Units_Quantity>7</Spawned_Indigenous_Units_Quantity>
+  <Spawned_Indigenous_Units_Delay_Seconds>2.5</Spawned_Indigenous_Units_Delay_Seconds>
+  <Spawn_Indigenous_Units_In_Packs>Yes</Spawn_Indigenous_Units_In_Packs>
+  <Spawned_Indigenous_Pack_Type>Fixture_Pack</Spawned_Indigenous_Pack_Type>
+  <Spawn_Indigenous_Units_Radius>80</Spawn_Indigenous_Units_Radius>
+  <Spawn_Indigenous_Units_Chance>0.5</Spawn_Indigenous_Units_Chance>
+  <Max_Distance_From_Spawner>150</Max_Distance_From_Spawner>
+</SecondaryStructure>
+<SecondaryStructure Name="Fixture_Plain_Den"><LandBehavior>SPAWN_INDIGENOUS_UNITS</LandBehavior><Tactical_Health>50</Tactical_Health>
+</SecondaryStructure>
+<SecondaryStructure Name="Fixture_Unplaced"><Variant_Of_Existing_Type>Fixture_Den</Variant_Of_Existing_Type></SecondaryStructure>
+<GroundVehicle Name="Fixture_Bantha"><Variant_Of_Existing_Type>Land_Walker</Variant_Of_Existing_Type>
+  <LandBehavior>WALKER_LOCOMOTOR, INDIGENOUS_UNIT</LandBehavior><Can_Indigenous_Unit_Stop>No</Can_Indigenous_Unit_Stop>
+  <Death_Explosions>Fixture_Smoke, Fixture_Blast</Death_Explosions>
+</GroundVehicle>
+<GroundVehicle Name="Fixture_Tauntaun"><Variant_Of_Existing_Type>Land_Walker</Variant_Of_Existing_Type>
+  <LandBehavior>WALKER_LOCOMOTOR, INDIGENOUS_UNIT</LandBehavior><Death_Explosions>Fixture_Smoke</Death_Explosions>
+</GroundVehicle>
+<Particle Name="Fixture_Blast"><Behavior>PARTICLE, EXPLOSION</Behavior></Particle>
+<Particle Name="Fixture_Smoke"><Behavior>PARTICLE</Behavior></Particle>
+)xml");
+    write_fixture(tree.root, xml);
+    write(tree.root / "XML/MovementClassTypeDefs.xml", "<MovementClassType><Infantry>Clear</Infantry></MovementClassType>");
+    const auto constants = tree.root / "XML" / "GameConstants.xml";
+    respell_file(constants, "Object_Max_Speed_Multiplier_Space", "Object_Max_Speed_Multiplier_Land");
+    respell_file(constants, "Object_Max_Health_Multiplier_Space", "Object_Max_Health_Multiplier_Land");
+    const auto loaded = load_types(tree.root, BattleDomain::land,
+        {"Fixture_Den", "Fixture_Plain_Den", "Fixture_Unplaced", "Fixture_Bantha", "Fixture_Tauntaun"}, {"Fixture_Den", "Fixture_Plain_Den"});
+    if (!loaded.tables) return;
+    const auto& tables = *loaded.tables;
+    const auto* bantha = tables.find("Fixture_Bantha");
+    const auto* tauntaun = tables.find("Fixture_Tauntaun");
+    expect(bantha && bantha->wander && !bantha->wander->can_stop && tauntaun && tauntaun->wander && tauntaun->wander->can_stop,
+        "WLEN-46/52: INDIGENOUS_UNIT makes a type wander; an absent Can_Indigenous_Unit_Stop reads yes");
+    expect(bantha && bantha->death_blast && bantha->death_blast->count == 2
+            && bantha->death_blast->fleeing == std::vector<std::uint32_t>{1} && tauntaun && !tauntaun->death_blast,
+        "WLEN-48: a death explosion scares only when its object has the EXPLOSION behaviour");
+    const auto* den = tables.find("Fixture_Den");
+    expect(den && den->indigenous_spawner && den->indigenous_spawner->units == std::vector<std::string>{"Land_Trooper"}
+            && den->indigenous_spawner->quantity == 7 && den->indigenous_spawner->delay_seconds == Fixed::from_ratio(5, 2).value()
+            && den->indigenous_spawner->packs && den->indigenous_spawner->pack == "Fixture_Pack"
+            && den->indigenous_spawner->radius == Fixed::from_integer(80).value()
+            && den->indigenous_spawner->chance == Fixed::from_ratio(1, 2).value()
+            && den->indigenous_spawner->leash == Fixed::from_integer(150).value(),
+        "WGT-103: a placed spawner reads its list and tags");
+    const auto* plain = tables.find("Fixture_Plain_Den");
+    expect(plain && plain->indigenous_spawner && plain->indigenous_spawner->units.empty() && plain->indigenous_spawner->quantity == 1
+            && plain->indigenous_spawner->delay_seconds == Fixed::from_integer(5).value() && !plain->indigenous_spawner->packs
+            && plain->indigenous_spawner->pack.empty() && plain->indigenous_spawner->radius == Fixed::from_integer(200).value()
+            && plain->indigenous_spawner->chance == Fixed::from_integer(1).value()
+            && plain->indigenous_spawner->leash == Fixed::from_integer(500).value(),
+        "WGT-103: absent tags read the debug build's defaults");
+    const auto* unplaced = tables.find("Fixture_Unplaced");
+    expect(!unplaced || !unplaced->indigenous_spawner, "WGT-103: a type that is not placed reads no spawner");
+    const auto placement = std::find_if(tables.land_companies.begin(), tables.land_companies.end(), [](const auto& company) {
+        return company.direct_object && company.members.size() == 1 && company.members.front().type == "Land_Trooper";
+    });
+    expect(placement != tables.land_companies.end(), "WGT-104: a listed body gets its placement company");
+    if (placement == tables.land_companies.end()) return;
+    eawr::skirmish::LandContentInputs inputs;
+    inputs.unverified_passability_bits = {{"Clear", 1}, {"Water", 4}};
+    inputs.collision_class_order = {{"Infantry", 7}, {"Vehicle", 9}};
+    inputs.contacts = {100, 5, Fixed{}, Fixed{}};
+    const std::vector<std::string> none, offered{placement->id};
+    const auto built = eawr::skirmish::build_land_bindings(tables, none, inputs, offered);
+    expect(static_cast<bool>(built), built ? "the spawner content binds" : built.error().message.c_str());
+    if (!built) return;
+    const auto& rows = built.value().land.indigenous_spawners;
+    const auto bound = std::find_if(built.value().land.companies.begin(), built.value().land.companies.end(),
+        [&](const auto& row) { return row.company.id == placement->id; });
+    using eawr::assets::object_type_crc;
+    const auto* den_row = built.value().land.indigenous_spawner(object_type_crc("Fixture_Den"));
+    const auto* plain_row = built.value().land.indigenous_spawner(object_type_crc("Fixture_Plain_Den"));
+    expect(rows.size() == 2 && bound != built.value().land.companies.end() && den_row && plain_row
+            && den_row->units == std::vector<eawr::sim::tactical::TypeId>{bound->type} && den_row->quantity == 7 && den_row->delay_frames == 75
+            && den_row->packs && den_row->radius == Fixed::from_integer(80).value() && plain_row->units.empty()
+            && plain_row->delay_frames == 150 && !plain_row->packs,
+        "WGT-103: the session row names the bound placement company and the delay in frames");
 }
 
 void land_unique_ground_member() {
@@ -2870,6 +3341,115 @@ void land_unique_ground_member() {
     changed.land_companies.front().members.front().type = "Another_Commander";
     expect(eawr::units::content_identity(changed) != eawr::units::content_identity(tables),
         "LC-43: the retained hero participates in content identity");
+}
+
+// LDU-01 (#12282): a clash pair registers however its two heroes enter: both in the starting force, one of them only in a
+// production menu, or one of them only in the console's load.
+void land_duel_pairs() {
+    TempTree tree;
+    auto xml = units_xml("3600", "Unit_Select_Test");
+    xml.insert(xml.rfind("</Objects>"), combat_xml());
+    for (const std::string name : {"Duel_A", "Duel_B", "Duel_C", "Duel_Odd"}) {
+        xml.insert(xml.rfind("</Objects>"), "<HeroUnit Name=\"" + name + R"xml("><Variant_Of_Existing_Type>Shoot_Tank</Variant_Of_Existing_Type>
+  <Is_Named_Hero>Yes</Is_Named_Hero><Land_Model_Anim_Override_Name>)xml" + name + R"xml(.ALO</Land_Model_Anim_Override_Name></HeroUnit>
+<HeroCompany Name=")xml" + name + "_Company\"><Company_Units>" + name + "</Company_Units></HeroCompany>\n<GroundStructure Name=\""
+            + name + R"xml(_Yard"><Land_Model_Name>test_frigate</Land_Model_Name><Tactical_Health>200</Tactical_Health>
+  <LandBehavior>CAPTURE_POINT</LandBehavior><Affiliation>Rebel</Affiliation>
+  <Tactical_Buildable_Objects_Multiplayer>Rebel, )xml" + name + R"xml(_Company</Tactical_Buildable_Objects_Multiplayer></GroundStructure>
+)xml");
+        for (const std::string clip : {"strike_00", "strike_01", "fall_00", "fall_01"})
+            write(tree.root / "Art/Models" / (name + "_" + clip + ".ala"),
+                socket_clip(name == "Duel_Odd" ? 9 : clip.ends_with("1") ? 20 : 12, 0x41f00000U));
+    }
+    write_fixture(tree.root, xml);
+    write(tree.root / "XML" / "FactionFiles.xml", "<Faction_Files><File>pad_factions.xml</File></Faction_Files>");
+    write(tree.root / "XML" / "pad_factions.xml", "<Factions><Faction Name=\"Rebel\" /></Factions>");
+    write(tree.root / "XML" / "MovementClassTypeDefs.xml", "<MovementClassType><ModHover>Clear</ModHover></MovementClassType>");
+    const auto constants = tree.root / "XML" / "GameConstants.xml";
+    respell_file(constants, "Object_Max_Speed_Multiplier_Space", "Object_Max_Speed_Multiplier_Land");
+    respell_file(constants, "Object_Max_Health_Multiplier_Space", "Object_Max_Health_Multiplier_Land");
+    std::string clashes = "<Hero_Clashes>";
+    const auto clash = [&](const std::string& first, const std::string& second, const int range) {
+        clashes += "<Hero_Clash><Clash_Type>Melee_Duel</Clash_Type><First_Hero_Type>" + first + "</First_Hero_Type><Second_Hero_Type>"
+            + second + "</Second_Hero_Type><Clash_Range>" + std::to_string(range) + R"xml(</Clash_Range><Combat_Distance>7</Combat_Distance>
+  <Damage_Amount>3</Damage_Amount><Damage_Percentage>0.25</Damage_Percentage>
+  <First_Hero_Damage_Multiplier>1</First_Hero_Damage_Multiplier><Second_Hero_Damage_Multiplier>2</Second_Hero_Damage_Multiplier>
+  <First_Hero_Win_Exchange_Chance>0.5</First_Hero_Win_Exchange_Chance><Second_Hero_Win_Exchange_Chance>0.5</Second_Hero_Win_Exchange_Chance>
+  <First_Hero_Win_Anim_Type>Strike</First_Hero_Win_Anim_Type><Second_Hero_Lose_Anim_Type>Fall</Second_Hero_Lose_Anim_Type>
+  <First_Hero_Lose_Anim_Type>Fall</First_Hero_Lose_Anim_Type><Second_Hero_Win_Anim_Type>Strike</Second_Hero_Win_Anim_Type>
+</Hero_Clash>)xml";
+    };
+    clash("Duel_C", "duel_a", 40);
+    clash("Duel_A", "Duel_B", 50);
+    clash("Duel_B", "Duel_C", 60);
+    clash("Duel_A", "Duel_Odd", 70); // clips of unequal length
+    clash("Duel_A", "Absent", 80);
+    write(tree.root / "XML" / "HeroClash.xml", clashes + "</Hero_Clashes>");
+
+    const auto start = [&](std::vector<std::string> types) {
+        for (auto& type : types) type += "_Company";
+        return load_types(tree.root, BattleDomain::land, std::move(types), {}).tables;
+    };
+    const auto menu = [&](std::vector<std::string> types) {
+        for (auto& type : types) type += "_Yard";
+        return load_types(tree.root, BattleDomain::land, types, types).tables;
+    };
+    const auto refused = [](const eawr::units::UnitTables& tables) { return has_row(tables.unresolved, "Hero_Clash", "Melee_Duel", "Duel_A"); };
+    const auto whole = start({"Duel_A", "Duel_B", "Duel_C", "Duel_Odd"});
+    if (!whole) return;
+    const auto& pairs = whole->land_duels;
+    expect(pairs.size() == 3 && pairs[0].heroes == std::array<std::string, 2>{"Duel_C", "Duel_A"}
+            && pairs[1].heroes == std::array<std::string, 2>{"Duel_A", "Duel_B"}
+            && pairs[2].heroes == std::array<std::string, 2>{"Duel_B", "Duel_C"} && refused(*whole)
+            && pairs[0].rule.exchanges[0].size() == 2 && pairs[0].rule.exchanges[1].size() == 2 && pairs[0].rule.exchanges[2].empty(),
+        "LDU-01: one load registers every usable pair in database order and refuses unequal clips");
+    if (pairs.size() != 3) return;
+
+    for (const bool swapped : {false, true}) {
+        const std::string first = swapped ? "Duel_B" : "Duel_A", second = swapped ? "Duel_A" : "Duel_B";
+        const auto force = start({first});
+        const auto offered = menu({second});
+        if (!force || !offered) return;
+        expect(force->find(first) && !force->find(second) && !offered->find(first) && offered->find(second)
+                && force->land_duels.empty() && offered->land_duels.empty() && !refused(*force) && !refused(*offered),
+            "LDU-01: neither load holds both heroes");
+        const std::vector expected{pairs[1]};
+        auto merged = *force;
+        eawr::skirmish::merge_land_pad_types(merged, *offered);
+        expect(merged.land_duels == expected, "LDU-01: a pair registers with " + second + " only in a production menu");
+        auto console = *force;
+        const auto placed = start({second});
+        if (!placed) return;
+        eawr::skirmish::merge_land_console_types(console, *placed);
+        expect(console.land_duels == expected, "LDU-01: a pair registers with " + second + " only in the console's load");
+        auto gates = eawr::skirmish::authored_land_content_inputs(merged);
+        if (!gates) { expect(false, gates.error().message); return; }
+        const auto bound = eawr::skirmish::build_land_bindings(merged, {}, gates.value(),
+            std::vector<std::string>{"Duel_A_Company", "Duel_B_Company"});
+        if (!bound) { expect(false, bound.error().message); return; }
+        using eawr::assets::object_type_crc;
+        const auto& rules = bound.value().land.duels;
+        expect(rules.size() == 1 && rules.front().types[0] == object_type_crc("Duel_A")
+                && rules.front().types[1] == object_type_crc("Duel_B") && rules.front().range == Fixed::from_integer(50).value()
+                && bound.value().land.companies.size() == 2,
+            "LDU-01: the battle content holds the pair and both heroes");
+    }
+
+    std::vector<std::string> order{"Duel_A", "Duel_B", "Duel_C", "Duel_Odd"};
+    do {
+        const auto force = start({order[0]});
+        const auto offered = menu({order[1], order[2]});
+        const auto placed = start({order[3]});
+        if (!force || !offered || !placed) return;
+        auto merged = *force;
+        eawr::skirmish::merge_land_pad_types(merged, *offered);
+        eawr::skirmish::merge_land_console_types(merged, *placed);
+        expect(merged.land_duels == pairs && refused(merged),
+            "LDU-01: the pairs do not depend on the order of entry: " + order[0] + ", " + order[1] + ", " + order[2] + ", " + order[3]);
+        const auto once = merged;
+        eawr::skirmish::merge_land_pad_types(merged, *offered);
+        expect(merged.land_duels == once.land_duels && merged.unresolved == once.unresolved, "LDU-01: a repeated merge adds nothing");
+    } while (std::next_permutation(order.begin(), order.end()));
 }
 
 // WLEN-57: exercise the two loads and the same optional bindings as a map start.
@@ -3056,6 +3636,89 @@ void land_static_capture_defaults() {
 
 // LE-OCCUPY (WLPA-66): a placed pad's authored collision class and hard extents are read as data for any placed static; an
 // unknown class name leaves the class absent (a mod may author any engine-fixed name, never a new one).
+// LBS-01/02: BASE_SHIELD reads its radius, always-off and power switches with their type defaults; an always-off type and a
+// type without the behaviour bind no shield row; the recovery wait is logical FPS x Base_Shield_Delay_Time. LBS-07/08:
+// AFFECTED_BY_SHIELD reads the penetration particle and binds with the two factors of a crossing unit.
+void land_base_shield_rows() {
+    TempTree tree;
+    auto xml = units_xml("3600", "Unit_Select_Test");
+    xml.insert(xml.rfind("</Objects>"), combat_xml() + R"xml(
+<SpecialStructure Name="Test_Generator"><Behavior>BASE_SHIELD</Behavior>
+  <Land_Model_Name>test_frigate</Land_Model_Name><Tactical_Health>300</Tactical_Health><Collidable_By_Projectile_Living>Yes</Collidable_By_Projectile_Living>
+  <Base_Shield_Radius>740</Base_Shield_Radius><Shield_Requires_Base_Power>No</Shield_Requires_Base_Power>
+</SpecialStructure>
+<SpecialStructure Name="Test_Generator_Plain"><LandBehavior>BASE_SHIELD</LandBehavior>
+  <Land_Model_Name>test_frigate</Land_Model_Name><Tactical_Health>300</Tactical_Health><Collidable_By_Projectile_Living>Yes</Collidable_By_Projectile_Living>
+</SpecialStructure>
+<SpecialStructure Name="Test_Shield_Pad"><Behavior>BASE_SHIELD</Behavior>
+  <Land_Model_Name>test_frigate</Land_Model_Name><Tactical_Health>300</Tactical_Health><Collidable_By_Projectile_Living>Yes</Collidable_By_Projectile_Living>
+  <Base_Shield_Radius>740</Base_Shield_Radius><Base_Shield_Always_Off>Yes</Base_Shield_Always_Off>
+</SpecialStructure>
+<SpecialStructure Name="Test_Crosser"><LandBehavior>AFFECTED_BY_SHIELD</LandBehavior>
+  <Land_Model_Name>test_frigate</Land_Model_Name><Tactical_Health>300</Tactical_Health><Collidable_By_Projectile_Living>Yes</Collidable_By_Projectile_Living>
+  <Base_Shield_Penetration_Particle> Test_Spark </Base_Shield_Penetration_Particle>
+</SpecialStructure>
+)xml");
+    write_fixture(tree.root, xml);
+    write(tree.root / "XML" / "MovementClassTypeDefs.xml",
+        "<MovementClassType><Infantry>Clear | ModSurface</Infantry><ModHover>Clear | Water</ModHover></MovementClassType>");
+    const auto constants = tree.root / "XML" / "GameConstants.xml";
+    respell_file(constants, "Object_Max_Speed_Multiplier_Space", "Object_Max_Speed_Multiplier_Land");
+    respell_file(constants, "Object_Max_Health_Multiplier_Space", "Object_Max_Health_Multiplier_Land");
+    respell_file(constants, "</GameConstants>", "<Base_Shield_Delay_Time>2.5</Base_Shield_Delay_Time>"
+        "<Base_Shield_Speed_Modifier>0.75f</Base_Shield_Speed_Modifier><Base_Shield_Vulnerability_Modifier>1.5f</Base_Shield_Vulnerability_Modifier>"
+        "</GameConstants>");
+    const std::vector<std::string> companies{"Shoot_Infantry_Company"};
+    const auto land = load_types(tree.root, BattleDomain::land, companies,
+        {"Shoot_Wall", "Test_Generator", "Test_Generator_Plain", "Test_Shield_Pad", "Test_Crosser"});
+    if (!land.tables) return;
+    const auto& tables = *land.tables;
+    const auto number = [](const std::int64_t whole) { return Fixed::from_integer(whole).value(); };
+    const auto* generator = tables.find("Test_Generator");
+    const auto* plain = tables.find("Test_Generator_Plain");
+    const auto* pad = tables.find("Test_Shield_Pad");
+    const auto* wall = tables.find("Shoot_Wall");
+    expect(generator && plain && pad && wall, "LBS-01: the shield fixture types load");
+    if (!generator || !plain || !pad || !wall) return;
+    using Shield = eawr::units::UnitType::BaseShield;
+    expect(generator->base_shield == std::optional<Shield>(Shield{number(740), false, false, {}}),
+        "LBS-01: Behavior BASE_SHIELD reads the radius and the power switch");
+    expect(plain->base_shield == std::optional<Shield>(Shield{Fixed{}, false, true, {}}),
+        "LBS-01: LandBehavior BASE_SHIELD with nothing authored keeps radius 0, not always-off, needs power");
+    expect(pad->base_shield && pad->base_shield->always_off && !wall->base_shield,
+        "LBS-01: the always-off switch reads; a type without the behaviour has no shield");
+    std::optional<Fixed> delay;
+    for (const auto& row : tables.constants.scalars) if (row.tag == "Base_Shield_Delay_Time") delay = row.value;
+    expect(delay == Fixed::from_decimal("2.5").value(), "LBS-02: a land load reads the shield recovery wait");
+    const auto* crosser = tables.find("Test_Crosser");
+    expect(crosser && crosser->affected_by_shield && crosser->base_shield_penetration_particle == "Test_Spark"
+            && !generator->affected_by_shield && generator->base_shield_penetration_particle.empty(),
+        "LBS-07/09: LandBehavior AFFECTED_BY_SHIELD reads the penetration particle; a type without it has neither");
+
+    eawr::skirmish::LandContentInputs inputs;
+    inputs.unverified_passability_bits = {{"Clear", 1}, {"ModSurface", 8}, {"Water", 4}};
+    inputs.collision_class_order = {{"Infantry", 7}, {"Vehicle", 9}};
+    inputs.contacts = {100, 5, Fixed{}, Fixed{}};
+    const auto built = eawr::skirmish::build_land_bindings(tables, companies, inputs);
+    expect(static_cast<bool>(built), "LBS-01: the shield fixture binds");
+    if (!built) return;
+    const auto& shields = built.value().land.base_shields;
+    const auto has = [&](const std::string_view id) {
+        return std::any_of(shields.begin(), shields.end(),
+            [&](const auto& row) { return row.type == eawr::assets::object_type_crc(id); });
+    };
+    expect(shields.size() == 2 && has("Test_Generator") && has("Test_Generator_Plain") && !has("Test_Shield_Pad")
+            && std::is_sorted(shields.begin(), shields.end(), [](const auto& a, const auto& b) { return a.type < b.type; })
+            && std::none_of(shields.begin(), shields.end(), [](const auto& row) { return row.dome; }),
+        "LBS-01/05: only types that can rise bind, in type order; a model without a shield mesh has no dome");
+    expect(built.value().land.base_shield_delay_frames == Fixed::from_raw(75 * Fixed::scale),
+        "LBS-02: 2.5 s is 75 logical frames");
+    expect(built.value().land.shield_affected == std::vector<eawr::sim::tactical::TypeId>{eawr::assets::object_type_crc("Test_Crosser")}
+            && built.value().land.base_shield_speed == Fixed::from_decimal("0.75").value()
+            && built.value().land.base_shield_vulnerability == Fixed::from_decimal("1.5").value(),
+        "LBS-07/08: the AFFECTED_BY_SHIELD types bind with the speed and vulnerability factors");
+}
+
 void land_static_pad_collision() {
     TempTree tree;
     auto xml = units_xml("3600", "Unit_Select_Test");
@@ -3241,7 +3904,7 @@ void land_protected_landing_targets() {
         && target->combat.ranged_target_z_adjust == number(5) && target->combat.category_bits == 4 && target->property_bits == 2
         && target->combat.weapons.empty() && contact.mouse_sensitive && !contact.selectable
         && contact.mouse_collide_sphere_radius == number(8) && target->fog.hide_when_fogged && !target->fog.reveals
-        && target->fog.multisample && target->fog.half_extents.x == number(14) && target->fog.box_offset.y == number(3),
+        && target->fog.multisample && target->fog.half_extents.x == number(14) && target->fog.box_offset.y == number(6),
         "LC-51: real geometry, pick flags, masks and visibility inputs survive without arming the transport");
     const auto priority = bound.combat.find_priority_set("Frigate");
     expect(target && priority && *priority == 0 && *priority < target->priorities.size() && !target->priorities[*priority]
@@ -3318,8 +3981,53 @@ void land_capture_influence() {
         "LC-53: static placement does not promote a vehicle host to a garrison structure");
 }
 
+// #13249: a mod authors an empty starting list for every faction. The land start then loads the shared rows and no type,
+// not the pinned space fleet that an empty selection otherwise means.
+void land_start_without_companies() {
+    TempTree tree;
+    auto xml = units_xml("3600", "Unit_Select_Test");
+    xml.insert(xml.rfind("</Objects>"), combat_xml());
+    write_fixture(tree.root, xml);
+    write(tree.root / "XML" / "MovementClassTypeDefs.xml",
+        "<MovementClassType><Infantry>Clear</Infantry><ModHover>Clear | Water</ModHover></MovementClassType>");
+    respell_file(tree.root / "XML" / "GameConstants.xml", "Object_Max_Speed_Multiplier_Space", "Object_Max_Speed_Multiplier_Land");
+    const std::array mounts{eawr::vfs::MountSpec{"base", tree.root, "data", {}}};
+    const auto mounted = eawr::vfs::Vfs::mount(mounts);
+    expect(static_cast<bool>(mounted), "an empty land start: the fixture mounts");
+    if (!mounted) return;
+    const auto catalog = eawr::data::load_catalog(mounted.value(), eawr::data::Profile::foc);
+    expect(static_cast<bool>(catalog), "an empty land start: the catalog loads");
+    if (!catalog) return;
+    const auto assets = models(-40.0F);
+    eawr::units::LoadInput load;
+    load.domain = BattleDomain::land; load.catalog = &catalog.value().catalog; load.filesystem = &mounted.value();
+    load.model = [&](const std::string_view path) -> const eawr::assets::Model* {
+        const auto found = assets.find(std::string(path));
+        return found == assets.end() ? nullptr : &found->second;
+    };
+    eawr::skirmish::LandStartInputs inputs;
+    for (const auto* name : {"Rebel", "Empire"}) {
+        eawr::skirmish::LandFactionStart row;
+        row.faction = name;
+        inputs.factions.push_back(std::move(row));
+    }
+    const auto none = eawr::skirmish::load_land_start_tables(inputs, load);
+    expect(none && none.value().domain == BattleDomain::land && load.types.empty(), "an empty land start loads its tables");
+    if (!none) return;
+    expect(none.value().land_companies.empty() && none.value().units.empty() && none.value().obstacles.empty(),
+        "an empty land start selects no company, unit or obstacle");
+    expect(none.value().land_movement_classes.size() == 2 && eawr::skirmish::land_speed_multiplier(none.value()),
+        "an empty land start still has the movement classes and the land speed scale");
+    expect(eawr::skirmish::authored_land_content_inputs(none.value()).has_value(), "an empty land start has its content gates");
+    inputs.factions.back().forces = {"Shoot_Armor_Company"};
+    const auto one = eawr::skirmish::load_land_start_tables(inputs, load);
+    expect(one && company(one.value(), "Shoot_Armor_Company") && one.value().find("Shoot_Tank"),
+        "one faction's company loads with its member");
+}
+
 void land_companies() {
     land_clearance_rows();
+    land_start_without_companies();
     {
         eawr::units::UnitType briber, target;
         target.tactical_bribe_cost = Fixed::from_integer(400).value();
@@ -3471,6 +4179,11 @@ void land_companies() {
             && prop.scale_factor == Fixed::from_integer(2).value() && !prop.collision_meshes.empty()
             && proxy.collision_bounds == prop.collision_bounds && proxy.scale_factor == prop.scale_factor && proxy.model_present,
             "WLPA-61/64: existing model loader retains XYZ bounds and collision triangles for selected proxy geometry");
+        expect(!prop.flight_bounds && proxy.flight_bounds && proxy.flight_bounds->top >= Fixed::from_integer(24).value()
+            && proxy.flight_bounds->scale == Fixed::from_integer(4).value()
+            && proxy.flight_bounds->half_x == Fixed::from_integer(9).value()
+            && proxy.flight_bounds->half_y == Fixed::from_integer(12).value(),
+            "LR6-16: the avoidance layer uses the building's own model and scale even with a ground proxy");
         eawr::skirmish::LandStaticGate gate; gate.type = "Mod_Bad_Static"; gate.primary_passability = 2;
         const auto& bad = tables.land_static_objects[2];
         expect(bad.width == Fixed{} && !has_row(tables.unresolved, "Mod_Bad_Static", "Obstacle_Width")
@@ -3894,6 +4607,8 @@ void land_companies() {
     land_selection_rows();
     land_reveal_rows();
     land_payload_rows();
+    land_team_mine_identity();
+    land_healing_rows();
     land_cover_rows();
     land_static_reveal_rows();
     land_pad_rows();
@@ -3901,12 +4616,15 @@ void land_companies() {
     land_squad_fire_permissions();
     land_producer_rows();
     land_object_scripts();
+    land_indigenous_spawners();
     land_unique_ground_member();
+    land_duel_pairs();
     land_starting_units();
     land_surface_rows();
     land_company_build_time_fraction();
     land_static_capture_defaults();
     land_static_pad_collision();
+    land_base_shield_rows();
     land_landing_clip_override();
     land_protected_landing_targets();
     land_capture_influence();
@@ -3944,8 +4662,8 @@ void foc_land_companies(eawr::units::LoadInput input) {
     guns("Lancet_Air_Artillery", 2, false, false);
     const auto* hover = tables.find("Lancet_Air_Artillery");
     expect(hover && std::any_of(hover->land_attacks.begin(), hover->land_attacks.end(), [](const auto& attack) {
-        return attack.kind == eawr::sim::tactical::AbilityKind::drain_life && attack.charge_frames != 0 && !attack.beam_effect.empty()
-            && !attack.source_bone.empty() && !attack.activate_sfx.empty();
+        return attack.kind == eawr::sim::tactical::AbilityKind::drain_life && attack.charge_frames != 0 && !attack.look.lightning.empty()
+            && !attack.look.source_bone.empty() && !attack.look.activate_sfx.empty();
     }), "#12905: the installed hover craft keeps its directed drain with its lightning and sound");
     // WLAB-55: a building finds its victim with its weapon scan, so it needs the weapon as well as the drain.
     const auto* node = tables.find("Empire_Offensive_Sensor_Node");
@@ -3957,6 +4675,25 @@ void foc_land_companies(eawr::units::LoadInput input) {
     guns("Gargantuan_Battle_Platform", 6, false, true, true);
     guns("T4B_Tank", 3, true, false);
     guns("Destroyer_Droid", 3, true, false);
+    // LBS-01/05: the stock Empire generator reads radius 740 and its model's hidden dome; the combat profile keeps the dome
+    // apart from the generator's own collision bounds.
+    [&] {
+        auto shield_input = input;
+        shield_input.types = {"E_Ground_Base_Shield"};
+        const auto shields = eawr::units::load_unit_tables(shield_input);
+        expect(static_cast<bool>(shields), "LBS-01: the installed generator loads");
+        if (!shields) return;
+        const auto* generator = shields.value().find("E_Ground_Base_Shield");
+        expect(generator && generator->base_shield && generator->base_shield->radius == Fixed::from_integer(740).value()
+                && !generator->base_shield->always_off && !generator->base_shield->dome.triangles.empty(),
+            "LBS-01/05: the installed generator has radius 740 and a dome");
+        const auto combat = eawr::units::combat_table(shields.value(), eawr::units::ContentErrors::skip_object);
+        const auto* row = combat ? combat.value().find(eawr::assets::object_type_crc("E_Ground_Base_Shield")) : nullptr;
+        expect(row && row->dome && row->dome_bounds && row->dome_bounds->max.x > Fixed::from_integer(700).value()
+                && row->dome_bounds->max.x < Fixed::from_integer(760).value()
+                && (!row->mesh_bounds || row->mesh_bounds->max.x < Fixed::from_integer(100).value()),
+            "LBS-05: the stock dome spans about the shield radius and stays out of the generator's own mesh bounds");
+    }();
     // Keep the all-company closure and refusal count independent of the static structure.
     auto part_input = input;
     part_input.types = {"Gargantuan_Battle_Platform", "U_Ground_Palace", "Lancet_Air_Artillery", "T4B_Tank"};
@@ -4090,6 +4827,30 @@ void foc_land_companies(eawr::units::LoadInput input) {
     }
     const auto* armor = company(tables, "Imperial_Armor_Group");
     expect(armor && armor->members.size() == 4 && armor->max_squad_size == 1U, "LC-04: the stock armor group has four vehicles");
+    // WLAB-83: the Emperor's blast converts infantry and vehicles, Mara Jade's infantry only, both within 100; the vehicles author
+    // their die time and infantry falls back on the engine's.
+    const auto category = [&](const std::string_view name) {
+        for (const auto& value : tables.categories)
+            if (value.name.size() == name.size() && std::equal(name.begin(), name.end(), value.name.begin(),
+                    [](const char x, const char y) { return std::tolower(static_cast<unsigned char>(x)) == std::tolower(static_cast<unsigned char>(y)); }))
+                return value.value;
+        return std::uint64_t{};
+    };
+    const auto* emperor = tables.find("Emperor_Palpatine");
+    const auto* mara = tables.find("Mara_Jade");
+    expect(emperor && emperor->conversion_blast && emperor->conversion_blast->radius == Fixed::from_integer(100).value()
+            && category("Infantry") && category("Vehicle")
+            && emperor->conversion_blast->categories == (category("Infantry") | category("Vehicle"))
+            && mara && mara->conversion_blast && mara->conversion_blast->radius == Fixed::from_integer(100).value()
+            && mara->conversion_blast->categories == category("Infantry"),
+        "WLAB-83: the stock corrupt blasts bind their radius and categories");
+    for (const auto& [id, seconds] : {std::pair{"T2B_Tank", 45}, std::pair{"AT_ST_Walker", 60}}) {
+        const auto* vehicle = tables.find(id);
+        expect(vehicle && vehicle->converted_die_seconds == Fixed::from_integer(seconds).value(),
+            std::string("WLAB-83: stock converted die time of ") + id);
+    }
+    const auto* trooper = tables.find("Squad_Stormtrooper");
+    expect(trooper && !trooper->converted_die_seconds, "WLAB-83: stock infantry authors no converted die time");
 }
 
 } // namespace unit_tables_test_support

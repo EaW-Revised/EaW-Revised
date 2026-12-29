@@ -58,9 +58,44 @@ void generic_hero_labels() {
     }
 }
 
+// HA-03, SOS-34 (#12781): a type has a script of its own only when it authors Execute_Script_On_Type beside Lua_Script. A
+// scripted hero without the tag is no hero candidate by its type, as the type itself, as a squadron's or a company's first unit.
+void hero_type_scripts() {
+    const std::string hero = "<Is_Named_Hero>Yes</Is_Named_Hero><Lua_Script>Mod_Hero_Script</Lua_Script>";
+    auto loaded = load_labels("UniqueUnit", hero, "<Execute_Script_On_Type>Yes</Execute_Script_On_Type>");
+    expect(loaded.tables.has_value(), "HA-03: the scripted hero fixture loads");
+    if (!loaded.tables) return;
+    auto& units = loaded.tables->units;
+    const auto index = [&](const std::string_view id) {
+        return static_cast<std::size_t>(std::find_if(units.begin(), units.end(), [&](const auto& unit) { return unit.id == id; }) - units.begin());
+    };
+    const auto squadron = index("Test_Squadron"), frigate = index("Test_Frigate");
+    expect(squadron < units.size() && !units[squadron].members.empty() && frigate < units.size(), "HA-03: the containers load");
+    if (squadron >= units.size() || units[squadron].members.empty() || frigate >= units.size()) return;
+    for (const auto& [id, tagged] : {std::pair{std::string("Label_Inherits"), false}, std::pair{std::string("Label_Overrides"), true}}) {
+        const auto body = index(id);
+        expect(body < units.size() && units[body].lua_script == "Mod_Hero_Script" && units[body].named_hero, "HA-03: scripted hero " + id);
+        if (body >= units.size()) continue;
+        units[squadron].members.front().craft_index = body;
+        units[frigate].company_members.assign(1, {});
+        units[frigate].company_members.front().type = id;
+        units[frigate].company_members.front().named_hero = true;
+        const auto setup = eawr::skirmish::ai_setup({}, {}, *loaded.tables);
+        for (const std::string& name : {id, std::string("Test_Squadron"), std::string("Test_Frigate")}) {
+            const auto type = std::find_if(setup.content.types.begin(), setup.content.types.end(),
+                [&](const auto& row) { return row.type_id == eawr::assets::object_type_crc(name); });
+            expect(type != setup.content.types.end() && type->hero, "HA-03: " + name + " is a hero with " + id);
+            if (type == setup.content.types.end()) continue;
+            expect(type->hero_candidate == tagged, "HA-03: only Execute_Script_On_Type gives the type of " + name + " a script (" + id + ")");
+            expect(type->hero_object_script, "HA-03: a live " + name + " still answers with its object's script (" + id + ")");
+        }
+    }
+}
+
 } // namespace
 
 void class_labels() {
+    hero_type_scripts();
     object_script_labels();
     generic_hero_labels();
 }

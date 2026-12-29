@@ -24,6 +24,7 @@ import update_manifest  # noqa: E402
 from kit_manifest_cases import KitRepo  # noqa: E402
 
 REPO = "owner-x/private-y"
+LABEL = "0.3.6-preview.0.kit.1"  # what the kit's programs report
 TOP = "eaw-revised-0.3.6c-aaaaaaaa-windows-x64-player"
 FILES = {
     "EAWR.exe": b"exe", "Revised Launcher.exe": b"mods", "eawr_mods_service.exe": b"svc", "eawr_loadcheck.exe": b"load",
@@ -89,14 +90,15 @@ class PublishKitTests(unittest.TestCase):
         self.out.mkdir()
         self.zip = self.make_kit()
 
-    def make_kit(self, name=TOP, release_version="0.3.6", mode="kit", extra=()):
+    def make_kit(self, name=TOP, release_version="0.3.6", mode="kit", extra=(), label=LABEL, reported=None):
         zip_path = self.out / (name + ".zip")
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as archive:
-            for entry, data in [*FILES.items(), *extra]:
+            programs = {**FILES, "eawr_mods_service.exe": f"svc {reported or label}+{self.repo.kit}+gcsync2".encode()}
+            for entry, data in [*programs.items(), *extra]:
                 archive.writestr(f"{name}/{entry}", data)
         digest = hashlib.sha256(zip_path.read_bytes()).hexdigest()
         plan = self.repo.plan()
-        plan["version"]["release_version"] = release_version
+        plan["version"].update(release_version=release_version, label=label)
         manifest = kit_manifest.new_manifest(plan, mode=mode)
         kit_manifest.add_host(manifest, {"host": "h", "received_from": "log", "outputs": [
             {"name": zip_path.name, "size": zip_path.stat().st_size, "sha256": digest}]})
@@ -126,7 +128,7 @@ class PublishKitTests(unittest.TestCase):
         self.assertEqual((code, err), (0, ""), out)
         self.assertEqual(len(fake.writes), 1)
         args = list(fake.writes[0])
-        self.assertEqual(args[:3], ["release", "create", "kit-0.3.6-kit.1"])
+        self.assertEqual(args[:3], ["release", "create", "kit-" + LABEL])
         self.assertIn("--latest=false", args)
         self.assertNotIn("--prerelease", args)
         self.assertNotIn("--draft", args)
@@ -134,7 +136,7 @@ class PublishKitTests(unittest.TestCase):
         self.assertEqual(args[args.index("--repo") + 1], REPO)
         assets = [pathlib.Path(a).name for a in args[3:6]]
         self.assertEqual(assets, [self.zip.name, "update-manifest.json", "SHA256SUMS"])
-        self.assertIn(f"https://github.com/{REPO}/releases/tag/kit-0.3.6-kit.1", out)
+        self.assertIn(f"https://github.com/{REPO}/releases/tag/kit-" + LABEL, out)
 
     def test_staged_manifest_is_a_valid_private_manifest_for_the_zip(self):
         seen = {}
@@ -150,15 +152,15 @@ class PublishKitTests(unittest.TestCase):
         code, _, err = self.run_cli(fake, "--kit", str(self.zip))
         self.assertEqual(code, 0, err)
         manifest = json.loads(seen["manifest"])
-        update_manifest.validate(manifest, expected_tag="kit-0.3.6-kit.1", expected_channel="private")
-        self.assertEqual((manifest["tag"], manifest["version"], manifest["channel"]), ("kit-0.3.6-kit.1", "0.3.6-kit.1", "private"))
+        update_manifest.validate(manifest, expected_tag="kit-" + LABEL, expected_channel="private")
+        self.assertEqual((manifest["tag"], manifest["version"], manifest["channel"]), ("kit-" + LABEL, LABEL, "private"))
         self.assertEqual(manifest["build_id"], self.repo.kit)
         zip_hash = hashlib.sha256(seen["zip"]).hexdigest()
         self.assertEqual(manifest["archive"], {"name": self.zip.name, "size": len(seen["zip"]), "sha256": zip_hash})
         self.assertEqual({f["path"] for f in manifest["files"]}, set(FILES))
         sums = seen["sums"].decode().splitlines()
         self.assertEqual(sums, [f"{zip_hash}  {self.zip.name}", f"{hashlib.sha256(seen['manifest']).hexdigest()}  update-manifest.json"])
-        self.assertIn("Private test kit 0.3.6-kit.1", seen["notes"].decode())
+        self.assertIn("Private test kit " + LABEL, seen["notes"].decode())
 
     def test_release_body_and_manifest_notes_carry_the_changelog(self):
         notes = self.root / "changes.md"
@@ -199,34 +201,53 @@ class PublishKitTests(unittest.TestCase):
         folder.mkdir()
         code, out, err = self.run_cli(self.fake(), "--kit", str(folder), "--dry-run")
         self.assertEqual(code, 0, err)
-        self.assertIn("kit-0.3.6-kit.1", out)
+        self.assertIn("kit-" + LABEL, out)
 
     # --- the tag ------------------------------------------------------------------------------------------------
 
-    def test_next_free_number_counts_releases_drafts_and_bare_tags_of_that_version_only(self):
-        fake = self.fake(releases=["kit-0.3.6-kit.1", "kit-0.3.6-kit.3", "kit-0.3.5-kit.9", "v0.3.6", "kit-0.3.6-kit.x"],
-                         tags=["kit-0.3.6-kit.4", "kit-0.3.60-kit.7"])
-        code, out, err = self.run_cli(fake, "--kit", str(self.zip), "--dry-run")
+    def test_the_version_is_the_label_the_kit_reports_and_ranks_above_the_published_kits(self):
+        self.zip = self.make_kit(label="0.3.6-preview.2.kit.7")
+        older = ["kit-0.3.6-preview.2.kit.6", "kit-0.3.6-kit.9", "kit-0.3.5-preview.9.kit.9", "v0.3.6", "kit-0.3.6-kit.x"]
+        code, out, err = self.run_cli(self.fake(releases=older, tags=["kit-0.3.60-preview.9.kit.7"]), "--kit", str(self.zip), "--dry-run")
         self.assertEqual(code, 0, err)
-        self.assertIn("tag      kit-0.3.6-kit.5 ", out)
+        self.assertIn("tag      kit-0.3.6-preview.2.kit.7 ", out)
+        for newer in ("0.3.6-preview.2.kit.10", "0.3.6-preview.3.kit.8"):
+            with self.subTest(newer=newer):
+                fake = self.fake(releases=[*older, "kit-" + newer])
+                code, _, err = self.run_cli(fake, "--kit", str(self.zip))
+                self.assertEqual(code, 3)
+                self.assertIn(f"kit {newer} is already published and ranks above", err)
+                self.assertEqual(fake.writes, [])
 
-    def test_first_kit_of_a_version_is_number_one(self):
+    def test_a_kit_that_reports_a_plain_version_is_refused_before_github_is_touched(self):
+        for label, reported, message in (("0.3.6", None, "is refused: a kit is"), ("0.3.6-kit.6", None, "is refused: a kit is"),
+                                         (LABEL, "0.3.6", "calls itself 0.3.6, not " + LABEL),
+                                         (LABEL, "none", "no program names its build")):
+            with self.subTest(label=label, reported=reported):
+                self.zip = self.make_kit(label=label, reported=reported)
+                fake = self.fake()
+                code, _, err = self.run_cli(fake, "--kit", str(self.zip))
+                self.assertEqual(code, 3)
+                self.assertIn(message, err)
+                self.assertEqual(fake.calls, [])
+
+    def test_a_kit_of_another_version_does_not_count(self):
         code, out, _ = self.run_cli(self.fake(releases=["kit-0.3.5-kit.2"]), "--kit", str(self.zip), "--dry-run")
         self.assertEqual(code, 0)
-        self.assertIn("kit-0.3.6-kit.1", out)
+        self.assertIn("kit-" + LABEL, out)
 
     def test_existing_tag_is_refused(self):
-        fake = self.fake(tags=["kit-0.3.6-kit.2"])
-        code, _, err = self.run_cli(fake, "--kit", str(self.zip), "--number", "2")
+        fake = self.fake(tags=["kit-" + LABEL])
+        code, _, err = self.run_cli(fake, "--kit", str(self.zip))
         self.assertEqual(code, 3)
         self.assertIn("already exists", err)
         self.assertEqual(fake.writes, [])
 
     def test_existing_release_tag_is_refused_even_when_listing_missed_it(self):
         fake = self.fake()
-        fake.tags.add("kit-0.3.6-kit.1")  # appears only to the ref lookup, not the listing
+        fake.tags.add("kit-" + LABEL)  # appears only to the ref lookup, not the listing
         original = publish_kit.existing_tags
-        with patch.object(publish_kit, "existing_tags", lambda repo: original(repo) - {"kit-0.3.6-kit.1"}):
+        with patch.object(publish_kit, "existing_tags", lambda repo: original(repo) - {"kit-" + LABEL}):
             code, _, err = self.run_cli(fake, "--kit", str(self.zip))
         self.assertEqual(code, 3)
         self.assertIn("already exists", err)
@@ -278,20 +299,17 @@ class PublishKitTests(unittest.TestCase):
         self.assertEqual(code, 3)
         self.assertTrue("only owner test kits" in err or "does not describe" in err, err)
 
-    def test_unknown_release_version_needs_the_override(self):
+    def test_unknown_release_version_is_refused(self):
         self.zip = self.make_kit(release_version=None)
         code, _, err = self.run_cli(self.fake(), "--kit", str(self.zip))
         self.assertEqual(code, 3)
-        self.assertIn("--release-version", err)
-        code, out, _ = self.run_cli(self.fake(), "--kit", str(self.zip), "--release-version", "0.3.7", "--dry-run")
-        self.assertEqual(code, 0)
-        self.assertIn("kit-0.3.7-kit.1", out)
+        self.assertIn("release version is unknown", err)
 
     def test_a_hotfix_kit_is_numbered_on_its_four_part_version(self):
-        self.zip = self.make_kit(release_version="0.3.6.1")
+        self.zip = self.make_kit(release_version="0.3.6.1", label="0.3.6.1-preview.0.kit.1")
         code, out, err = self.run_cli(self.fake(), "--kit", str(self.zip), "--dry-run")
         self.assertEqual(code, 0, err)
-        self.assertIn("kit-0.3.6.1-kit.1", out)
+        self.assertIn("kit-0.3.6.1-preview.0.kit.1", out)
 
     def test_unpushed_kit_commit_targets_its_base_or_refuses(self):
         fake = self.fake(commits={self.repo.base})
@@ -328,7 +346,6 @@ class PublishKitTests(unittest.TestCase):
         self.assertEqual(fake.writes, [])
 
     def test_bad_arguments(self):
-        self.assertEqual(self.run_cli(self.fake(), "--kit", str(self.zip), "--number", "0")[0], 2)
         self.assertEqual(self.run_cli(self.fake(), "--kit", str(self.zip), "--target", "abc")[0], 2)
         self.assertEqual(self.run_cli(self.fake(), "--kit", str(self.zip), "--notes", str(self.root / "none.md"))[0], 2)
         code, _, err = self.run_cli(self.fake(), "--kit", str(self.root / "missing.zip"))
@@ -345,7 +362,7 @@ class PublishKitTests(unittest.TestCase):
         self.assertTrue(all(call[0] in ("api", "repo") for call in fake.calls), fake.calls)
         self.assertIn("DRY RUN: nothing was created", out)
         command = next(line for line in out.splitlines() if line.startswith("command  gh "))
-        for expected in ("release create kit-0.3.6-kit.1", self.zip.name, str(work / "update-manifest.json"), str(work / "SHA256SUMS"),
+        for expected in ("release create kit-" + LABEL, self.zip.name, str(work / "update-manifest.json"), str(work / "SHA256SUMS"),
                          f"--repo {REPO}", f"--target {self.repo.kit}", "--latest=false"):
             self.assertIn(expected, command)
         self.assertTrue((work / "update-manifest.json").is_file())
@@ -377,7 +394,7 @@ class PublishKitTests(unittest.TestCase):
         self.assertEqual(code, 5)
         self.assertIn("draft", err)
         self.assertIn("pre-release", err)
-        self.assertIn("releases/tag/kit-0.3.6-kit.1", out)
+        self.assertIn("releases/tag/kit-" + LABEL, out)
 
     def test_repo_name_is_an_argument_or_environment_never_source(self):
         fake = self.fake()

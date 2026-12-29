@@ -23,6 +23,7 @@
 #include "skirmish_prepare.hpp"
 #include "skirmish_early_prepare.hpp"
 #include "lobby_early_prepare.hpp"
+#include "viewer_log_path.hpp"
 #include "eawr/checkpoint/checkpoint.hpp"
 #include "eawr/core/build_identity.hpp"
 #include "eawr/net/galactic_lobby.hpp"
@@ -340,7 +341,7 @@ void ViewerHost::start_saved_battle() {
         if (front_end_) { front_end_->return_to_main_menu(); front_end_->show_refusal(message, presentation::ui::saved_battle_refusal_headline); }
         else skirmish_setup_->show_refusal(message, presentation::ui::saved_battle_refusal_headline);
     } else {
-        UtilityFunctions::print("EAWR skirmish battle restored from ", String::utf8(ViewerPath::utf8(saved.path).c_str()));
+        UtilityFunctions::print("EAWR skirmish battle restored from ", viewer_log_path(ViewerPath::utf8(saved.path)));
     }
 }
 
@@ -436,6 +437,7 @@ void ViewerHost::_process(const double delta) {
     cover_dock();
     fit_settled_window();
     if (console_ != nullptr) console_->poll_notices(); // #9969: a queued console command the battle refused later
+    log_mounted_mods_progress();
     if (startup_splash_pending_) {
         if (startup_splash_frames_++ == 0) return;
         try {
@@ -448,7 +450,7 @@ void ViewerHost::_process(const double delta) {
         } catch (const std::exception& error) {
             status_message_ = std::string("Viewer startup failed: ") + error.what() +
                 ". Check read permissions for this account and verify or repair the FoC installation.";
-            UtilityFunctions::printerr(String::utf8(status_message_.c_str()));
+            UtilityFunctions::printerr(viewer_log_text(status_message_));
             static_cast<void>(write_report("failed"));
             stop(2);
         }
@@ -600,7 +602,7 @@ void ViewerHost::process_campaign_frame(const double delta) {
             // #4039: a failed campaign says why, or the log stops at the host teardown.
             const std::string reason = galactic_mode_->failure();
             UtilityFunctions::printerr("EAWR galactic mode ended with exit code ", *exit_code, ": ",
-                String::utf8(reason.c_str()));
+                viewer_log_text(reason));
             // #9636: not the end of the program: the player returns to the menu with the error code shown.
             // The log above has the full reason; the notice shows it without a path of the player's machine (#12200).
             if (return_failed_campaign(galactic_mode_->failure_notice())) return;
@@ -647,7 +649,7 @@ void ViewerHost::process_battle_frame(const double delta) {
                 const auto path = options_->capture_path.parent_path() / (options_->capture_path.stem().string() + ".battle.png");
                 const auto image = get_viewport()->get_texture()->get_image();
                 if (image.is_null() || image->save_png(String::utf8(ViewerPath::utf8(path).c_str())) != OK) {
-                    UtilityFunctions::printerr("EAWR LAN result capture failed: ", String::utf8(ViewerPath::utf8(path).c_str()));
+                    UtilityFunctions::printerr("EAWR LAN result capture failed: ", viewer_log_path(ViewerPath::utf8(path)));
                     stop(2); return;
                 }
             }

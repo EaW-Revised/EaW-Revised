@@ -46,6 +46,8 @@ session_detail::Tick::Tick(TacticalSession& session, Impl* impl, const Partition
       pending_starbases_(impl->starbases), pending_domination_(impl->land ? impl->land->domination : std::nullopt),
       pending_outcome_(impl->outcome),
       objects_off_(prior.objects_off), cease_fire_(prior.cease_fire),
+      instant_recharge_(impl->console_switch_players(prior.instant_recharge, impl->completed_tick)),
+      instant_build_(impl->console_switch_players(prior.instant_build, impl->completed_tick)),
       pending_retreat_(impl->retreat_state), pending_midbattle_solve_(impl->midbattle_solve),
       pending_rng_(impl->rng_state),
       manual_clocks_(impl->manual_clocks), special_weapons_(impl->special_weapons),

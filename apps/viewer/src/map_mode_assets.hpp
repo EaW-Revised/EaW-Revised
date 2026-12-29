@@ -238,6 +238,10 @@ public:
         const scene::Scene& scene);
     // Advances the clock to presentation tick `tick`: every sample due steps, the frame uploads once (map_owner_frame).
     [[nodiscard]] bool advance_to(std::uint32_t tick, const particles::CameraFrame& camera);
+    // WLEN-44: the scene's wind disturbances of the latest game frame (particle owners read them as they step).
+    [[nodiscard]] core::Result<void> set_wind_disturbances(const std::span<const particles::WindDisturbance> disturbances) {
+        return registry_->set_wind_disturbances(disturbances);
+    }
     // Bump-mapped emitters are lit by the scene's sun and fill, as the
     // renderer's bump hull adapters are (#238).
     void follow_lighting(const GodotRenderer& renderer);
@@ -262,6 +266,7 @@ public:
     // A view on the real-time clock: the steps of effects out of view are spread over the samples (PS-38). A capture
     // counts its frames and keeps the original's timing, so its pictures stay what they were.
     void set_real_time(const bool real_time) { registry_->set_spread_hidden_steps(real_time); }
+    void set_ground(std::shared_ptr<const particles::GroundTrace> ground) { registry_->set_ground(std::move(ground)); }
     // The pool the effects without a clip owner are stepped and built on; the calling thread uploads, in map order.
     void set_workers(const particles::StepExecutor* const workers) noexcept {
         registry_->set_executor(workers);

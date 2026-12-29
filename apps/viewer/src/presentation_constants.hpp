@@ -153,6 +153,13 @@ inline OrderFlash load_order_flash(const vfs::Vfs& filesystem) {
     return {read<1>(root, "GUI_Flash_Level", {3.0F})[0], // xml-fallback: GUI_Flash_Level; load: apps/viewer/src/presentation_constants.hpp#load_order_flash
             read<1, double>(root, "GUI_Rapid_Flash_Duration", {0.1})[0]}; // xml-fallback: GUI_Rapid_Flash_Duration; load: apps/viewer/src/presentation_constants.hpp#load_order_flash
 }
+// WLAN-15: seconds a land presence record lasts.
+inline double load_presence_relaxation(const vfs::Vfs& filesystem) {
+    auto document = data::load_document(filesystem, "data/xml/gameconstants.xml");
+    if (!document) diagnostic("gameconstants.xml", core::format_diagnostic(document.error()));
+    const auto* root = document ? &document.value() : nullptr;
+    return read<1, double>(root, "Unit_Presence_Relaxation_Time", {5.0})[0]; // xml-fallback: Unit_Presence_Relaxation_Time; load: apps/viewer/src/presentation_constants.hpp#load_presence_relaxation
+}
 // WU-61: one comfort control for the stock hull peak; the original peaks at 4x.
 inline constexpr double order_flash_peak_multiplier = 2.0;
 

@@ -41,7 +41,7 @@ struct KeyRoute {
 };
 
 struct KeyState {
-    bool enabled{true};              // Options > Tweaks "Developer console"
+    bool enabled{true};              // false only in a run started with --eawr-debug-console=off
     bool open{};
     bool text_focus_elsewhere{};     // another edit box (a save name, a chat line) has keyboard focus
 };

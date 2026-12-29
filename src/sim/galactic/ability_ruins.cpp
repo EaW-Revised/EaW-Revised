@@ -130,7 +130,7 @@ core::Result<void> GalacticSession::Impl::execute_planet_ruins(const RuinsPlan& 
     // WGCH-141: canonical loss and hero scheduling for landed transports (reverse order), via the shared owner.
     for (const auto& loss : plan.losses) {
         auto lost = ability_consumption_handler(loss);
-        if (!lost) { failed = true; return lost; }
+        if (!lost) { stop(lost.error()); return lost; }
     }
     // WGCH-142: ground special structures leave first, with their planetary influence; ruins supplies no final-blow player.
     std::vector<EntityId> detached(plan.landed.begin(), plan.landed.end());
@@ -160,7 +160,7 @@ core::Result<void> GalacticSession::Impl::execute_planet_ruins(const RuinsPlan& 
     }
     if (old != corruption_fixture::Type::none) {
         auto cleaned = apply_corruption_completion(planet, old, corruption_fixture::Type::none);
-        if (!cleaned) { failed = true; return cleaned; }
+        if (!cleaned) { stop(cleaned.error()); return cleaned; }
     }
     // Observer facts and sources follow the same ordered commit; the observer owner remains the refresh authority.
     if (observer) {
@@ -199,14 +199,14 @@ core::Result<void> GalacticSession::Impl::execute_planet_ruins(const RuinsPlan& 
             invalidate_income_inputs();
         }
     }
-    if (auto refreshed = refresh_planet_technology_price(planet, false, true); !refreshed) { failed = true; return refreshed; }
+    if (auto refreshed = refresh_planet_technology_price(planet, false, true); !refreshed) { stop(refreshed.error()); return refreshed; }
     population_stale = true;
     ++income_control_generation; // the ruined flag selects the base value read by cached contributions
     invalidate_observer_projection();
     reconcile_income_source_order();
     refresh_snapshot();
     auto delivered = deliver_actor_changes();
-    if (!delivered) failed = true;
+    if (!delivered) stop(delivered.error());
     return delivered;
 }
 

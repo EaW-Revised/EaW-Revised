@@ -1089,9 +1089,26 @@ std::vector<LiveSessionView::LandDeployRing> LiveSessionView::land_deploy_rings(
         if (point == nullptr || point->enabling_radius.raw() <= 0 || !is_ally_of_local(instance.owner)) continue;
         rings.push_back({static_cast<double>(instance.fixed_transform.rows[0][3].raw()) / scale,
             static_cast<double>(instance.fixed_transform.rows[1][3].raw()) / scale,
-            static_cast<double>(point->enabling_radius.raw()) / scale});
+            static_cast<double>(point->enabling_radius.raw()) / scale, instance.type_id});
     }
     return rings;
+}
+
+std::vector<std::pair<tactical::TypeId, std::string>> LiveSessionView::land_deploy_types() const {
+    std::vector<std::pair<tactical::TypeId, std::string>> types;
+    if (!land_content_) return types;
+    for (const auto& point : land_content_->land.reinforcement.points)
+        types.emplace_back(point.type, std::string(unit_type_name(point.type)));
+    return types;
+}
+
+bool LiveSessionView::local_player_retreating() const {
+    const auto& latest = battle_frame_.latest;
+    if (!latest) return false;
+    const auto views = latest->retreat_views();
+    return std::any_of(views.begin(), views.end(), [this](const tactical::RetreatView& view) {
+        return view.state.phase != tactical::RetreatPhase::idle && view.state.player == player_;
+    });
 }
 
 std::size_t LiveSessionView::pending_reinforcements() const {

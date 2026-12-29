@@ -8,6 +8,7 @@
 #include "eawr/presentation/ui/command_sink.hpp"
 #include "eawr/presentation/ui/pads.hpp"
 #include "eawr/presentation/ui/ability_buttons.hpp"
+#include "eawr/sim/tactical/land_session.hpp"
 #include "ui_test_support.hpp"
 
 #include <array>
@@ -406,6 +407,28 @@ void test_land_drop_population() {
     const auto fractional = ui::land_pool_population(ledger, 2, 3, sim::math::Fixed::from_ratio(1, 2).value());
     expect(fractional.displayed == 3 && fractional.for_slots == 1,
         "a nonzero survivor threshold leaves admission to the land check");
+}
+
+// LC-46..48, SND-39: the "no more room" line follows the points held, not the cap of the start.
+void test_land_population_ceiling() {
+    tactical::LandReinforcementRules rules;
+    rules.base_capacity = 4;
+    rules.capacities = {{7, 3}, {9, 5}};
+    std::vector<tactical::TacticalInstance> units(4);
+    const auto place = [&](const std::size_t index, const tactical::TypeId type, const tactical::PlayerId owner) {
+        units[index].type_id = type;
+        units[index].owner = owner;
+    };
+    place(0, 7, 1); place(1, 9, 2); place(2, 8, 1); place(3, 7, 3);
+    const auto own = [](const tactical::PlayerId owner) { return owner == 1; };
+    const auto team = [](const tactical::PlayerId owner) { return owner != 2; };
+    expect(ui::land_population_ceiling(rules, units, 20, own) == 7, "a held point adds its capacity to the base");
+    expect(ui::land_population_ceiling(rules, units, 20, team) == 10, "an ally's point counts where the caller lets it");
+    expect(ui::land_population_ceiling(rules, units, 6, own) == 6, "the faction curve stays the ceiling");
+    place(1, 9, 1);
+    expect(ui::land_population_ceiling(rules, units, 20, own) == 12, "a captured point raises the ceiling at once");
+    units[1].durability.emplace();
+    expect(ui::land_population_ceiling(rules, units, 20, own) == 7, "a destroyed object grants nothing");
 }
 
 void test_campaign_pool() {
@@ -816,6 +839,7 @@ int main() {
     test_pool();
     test_pending_drop_retry();
     test_land_drop_population();
+    test_land_population_ceiling();
     test_campaign_pool();
     test_texts();
     test_retained_hover_work();

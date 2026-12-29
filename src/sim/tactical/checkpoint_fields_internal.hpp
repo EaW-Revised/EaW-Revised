@@ -47,6 +47,7 @@ template <> struct Fields<session_detail::Sighting> {
 template <> struct Fields<ArrivalState> {
     template <class A, class T> static void apply(A& a, T& v) {
         a(v.frame, v.exit, v.direction, v.scripted);
+        if (a.arrival_holds) a(v.hold);
     }
 };
 
@@ -116,6 +117,7 @@ template <> struct Fields<CombatState> {
     template <class A, class T> static void apply(A& a, T& v) {
         a(v.attack_target, v.direct, v.attack_hardpoint, v.next_scan_frame, v.weapons);
         if (a.fire_handoffs) a(v.handed_target, v.handed_hardpoint, v.formationless);
+        if (a.ordered_handoffs) a(v.ordered_split, v.ordered_target, v.ordered_hardpoint);
     }
 };
 
@@ -215,9 +217,18 @@ template <> struct Fields<FlightState> {
     }
 };
 
+template <> struct Fields<SpaceMovementRules> {
+    template <class A, class T> static void apply(A& a, T& v) {
+        a(v.route_box, v.parking_room, v.parking_hull_factor, v.parking_turning_factor, v.keep_formation,
+            v.no_group_dodging, v.formation_turns, v.arrive_together, v.slow_only_while_turning,
+            v.minimum_turning_speed, v.scatter_factor);
+    }
+};
+
 template <> struct Fields<Footprint> {
     template <class A, class T> static void apply(A& a, T& v) {
         a(v.type_id, v.layer, v.x_extent, v.y_extent, v.radius, v.obstacle, v.asteroid_field, v.ion_storm, v.nebula, v.impassable_asteroid, v.obstacle_offset, v.asteroid_damage, v.locomotor);
+        if (a.space_fleet_grouping) a(v.hull_sweep, v.parking_room);
     }
 };
 
@@ -297,6 +308,7 @@ template <> struct Fields<math::Mat3x4> {
 template <> struct Fields<MotionProfile> {
     template <class A, class T> static void apply(A& a, T& v) {
         a(v.type_id, v.max_speed, v.acceleration, v.deceleration, v.rate_of_turn, v.turn_in_place_slowdown, v.roll_rate, v.bank_angle);
+        if (a.space_fleet_grouping) a(v.turning_floor);
     }
 };
 
@@ -570,6 +582,7 @@ template <> struct Fields<StarbaseEntry> {
 template <> struct Fields<TrackedLeaf> {
     template <class A, class T> static void apply(A& a, T& v) {
         a(v.entity, v.start, v.end, v.facing, v.x_extent, v.y_extent, v.reach, v.collision);
+        if (a.space_fleet_grouping) a(v.parking_room);
     }
 };
 
@@ -622,7 +635,8 @@ template <> struct Fields<Mc30Script> {
 };
 
 template <> struct Fields<WeaponState::TurretState> {
-    template <class A, class T> static void apply(A& a, T& v) { a(v.target, v.yaw, v.pitch, v.desired_yaw, v.desired_pitch, v.ready, v.rest_started_frame, v.returning_to_rest); }
+    template <class A, class T> static void apply(A& a, T& v) { a(v.target, v.yaw, v.pitch, v.desired_yaw, v.desired_pitch, v.ready, v.rest_started_frame, v.returning_to_rest);
+        if (a.turret_power_ups) a(v.power_up_left); }
 };
 
 template <> struct Fields<MovePayload> {
@@ -637,7 +651,15 @@ template <> struct Fields<session_detail::Waypoint> {
 };
 
 template <> struct Fields<session_detail::WaypointRoute> {
-    template <class A, class T> static void apply(A& a, T& v) { a(v.coordinator, v.points, v.active); }
+    static bool has_fleet(const session_detail::WaypointRoute& route) { return route.fleet.has_value(); }
+
+    template <class A, class T> static void apply(A& a, T& v) {
+        a(v.coordinator, v.points, v.active);
+        if (a.space_fleet_grouping) {
+            a(v.fleet);
+            if (has_fleet(v)) a(v.fleet_offset, v.fleet_heading, v.fleet_pacing);
+        }
+    }
 };
 
 template <> struct Fields<DepartureControl> {

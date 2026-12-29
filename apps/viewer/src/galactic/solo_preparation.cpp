@@ -26,8 +26,8 @@ campaign::CampaignCustomOptions solo_custom_options(const presentation::ui::Camp
 bool SoloRequest::same(const SoloRequest& other) const noexcept {
     const bool economy_equal = economy.has_value() == other.economy.has_value()
         && (!economy || *economy == *other.economy);
-    return content == other.content && campaign == other.campaign && difficulty_level == other.difficulty_level && economy_equal
-        && seat == other.seat && coop_preview == other.coop_preview && debug_spawn_types == other.debug_spawn_types
+    return space_fleet_grouping == other.space_fleet_grouping && content == other.content && campaign == other.campaign && difficulty_level == other.difficulty_level && economy_equal
+        && seat == other.seat && coop_preview == other.coop_preview
         && native_ai == other.native_ai && all_ai == other.all_ai && fixed_run == other.fixed_run
         && requested_seed == other.requested_seed;
 }
@@ -71,7 +71,8 @@ std::optional<SoloPrepared> prepare_solo_campaign(const SoloRequest& request, co
     if (!scene || dropped()) return std::nullopt;
     auto snapshot = std::move(scene.value().snapshot);
     campaign::CampaignSetupOptions options;
-    options.debug_spawn_types = request.debug_spawn_types;
+    options.space_fleet_grouping = request.space_fleet_grouping;
+    options.debug_spawn_types = true; // as GalacticMode sets it: the console is always there
     options.seed = galactic_view::local_campaign_seed({std::nullopt, request.requested_seed, request.all_ai, request.fixed_run},
         [] { return net::draw_galactic_session_seed(); });
     if (request.economy) options.custom = solo_custom_options(*request.economy);

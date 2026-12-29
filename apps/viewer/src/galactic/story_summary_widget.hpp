@@ -2,6 +2,7 @@
 #include "galactic_mode.hpp"
 #include "ui/dialog_builder.hpp"
 #include "eawr/data/ui/text_database.hpp"
+#include "eawr/platform/live_story_feed.hpp"
 #include "eawr/presentation/ui/story_summary.hpp"
 #include "eawr/sim/galactic/story_goals.hpp"
 
@@ -36,11 +37,15 @@ public:
     [[nodiscard]] bool holds_galactic_pause() const noexcept { return model_.holds_galactic_pause(); }
     [[nodiscard]] const presentation::ui::StorySummary& model() const noexcept { return model_; }
     [[nodiscard]] std::string report_json() const;
-    // A new or loaded session: forget the goals, the viewed marks and the feed position; the window itself stays built.
+    static constexpr const char* story_button = "b_story_arc_g"; // the galactic command bar's story button
+    // State::read_story_feed: the snapshot before its first row, then every row in feed order. feed_row is true for a quiet
+    // mission that found the window closed at that row: the story button then flashes.
+    void feed_started(const platform::LiveStoryPresentations& published);
+    [[nodiscard]] bool feed_row(GalacticMode::State&, const platform::LiveStoryPresentation& row, bool incomplete);
+    // A new or loaded session: forget the goals and the viewed marks; the window itself stays built.
     void reset();
 
 private:
-    void feed(GalacticMode::State&);
     void rebuild(GalacticMode::State&);
     void refresh(GalacticMode::State&);
     void refresh_recap(); // the header and the recap list from the playback
@@ -54,7 +59,7 @@ private:
     [[nodiscard]] std::optional<presentation::ui::StoryChapterText> chapter_of(GalacticMode::State&, const presentation::ui::StoryGoalRow&);
     presentation::ui::StorySummary model_;
     GalacticMode::State* state_{}; // set by service(); close() raises the closing story event through it
-    std::uint64_t cursor_{}, drawn_{};
+    std::uint64_t drawn_{};
     // WST-58: the local faction's Default_Transmission_Message key and SFXEvent_Mission_Added event, read once.
     std::optional<std::pair<std::string, std::string>> transmission_;
     void announce_transmission(GalacticMode::State& state, bool sound);

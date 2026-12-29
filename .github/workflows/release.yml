@@ -164,9 +164,9 @@ jobs:
           brew install ninja
           python -m pip install -r requirements-dev.txt
           test "$(uname -m)" = arm64
-          if [[ -f tools/release/kit-label.txt ]]; then
-            echo "EAWR_KIT_LABEL=$(head -n 1 tools/release/kit-label.txt | LC_ALL=C tr -cd 'A-Za-z0-9._-')" >> "$GITHUB_ENV"
-          fi
+          # The build reports its label as its version. The public tag holds no kit-label.txt, so the label is the tag.
+          [[ "$TAG" =~ ^v[0-9A-Za-z._-]{1,32}$ ]]
+          echo "EAWR_KIT_LABEL=${TAG#v}" >> "$GITHUB_ENV"
 
       # Apple's compiler throughout: a player's Mac has no Homebrew libraries.
       - name: Build the extension, the launcher and the mods service

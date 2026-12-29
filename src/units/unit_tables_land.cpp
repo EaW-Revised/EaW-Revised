@@ -13,6 +13,16 @@
 
 namespace eawr::units::unit_tables_detail {
 
+// A behaviour in the object's land or shared behaviour list.
+bool land_behavior(Object& object, const std::string_view behavior) {
+    for (const auto tag : {"LandBehavior", "Behavior"}) {
+        for (const auto& name : tokens(object.text(tag))) {
+            if (iequals(name, behavior)) return true;
+        }
+    }
+    return false;
+}
+
 namespace {
 
 // LR13-17, LR5-09: the first variant of a model's clip of one type (MOVESTART, LAND, TAKEOFF), `<directory>/<model stem or anim override stem>_movestart_00.ala` (the naming
@@ -32,15 +42,6 @@ std::string clip_path(const std::string& model, std::string_view anim_override, 
     return directory + base + "_" + std::string(type) + "_00.ala";
 }
 
-// The engine's object classes (schema names, not data names) that make a land object a structure.
-bool structure_class(const std::string_view xml_type) {
-    for (const auto name : {"GroundStructure", "GroundBase", "GroundBuildable", "SpecialStructure",
-                            "SecondaryStructure", "TechBuilding"}) {
-        if (iequals(xml_type, name)) return true;
-    }
-    return false;
-}
-
 // LC-08: the authored movement classes. Infantry has its own; the other ground classes move vehicles.
 bool vehicle_movement_class(const std::string_view movement_class) {
     for (const auto name : {"Wheeled", "Tracked", "Walker", "Hover", "LargeWalker"}) {
@@ -51,7 +52,7 @@ bool vehicle_movement_class(const std::string_view movement_class) {
 
 LandObjectKind land_kind(const std::string_view xml_type, const bool hero, const std::string_view movement_class) {
     if (hero || iequals(xml_type, "HeroUnit") || iequals(xml_type, "GenericHeroUnit")) return LandObjectKind::hero;
-    if (structure_class(xml_type)) return LandObjectKind::structure;
+    if (detail::land_structure_class(xml_type)) return LandObjectKind::structure;
     if (iequals(xml_type, "GroundInfantry")) return LandObjectKind::infantry;
     if (iequals(xml_type, "GroundVehicle")) return LandObjectKind::vehicle;
     if (iequals(movement_class, "Infantry")) return LandObjectKind::infantry;
@@ -68,14 +69,24 @@ std::string locomotor_behavior(Object& object) {
     return {};
 }
 
-// A behaviour in the object's land or shared behaviour list.
-bool land_behavior(Object& object, const std::string_view behavior) {
-    for (const auto tag : {"LandBehavior", "Behavior"}) {
-        for (const auto& name : tokens(object.text(tag))) {
-            if (iequals(name, behavior)) return true;
-        }
-    }
+// LR6-16: a building can occupy multiple layers, independently of its ground mask.
+bool flight_obstacle(Object& object) {
+    if (!land_behavior(object, "SPACE_OBSTACLE")) return false;
+    for (const auto& layer : mask(object.text("Space_Layer")))
+        if (iequals(layer, "Corvette")) return true;
     return false;
+}
+
+std::optional<LandFlightBounds> flight_bounds(const Frames& model, std::optional<Fixed> scale,
+    std::optional<Fixed> custom_x, std::optional<Fixed> custom_y) {
+    std::optional<CollisionBounds> bounds;
+    add_attached_bounds(*model.model, model.frames, sim::math::identity_matrix(), bounds);
+    if (!bounds) return std::nullopt;
+    const auto extents = collision_half_extents(*model.model, model.frames);
+    const auto x = custom_x.value_or(Fixed{}) > Fixed{} ? *custom_x : extents ? extents->first : Fixed{};
+    const auto y = custom_y.value_or(Fixed{}) > Fixed{} ? *custom_y : extents ? extents->second : Fixed{};
+    if (x <= Fixed{} || y <= Fixed{}) return std::nullopt;
+    return LandFlightBounds{x, y, bounds->max.z, scale.value_or(Fixed::from_raw(Fixed::scale))};
 }
 
 // LC-16, WLEN-36. ML-24 resolves the sequence through variant placeholders.
@@ -134,8 +145,9 @@ void Loader::load_land_body(Object& object, UnitType& unit, const bool landing_t
     unit.kind = UnitKind::ship;
     // WLEN-57: a scripted secondary structure need not have a build menu. Its capture
     // profile comes from the static row. A starting entry names a company or a body.
-    if (!landing_target && std::any_of(obstacle_ids_.begin(), obstacle_ids_.end(), [&](const auto& id) { return iequals(id, unit.id); }))
-        unit.lua_script = trim(object.text("Lua_Script"));
+    const bool placed = !landing_target
+        && std::any_of(obstacle_ids_.begin(), obstacle_ids_.end(), [&](const auto& id) { return iequals(id, unit.id); });
+    if (placed) unit.lua_script = trim(object.text("Lua_Script"));
     if (!unit.lua_script.empty()) {
         unit.capture_point = land_behavior(object, "CAPTURE_POINT");
         if (land_behavior(object, "SPAWN_SQUADRON")) {
@@ -148,7 +160,7 @@ void Loader::load_land_body(Object& object, UnitType& unit, const bool landing_t
                 if (!spawn) continue;
                 const auto& type = spawn->effective->type_name;
                 const bool company = lower(type).ends_with("company");
-                if (!company && (iequals(type, "UpgradeObject") || structure_class(type) || !land_ground_object(*spawn)
+                if (!company && (iequals(type, "UpgradeObject") || detail::land_structure_class(type) || !land_ground_object(*spawn)
                         || land_pad_object(*spawn) || land_behavior(*spawn, "LAND_OBSTACLE")
                         || land_behavior(*spawn, "CAPTURE_POINT") || land_behavior(*spawn, "REINFORCEMENT_POINT")
                         || locomotor_behavior(*spawn).empty())) continue;
@@ -161,6 +173,7 @@ void Loader::load_land_body(Object& object, UnitType& unit, const bool landing_t
             unit.spawner = std::move(spawner);
         }
     }
+    if (placed && land_behavior(object, "SPAWN_INDIGENOUS_UNITS")) load_indigenous_spawner(object, unit);
     // WSU-10/13/21: the land body also publishes the authored selection and pick flags.
     if (!landing_target) load_selection(object, unit); // landing reads selection before the hostile target gate
     unit.locomotion = !locomotor_behavior(object).empty();
@@ -171,6 +184,7 @@ void Loader::load_land_body(Object& object, UnitType& unit, const bool landing_t
     unit.influences_capture = flag(object, "Influences_Capture_Point", false).value_or(true);
     unit.named_hero = flag(object, "Is_Named_Hero", false).value_or(false);
     unit.generic_hero = flag(object, "Is_Generic_Hero", false).value_or(false);
+    unit.script_on_type = flag(object, "Execute_Script_On_Type", false).value_or(false);
     unit.living_projectile_collision = flag(object, "Collidable_By_Projectile_Living", false).value_or(false);
     unit.dead_projectile_collision = flag(object, "Collidable_By_Projectile_Dead", false).value_or(false);
     // The domain selector names the model tag; a land object without one simply has no model.
@@ -191,7 +205,7 @@ void Loader::load_land_body(Object& object, UnitType& unit, const bool landing_t
         unit.land_cover_damage_factor = *factor;
     unit.shielded = land_behavior(object, "SHIELDED");
     // LC-93 / WBP-30..31: a completed structure can sell without having a build menu of its own.
-    unit.tactical_sale = structure_class(unit.xml_type) && land_behavior(object, "TACTICAL_SELL")
+    unit.tactical_sale = detail::land_structure_class(unit.xml_type) && land_behavior(object, "TACTICAL_SELL")
         && !land_behavior(object, "TACTICAL_UNDER_CONSTRUCTION");
     if (unit.tactical_sale) unit.tactical_sell_percentage = object.fixed("Tactical_Sell_Percentage", report_, false);
     // WLAB-08: a Force-disabling carrier names its radius. The behaviour without a positive range scans nothing and has no row.
@@ -200,6 +214,18 @@ void Loader::load_land_body(Object& object, UnitType& unit, const bool landing_t
         if (range && range->raw() > 0) unit.force_disable_range = range;
         else report_.note(unit.id, "Disable_Force_Abilities_Range", trim(object.text("Disable_Force_Abilities_Range")),
             "DISABLE_FORCE_ABILITIES without a positive range disables nothing; the type has no Force-disabling row");
+    }
+    if (!landing_target && land_behavior(object, "BASE_SHIELD")) {
+        UnitType::BaseShield shield;
+        shield.radius = object.retail_float("Base_Shield_Radius", report_).value_or(Fixed{});
+        shield.always_off = flag(object, "Base_Shield_Always_Off", false).value_or(false);
+        shield.requires_power = flag(object, "Shield_Requires_Base_Power", false).value_or(true);
+        if (model != nullptr) shield.dome = dome_mesh(*model->model, model->frames);
+        unit.base_shield = std::move(shield);
+    }
+    if (!landing_target && land_behavior(object, "AFFECTED_BY_SHIELD")) {
+        unit.affected_by_shield = true;
+        unit.base_shield_penetration_particle = trim(object.text("Base_Shield_Penetration_Particle"));
     }
     // WLAB-16: the locomotor names of a type that uses several (JET_PACK switches to the secondary one).
     unit.uses_multiple_locomotors = !landing_target && flag(object, "Uses_Multiple_Locomotors", false).value_or(false);
@@ -245,6 +271,8 @@ void Loader::load_land_body(Object& object, UnitType& unit, const bool landing_t
     }
     mask_flags(object, unit);
     unit.ranged_target_z_adjust = object.fixed("Ranged_Target_Z_Adjust", report_, false);
+    // WWP-72: the debug-build type constructor starts at 6 before XML parsing; an authored zero stays zero.
+    if (!unit.ranged_target_z_adjust) unit.ranged_target_z_adjust = Fixed::from_raw(6 * Fixed::scale);
     // LC-86: the reveal behaviour (land or shared list) and the object's authored reveal inputs. The debug build's
     // type constructor defaults the range to 0 (the reveal then floors it at 10) and the dense multiplier to 0.5.
     const auto fog = read_land_reveal(object);
@@ -269,6 +297,8 @@ void Loader::load_land_body(Object& object, UnitType& unit, const bool landing_t
     // Projectile contact: the authored footprint rows, then the model's collision bounds and meshes.
     unit.footprint = read_footprint(object, model);
     if (model != nullptr) {
+        if (flight_obstacle(object))
+            unit.flight_bounds = flight_bounds(*model, unit.scale_factor, unit.footprint.custom_hard_x, unit.footprint.custom_hard_y);
         unit.collision = collision_bounds(*model->model, model->frames);
         if (landing_target) unit.model_collision_box = collision_bounds(*model->model, model->frames, true);
         append_collision_meshes(*model->model, model->frames, sim::math::identity_matrix(), no_index, unit.collision_meshes);
@@ -279,6 +309,10 @@ void Loader::load_land_body(Object& object, UnitType& unit, const bool landing_t
     if (landing_target) return; // No projectile closure, weapons or death effects for the protected target role.
     read_object_weapon(object, unit, model, true);
     if (unit.weapon && land_behavior(object, "TURRET")) read_object_turret(object, unit, model);
+    else if (unit.weapon && model != nullptr && input_.filesystem) {
+        const auto clip = clip_path(unit.model_path, object.text("Land_Model_Anim_Override_Name"), "attack");
+        unit.weapon->holds_fire_moving = !clip.empty() && static_cast<bool>(input_.filesystem->stat(clip));
+    }
     // The host owns its object weapon once. Distinct mounts can share a projectile and still fire independently.
     std::unordered_set<std::string, NameHash, NameEqual> mounts;
     for (const auto& id : tokens(object.text("HardPoints"))) {
@@ -314,6 +348,13 @@ void Loader::load_land_body(Object& object, UnitType& unit, const bool landing_t
     }
     // Death presentation rows (Q4: selection and persistence rules stay unverified until a capture).
     for (const auto* node : object.list("Death_Clone", report_)) unit.death_clones.push_back(trim(node->raw_text));
+    // WLAB-70: a mine's Death_Explosions names a projectile. It is created for the mine's owner like a Death_Projectiles entry.
+    if (land_behavior(object, "PROXIMITY_MINE"))
+        for (auto& id : tokens(object.text("Death_Explosions"))) {
+            if (names_game_object_class(id)) continue; // an effect is the viewer's
+            want_projectile(id);
+            unit.death_projectiles.push_back(std::move(id));
+        }
     unit.death_fade_time = object.fixed("Death_Fade_Time", report_, false);
     unit.death_persistence_duration = object.fixed("Death_Persistence_Duration", report_, false);
     // WLAB-34: only the named user-input handler on a physical thief can board a vehicle.
@@ -327,15 +368,28 @@ void Loader::load_land_body(Object& object, UnitType& unit, const bool landing_t
     unit.force_sensitive = flag(object, "Is_Force_Sensitive", false).value_or(false);
     unit.stunnable = land_behavior(object, "STUNNABLE");
     unit.destroy_stunned_over_water = flag(object, "Destroy_When_Stunned_Over_Water", false).value_or(false);
-    // LR11-38: both rates default to 1. UNVERIFIED: absent targeting and stop flags read as yes and no.
+    // LR11-38: both rates default to 1. UNVERIFIED: an absent targeting flag reads yes. An absent stop flag reads yes (WLEN-52).
     if (flag(object, "Is_Combustible", false).value_or(false)) {
         const auto one = Fixed::from_raw(Fixed::scale);
         unit.burning = sim::tactical::LandBurnRule{
             std::max(object.fixed("Burning_Damage_Per_Second", report_, false).value_or(one), Fixed{}),
             std::max(object.fixed("On_Fire_Speed_Modifier", report_, false).value_or(one), Fixed{}),
             flag(object, "Targeting_Allowed_When_Burning", true).value_or(true),
-            flag(object, "Can_Indigenous_Unit_Stop", false).value_or(false),
+            flag(object, "Can_Indigenous_Unit_Stop", false).value_or(true),
             !iequals(locomotor_behavior(object), "LAND_TEAM_INFANTRY_LOCOMOTOR")};
+    }
+    if (land_behavior(object, "INDIGENOUS_UNIT"))
+        unit.wander = sim::tactical::LandWanderRule{flag(object, "Can_Indigenous_Unit_Stop", false).value_or(true)};
+    // WLEN-48: the start death explosion is one entry of the list; only an object with the EXPLOSION behaviour scares.
+    if (const auto blasts = tokens(object.text("Death_Explosions")); !blasts.empty()) {
+        sim::tactical::LandDeathBlast blast;
+        blast.count = static_cast<std::uint32_t>(blasts.size());
+        Report probe;
+        for (std::uint32_t i = 0; i < blast.count; ++i) {
+            auto source = resolve(*input_.catalog, blasts[i], data::Category::game_object, unit.id, "Death_Explosions", probe);
+            if (source && land_behavior(*source, "EXPLOSION")) blast.fleeing.push_back(i);
+        }
+        if (!blast.fleeing.empty()) unit.death_blast = std::move(blast);
     }
     unit.earthquake_target = land_behavior(object, "EARTHQUAKE_TARGET");
     unit.telekinesis_target = land_behavior(object, "TELEKINESIS_TARGET");
@@ -384,6 +438,7 @@ void Loader::load_land_body(Object& object, UnitType& unit, const bool landing_t
     }
     if (!landing_target) {
         unit.conversion_replacement = trim(object.text("Conversion_Ability_Changes_To_Enemy"));
+        unit.converted_die_seconds = object.fixed("Converted_To_Enemy_Die_Time_Seconds", report_, false);
         if (!unit.conversion_replacement.empty() && !iequals(unit.conversion_replacement, unit.id))
             enqueue(unit.conversion_replacement, UnitKind::ship);
         for (const auto& ability : unit.abilities) {
@@ -482,6 +537,7 @@ void Loader::load_land_body(Object& object, UnitType& unit, const bool landing_t
         }
     }
     load_land_attacks(object, unit);
+    load_land_ability_sounds(object, unit);
     for (auto& row : unit.abilities) {
         if (row.type != "HUNT" || land_behavior(object, "HUNT")) continue;
         // Keep the authored spelling and list position (AB-20). Later modes
@@ -648,6 +704,14 @@ void Loader::load_land_static(Object& object) {
     // LC-86 (#6183): every placed static candidate reads its fog inputs, obstacle or not (a build pad reveals without being
     // an obstacle), with the same tags and defaults as a land body.
     row.fog = read_land_reveal(object);
+    if (input_.model && flight_obstacle(object)) {
+        const auto path = trim(object.text("Land_Model_Name"));
+        if (!path.empty()) {
+            if (const auto* model = frames(model_path(path), row.id))
+                row.flight_bounds = flight_bounds(*model, object.retail_float("Scale_Factor", report_),
+                    row.fog.custom_hard_x, row.fog.custom_hard_y);
+        }
+    }
     // LE-OCCUPY: the authored collision class of any placed static candidate (WLPA-73 names; an unknown name leaves it absent).
     if (const auto* node = object.single("UnitCollisionClass")) {
         const auto name = trim(node->raw_text);
@@ -703,23 +767,22 @@ std::string movestart_clip_path(const std::string& model, const std::string_view
 }
 } // namespace
 
-// WLPA-06: the grid is selected by a square cell count. Keep missing styles
-// distinct from an explicitly authored one-cell grid.
-static std::optional<std::uint32_t> occupation_width(Object& object) {
-    const auto* node = object.single("OccupationStyle");
-    if (!node) return 0;
-    const auto text = trim(node->raw_text);
-    const auto split = text.find_first_of("xX");
-    if (split == std::string_view::npos || split == 0 || split + 1 == text.size()) return std::nullopt;
-    const auto dimension = [](std::string_view value) -> std::uint32_t {
-        std::uint32_t count{};
-        const auto* end = value.data() + value.size();
-        const auto result = std::from_chars(value.data(), end, count);
-        return result.ec == std::errc{} && result.ptr == end ? count : 0;
-    };
-    const std::string_view style(text);
-    const auto width = dimension(style.substr(0, split));
-    if (!width || dimension(style.substr(split + 1)) != width) return std::nullopt;
+// WLPA-06: the size classes are "None" (the type default) and "1x1". Any other name changes nothing, so a variant keeps the class
+// of its base. No ground cell admits "None".
+static std::uint32_t occupation_width(Object& object, const std::string& owner, Report& report) {
+    static_cast<void>(object.single("OccupationStyle")); // the tag is read, whatever its value
+    auto width = land_occupation_none;
+    for (const auto* node : data::retail::list(object.layers, "OccupationStyle", data::retail::ListRule::append)) {
+        const auto name = trim(node->raw_text);
+        if (iequals(name, "1x1")) width = 1;
+        else if (iequals(name, "None")) width = land_occupation_none;
+        else report.note(owner, "OccupationStyle", name, "not a size class (None, 1x1); the value before it stays (WLPA-06)");
+    }
+    if (width != land_occupation_none) return width;
+    const auto locomotor = locomotor_behavior(object);
+    // Aircraft do not ask the ground, and a type without a locomotor does not move.
+    if (locomotor.empty() || iequals(locomotor, "FLYING_LOCOMOTOR") || iequals(locomotor, "LANDBOMBER_LOCOMOTOR")) return 0;
+    report.note(owner, "OccupationStyle", {}, "no size class: no ground cell admits this type, so it cannot move (WLPA-06); author 1x1");
     return width;
 }
 
@@ -764,7 +827,8 @@ void Loader::load_standing_weapon(Object& object, UnitType& unit, const Frames& 
 // WDP-07: the bones a deployed body fires from. The clip is the one the stationary deployment plays (LR13-19).
 void Loader::load_deployed_weapon(Object& object, UnitType& unit, const Frames& model) {
     if (!unit.weapon || input_.filesystem == nullptr
-        || std::none_of(unit.abilities.begin(), unit.abilities.end(), [](const Ability& ability) { return ability.type == "DEPLOY"; })
+        || (!flag(object, "Auto_Deploys", false).value_or(false)
+            && std::none_of(unit.abilities.begin(), unit.abilities.end(), [](const Ability& ability) { return ability.type == "DEPLOY"; }))
         || !flag(object, "Deploys", false).value_or(false)) return;
     const auto path = clip_path(unit.model_path, object.text("Land_Model_Anim_Override_Name"), "deploy");
     if (path.empty() || !input_.filesystem->stat(path)) return;
@@ -811,6 +875,25 @@ std::uint32_t Loader::land_ability_clip_frames(const UnitType& unit, Object& obj
         elapsed / step + (elapsed % step != 0), sim::tactical::max_ability_frames));
 }
 
+std::uint32_t Loader::turret_power_up_frames(const UnitType& unit, Object& object) const {
+    if (!input_.filesystem) return 0;
+    const auto stem = object.text(input_.domain == sim::tactical::BattleDomain::land
+        ? "Land_Model_Anim_Override_Name" : "Space_Model_Anim_Override_Name");
+    // The power-up clip only follows the power-down clip, so a model without the latter never waits.
+    const auto down = clip_path(unit.model_path, stem, "powerdown"), up = clip_path(unit.model_path, stem, "powerup");
+    if (down.empty() || !input_.filesystem->stat(down) || !input_.filesystem->stat(up)) return 0;
+    const auto clip = assets::load_animation(*input_.filesystem, up);
+    if (!clip || clip.value().playable_frame_count == 0) return 0;
+    const auto fps = clip_frames_per_second(clip.value());
+    if (!fps || fps->raw() <= 0) return 0;
+    // FS-55: the clip is over once it stands on its last shown frame. The service that asks for it always waits.
+    const auto last = static_cast<std::uint64_t>(clip.value().playable_frame_count - 1) * Fixed::scale
+        * sim::tactical::logical_frames_per_second;
+    const auto step = static_cast<std::uint64_t>(fps->raw());
+    return static_cast<std::uint32_t>(std::clamp<std::uint64_t>(last / step + (last % step != 0), 1,
+        sim::tactical::max_object_turret_power_up_frames));
+}
+
 std::optional<Vec3> Loader::land_throw_point(const UnitType& unit, Object& object, const std::string& bone,
     const std::string_view kind, const std::uint32_t frame) {
     const auto* model = unit.model_path.empty() ? nullptr : frames(unit.model_path, unit.id);
@@ -851,8 +934,7 @@ LandLocomotionData Loader::land_locomotion(Object& object) {
             member.overall_width = object.retail_float("Overall_Width", report_);
         }
     }
-    if (const auto width = occupation_width(object)) member.occupation_width = *width;
-    else report_.missing(object.effective->object_id, "OccupationStyle", trim(object.text("OccupationStyle")), "expected a positive square grid");
+    member.occupation_width = occupation_width(object, object.effective->object_id, report_);
     // LSL-P1: the retail float parse; the authored value is kept as parsed, its meaning applies in the adapter.
     member.acceleration = object.retail_float("OverrideAcceleration", report_);
     member.deceleration = object.retail_float("OverrideDeceleration", report_);
@@ -885,6 +967,7 @@ LandLocomotionData Loader::land_locomotion(Object& object) {
         if (iequals(name, "Solo")) member.formation_grouping = LandFormationGrouping::solo;
         else if (!iequals(name, "Standard")) report_.note(object.effective->object_id, "FormationGrouping", name, "not a grouping name this build reads; Standard stays (LMF-02)");
     }
+    member.reinforcements_move = flag(object, "Should_Reinforcements_Move", false).value_or(true);
     member.walk_transition = flag(object, "Walk_Transition", false).value_or(false);
     member.has_pre_turn_animation = flag(object, "Has_Pre_Turn_Anim", false).value_or(false);
     member.movement_animation_speed = object.retail_float("Movement_Animation_Speed", report_);
@@ -945,7 +1028,7 @@ LandLocomotionData Loader::land_locomotion(Object& object) {
     return member;
 }
 
-// LR7-01/04/05/13/14/27. Only resolve records for two mounted land bodies.
+// LR7-01/04/05/13/14/27. Read each side of a record on its own: the other hero can arrive with another load.
 // The XML path is the database entry point. Pairings and animation kinds come from it.
 void Loader::load_land_duels() {
     constexpr auto path = "data/xml/heroclash.xml";
@@ -958,8 +1041,10 @@ void Loader::load_land_duels() {
     const auto& file = document.value();
     report_.input({file.source.logical_path, file.source.source_id, file.source.layer_id, file.input_sha256});
     data::tag_trace::document(file.root);
+    std::uint32_t record = 0;
     for (const auto& node : file.root.children) {
         if (!iequals(node.name, "Hero_Clash")) continue;
+        const auto index = record++;
         const auto text = [&](std::string_view key) -> std::string {
             for (const auto& field : node.children) if (iequals(field.name, key)) {
                 data::tag_trace::used(field);
@@ -970,9 +1055,10 @@ void Loader::load_land_duels() {
         if (!iequals(text("Clash_Type"), "Melee_Duel")) continue;
         UnitTables::Duel duel;
         duel.heroes = {text("First_Hero_Type"), text("Second_Hero_Type")};
+        duel.win_speech = {text("First_Hero_Win_Speech"), text("Second_Hero_Win_Speech")};
         auto& rule = duel.rule;
         std::array<const UnitType*, 2> units{tables_.find(duel.heroes[0]), tables_.find(duel.heroes[1])};
-        if (!units[0] || !units[1]) continue;
+        if (!units[0] && !units[1]) continue;
         bool valid = true;
         const auto number = [&](std::string_view key) {
             const auto value = Fixed::from_decimal(text(key));
@@ -994,35 +1080,39 @@ void Loader::load_land_duels() {
         rule.names[2] = {text("First_Hero_Draw_Anim_Type"), text("Second_Hero_Draw_Anim_Type")};
         for (auto& pair : rule.names) for (auto& name : pair) name = upper(name);
         for (const auto weight : rule.weights) if (weight.raw() == Fixed::scale) valid = false;
-        for (std::size_t side = 0; valid && side < units.size(); ++side) {
-            const auto& unit = *units[side];
-            auto object = resolve(*input_.catalog, unit.id, data::Category::game_object, unit.id, "Hero_Clash", report_);
-            if (!object || !(unit.named_hero || unit.generic_hero)) { valid = false; break; }
-            duel.heroes[side] = unit.id;
-            for (std::size_t outcome = 0; outcome < rule.names.size(); ++outcome) {
-                if (!rule.weights[outcome].raw()) continue;
-                auto& clips = rule.exchanges[outcome];
-                const auto base = clip_path(unit.model_path, object->text("Land_Model_Anim_Override_Name"),
-                    lower(rule.names[outcome][side]));
-                if (base.empty()) { valid = false; break; }
-                std::size_t n = 0;
-                for (;; ++n) {
-                    const auto name = base.substr(0, base.size() - 6) + (n < 10 ? "0" : "") + std::to_string(n) + ".ala";
-                    if (!input_.filesystem->stat(name)) break;
-                    const auto clip = assets::load_animation(*input_.filesystem, name);
-                    if (!clip || !clip.value().playable_frame_count) { valid = false; break; }
-                    const auto fps = clip_frames_per_second(clip.value());
-                    if (!fps || fps->raw() <= 0) { valid = false; break; }
-                    const sim::tactical::LandDuelRule::Clip clock{clip.value().playable_frame_count, *fps};
-                    if (!side) clips.push_back(clock);
-                    else if (n >= clips.size() || clips[n] != clock) { valid = false; break; }
-                }
-                if (!n || n != clips.size()) valid = false;
-            }
+        for (std::uint32_t side = 0; side < units.size(); ++side) {
+            if (!units[side]) continue;
+            UnitTables::DuelSide row{index, side, valid, duel};
+            if (valid) row.valid = load_land_duel_side(*units[side], side, row.duel.rule);
+            row.duel.heroes[side] = units[side]->id;
+            tables_.land_duel_sides.push_back(std::move(row));
         }
-        if (valid) tables_.land_duels.push_back(std::move(duel));
-        else report_.missing("Hero_Clash", "Melee_Duel", duel.heroes[0], "invalid duel parameters or unmatched clips");
     }
+    for (auto& row : register_land_duels(tables_))
+        report_.missing(std::move(row.owner), std::move(row.field), std::move(row.value), std::move(row.reason));
+}
+
+bool Loader::load_land_duel_side(const UnitType& unit, const std::size_t side, sim::tactical::LandDuelRule& rule) {
+    auto object = resolve(*input_.catalog, unit.id, data::Category::game_object, unit.id, "Hero_Clash", report_);
+    if (!object || !(unit.named_hero || unit.generic_hero)) return false;
+    for (std::size_t outcome = 0; outcome < rule.names.size(); ++outcome) {
+        if (!rule.weights[outcome].raw()) continue;
+        const auto base = clip_path(unit.model_path, object->text("Land_Model_Anim_Override_Name"),
+            lower(rule.names[outcome][side]));
+        if (base.empty()) return false;
+        auto& clips = rule.exchanges[outcome];
+        for (std::size_t n = 0;; ++n) {
+            const auto name = base.substr(0, base.size() - 6) + (n < 10 ? "0" : "") + std::to_string(n) + ".ala";
+            if (!input_.filesystem->stat(name)) break;
+            const auto clip = assets::load_animation(*input_.filesystem, name);
+            if (!clip || !clip.value().playable_frame_count) return false;
+            const auto fps = clip_frames_per_second(clip.value());
+            if (!fps || fps->raw() <= 0) return false;
+            clips.push_back({clip.value().playable_frame_count, *fps});
+        }
+        if (clips.empty()) return false;
+    }
+    return true;
 }
 
 void Loader::load_land_movement_classes() {
@@ -1148,6 +1238,45 @@ LandLandingData Loader::land_landing(Object& company_object, const std::string& 
     return landing;
 }
 
+// WGT-103..106: a placed spawner's list. A body gets the placement-only company of a scripted release; a company type loads as
+// an ordinary company. The debug build's defaults stand for absent tags.
+void Loader::load_indigenous_spawner(Object& object, UnitType& unit) {
+    IndigenousSpawner spawner;
+    for (const auto* node : object.list("Spawned_Indigenous_Units_Type", report_)) {
+        if (data::retail::is_placeholder(node->raw_text)) continue;
+        for (const auto& id : tokens(node->raw_text)) {
+            auto spawn = resolve(*input_.catalog, id, data::Category::game_object, unit.id, "Spawned_Indigenous_Units_Type", report_);
+            if (!spawn) {
+                spawner.units.push_back(id);
+                continue;
+            }
+            const auto& name = spawn->effective->object_id;
+            spawner.units.push_back(name);
+            const auto& type = spawn->effective->type_name;
+            const bool company = lower(type).ends_with("company");
+            if (!company && (iequals(type, "UpgradeObject") || detail::land_structure_class(type) || !land_ground_object(*spawn)
+                    || land_pad_object(*spawn) || land_behavior(*spawn, "LAND_OBSTACLE")
+                    || locomotor_behavior(*spawn).empty())) continue;
+            enqueue(name, UnitKind::ship);
+            if (!company && !land_release_roots_.contains(lower(name))) load_land_company(*spawn, true);
+        }
+    }
+    if (const auto pack = trim(object.text("Spawned_Indigenous_Pack_Type")); !data::retail::is_placeholder(pack)) spawner.pack = pack;
+    if (const auto quantity = object.integer("Spawned_Indigenous_Units_Quantity", report_, false)) spawner.quantity = *quantity;
+    const auto delay = object.retail_float("Spawned_Indigenous_Units_Delay_Seconds", report_);
+    if (!delay) report_.note(unit.id, "Spawned_Indigenous_Units_Delay_Seconds", {}, "absent on a spawner: the debug build's default 5 applies (WGT-103)");
+    spawner.delay_seconds = delay.value_or(spawner.delay_seconds);
+    const auto radius = object.retail_float("Spawn_Indigenous_Units_Radius", report_);
+    if (!radius) report_.note(unit.id, "Spawn_Indigenous_Units_Radius", {}, "absent on a spawner: the debug build's default 200 applies (WGT-103)");
+    spawner.radius = radius.value_or(spawner.radius);
+    if (const auto chance = object.retail_float("Spawn_Indigenous_Units_Chance", report_)) spawner.chance = *chance;
+    const auto leash = object.retail_float("Max_Distance_From_Spawner", report_);
+    if (!leash) report_.note(unit.id, "Max_Distance_From_Spawner", {}, "absent on a spawner: the debug build's default 500 applies (WGT-103)");
+    spawner.leash = leash.value_or(spawner.leash);
+    spawner.packs = flag(object, "Spawn_Indigenous_Units_In_Packs", false).value_or(false);
+    unit.indigenous_spawner = std::move(spawner);
+}
+
 // #10887: the original's console places a type without Company_Units as one object. A mobile body does that here
 // through the same placement-only company a scripted release uses.
 void Loader::load_land_placement_body(Object& object) {
@@ -1155,7 +1284,7 @@ void Loader::load_land_placement_body(Object& object) {
     if (std::none_of(input_.placement_bodies.begin(), input_.placement_bodies.end(),
             [&](const auto& wanted) { return iequals(wanted, id); })) return;
     const auto locomotor = locomotor_behavior(object);
-    if (structure_class(object.effective->type_name) || land_pad_object(object) || land_behavior(object, "LAND_OBSTACLE")
+    if (detail::land_structure_class(object.effective->type_name) || land_pad_object(object) || land_behavior(object, "LAND_OBSTACLE")
         || land_behavior(object, "CAPTURE_POINT") || land_behavior(object, "REINFORCEMENT_POINT") || locomotor.empty()
         || iequals(locomotor, "LAND_TEAM_CONTAINER_LOCOMOTOR") || iequals(locomotor, "SPACE_LOCOMOTOR")
         || trim(object.text("MovementClass")).empty() || land_release_roots_.contains(lower(id))) return;
@@ -1210,6 +1339,7 @@ void Loader::load_land_company(Object& object, const bool starting_unit) {
                 company.population_value = static_cast<std::uint32_t>(value->value);
         }
         load_land_company_production(object, company.production);
+        object.record_sources(company.economy_sources, {"Tactical_Build_Cost_Multiplayer", "Tactical_Build_Time_Seconds"});
         for (const auto* node : object.list("Company_Units", report_)) {
             if (data::retail::is_placeholder(node->raw_text)) continue; // AU-80/81: an empty or TBD value is no value
             for (auto& id : tokens(node->raw_text)) ids.push_back(std::move(id));
@@ -1304,8 +1434,15 @@ void Loader::load_land_company(Object& object, const bool starting_unit) {
             company.team_categories = mask(team->text("CategoryMask"));
             company.team_garrison = land_garrison(*team);
             company.team_locomotor = locomotor_behavior(*team);
-            if (const auto width = occupation_width(*team)) company.container_occupation_width = *width;
-            else report_.missing(selected_team, "OccupationStyle", trim(team->text("OccupationStyle")), "expected a positive square grid");
+            if (iequals(company.team_locomotor, "TEAM_LOCOMOTOR")) {
+                // LC-83: a generic team hands its route to its members and never steps itself, so its own class counts for
+                // nothing (the stock one has none). The route is there for every member that can use it: the narrowest class.
+                static_cast<void>(team->single("OccupationStyle"));
+                for (const auto& member : company.locomotion)
+                    if (member.occupation_width && (!company.container_occupation_width
+                            || member.occupation_width < company.container_occupation_width))
+                        company.container_occupation_width = member.occupation_width;
+            } else company.container_occupation_width = occupation_width(*team, team->effective->object_id, report_);
             const auto team_speed = team->retail_float("Max_Speed", report_); // LSL-P1
             if (!team_speed)
                 report_.note(company.id, "Max_Speed", selected_team, "team type authors no Max_Speed; the engine default is used");
@@ -1345,7 +1482,10 @@ void Loader::load_land_company(Object& object, const bool starting_unit) {
                     const auto ticks = duration / fps->raw() + (duration % fps->raw() != 0);
                     if (ticks > std::numeric_limits<std::uint32_t>::max()) continue;
                     company.hack = LandCompany::Hack{member, static_cast<std::uint32_t>(ticks),
-                        *low, *high, tokens(read("Applicable_Unit_Types"))};
+                        *low, *high, tokens(read("Applicable_Unit_Types")), ability_look(company.id, read)};
+                    company.hack->look.lightning = read("Lightning_Effect_Name");
+                    company.hack->look.source_bone = read("Lightning_Source_Bone_Name");
+                    company.hack->look.target_bone = read("Lightning_Target_Bone_Name");
                 }
                 load_land_nested_abilities(*team, team_scratch);
                 company.team_abilities = std::move(team_scratch.abilities);
@@ -1445,7 +1585,7 @@ std::optional<LandDeployedConstruction> load_land_deployed_construction(
             const auto* child = tables.find(name);
             if (!child || !child->under_construction || child->constructed_type.empty()) continue;
             const auto* target = tables.find(child->constructed_type);
-            if (!target || target->under_construction || !unit_tables_detail::structure_class(target->xml_type)) continue;
+            if (!target || target->under_construction || !detail::land_structure_class(target->xml_type)) continue;
             LandDeployedConstruction::Offer offer;
             offer.faction = group.faction;
             offer.unfinished_type = child->id;
@@ -1483,11 +1623,11 @@ std::optional<LandDeployedConstruction> load_land_deployed_construction(
 
 namespace {
 bool deployment_clips(const LoadInput& input, const UnitType& mover, detail::Object& object, Fixed rate,
-    LandDeployment::Clip& deploy, LandDeployment::Clip& undeploy, std::string_view socket = {}, Vec3* held_point = nullptr) {
+    LandDeployment::Clip& deploy, LandDeployment::Clip& undeploy, std::string_view socket = {}, Vec3* held_point = nullptr, bool automatic = false) {
     detail::Report discard;
     // LR13-25: a positive limit admits a different path, walking while deployed.
-    // This service supports stationary deployment only.
-    if (!object.text("Max_Dist_Walk_While_Deployed").empty()) {
+    // Builders and button-controlled artillery support stationary deployment only.
+    if (!automatic && !object.text("Max_Dist_Walk_While_Deployed").empty()) {
         const auto limit = object.fixed("Max_Dist_Walk_While_Deployed", discard, false);
         if (!limit || *limit > Fixed{}) return false;
     }
@@ -1547,18 +1687,25 @@ std::optional<LandDeployment> load_land_deployment(
     if (!deployment_clips(input, *mover, *object, *site->deployment_anim_rate, result.deploy, result.undeploy,
             site->attachment_bone, &result.held_attachment)) return std::nullopt;
     result.construction = std::move(*site);
+    result.auto_deploys = detail::boolean(object->text("Auto_Deploys")).value_or(true);
     return result;
 }
 
 std::optional<sim::tactical::LandFireDeployment> load_land_fire_deployment(const LoadInput& input, const UnitType& mover) {
     using Profile = sim::tactical::LandFireDeployment;
-    if (input.domain != sim::tactical::BattleDomain::land || !input.catalog
-        || std::none_of(mover.abilities.begin(), mover.abilities.end(),
-            [](const Ability& ability) { return ability.type == "DEPLOY"; })) return std::nullopt;
+    if (input.domain != sim::tactical::BattleDomain::land || !input.catalog) return std::nullopt;
+    const bool manual = std::any_of(mover.abilities.begin(), mover.abilities.end(),
+        [](const Ability& ability) { return ability.type == "DEPLOY"; });
     detail::Report discard;
     auto object = detail::resolve(*input.catalog, mover.id, data::Category::game_object, mover.id, "Deploys", discard);
+    if (!object && !manual) return std::nullopt;
     if (!object) return Profile{}; // unresolved is not evidence of unrestricted fire
     const bool deploys = detail::boolean(object->text("Deploys")).value_or(false);
+    const auto walk_distance = !manual && mover.locomotion && deploys
+        && detail::boolean(object->text("Auto_Deploys")).value_or(false)
+        ? object->fixed("Max_Dist_Walk_While_Deployed", discard, false) : std::nullopt;
+    const bool automatic = walk_distance && *walk_distance > Fixed{};
+    if (!manual && !automatic) return std::nullopt;
     bool construction = false;
     for (const auto& role : detail::tokens(object->text("DeployedBehavior")))
         if (detail::iequals(role, "TACTICAL_BUILD_OBJECTS")) construction = true;
@@ -1572,6 +1719,15 @@ std::optional<sim::tactical::LandFireDeployment> load_land_fire_deployment(const
         return detail::boolean(row.text(tag)).value_or(false);
     };
     Profile result;
+    result.automatic = automatic;
+    result.auto_deploys = detail::boolean(object->text("Auto_Deploys")).value_or(true);
+    result.shield_only_deployed = detail::boolean(object->text("Shielded_Only_When_Deployed")).value_or(false);
+    result.shield_mesh = object->text("Shield_Sub_Mesh");
+    if (automatic) {
+        result.walk_distance = *walk_distance;
+        result.walk_speed = object->fixed("Deployed_Walk_Speed", discard, false).value_or(Fixed{});
+        result.walk_rate = object->fixed("Deployed_Walk_Anim_Speed", discard, false).value_or(Fixed{});
+    }
     result.body = {allowed(*object, "Fire_Weapon_When_Undeployed"), allowed(*object, "Fire_Weapon_When_Deployed")};
     for (const auto& id : detail::tokens(object->text("HardPoints"))) {
         auto mount = detail::resolve(*input.catalog, id, data::Category::hardpoint, mover.id, "HardPoints", discard);
@@ -1587,13 +1743,32 @@ std::optional<sim::tactical::LandFireDeployment> load_land_fire_deployment(const
     Profile::Clocks clocks;
     if (rate && *rate > Fixed{} && input.filesystem && input.model && !mover.model_path.empty()
         && !mover.capture_point && !unit_tables_detail::land_behavior(*object, "CAPTURE_POINT")
-        && deployment_clips(input, mover, *object, *rate, clocks.deploy, clocks.undeploy)
+        && deployment_clips(input, mover, *object, *rate, clocks.deploy, clocks.undeploy, {}, nullptr, automatic)
         && Fixed::from_integer(static_cast<std::int64_t>(clocks.deploy.held_ticks))
         && Fixed::from_integer(static_cast<std::int64_t>(clocks.undeploy.held_ticks))) {
         clocks.rate = *rate;
         result.clocks = clocks;
     }
     return result;
+}
+
+std::vector<Unresolved> register_land_duels(UnitTables& tables) {
+    std::vector<Unresolved> refused;
+    tables.land_duels.clear();
+    const auto& sides = tables.land_duel_sides;
+    for (std::size_t i = 1; i < sides.size(); ++i) {
+        const auto& first = sides[i - 1];
+        const auto& second = sides[i];
+        if (first.record != second.record || !tables.find(first.duel.heroes[0]) || !tables.find(second.duel.heroes[1])) continue;
+        if (!first.valid || !second.valid || first.duel.rule.exchanges != second.duel.rule.exchanges) {
+            refused.push_back({"Hero_Clash", "Melee_Duel", first.duel.heroes[0], "invalid duel parameters or unmatched clips"});
+            continue;
+        }
+        auto duel = first.duel;
+        duel.heroes[1] = second.duel.heroes[1];
+        tables.land_duels.push_back(std::move(duel));
+    }
+    return refused;
 }
 
 UnitTables load_land_static_tables(const data::Catalog& catalog, const std::span<const std::string> types,
@@ -1605,6 +1780,27 @@ UnitTables load_land_static_tables(const data::Catalog& catalog, const std::span
     unit_tables_detail::Loader(input, tables, report).read_land_statics(types);
     tables.unresolved = std::move(report.unresolved); tables.notes = std::move(report.notes);
     for (auto& [path, file] : report.inputs) tables.inputs.push_back(std::move(file));
+    return tables;
+}
+
+UnitTables load_land_strike_projectiles(const vfs::Vfs& filesystem, const data::Catalog& catalog, const UnitTables& base,
+    const std::span<const std::string> ids) {
+    LoadInput input; input.domain = sim::tactical::BattleDomain::land; input.catalog = &catalog;
+    UnitTables tables; tables.domain = input.domain; tables.categories = base.categories;
+    unit_tables_detail::Report report;
+    unit_tables_detail::Loader(input, tables, report).read_projectiles(ids);
+    // LC-66: the armor rows of a strike damage type no battle type fires, against the battle's own armor types.
+    const auto indexed = damage_type_index(base);
+    std::set<std::string> damage;
+    for (const auto& projectile : tables.projectiles)
+        if (indexed.damage(projectile.damage_type) == sim::tactical::no_type_index) damage.insert(detail::lower(projectile.damage_type));
+    if (!damage.empty()) {
+        const std::set<std::string> armor(indexed.armor_types.begin(), indexed.armor_types.end());
+        UnitTables constants; constants.domain = input.domain; constants.categories = base.categories;
+        detail::load_constants(filesystem, damage, armor, constants, report);
+        tables.constants.damage_to_armor = std::move(constants.constants.damage_to_armor);
+    }
+    tables.unresolved = std::move(report.unresolved); tables.notes = std::move(report.notes);
     return tables;
 }
 } // namespace eawr::units

@@ -8,6 +8,7 @@
 #include "viewer_load_notes.hpp"
 #include "menu_timeline.hpp"
 #include "gpu_memory_trace.hpp"
+#include "viewer_log_path.hpp"
 
 #include "eawr/core/diagnostic.hpp"
 #include "eawr/data/xml.hpp"
@@ -576,7 +577,7 @@ void AttractRunner::process(const double delta, const bool dialog_active, const 
         if (ready == MapMode::ReadyStatus::pending) return;
         if (ready == MapMode::ReadyStatus::failed) {
             state.failure = state.map->failure().empty() ? "the attract battle could not start" : state.map->failure();
-            UtilityFunctions::printerr(String::utf8(("EAWR attract: " + state.failure).c_str()));
+            UtilityFunctions::printerr(viewer_log_text("EAWR attract: " + state.failure));
             ++state.failed_starts;
             state.note_failed_candidate(state.map_path, state.manager->settings().maps[*state.map_index], state.failure);
             static_cast<void>(state.launch(now_ms(), true));

@@ -114,6 +114,7 @@ private:
     godot::Ref<godot::ImageTexture> bink_texture_;
     std::int64_t bink_node_id_{}, bink_parent_id_{};
     double bink_frame_seconds_{}, bink_elapsed_{};
+    std::uint32_t shown_frame_{}; // the movie's own number of the picture it shows; 0 before the first and for a cached movie
     bool bink_ready_{}, bink_active_{}, bink_trace_{};
     std::function<void(std::string, std::string, std::string)> failure_sink_;
     bool failure_noted_{};

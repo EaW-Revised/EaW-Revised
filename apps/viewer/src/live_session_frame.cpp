@@ -3,6 +3,7 @@
 #include "eawr/core/load_profile.hpp"
 #include "live_session_view.hpp"
 #include "live_pose_lookup.hpp"
+#include "story_attachment.hpp"
 #include "eawr/platform/cheat_announcement.hpp"
 #include "settings_store.hpp"
 #include "ability_end_log.hpp"
@@ -803,12 +804,17 @@ void LiveSessionView::collect_frame_events(const std::shared_ptr<const sim::tact
             }
             const auto pose = last_poses_.find(event.unit);
             if (pose == last_poses_.end()) continue;
-            bind_damage_clone(event.unit, pose->second.ship, event.damage_kind);
+            bind_death_clone(event.unit, pose->second.ship, event.damage_kind, record.tick);
             const auto clone = death_clones_.find(event.unit);
-            if (clone == death_clones_.end()) continue;
+            if (clone == death_clones_.end()) {
+                if (options_.land && event.kind == tactical::EventKind::unit_destroyed)
+                    record_instant_wreck(event, record.tick, pose->second);
+                continue;
+            }
             // UA-13: the copy of an object built on a build pad is destroyed at once.
             if (clone->second.own_type && pad_built_units_.contains(event.unit)) continue;
             ActiveClone active{event.unit, record.tick, pose->second, std::nullopt};
+            bind_presence_owner(active);
             if (clone->second.infantry_copy && arrival_slots_.population) {
                 const auto& population = *arrival_slots_.population;
                 const auto member = land_animation_sample(event.unit);
@@ -822,6 +828,7 @@ void LiveSessionView::collect_frame_events(const std::shared_ptr<const sim::tact
             active.pose.hardpoints.clear();
             // A land wreck can reuse the member's model and mount indices. Let its own clip pose them.
             if (options_.land) active.pose.hardpoint_turrets.clear();
+            if (clone->second.damage_alternate) active.pose.damage_alternate = clone->second.damage_alternate; // UA-18
             active_clones_.push_back(std::move(active));
         }
     }
@@ -889,6 +896,39 @@ void LiveSessionView::observe_frame_ability_lights(const std::shared_ptr<const s
         if (heal.heal_range.raw() > 0)
             start_light(event.target, {kind(heal.heal_target_light_kind), colour(heal.heal_target_colour), birth,
                 static_cast<double>(heal.heal_target_light_frames), heal.heal_target_light_pulses, colour(heal.heal_target_colour2)});
+    }
+    const auto start_ability_light = [&](const sim::EntityId entity, const tactical::AbilityLight& light, const double birth) {
+        if (!light.frames) return;
+        const auto colour = [](const auto& row) { return std::array<float, 3>{to_float(row[0]), to_float(row[1]), to_float(row[2])}; };
+        const light_effect::State state{light.kind == tactical::HealingLightKind::linear_pulse ? light_effect::Kind::linear_pulse
+                : light.kind == tactical::HealingLightKind::two_way_pulse ? light_effect::Kind::two_way_pulse
+                : light_effect::Kind::color_flash,
+            colour(light.colour), birth, static_cast<double>(light.frames), light.pulses, colour(light.colour2)};
+        if (!space::find_instance(*latest, entity)) { clone_lights_.insert_or_assign(entity, state); return; }
+        const auto countdown = self_destruct_lights_.find(entity);
+        if (countdown == self_destruct_lights_.end() || !light_effect::active(countdown->second.state, birth))
+            light_effect::start_if_free(healing_lights_[entity], state);
+    };
+    // WLAB-86: an ability lights its caster in the service that starts it.
+    if (tables_) land_ability_lights_.visit(*latest, {}, [&](const audio::LandAbilityCues::Sound sound, const tactical::LandAbilityCue& cue) {
+        if (sound != audio::LandAbilityCues::Sound::activate || !space::find_instance(*latest, cue.caster)) return;
+        for (const auto& type : tables_->units) {
+            if (battle::type_id(type.id) != cue.holder) continue;
+            for (const auto& row : type.land_ability_sounds)
+                if (row.kind == cue.kind) start_ability_light(cue.caster, row.look.owner_light, static_cast<double>(cue.tick));
+            return;
+        }
+    });
+    // WLAB-87: a cast lights its caster and its first victim when the bolts start; a victim it killed shows it on its clone.
+    if (tables_ && !latest->land_beams().empty()) {
+        if (land_cast_looks_.empty()) for (const auto& [key, look] : live::land_cast_looks(*tables_)) land_cast_looks_.emplace(key, *look);
+        const auto birth = static_cast<double>(latest->completed_tick()) - 1.0;
+        land_cast_lights_.visit(latest->land_beams(), latest->completed_tick(), [&](const tactical::LandBeamView& cast) {
+            const auto look = land_cast_looks_.find({cast.holder, live::land_cast_form(cast)});
+            if (look == land_cast_looks_.end()) return;
+            start_ability_light(cast.caster, look->second.owner_light, birth);
+            start_ability_light(cast.victim, look->second.target_light, birth);
+        });
     }
     std::erase_if(healing_lights_, [&](const auto& light) {
         return !space::find_instance(*latest, light.first)
@@ -1290,14 +1330,15 @@ void LiveSessionView::collect_frame_fades(const std::shared_ptr<const sim::tacti
 std::optional<LiveSessionView::UnitPose> LiveSessionView::unit_pose(const sim::EntityId entity) const {
     const auto* pose = live::story_unit_pose(poses_, entity);
     if (!pose) return std::nullopt;
-    UnitPose drawn{pose->position, pose->yaw_degrees};
+    UnitPose drawn;
+    drawn.position = pose->position;
+    auto scale = sim::math::Fixed::from_raw(sim::math::Fixed::scale);
     if (const auto type = presentation_types_.find(pose->type); type != presentation_types_.end()) {
-        const auto real = [](const sim::math::Fixed value) {
-            return static_cast<double>(value.raw()) / static_cast<double>(sim::math::Fixed::scale);
-        };
-        if (type->second->scale_factor) drawn.scale = real(*type->second->scale_factor);
-        if (type->second->ranged_target_z_adjust) drawn.z_adjust = real(*type->second->ranged_target_z_adjust);
+        if (type->second->scale_factor) scale = *type->second->scale_factor;
+        if (const auto& adjust = type->second->ranged_target_z_adjust)
+            drawn.z_adjust = static_cast<double>(adjust->raw()) / static_cast<double>(sim::math::Fixed::scale);
     }
+    drawn.transform = live::drawn_model_axes(*pose, scale);
     return drawn;
 }
 
@@ -1363,7 +1404,10 @@ std::optional<core::Diagnostic> LiveSessionView::compose_frame_units(BattleScene
         if (!land_playback_started_) {
             land_transports_.clear();
             const auto initial = session_->land_motion();
-            if (initial && initial->tick == 0) advance_land_playback(population, *initial);
+            if (initial && initial->tick == 0) {
+                advance_land_playback(population, *initial);
+                advance_land_holster(population, *initial);
+            }
             land_playback_started_ = true;
         }
         const auto presented = static_cast<std::uint64_t>(std::max(0.0, std::floor(presented_tick_)));
@@ -1375,6 +1419,8 @@ std::optional<core::Diagnostic> LiveSessionView::compose_frame_units(BattleScene
         for (std::size_t index = 0; index < count; ++index) {
             const auto& frame = land_motion_buffer_[index];
             advance_land_playback(population, frame);
+            advance_land_holster(population, frame);
+            record_transport_sounds(frame);
             land_playback_tick_ = frame.tick;
         }
         // Only the valid prefix was filled. A reused buffer can still have later
@@ -1494,6 +1540,7 @@ std::optional<core::Diagnostic> LiveSessionView::compose_frame_units(BattleScene
                     request.land_layer = playback.layer;
                     request.layer_position = {playback.layer_position, animation::land_clip_subdivisions};
                 }
+                land_holster_pose(population, *ship, pose.entity, pose.type, request);
                 clip_poses.push_back(request);
             } else if (options_.land) {
                 // A newly visible slot can precede its first motion sample. Pose all
@@ -1504,6 +1551,7 @@ std::optional<core::Diagnostic> LiveSessionView::compose_frame_units(BattleScene
                     request.land_type = *stance;
                     request.position = population.land_idle_position(*ship, land_playback_tick_)
                         .value_or(animation::ClipPosition{0, animation::land_clip_subdivisions});
+                    land_holster_pose(population, *ship, pose.entity, pose.type, request);
                     clip_poses.push_back(request);
                 }
             }
@@ -1626,6 +1674,14 @@ std::optional<core::Diagnostic> LiveSessionView::compose_frame_units(BattleScene
                 placed.stealth_active = pose.instance->stealth_on; // WST-12
             }
             if (pose.instance != nullptr && pose.instance->durability) {
+                if (land_content_ && !pose.spinning) {
+                    const auto& policies = land_content_->land.fire_deployments;
+                    const auto policy = policies.find(pose.instance->type_id);
+                    if (policy != policies.end() && !policy->second.shield_mesh.empty()) {
+                        const auto& health = *pose.instance->durability;
+                        placed.defend_active = health.shields_online && health.shields && health.shields->raw() > 0;
+                    }
+                }
                 placed.hardpoints.reserve(pose.instance->durability->hardpoints.size());
                 for (const tactical::HardpointStatus& hardpoint : pose.instance->durability->hardpoints) {
                     placed.hardpoints.push_back(static_cast<scene::HardpointState>(hardpoint.state));
@@ -1731,6 +1787,7 @@ void LiveSessionView::compose_frame_wrecks(BattleScene& population,
                 + std::to_string(active->death_tick) + ", \"clone_tick\": " + std::to_string(tick) + ", \"reason\": "
                 + json(active->hidden_since ? "terminal hidden geometry"
                     : start == animation::DeathStart::removed ? "removed: clip did not start" : "faded out") + "}");
+            if (options_.land && !active->hidden_since) record_wreck_end(population, *active);
             retiring_clones_.push_back(std::move(*active));
             active = active_clones_.erase(active);
             continue;
@@ -1897,6 +1954,25 @@ void LiveSessionView::compose_frame_beacons(const std::shared_ptr<const sim::tac
     }
 }
 
+void LiveSessionView::begin_silhouette_frame(const BattleScene& population, const std::vector<live::LiveUnitPose>& poses) {
+    if (silhouette_types_.empty() || !silhouette_eye_) return; // the gate stays closed
+    silhouette_gate_.begin_frame(*silhouette_eye_);
+    std::size_t visible_cursor = 0;
+    for (const live::LiveUnitPose& pose : poses) {
+        if (pose.spinning) continue;
+        const auto& mesh = silhouette_blocker(pose.type);
+        if (!mesh) continue;
+        const auto ship = visible_ship_at(visible_, visible_cursor, pose.entity);
+        if (!ship) continue;
+        const auto box = population.live_ship_box(*ship);
+        if (!box) continue; // not drawn
+        ui::OcclusionGate::Blocker blocker{mesh, {}};
+        for (std::size_t row = 0; row < 3; ++row) for (std::size_t column = 0; column < 4; ++column)
+            blocker.model_to_world[row * 4 + column] = to_float(box->model_to_world.rows[row][column]);
+        silhouette_gate_.add(std::move(blocker));
+    }
+}
+
 void LiveSessionView::apply_frame_opacity(const std::shared_ptr<const sim::tactical::TacticalSnapshot>& latest,
         BattleScene& population,
         GodotRenderer& renderer,
@@ -1904,6 +1980,8 @@ void LiveSessionView::apply_frame_opacity(const std::shared_ptr<const sim::tacti
         std::map<sim::EntityId, std::array<float, 3>>& visual_scales) {
     apply_gc_colour_toggle();
     silhouette_frame_styles_.clear(); // OS-06: capacity is kept, so a frame allocates nothing here
+    begin_silhouette_frame(population, poses);
+    lit_units_.clear();
     // #535: the fog fade's opacity (FW-16 to FW-19) goes to every piece of the ship; the pieces
     // whose adapters carry the unit's opacity uniform (the hull surfaces, as BP-21's shield flash
     // reaches) dither with it, the others ignore it (G-FW14).
@@ -1976,6 +2054,7 @@ void LiveSessionView::apply_frame_opacity(const std::shared_ptr<const sim::tacti
             for (float& channel : scale) channel *= hover;
         }
         if (retain_scales) visual_scales.emplace_hint(visual_scales.end(), pose.entity, scale);
+        if (scale != std::array<float, 3>{1.0F, 1.0F, 1.0F}) lit_units_.emplace_back(pose.entity, scale);
         std::optional<std::array<std::uint8_t, 3>> participant_model;
         if (options_.borrowed_battle && pose.instance) {
             participant_model = instance_model_colour(*pose.instance, placed_ships_[*ship].object_id);
@@ -2003,8 +2082,18 @@ void LiveSessionView::apply_frame_opacity(const std::shared_ptr<const sim::tacti
                     if (style) renderer.set_occlusion_silhouette(piece, style->rgb, style->alpha);
                     else renderer.clear_occlusion_silhouette(piece);
                 }
-                if (style) silhouette_sent_[*ship] = {pose.entity, *style};
+                if (style) silhouette_sent_[*ship] = {pose.entity, *style}; // the renderer shows a newly set one
                 else silhouette_sent_.erase(*ship);
+            }
+            // OS-08: drawn only while a model stands between the ground at the unit and the camera.
+            if (style) {
+                const bool shown = silhouette_gate_.open({static_cast<float>(pose.position[0]),
+                    static_cast<float>(pose.position[1]), static_cast<float>(pose.position[2])});
+                auto& now = silhouette_sent_.at(*ship);
+                if (now.shown != shown) {
+                    for (const sim::EntityId piece : population.live_ship_entities(*ship)) renderer.show_occlusion_silhouette(piece, shown);
+                    now.shown = shown;
+                }
             }
         }
         // WBP-52: capture colour belongs to each material mask, independently of lighting.
@@ -2020,6 +2109,16 @@ void LiveSessionView::apply_frame_opacity(const std::shared_ptr<const sim::tacti
                 if (uploaded.instance) uploaded_light_scale_samples_.push_back({piece, scale, uploaded.light_scale});
             }
         }
+    }
+    for (auto light = clone_lights_.begin(); light != clone_lights_.end();) {
+        const auto clone = std::ranges::find(active_clones_, light->first, &ActiveClone::unit);
+        if (clone == active_clones_.end()) { light = clone_lights_.erase(light); continue; }
+        const auto lit = light_effect::apply(light->second, presented_tick_, {1.0F, 1.0F, 1.0F});
+        for (const sim::EntityId piece : population.live_ship_entities(clone->pose.ship))
+            renderer.set_light_scale(piece, lit.value_or(std::array<float, 3>{1.0F, 1.0F, 1.0F}));
+        if (lit) ++clone_light_samples_;
+        if (!lit && presented_tick_ >= light->second.start_frame) light = clone_lights_.erase(light);
+        else ++light;
     }
 }
 
@@ -2356,6 +2455,11 @@ bool LiveSessionView::console_facts(presentation::console::BattleFacts& facts, c
         : !options_.lan && !options_.borrowed_feed && tactical::local_land_console_permitted(*setup_, player_);
     facts.multiplayer = observer_multiplayer(); // #10794: a campaign battle borrows the campaign's session
     facts.local_permitted = facts.multiplayer && setup_->debug_permitted;
+    facts.movement_host = options_.lan ? options_.lan->view().host : options_.movement_host;
+    if (battle_frame_.latest) {
+        facts.movement_rules = battle_frame_.latest->space_movement_rules();
+        facts.initial_movement = battle_frame_.latest->initial_space_movement_rules();
+    }
     if (!console_types_) {
         std::vector<presentation::console::BattleType> types;
         if (!facts.space && facts.permitted && land_content_ && tables_) {

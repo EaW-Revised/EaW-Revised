@@ -95,6 +95,7 @@ struct SpaceEntryInputs {
     std::string station_type;
     sim::galactic::TypeId station_galactic_type{};
     sim::galactic::PlayerId planet_owner{};
+    std::vector<sim::galactic::TacticalBuiltStructure> built_structures; // the conflict planet's records, in build order (WGT-84)
     std::vector<SpaceEntryUpgradePlayer> upgrade_players;
     std::optional<sim::math::Vec3> invader_target; // WGT-23/45: presence only admits intro, supplied by scene provider
     std::vector<SpaceEntryRelation> relations{};
@@ -229,6 +230,10 @@ public:
     [[nodiscard]] core::Result<sim::tactical::TacticalContent> content(const ConflictRecord&) const;
     [[nodiscard]] core::Result<void> decorate_result(const ConflictRecord&,
         const sim::tactical::TacticalSession&, BattleResult&) const;
+    // WGT-84: what the battle's last step finished on the map's pads and what it lost there, see tactical_built_changes.
+    [[nodiscard]] core::Result<TacticalBuiltChanges> built_changes(const ConflictRecord&,
+        const sim::tactical::TacticalSession&, std::span<const sim::tactical::StandingPadChild> before,
+        std::span<const std::pair<sim::EntityId, sim::tactical::PlayerId>> gone) const;
     // `globals`: the campaign's GlobalValue link (L-55, #8532); none for a battle outside a campaign registry.
     // `story`: the plot hooks of a story battle (GameSession::story_battle_hooks); none for every other battle.
     [[nodiscard]] core::Result<script::foc::PreparedAiSession> prepare_ai(const ConflictRecord&, GalacticParentQuery = {},

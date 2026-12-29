@@ -15,6 +15,8 @@ arguments are validated strictly. Factions can be named by their number, such as
 `complete` finishes the first build in each queue on every planet owned by the player through normal production rules.
 In a space battle it does the same for the faction's battle queues (units and upgrades) and for a structure it is building on a pad;
 the player is optional there (you).
+`instantbuild` keeps that effect on for your own builds until you switch it off, on the galactic map and in battle, each with its own switch.
+`recharge` does the same for your units' abilities in battle.
 `victory` refuses a command when a winner is already pending; it does not stop a playing movie.
 
 ## Planned AI diagnostics
@@ -26,7 +28,7 @@ switches and fuller galactic AI diagnostics are planned.
 
 ## Turning it on
 
-- The console is on by default. Options > Tweaks has a **Developer console** switch; turn it off there if you never want it.
+- The console is always there; there is nothing to switch on. It does nothing until you open it.
 - Open and close it with the key left of `1` and below Esc (a backtick on US keyboards, a superscript 2 on AZERTY).
   It is the physical key, so every layout works. Esc closes it too.
   Options > Controls has a **Console key** row if you want another key. Only these keys can be chosen: the backquote key, F1, F2,
@@ -49,6 +51,10 @@ The first cheat command that a game applies marks the whole game as cheated:
 
 The mark stays in the save and cannot be removed. A game where you only used local commands (`help`, `list`, `speed`,
 `reveal` in the galaxy and so on) is not marked.
+
+A multiplayer game whose host allowed cheats is marked from its start, even if nobody uses one: every player sees **Cheats allowed**
+on the galaxy map and in each battle (**CHEATS** once one was used), the save's row shows the marker, and the results say that cheats
+were allowed.
 
 ### Replays and saves
 
@@ -89,7 +95,9 @@ slot that does not exist and, in a battle, a slot that takes no orders (a neutra
 | `complete <player>` | galaxy | any slot | a slot that does not exist | |
 | `complete [player]` | skirmish, campaign battle | any slot | a slot that does not exist or takes no orders | Includes single-player land skirmishes. The player defaults to you. |
 | `kill [target]` | space battle, galaxy | a unit or fleet by id, whoever owns it | an id you cannot see | Not a player target: units are named by id (`selected` lists the selected ones). |
+| `heal [target]` | skirmish, campaign battle | a unit by id, whoever owns it | an id you cannot see | Not a player target, like `kill`. Includes single-player land skirmishes. |
 | `damage`, `ceasefire`, `remove` | battle | no player | | Battle-wide switches. |
+| `recharge` (battle only), `instantbuild` | skirmish, campaign battle, galaxy | no player | | Your own side only. Includes single-player land skirmishes. |
 | `balance [player]` | skirmish, campaign battle, galaxy | any slot, or all of them | a slot that does not exist | Local: nothing is sent. |
 
 ## Naming things
@@ -138,6 +146,7 @@ These commands work on the galaxy map of a campaign. Objects and names are limit
 | `selected` | none | none | Shows the selected fleet: id, faction, planet and number of units. | `selected` | Local command: nothing is sent to the game, so nothing is recorded or saved. | The selected fleet only. A fleet on the move shows no planet, and a count you do not know is left out. |
 | `reveal [shown]` | `fow`, `RevealAll` | `shown`: `on` or `off`. | Shows the whole galaxy on your screen. With no argument it toggles. | `reveal on` | Draw-only and local to your screen: the game, saves and replays never see it. | In multiplayer it needs the host's Allow cheats and changes only your screen. |
 | `complete <player>` | none | `player`: Player or faction name. | Makes each owned planet queue front due for normal production. | `complete p1` | Journaled as a cheat command; replays and saves repeat it. | Normal production limits apply. |
+| `instantbuild [shown]` | none | `shown`: `on` (also `true`, `1`) or `off` (also `false`, `0`). With no word the game flips the switch itself, in command order; the echo says `toggled`. | Everything you build or research on your planets finishes at once for as long as it is on. | `instantbuild on` | Journaled as a cheat command; replays and saves repeat it. A save made while it is on keeps it on. | Your own faction only; an AI gains nothing. One entry per queue finishes each tick. Prices, limits, prerequisites and room for ground units still apply. Battles have their own switch. |
 | `victory <faction>` | none | `faction`: Player or faction name. | Forces victory after removing enemy units. | `victory p1` | Journaled as a cheat command; replays and saves repeat it. | Refused if a winner is pending; does not stop a playing movie. |
 | `debug_ids [shown]` | none | `shown`: `on` or `off`. | Shows the id of a hovered planet or fleet. Off until switched on; with no argument it toggles. | `debug_ids on` | Draw-only and local to your screen: the game, saves and replays never see it. The switch itself is not saved. | Only where cheats are permitted. The galaxy map and a battle each have their own switch. |
 
@@ -161,6 +170,8 @@ console, and a creation the game cannot make is rejected in the battle log and n
 | `money <amount> [faction]` | `cash`, `$` | `amount`: Whole credits, 1 to 1,000,000,000; negative takes credits away.<br>`faction`: Player: `me`, `p<N>`, the slot number or the faction's own name. Any slot works, teammate or enemy, human or AI. Default: `me`. | Adds credits to any player's ledger for the rest of the battle; a negative amount takes them away. | `money 5000 p2` | Journaled as a cheat command under your own key, naming the player; replays repeat it exactly. | At most 1,000,000,000 credits either way per command; zero is refused and a balance stops at zero. A slot that takes no orders is refused. Includes single-player land skirmishes. |
 | `spawn <type> [count] [faction] [at]` | `su` | `type`: A unit type the battle can create.<br>`count`: One on land, 1 to 50 in space. Default: `1`.<br>`faction`: Faction: `me`, `p<N>` or the faction's own name. Default: `me`.<br>`at`: Where: two numbers `x y`, `cursor` or `camera`. Default: `cursor`. | Places one eligible company in a single-player land skirmish. In space, places units on a grid 250 world units apart. | `spawn X-wing 4 p2 cursor` | Journaled as a cheat command; replays repeat it exactly. | In space, up to 50 units of any faction for any faction. On land, use Tab to find a company. The owner needs population room and free, passable, revealed ground for every member. Wait for pending landings to finish. No pool entry is spent. Console-created units cannot enter garrisons. |
 | `kill [target] [-silent]` | `destroy` | `target`: A unit id (the suggestions read `id Name (Faction)`; `selected` lists the selected ones), or `sel` for every selected unit. Default: `sel`.<br>`-silent`: Remove the unit with no death. | Destroys a unit so that it dies as in combat; `-silent` removes it with no death. | `kill sel -silent` | Journaled as a cheat command; replays repeat it exactly. | Space battles and single-player land skirmishes. Only units you can see. On land a squad is one target and all its bodies die; the squad inside a building fares as when combat destroys the building. `-silent` is for space battles only. The echo names each unit it took. |
+| `movement [part] [value]` | none | `part`: A rule name or `reset`.<br>`value`: Use Tab for choices. Numeric rules take decimal values. | Lists space movement rules, marks changed values with * and edits one rule at a time. | `movement routebox always` | Changes and resets are journaled. Listing sends nothing. | Space only. Cheats must be allowed. Only the host in multiplayer. |
+| `heal [target]` | none | `target`: `sel` (the current selection) or the numeric id of a unit you can see. Default: `sel`. | Restores the selected or named unit to full hull and shields, with every hardpoint, a destroyed one too. | `heal sel` | Journaled as a cheat command; replays repeat it exactly. | Any unit you can see, whoever owns it. A squad or squadron is healed as a whole. A destroyed hardpoint stands and works again at full health; this is a deliberate difference from the original, where no healing brings one back. Space battles and single-player land skirmishes. |
 | `reveal [faction] [shown]` | `fow`, `RevealAll` | `faction`: Faction: `me`, `p<N>` or the faction's own name. Default: `me`.<br>`shown`: `on` (also `true`, `1`) reveals; `off` (also `false`, `0`) puts the faction's own fog back. Default: `on`. | Reveals the whole map to a faction until `reveal off` puts its own fog back. | `reveal p2 off` | Journaled as a cheat command (one replay command with a reveal or restore mode); replays repeat it exactly. | Space and land battles both take it. In multiplayer it needs the host's Allow cheats, takes only your own faction, sends nothing and changes only your screen. |
 | `damage [shown]` | `ObjectsDamaged` | `shown`: `on` (also `true`, `1`) lets objects take damage again; `off` (also `false`, `0`) stops all damage. With no word the battle flips the switch itself, in command order; the echo says `toggled`. | Switches damage to every object on or off for the whole battle; the echo names the new state, or `toggled` when no word was given. | `damage off` | Journaled as a cheat command; replays repeat it exactly. The switch is read from executed orders. | In space battles and single-player land skirmishes, impacts use the setting at the start of their tick. A blocked hit is spent. On land the switch also covers ability self-damage. In space it blocks scripted damage and `kill` (`kill -silent` still removes). |
 | `ceasefire [shown]` | none | `shown`: `on` (also `true`, `1`) holds every weapon of every unit, hardpoints included; `off` (also `false`, `0`) releases them. With no word the battle flips the switch itself, in command order; the echo says `toggled`. | Stops all weapons firing for the whole battle until switched off again. | `ceasefire on` | Journaled as a cheat command; replays repeat it exactly. | In space battles and single-player land skirmishes, fire stops or resumes on the next tick. Shots already in flight continue. |
@@ -168,6 +179,8 @@ console, and a creation the game cannot make is rejected in the battle log and n
 | `endbattle [faction]` | `endgame` | `faction`: Faction: `me`, `p<N>` or the faction's own name. Default: `me`. | Ends the battle at once in favour of a faction; nothing is removed. | `endbattle p2` | Journaled as a cheat command; replays repeat it exactly. | Space battles and single-player land skirmishes. Choose a player who can take orders. A running countdown is replaced. The original campaign command takes a numeric result slot and defaults to 0. |
 | `remove <type>` | `removeunit` | `type`: A unit type: the name or the text the suggestions show. | Removes the first object of a type, whoever owns it and whether or not you can see it, with no death. One object per command. | `remove stormtrooper` | Journaled as a cheat command; replays repeat it exactly. | Space battles only. Lowest unit id first, by the object's original type (a deployed variant counts as the type it was bought as); a squadron goes with all its craft, a carrier with its passengers, and the last craft of a squadron takes its container. Only types you can also spawn are named. |
 | `complete [player]` | none | `player`: Faction: `me`, `p<N>` or the faction's own name. Default: `me`. | Makes the first paid build in each queue and each pad under construction due for normal completion. | `complete p2` | Journaled as a cheat command; replays repeat it exactly. | Choose a playing faction. The command can finish paid research in space battles and single-player land skirmishes. Normal limits and station requirements apply. The next entry takes its usual time. Call finished units from the reinforcement pool. Arrival, cooldown and capture timers stay unchanged. |
+| `recharge [shown]` | none | `shown`: `on` (also `true`, `1`) or `off` (also `false`, `0`). With no word the battle flips the switch itself, in command order; the echo says `toggled`. | Abilities of your own units recharge at once for as long as it is on. | `recharge on` | Journaled as a cheat command; replays and saves repeat it exactly. The switch is read from executed orders. | Your own side only; an AI gains nothing. A recharge ends on the next tick. Weapon reload, planetary weapons, bombardment and pad cooldowns keep their time. Each battle starts with it off. |
+| `instantbuild [shown]` | none | `shown`: `on` (also `true`, `1`) or `off` (also `false`, `0`). With no word the battle flips the switch itself, in command order; the echo says `toggled`. | Your own units, upgrades, research and pad structures finish at once for as long as it is on. | `instantbuild on` | Journaled as a cheat command; replays and saves repeat it exactly. The switch is read from executed orders. | Your own side only; an AI gains nothing. One entry per queue finishes each tick, through normal production. Prices, limits and prerequisites still apply. Call finished units from the reinforcement pool. Each battle starts with it off. |
 | `speed <factor>` | `sp` | `factor`: 0.33, 0.67, 1, 1.5, 2 or 4. | Sets the battle speed. | `speed 2` | Presentation only: nothing is recorded as a cheat. In multiplayer it is the shared speed request. | No 4x step in multiplayer. |
 | `selected` | none | none | Lists the selected units: id, name, faction and health. | `selected` | Local command: nothing is sent to the game, so nothing is recorded or saved. | Only units you can see. |
 | `balance [faction]` | `credits`, `bal` | `faction`: A player to list: `me`, `p<N>`, the slot number or the faction's own name. Default: every player. | Lists every player's credits: slot, name, human or AI, team. | `balance` | Local command: nothing is sent to the game, so nothing is recorded or saved. | Only where cheats are permitted, because it shows the other players' money. A slot that takes no orders is listed only when you name it. |
@@ -192,6 +205,7 @@ In a single-player land skirmish, use `money 5000` for yourself or `cash 5000 p2
 After buying a build, use `complete` or `complete p2` to finish the first paid entry in each of that player's
 queues and any pad structures already under construction. Call in finished companies from the reinforcement pool.
 Buy an available research card first. `complete` cannot grant an unavailable upgrade.
+Use `instantbuild on` to finish everything you buy at once, and `recharge on` for abilities that are ready again at once.
 
 `reveal` shows the map and `reveal off` restores your fog. You can also use `speed`, `selected` and `debug_ids`.
 
@@ -237,7 +251,7 @@ the first cheat command marks the battle (Load list marker, CHEATS label, a line
   multiplayer battle.
 - When the host allowed cheats, every player can use the commands of this guide. Commands travel as normal orders, so all
   players see them applied at the same moment and every machine stays in step.
-- The first cheat marks the game for everyone.
+- The game is marked for everyone from its start, see [the CHEATS marker](#the-cheats-marker).
 - `speed` is the shared speed request; there is no 4x step in multiplayer.
 - In multiplayer, `reveal` needs the host's Allow cheats and changes only your own screen: nothing is sent, saved or recorded.
 

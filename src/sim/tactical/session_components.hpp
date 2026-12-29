@@ -67,6 +67,11 @@ struct WaypointRoute {
     std::optional<CommandKey> coordinator;
     std::vector<Waypoint> points;
     bool active{};
+    // DEV-66. Offset in the fleet's own axes, independent of how far this ship has turned.
+    std::optional<CommandKey> fleet{};
+    math::Vec2 fleet_offset{};
+    math::Fixed fleet_heading{};
+    bool fleet_pacing{}; // latched until the shared landing
     friend bool operator==(const WaypointRoute&, const WaypointRoute&) = default;
 };
 struct Waypoints {

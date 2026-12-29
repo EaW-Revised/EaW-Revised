@@ -14,7 +14,9 @@
 #include "eawr/sim/tactical/economy.hpp"
 #include "eawr/sim/tactical/fog_cells.hpp"
 #include "eawr/sim/tactical/land_abilities.hpp"
+#include "eawr/sim/tactical/land_duel.hpp"
 #include "eawr/sim/tactical/land_garrison_pointer.hpp"
+#include "eawr/sim/tactical/land_notices.hpp"
 #include "eawr/sim/tactical/motion.hpp"
 #include "eawr/sim/tactical/object_turn.hpp"
 #include "eawr/sim/tactical/replay.hpp"
@@ -113,6 +115,8 @@ struct TacticalTick {
     std::vector<DamageChange> damage_changes{}; // WCC-54: delivery order, never hashed
     // #7556: the canonical state this tick's hash was computed from; null unless set_state_bytes_kept asked for it.
     std::shared_ptr<const std::vector<std::uint8_t>> state_bytes{};
+    std::vector<LandNotice> land_notices{}; // BA-L-04: service order, never hashed
+    std::vector<LandDuelWin> duel_wins{}; // LDU-04: in pair order, never hashed
 };
 
 // Deterministic home of one tactical session. Commands are queued by submit() in
@@ -360,6 +364,8 @@ public:
     [[nodiscard]] std::span<const SensorProfile> sensors() const noexcept;
     [[nodiscard]] const DurabilityTable& durability() const noexcept;
     [[nodiscard]] const AbilityTable& abilities() const noexcept;
+    [[nodiscard]] const SpaceMovementRules& space_movement_rules() const noexcept;
+    [[nodiscard]] const SpaceMovementRules& initial_space_movement_rules() const noexcept;
     [[nodiscard]] const MotionTable& motion() const noexcept;
     [[nodiscard]] const CombatTable& combat() const noexcept;
     [[nodiscard]] const VictoryRules& victory() const noexcept;
@@ -417,6 +423,8 @@ public:
     // Const completed-world read, safe during a worker phase with no world writes.
     // Copies only UnitState, without gathering unrelated service components.
     [[nodiscard]] std::optional<UnitState> unit_state(EntityId unit) const;
+    // The finished child of every pad that holds one, ascending pad.
+    [[nodiscard]] std::vector<StandingPadChild> pad_children() const;
     // The committed components of one live unit, for readers that need a field or two of each: the values durability_state,
     // combat_state, motion_state and ability_state would copy (weapons, hardpoints, path nodes), null where those return
     // nothing. One lookup, no copies. Valid until the session's next change; safe during a worker phase with no world writes.
@@ -466,6 +474,28 @@ public:
     // WLAB-08 (land): the tick a Force-disabling carrier's scan last reached the unit, while the stamp is kept (a stamp older
     // than the window is dropped by the next scan). Nothing for a space session, a unit never reached, or a stamp already dropped.
     [[nodiscard]] std::optional<std::uint64_t> land_force_disable_stamp(EntityId unit) const;
+    // LBS-02..04 (land): the base shields of the battle in ascending object order, with their committed state. `up` is the
+    // raised dome; `upgraded` the owner's base shield cards when the state was last set. Empty for a space session.
+    struct LandBaseShieldView {
+        EntityId object{};
+        PlayerId owner{};
+        math::Vec3 position{};
+        math::Fixed radius{};
+        bool up{}, upgraded{};
+        friend bool operator==(const LandBaseShieldView&, const LandBaseShieldView&) = default;
+    };
+    [[nodiscard]] std::vector<LandBaseShieldView> land_base_shields() const;
+    // LC-62/65 (land): whether a raised base shield of any owner with a positive radius holds the point, by 3D distance
+    // strictly below that radius. The bombing run and bombardment target checks.
+    [[nodiscard]] bool land_base_shield_covers(const math::Vec3& point) const;
+    // LBS-07/09 (land): the units on the edge of a raised hostile base shield dome, ascending, with the shield and the point
+    // where the unit's segment toward the shield centre met the dome (where its penetration particle stands).
+    struct LandShieldCrossingView {
+        EntityId unit{}, shield{};
+        math::Vec3 contact{};
+        friend bool operator==(const LandShieldCrossingView&, const LandShieldCrossingView&) = default;
+    };
+    [[nodiscard]] std::vector<LandShieldCrossingView> land_shield_crossings() const;
     // WLAB-12..15, 37 (land): what the active abilities of a unit supply to the land speed, formation and combat contexts
     // (#1451 and land combat read it; nothing in the land session applies it yet). The multipliers are the product over the
     // unit's active abilities (1 with none). `spacing` is Spread_Out_Spacing_Coefficient while the unit's company container

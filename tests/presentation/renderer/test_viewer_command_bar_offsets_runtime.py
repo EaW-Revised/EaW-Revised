@@ -65,8 +65,10 @@ var sent = false
         else:
             driver.write_text("extends SceneTree\n" + initialize, encoding="utf-8")
         args += ["--script", str(driver)]
+        # The advanced map opens only over a planet with a known owner and a reachable surface; fleet-count has no surface.
         args += ["--", "--eawr-galactic", "synthetic", "--eawr-game-root", GAME_ROOT,
-                 "--eawr-galactic-paused", "yes", "--eawr-galactic-hud-fixture", "fleet-count",
+                 "--eawr-galactic-paused", "yes",
+                 "--eawr-galactic-hud-fixture", "ground-contents" if advanced else "fleet-count",
                  "--eawr-galactic-focus", "101", "--eawr-report", str(report)]
         if not advanced:
             args += ["--eawr-galactic-flight-ms", "750", "--eawr-capture", str(capture)]

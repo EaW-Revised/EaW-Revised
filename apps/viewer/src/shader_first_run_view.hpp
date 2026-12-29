@@ -32,6 +32,7 @@ public:
 private:
     enum class Phase { reading, translating, clearing, done };
     void advance();
+    [[nodiscard]] bool step_for(std::chrono::milliseconds share);
     void finish();
     void show();
     void build();

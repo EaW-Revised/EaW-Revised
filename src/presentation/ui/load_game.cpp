@@ -269,6 +269,7 @@ void LoadGameModel::select(const std::optional<std::size_t> index) {
 }
 
 ResumeStep LoadGameModel::resume(const std::string_view name) {
+    resuming_ = true;
     set_show_recordings(false);
     const auto row = std::find_if(saved_.begin(), saved_.end(), [&](const LoadGameEntry& entry) { return entry.file_name == name; });
     if (row == saved_.end()) return ResumeStep::missing;

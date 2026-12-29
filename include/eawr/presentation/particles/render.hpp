@@ -92,6 +92,7 @@ struct EmitterRenderPlan final {
     bool nearest_mip_sampling{};
     // The sprite's texture coordinates wrap (the SUPER_LASER's segmented line, WSPL-15); every other plan clamps.
     bool repeat_sampling{};
+    float depth_scale{1.0F}; // SystemDefinition::depth_scale
     bool legacy_kite_motion{};
     bool legacy_slot_order{};
     bool inherit_emitter_motion{};
@@ -511,6 +512,9 @@ public:
     [[nodiscard]] core::Result<void> set_brightness(EffectHandle handle, float brightness);
     [[nodiscard]] core::Result<void> set_dynamic(EffectHandle handle, float size, float energy);
     [[nodiscard]] core::Result<void> set_pinched_cylinder(EffectHandle handle, float radius, float height, float fraction);
+    // PS-26, WLEN-44: the scene's wind disturbances of the latest game frame, replacing the previous list. Each later step of a
+    // system that collects them reads those whose sphere meets the sphere around its particles' box, in list order.
+    [[nodiscard]] core::Result<void> set_wind_disturbances(std::span<const WindDisturbance> disturbances);
     // A rendered frame may advance several logical samples. Keep their CPU/statistics
     // work, but submit only the last stream of each surviving effect to the backend.
     class FrameUploads final {
@@ -587,6 +591,8 @@ public:
     [[nodiscard]] core::Result<void> set_detail(ParticleDetail detail);
     // The detail the registry's instances run with now (the in-battle log reads it back).
     [[nodiscard]] ParticleDetail detail() const noexcept { return detail_; }
+    // PS-48: the scene's ground for existing and future effects; caller-thread only, between advances.
+    void set_ground(std::shared_ptr<const GroundTrace> ground);
     [[nodiscard]] const RegistryWorkCounts& work() const noexcept;
     // Frees every backend resource of the instance. Releasing twice is a
     // diagnostic, not a crash.
@@ -718,7 +724,9 @@ private:
     bool spread_hidden_steps_{};
     RegistryWorkCounts work_;
     ParticleDetail detail_;
+    std::shared_ptr<const GroundTrace> ground_;
     CullingFrame culling_;
+    std::vector<WindDisturbance> wind_disturbances_;
     std::vector<Instance*> batch_;
     // Keep retired keys until the next stable compaction. Lookups can binary-search the
     // contiguous keys without chasing pointers or disturbing ordered submissions.
