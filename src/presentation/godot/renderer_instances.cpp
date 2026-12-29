@@ -10,7 +10,8 @@
 #include <new>
 #include <set>
 
-#include <godot_cpp/variant/callable_method_pointer.hpp>
+#include <godot_cpp/templates/hashfuncs.hpp>
+#include <godot_cpp/variant/callable_custom.hpp>
 
 namespace eawr::presentation::godot_backend {
 
@@ -1021,10 +1022,41 @@ void GodotRenderer::Impl::order_fading_thunk(const std::int64_t address) { reint
 void GodotRenderer::Impl::follow_fading_objects() {
     auto* rendering = RenderingServer::get_singleton();
     if (!rendering || following_fades_ == !fading_objects_.idle()) return;
-    following_fades_ = !following_fades_;
-    const auto order = callable_mp_static(&Impl::order_fading_thunk).bind(reinterpret_cast<std::int64_t>(this));
-    if (following_fades_) rendering->connect("frame_pre_draw", order);
-    else rendering->disconnect("frame_pre_draw", order);
+    // Godot compares the base callable when connecting and disconnecting, ignoring bind() arguments.
+    // Galaxy and battle renderers can fade at the same time. Give each its own signal identity.
+    class FadeOrder final : public CallableCustom {
+    public:
+        explicit FadeOrder(Impl* owner) : address_(reinterpret_cast<std::int64_t>(owner)) {}
+        ObjectID get_object() const override { return {}; }
+        bool is_valid() const override { return true; } // Impl disconnects before destroying its resources.
+        String get_as_text() const override { return "GodotRenderer::order_fading_objects"; }
+        std::uint32_t hash() const override { return hash_one_uint64(static_cast<std::uint64_t>(address_)); }
+        CompareEqualFunc get_compare_equal_func() const override {
+            return [](const CallableCustom* a, const CallableCustom* b) {
+                return static_cast<const FadeOrder*>(a)->address_ == static_cast<const FadeOrder*>(b)->address_;
+            };
+        }
+        CompareLessFunc get_compare_less_func() const override {
+            return [](const CallableCustom* a, const CallableCustom* b) {
+                return static_cast<const FadeOrder*>(a)->address_ < static_cast<const FadeOrder*>(b)->address_;
+            };
+        }
+        int get_argument_count(bool& valid) const override { valid = true; return 0; }
+        void call(const Variant**, int count, Variant&, GDExtensionCallError& error) const override {
+            error = {};
+            if (count != 0) { error.error = GDEXTENSION_CALL_ERROR_TOO_MANY_ARGUMENTS; return; }
+            Impl::order_fading_thunk(address_);
+        }
+    private:
+        std::int64_t address_;
+    };
+    const Callable order(memnew(FadeOrder(this)));
+    if (following_fades_) {
+        rendering->disconnect("frame_pre_draw", order);
+        following_fades_ = false;
+    } else {
+        following_fades_ = rendering->connect("frame_pre_draw", order) == godot::OK;
+    }
 }
 
 // What the engine draws before or after all other see-through objects is not one of them, such as the grass of S-42.

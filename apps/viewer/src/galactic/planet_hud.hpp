@@ -103,10 +103,12 @@ enum class CommandMenuAction { none, story_summary, options, cinematic_camera };
     for (const auto& row : catalog.components()) {
         if (!component.empty() && !core::iequals(row.name, component)) continue;
         for (const auto& entry : row.fields) {
-            if (!data::ui::to_string(entry.field).ends_with("_Texture_Name")) continue;
+            // Bar overlays are lists of textures too, despite the shorter tag spelling.
+            const auto tag = data::ui::to_string(entry.field);
+            if (entry.field != data::ui::Field::bar_overlay_name && !tag.ends_with("_Texture_Name")) continue;
             const auto names = row.list(entry.field);
             if (std::none_of(names.begin(), names.end(), [&](const auto& name) { return core::iequals(name, texture); })) continue;
-            note.tag = std::string(data::ui::to_string(entry.field));
+            note.tag = std::string(tag);
             note.file = row.logical_path; note.line = entry.line;
             if (!row.layer_id.empty()) note.layer.mod_id = row.layer_id;
             return note;

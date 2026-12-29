@@ -30,6 +30,9 @@ public:
     // What the HUD shows of one control right now.
     struct Target {
         bool present{}, disabled{}, visible{};
+        // Only for a locally visible child of a hidden story dialog. Its tab selection can be prepared
+        // without activating the widget, playing a sound or dispatching an action.
+        ControlStates* inactive_dialog{};
     };
     // The HUD's controls. `activate` is the human press path minus the pointer: it ends in CommandPresses::press.
     class Surface {
@@ -73,9 +76,9 @@ public:
     struct Drop {
         std::string component, reason;
     };
-    // Presses the named controls in order. An absent, hidden or disabled control has no effect (a project choice: the
-    // reward has no such gate in the debug build's reward function, and the slot's own check was not read); presses beyond
-    // `budget` are dropped. A press that asks for another drain gets none. Never an abort.
+    // SGC-20: a script can set up several dialog pages and hide all but one
+    // before the drain, including when the feed keeps only the final visibility. Keep their tab selections
+    // in order and within the same budget. A press that asks for another drain gets none.
     template <class Report>
     std::size_t drain(std::span<const std::string> components, Surface& surface, unsigned budget, Report&& report) {
         if (busy_) return 0;
@@ -85,7 +88,9 @@ public:
         std::size_t pressed{};
         for (const auto& component : components) {
             const auto target = surface.find(component);
-            if (!target.present || target.disabled || !target.visible) {
+            const bool select_tab = target.present && !target.disabled && !target.visible
+                && target.inactive_dialog && target.inactive_dialog->is_tab(component);
+            if (!target.present || target.disabled || (!target.visible && !select_tab)) {
                 note(component, "the control is absent, hidden or disabled; no click", report);
                 continue;
             }
@@ -93,7 +98,8 @@ public:
                 note(component, "more forced clicks than one frame admits; the click is dropped", report);
                 continue;
             }
-            surface.activate(component);
+            if (select_tab) target.inactive_dialog->press(component);
+            else surface.activate(component);
             ++pressed;
         }
         return pressed;

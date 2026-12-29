@@ -315,6 +315,8 @@ void GalacticMode::State::service_story_gui() {
     story_gui_cursor = std::max(story_gui_cursor, published.through);
     for (auto& [shell_name, surface] : story_dialogs) {
         static_cast<void>(shell_name);
+        // Properties and selection are retained while a page is closed. Lay it out on the frame it is shown.
+        if (!surface.panel->is_visible()) continue;
         const auto placement = surface.panel->placement();
         for (const auto& [name, control] : surface.controls) {
             const auto* anchor = surface.anchors.find(name);
@@ -333,7 +335,7 @@ void GalacticMode::State::service_story_gui() {
                 // the flag is compared as well as what was last drawn.
                 button->set_special_overlay_pixel_align(align ? std::optional<Vector2>(Vector2(
                     static_cast<float>(rect.x - quad.x), static_cast<float>(rect.y - quad.y))) : std::nullopt);
-                const bool selected = story_dialog_states.holds_selection(name) && story_dialog_states.selected(name);
+                const bool selected = story_dialog_states.selected(name);
                 const float art_scale = authored && !authored->flag(data::ui::Field::swap_texture)
                     ? authored->number(data::ui::Field::scale).value_or(1.0F) * static_cast<float>(placement.scale) : 0.0F;
                 const std::pair<bool, float> wanted{selected, art_scale};
@@ -345,7 +347,7 @@ void GalacticMode::State::service_story_gui() {
                 }
             }
             const auto found_label = surface.labels.find(name);
-            const auto* component = command_catalog.find(name);
+            const auto* component = authored;
             if (found_label == surface.labels.end() || !component) continue;
             auto* label = found_label->second;
             // SGC-17: the command bar's text rule. The face takes the bold request, the authored Scale sizes the glyphs and
