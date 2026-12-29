@@ -55,10 +55,6 @@ public:
     }
 
     [[nodiscard]] bool has(std::string_view name) const noexcept { return find(name) != nullptr; }
-    [[nodiscard]] bool is_tab(std::string_view name) const noexcept {
-        const auto* control = find(name);
-        return control && control->tab;
-    }
     // A control that keeps a selection (Toggle or Tab) is drawn pressed while selected; any other control is momentary.
     [[nodiscard]] bool holds_selection(std::string_view name) const noexcept {
         const auto* control = find(name);

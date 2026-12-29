@@ -2278,8 +2278,8 @@ godot::Control* GalacticMode::State::queued_slot_stand_in(const std::string_view
 }
 
 // WST-75 / #5857: drains this seat's FORCE_CLICK_GUI requests. Each runs the named control's press path (its action and
-// press state) but raises no story click. A tab in a hidden dialog can only update the dialog's selection. Controls
-// that are absent, individually hidden or disabled have no effect. Presses
+// press state) but raises no story click. An unknown, hidden or disabled control has no effect (a project choice: the
+// reward itself has no such gate in the debug build's reward function, and the slot's own check was not read); presses
 // beyond one drain's budget are dropped. Every drop is reported once per (control, reason), never an abort.
 void GalacticMode::State::service_forced_clicks() {
     if (!game || !galaxy || command_presses.forced_press()) return;
@@ -2298,45 +2298,33 @@ void GalacticMode::State::service_forced_clicks() {
         components.push_back(request->parameters.front());
     }
     forced_click_cursor = std::max(forced_click_cursor, published.through);
-    if (components.empty()) return;
     // The widgets behind the names; a name matches a control case-insensitively.
-    struct Match {
-        EawrHudButton* button{};
-        galactic_view::ControlStates* inactive_dialog{};
-        bool command_bar{};
-    };
     class Buttons final : public galactic_view::CommandPresses::Surface {
     public:
-        explicit Buttons(GalacticMode::State& state) : state_(state) {}
+        Buttons(std::function<EawrHudButton*(std::string_view)> lookup, std::function<bool(std::string_view)> stood_in)
+            : lookup_(std::move(lookup)), stood_in_(std::move(stood_in)) {}
         [[nodiscard]] galactic_view::CommandPresses::Target find(std::string_view component) const override {
-            const auto [button, inactive_dialog, command_bar] = lookup(component);
+            const auto* button = lookup_(component);
             using Target = galactic_view::CommandPresses::Target;
-            if (!button) return {};
-            const bool visible = button->is_visible_in_tree() || (command_bar && state_.queued_slot_stand_in(component) != nullptr);
-            return Target{true, button->is_disabled(), visible, inactive_dialog};
+            return button ? Target{true, button->is_disabled(), button->is_visible_in_tree() || stood_in_(component)} : Target{};
         }
         void activate(std::string_view component) override {
-            const auto match = lookup(component);
-            if (match.button) match.button->activate(match.command_bar && state_.queued_slot_stand_in(component) != nullptr);
+            if (auto* button = lookup_(component)) button->activate(stood_in_(component)); // the human press path minus the pointer and minus the story click
         }
     private:
-        [[nodiscard]] Match lookup(std::string_view component) const {
-            if (auto* button = find_command_button(state_.command_buttons, component)) return {button, nullptr, true};
-            for (auto& [shell_name, surface] : state_.story_dialogs) {
-                static_cast<void>(shell_name);
-                const auto found = std::find_if(surface.controls.begin(), surface.controls.end(), [&](const auto& entry) {
-                    return core::iequals(entry.first, component);
-                });
-                if (found != surface.controls.end()) {
-                    auto* button = Object::cast_to<EawrHudButton>(found->second);
-                    const bool inactive = !surface.panel->is_visible() && found->second->is_visible();
-                    return {button, inactive ? &state_.story_dialog_states : nullptr, false};
-                }
-            }
-            return {};
+        std::function<EawrHudButton*(std::string_view)> lookup_;
+        std::function<bool(std::string_view)> stood_in_;
+    } buttons([this](std::string_view component) -> EawrHudButton* {
+        if (auto* button = find_command_button(command_buttons, component)) return button;
+        for (auto& [shell_name, surface] : story_dialogs) {
+            static_cast<void>(shell_name);
+            const auto found = std::find_if(surface.controls.begin(), surface.controls.end(), [&](const auto& entry) {
+                return core::iequals(entry.first, component);
+            });
+            if (found != surface.controls.end()) return Object::cast_to<EawrHudButton>(found->second);
         }
-        GalacticMode::State& state_;
-    } buttons(*this);
+        return nullptr;
+    }, [this](std::string_view component) { return queued_slot_stand_in(component) != nullptr; });
     command_presses.drain(components, buttons, galactic_view::max_forced_presses_per_drain, [](const galactic_view::CommandPresses::Drop& dropped) {
         core::LoadNote entry; entry.code = "EAWR-FORCE-CLICK"; entry.object = dropped.component;
         entry.tag = "FORCE_CLICK_GUI"; entry.authored_value = dropped.component; entry.action = core::LoadAction::runtime_degraded;

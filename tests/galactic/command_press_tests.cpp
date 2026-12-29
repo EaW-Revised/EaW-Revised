@@ -1,4 +1,5 @@
 #include "galactic/command_press.hpp"
+#include "galactic/story_gui_properties.hpp"
 
 #ifdef NDEBUG
 #undef NDEBUG
@@ -134,29 +135,41 @@ int case_galactic_command_press_tests() {
         assert(drops.size() == 4 && hud.pressed.size() == 4);
     }
     {
-        // SGC-20: a selector prepares the overlays of several pages before it leaves only the active page visible.
-        // The hidden page retains the last tab in each group. No hidden widget is activated.
+        // SGC-18: show, press, hide differs from show, hide, press. The surface supplies visibility
+        // at each press, including the parent page. Neither hidden case may clear the selected tab.
         CommandPresses presses;
-        ControlStates bar, dialog;
-        dialog.add("locked", {"Choice"}, false, true);
-        dialog.add("available", {"choice"}, false, true);
-        dialog.add("off", {"Choice"}, false, true);
-        dialog.add("hidden", {"Choice"}, false, true);
-        dialog.add("toggle", {}, true, false);
-        Recorder hud(presses, bar);
-        const CommandPresses::Target inactive{true, false, false, &dialog};
-        hud.controls = {{"LOCKED", inactive}, {"available", inactive}, {"off", {true, true, false, &dialog}},
-            {"hidden", {true, false, false}}, {"toggle", inactive}, {"normal", {true, false, true}}};
+        ControlStates states;
+        states.add("A", {"Choice"}, false, true);
+        states.add("B", {"Choice"}, false, true);
+        Recorder hud(presses, states);
+        hud.listened = {"B"};
         std::vector<CommandPresses::Drop> drops;
-        const auto report = [&](const CommandPresses::Drop& drop) { drops.push_back(drop); };
-        const std::vector<std::string> requests{"LOCKED", "available", "off", "hidden", "toggle", "missing", "normal", "LOCKED"};
-        assert(presses.drain(requests, hud, 3, report) == 3);
-        assert(dialog.selected_names() == std::vector<std::string>{"available"});
-        assert(bar.selected_names().empty() && hud.pressed == std::vector<std::string>{"normal"});
-        assert(hud.actions == hud.pressed && hud.clicks.empty() && hud.refreshes == 0);
-        assert(drops.size() == 5 && drops[0].component == "off" && drops[1].component == "hidden"
-            && drops[2].component == "toggle" && drops[3].component == "missing"
-            && drops[4].reason.find("more forced clicks") != std::string::npos);
+        StoryGuiProperties page;
+        const auto show = [&](bool visible) {
+            page.record_shell({eawr::sim::galactic::story::Consumer::gui, "GUI_Component_Visibility",
+                {"Page", visible ? "1" : "0"}});
+        };
+        const auto press_b = [&](bool tab_visible) {
+            const bool shown = story_shell_visibility_effect(page.requests().front()).value();
+            hud.controls["B"] = {true, false, shown && tab_visible};
+            return presses.drain(std::vector<std::string>{"B"}, hud, 1,
+                [&](const CommandPresses::Drop& drop) { drops.push_back(drop); });
+        };
+        states.press("A");
+        show(true);
+        assert(press_b(true) == 1);
+        show(false);
+        show(true);
+        assert(states.selected_names() == std::vector<std::string>{"B"});
+        states.press("A");
+        show(false);
+        assert(press_b(true) == 0);
+        show(true);
+        assert(states.selected_names() == std::vector<std::string>{"A"});
+        assert(press_b(false) == 0);
+        assert(states.selected_names() == std::vector<std::string>{"A"});
+        assert(hud.actions == std::vector<std::string>{"B"} && hud.clicks.empty());
+        assert(drops.size() == 1 && drops.front().component == "B");
     }
     {
         // A press that asks for another drain gets none: the guard is part of the press path.
