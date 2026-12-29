@@ -1,6 +1,7 @@
 #pragma once
 
 #include "eawr/core/result.hpp"
+#include "eawr/data/xml_fwd.hpp"
 
 #include <cstdint>
 #include <string>
@@ -22,7 +23,8 @@ namespace eawr::units {
 // own short string literals as `candidates`: a script that keeps its type names in a table and indexes it at run time
 // (Thrawn's Revenge's MultiLayer: Find_Object_Type(heights[GameRandom(...)])) still has its names seen. The loader keeps
 // only the candidates the catalog declares as game object types. The game's own compiled scripts are scanned through their listing
-// (eawr/script/script_text.hpp). `.lc` files and names from another chunk are only counted: the scan cannot see them.
+// (eawr/script/script_text.hpp). `.lc` files are only counted. In campaign space battles a dynamic spawning script
+// can also select ships and squadrons by name from nested loadout tables in other modules.
 struct ScriptTypeNames final {
     std::vector<std::string> names;
     // #9138: upper-cased, sorted and unique, without the entries of `names`.
@@ -54,6 +56,7 @@ void scan_script_literals(std::string_view lua, ScriptLiterals& out);
 // The script directories (lower-case, under data/scripts/) a tactical session of `land` or space mounts.
 [[nodiscard]] std::vector<std::string> script_type_directories(bool land);
 // The mounted corpus under those directories; `names` and `candidates` are sorted and unique on return.
-[[nodiscard]] core::Result<ScriptTypeNames> script_type_names(const vfs::Vfs& filesystem, bool land = false);
+[[nodiscard]] core::Result<ScriptTypeNames> script_type_names(const vfs::Vfs& filesystem, bool land = false,
+    const data::Catalog* campaign_catalog = nullptr);
 
 } // namespace eawr::units

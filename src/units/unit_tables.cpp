@@ -77,7 +77,7 @@ void Loader::run(const std::vector<std::string>& types, const std::vector<std::s
             if (names == nullptr) {
                 auto scan = [&] {
                     core::load_profile::Scope scan_scope(core::load_profile::Phase::script_type_scan);
-                    return script_type_names(*input_.filesystem, false);
+                    return script_type_names(*input_.filesystem, false, input_.campaign_scene ? input_.catalog : nullptr);
                 }();
                 if (!scan) report_.missing("Data/Scripts", "Find_Object_Type", "", scan.error().message);
                 else scanned = std::move(scan.value());
@@ -88,7 +88,7 @@ void Loader::run(const std::vector<std::string>& types, const std::vector<std::s
                 if (definition != nullptr) enqueue(definition->id, UnitKind::ship);
             }
             if (!drain()) return;
-            // #9138: then the string literals of the chunks that look a type up by a name picked at run time (or spawn one),
+            // #9138: dynamic lookup candidates, including cross-module loadout entries in a campaign,
             // when the catalog declares them as game object types; the note counts what only they brought in.
             const auto candidate_mark = queue_.size();
             std::uint64_t declared_candidates = 0;
@@ -99,7 +99,11 @@ void Loader::run(const std::vector<std::string>& types, const std::vector<std::s
                 enqueue(definition->id, UnitKind::ship);
             }
             if (!drain()) return;
-            if (declared_candidates != 0)
+            if (declared_candidates != 0 && input_.campaign_scene)
+                report_.note("Data/Scripts", "Find_Object_Type", std::to_string(queue_.size() - candidate_mark),
+                    "SSU-09: " + std::to_string(declared_candidates)
+                    + " declared candidates from dynamic lookups, spawns and campaign loadouts");
+            else if (declared_candidates != 0)
                 report_.note("Data/Scripts", "Find_Object_Type", std::to_string(queue_.size() - candidate_mark),
                     "SSU-09 (#9138): types loaded only because a script that looks a type up by a run-time name (or spawns one) "
                     "holds their name as a string; " + std::to_string(declared_candidates) + " declared names from "

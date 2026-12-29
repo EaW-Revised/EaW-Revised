@@ -3925,6 +3925,85 @@ local built = prefix .. "_Built"
 }
 
 void script_named_lookup_types() {
+    // SSU-09: the station obtains both ships and squadrons from a separate loadout module.
+    {
+        TempTree tree;
+        auto xml = units_xml("3600", "Unit_Select_Test");
+        xml.insert(xml.rfind("</Objects>"), R"xml(
+<SkirmishSpaceUnit Name="Guard"><Variant_Of_Existing_Type>Test_Frigate</Variant_Of_Existing_Type></SkirmishSpaceUnit>
+<SpaceUnit Name="Local_Guard"><Variant_Of_Existing_Type>Test_Frigate</Variant_Of_Existing_Type></SpaceUnit>
+<SpaceUnit Name="Story_Guard"><Variant_Of_Existing_Type>Test_Frigate</Variant_Of_Existing_Type></SpaceUnit>
+<Squadron Name="Patrol"><Variant_Of_Existing_Type>Test_Squadron</Variant_Of_Existing_Type></Squadron>
+)xml");
+        write_fixture(tree.root, xml);
+        write(tree.root / "Scripts" / "Library" / "station.lua", R"lua(
+return {
+    ['guard'] = { north = { count = 1 } },
+    [ "Patrol" ] = { north = { count = 2 } },
+    ['Test_Frigate'] = { price = 3 },
+    ['Team'] = { north = { count = 1 } },
+    -- ['Test_Frigate'] = { north = { count = 4 } },
+    other = 'Test_Frigate',
+    ['Unknown_Guard'] = { north = { count = 1 } }
+}
+)lua");
+        write(tree.root / "Scripts" / "Library" / "region.lua",
+            "return { [ \"LOCAL_guard\" ] =\n { south = { count = 1 } } }\n");
+        write(tree.root / "Scripts" / "Story" / "unused.lua",
+            "return { ['Story_Guard'] = { north = { count = 1 } } }\n");
+        const auto run = [&](const bool campaign) -> std::optional<eawr::units::UnitTables> {
+            const std::array mounts{eawr::vfs::MountSpec{"base", tree.root, "data", {}}};
+            auto mounted = eawr::vfs::Vfs::mount(mounts);
+            if (!mounted) return {};
+            auto catalog = eawr::data::load_catalog(mounted.value(), eawr::data::Profile::foc);
+            if (!catalog) return {};
+            const auto assets = models(-40.0F);
+            eawr::units::LoadInput input;
+            input.catalog = &catalog.value().catalog;
+            input.filesystem = &mounted.value();
+            input.campaign_scene = campaign;
+            input.types = {"Test_Squadron"};
+            input.model = [&](std::string_view path) -> const eawr::assets::Model* {
+                const auto found = assets.find(std::string(path));
+                return found == assets.end() ? nullptr : &found->second;
+            };
+            auto loaded = eawr::units::load_unit_tables(input);
+            if (!loaded) return {};
+            return std::move(loaded).value();
+        };
+        const auto script = tree.root / "Scripts" / "GameObject" / "dispatch.lua";
+        write(tree.root / "Scripts" / "GameObject" / "inspect.lua",
+            "function inspect(name) return Find_Object_Type(name) end\n");
+        write(script, "function launch(t, p, owner) return Spawn_Unit(t, p, owner) end\n");
+        const auto plain = run(true);
+        expect(plain && !plain->find("Patrol") && !plain->find("Guard") && !plain->find("Local_Guard"),
+            "SSU-09: lookups and spawns in separate scripts do not pull in other modules' keys");
+        write(script, "function launch(name, p, owner) return Spawn_Unit(Find_Object_Type(name), p, owner) end\n");
+        const auto skirmish = run(false);
+        expect(skirmish && !skirmish->find("Patrol") && !skirmish->find("Guard") && !skirmish->find("Local_Guard"),
+            "SSU-09: the same scripts keep the skirmish roster unchanged");
+        const auto battle = run(true);
+        expect(battle && battle->is_script_named("Guard") && battle->is_script_named("Local_Guard")
+            && battle->is_script_named("Patrol") && !battle->is_script_named("Test_Squadron"),
+            "SSU-09: a loadout registers escorts and a wing as lookups and leaves the ordinary squadron alone");
+        expect(battle && !battle->find("Test_Frigate") && !battle->find("Story_Guard")
+            && !battle->find("Unknown_Guard") && !battle->find("Team"),
+            "SSU-09: flat values, comments, plain literals, story scripts and unknown or non-ship keys stay out");
+        if (battle) {
+            const auto setup = eawr::skirmish::ai_setup({}, {}, *battle);
+            const auto motion = eawr::units::motion_table(*battle);
+            const auto wing = std::find_if(setup.content.types.begin(), setup.content.types.end(),
+                [](const auto& type) { return type.name == "PATROL"; });
+            expect(wing != setup.content.types.end() && wing->lookup_only && wing->squadron
+                && motion && motion.value().squadrons.find_squadron(wing->type_id),
+                "SSU-09: the station wing resolves to a squadron with a flight profile");
+            for (const auto* name : {"GUARD", "LOCAL_GUARD"}) {
+                expect(std::any_of(setup.content.types.begin(), setup.content.types.end(), [&](const auto& type) {
+                    return type.name == name && type.lookup_only && !type.squadron && !type.craft;
+                }), "SSU-09: the escort resolves to an individual ship in the tactical host");
+            }
+        }
+    }
     // SSU-09: the scan sees string-literal arguments only, outside comments and other strings.
     {
         eawr::units::ScriptTypeNames scan;
