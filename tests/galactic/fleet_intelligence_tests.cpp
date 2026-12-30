@@ -553,9 +553,8 @@ void gui_index_projection() {
     const auto original = snapshot(k, true, 2, 2, {}, fleets);
     const auto canonical = original.canonical_bytes();
     const auto view = project(original, 1, traits(), 8, indices);
-    expect(view.cards[0].groups.size() == 2 && view.cards[0].groups[0].count == 1
-        && view.cards[0].groups[0].gui_index == 4 && view.cards[0].groups[1].count == 2
-        && !view.cards[0].groups[1].gui_index, "one positioned member splits from its unpositioned type stack");
+    expect(view.cards[0].groups.size() == 1 && view.cards[0].groups[0].count == 3
+        && view.cards[0].groups[0].gui_index == 4, "one positioned member places the whole stack");
     expect(view.cards[1].groups.size() == 1 && view.cards[1].groups[0].count == 2
         && !view.cards[1].groups[0].gui_index && !view.cards[1].groups[0].representative,
         "enemy count-only grouping does not reveal saved GUI indices");
@@ -564,6 +563,24 @@ void gui_index_projection() {
     expect(stack.cards[0].groups.size() == 1 && stack.cards[0].groups[0].count == 3
         && stack.cards[0].groups[0].gui_index == 4, "Ctrl-positioned type stack keeps one shared cell");
     expect(original.canonical_bytes() == canonical, "local per-object order changes no simulation bytes");
+
+    // GHUD-S105: a merge retains old per-member cell hints from both fleets.
+    // A later hint can place an unpositioned representative, including at cell zero.
+    indices = {{12, 4}, {13, 7}, {14, 0}, {15, 4}};
+    const auto merged = snapshot(k, true, 2, 2, {},
+        {{1, 1, 10, {{11, 100}, {14, 200}, {12, 100}, {13, 100}, {15, 200}}, 0},
+         {2, 1, 10, {{16, 100}}, 1}});
+    const auto bytes = merged.canonical_bytes();
+    const auto cards = project(merged, 1, traits(), 2, indices).cards;
+    expect(cards.size() == 2 && cards[0].count == 5 && cards[0].groups.size() == 2,
+        "stale grid positions do not use up the two available type slots");
+    const auto& groups = cards[0].groups;
+    expect(groups[0].type == 100 && groups[0].count == 3 && groups[0].gui_index == 4
+        && groups[0].representative == 11 && groups[1].type == 200 && groups[1].count == 2
+        && groups[1].gui_index == 0, "one plus two and one plus one form two ordinary stacks");
+    expect(cards[1].groups.size() == 1 && cards[1].groups[0].count == 1 && !cards[1].groups[0].gui_index,
+        "matching ships in another orbit slot stay independent");
+    expect(merged.canonical_bytes() == bytes, "stacking leaves the merged fleet unchanged");
 }
 // Duplicate lookup rows keep the first one, as the map-based tables did.
 void duplicate_rows_keep_first() {

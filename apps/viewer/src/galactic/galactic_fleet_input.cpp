@@ -703,8 +703,7 @@ bool GalacticMode::State::fleet_drop(std::uint64_t id, Vector2 point, bool submi
                 const auto index = galactic_view::fleet_member_target_cell(authored, buttons, {point.x, point.y});
                 const bool reorder = dragged_cell_slot == slot;
                 const auto* target = shown_panel_cards[slot];
-                // GHUD-S87: a safe target joins matching destination units;
-                // an unlike-type/footprint collision keeps a separate placement.
+                // GHUD-S105: all matching destination units share the resolved cell.
                 const auto selected = [&](const sim::galactic::ObservedFleetGroup& group) {
                     return group.representative && std::any_of(dragged_members.begin(), dragged_members.end(),
                         [&](const auto& ref) { return ref.member == *group.representative; });
@@ -739,19 +738,17 @@ bool GalacticMode::State::fleet_drop(std::uint64_t id, Vector2 point, bool submi
                 if (!submit) return true;
                 std::vector<sim::EntityId> incoming, matching;
                 for (const auto& member : dragged_members) incoming.push_back(member.member);
-                if (placement->second) {
-                    const auto actors = published_snapshot->actor_records();
-                    for (const auto& fleet : published_snapshot->fleets()) {
-                        if (fleet.owner != galaxy->local.player || fleet.orbit != selected_planet
-                            || galactic_view::fleet_panel_for_slot(fleet_panels.mode, fleet.orbit_slot) != slot
-                            || fleet.motion.transit) continue;
-                        for (const auto& member : fleet.members) {
-                            const auto actor = std::lower_bound(actors.begin(), actors.end(), member.id,
-                                [](const auto& row, auto key) { return row.id < key; });
-                            const auto type = actor != actors.end() && actor->id == member.id && actor->original_type
-                                ? actor->original_type : member.type;
-                            if (type == *dragged_cell_type) matching.push_back(member.id);
-                        }
+                const auto actors = published_snapshot->actor_records();
+                for (const auto& fleet : published_snapshot->fleets()) {
+                    if (fleet.owner != galaxy->local.player || fleet.orbit != selected_planet
+                        || galactic_view::fleet_panel_for_slot(fleet_panels.mode, fleet.orbit_slot) != slot
+                        || fleet.motion.transit) continue;
+                    for (const auto& member : fleet.members) {
+                        const auto actor = std::lower_bound(actors.begin(), actors.end(), member.id,
+                            [](const auto& row, auto key) { return row.id < key; });
+                        const auto type = actor != actors.end() && actor->id == member.id && actor->original_type
+                            ? actor->original_type : member.type;
+                        if (type == *dragged_cell_type) matching.push_back(member.id);
                     }
                 }
                 galactic_view::remember_fleet_member_drop(fleet_gui_indices, incoming, matching, *placement);

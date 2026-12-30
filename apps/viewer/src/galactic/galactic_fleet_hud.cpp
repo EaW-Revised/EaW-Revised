@@ -489,10 +489,9 @@ std::map<galactic_view::ObjectId, std::int64_t> GalacticMode::State::fleet_order
                 [](const auto& row, auto key) { return row.id < key; });
             const auto type = actor != actors.end() && actor->id == member.id && actor->original_type
                 ? actor->original_type : member.type;
-            const auto remembered = fleet_gui_indices.find(member.id);
-            const std::optional<std::int64_t> index = remembered == fleet_gui_indices.end() ? std::nullopt : std::optional{remembered->second};
+            // GHUD-S105: save the resolved stack cell even for members with stale or absent hints.
             for (std::size_t group = 0; group < card->groups.size() && group < layout.groups.size(); ++group)
-                if (card->groups[group].type == type && card->groups[group].gui_index == index && layout.groups[group]) {
+                if (card->groups[group].type == type && layout.groups[group]) {
                     result[member.id] = static_cast<std::int64_t>(layout.groups[group]->cell); break;
                 }
         }
@@ -1074,13 +1073,12 @@ void GalacticMode::State::update_fleet_panel_cards() {
         fleet_group_buttons[0].size());
     for (std::size_t panel = 0; panel < 3; ++panel)
         if (fleet_panels.panel[panel]) shown_panel_cards[panel] = &*fleet_panels.panel[panel];
-    const std::vector<std::pair<sim::EntityId, std::int64_t>> indices(fleet_gui_indices.begin(), fleet_gui_indices.end());
     for (std::size_t panel = 0; panel < 3; ++panel) if (fleet_panels.panel[panel]) {
         const auto picked = pathfinder_source(panel);
         std::vector<std::uint8_t> slots;
         for (std::uint8_t slot = 0; slot < 3; ++slot)
             if (galactic_view::fleet_panel_for_slot(fleet_panels.mode, slot) == panel) slots.push_back(slot);
-        presentation::ui::separate_pathfinder(*fleet_panels.panel[panel], *displayed_snapshot, picked.member, indices, slots);
+        presentation::ui::separate_pathfinder(*fleet_panels.panel[panel], *displayed_snapshot, picked.member, slots);
     }
 }
 
@@ -1122,7 +1120,7 @@ void GalacticMode::State::rebuild_fleet_cell_layouts(const presentation::ui::She
                     && old < fleet_cell_layouts[slot].groups.size() && fleet_cell_layouts[slot].groups[old]) {
                     look.footprint.previous = fleet_cell_layouts[slot].groups[old]->cell; break;
                 }
-            // GHUD-S87: local object placement, including split type stacks.
+            // GHUD-S105: one placement hint per true type.
             if (group.gui_index && *group.gui_index >= 0
                 && static_cast<std::uint64_t>(*group.gui_index) < coordinates.size()) {
                 look.footprint.previous = static_cast<std::size_t>(*group.gui_index);

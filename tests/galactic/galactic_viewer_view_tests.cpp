@@ -2365,12 +2365,19 @@ void pathfinder_slot_contracts() {
     gc::ObservedFleet card; card.local = true; card.owner = 1; card.planet = 101; card.orbit_slot = std::uint8_t{0}; card.count = 4;
     gc::ObservedFleetGroup group; group.count = 2; group.type = 10; group.representative = 20; group.fleet = 1;
     card.groups.push_back(group);
-    ui::separate_pathfinder(card, shown, 20, {});
+    // GHUD-S105: the box member and the remaining ship need not have the same saved cell.
+    card.groups[0].gui_index = 7;
+    ui::separate_pathfinder(card, shown, 20);
     assert(card.count == 4 && card.groups.size() == 1 && card.groups[0].count == 1 && card.groups[0].representative == 21);
     card.orbit_slot.reset(); card.groups = {group};
-    const std::array<std::pair<eawr::sim::EntityId, std::int64_t>, 1> remembered{{{20, 7}}};
-    ui::separate_pathfinder(card, shown, 20, remembered, slots);
+    ui::separate_pathfinder(card, shown, 20, slots);
     assert(card.groups[0].count == 1 && card.groups[0].representative == 21);
+    card.groups = {group};
+    ui::separate_pathfinder(card, shown, 30, slots); // same type, different owner
+    assert(card.groups[0].count == 2);
+    card.groups[0].count = 1; card.groups[0].type = 11; card.groups[0].representative = 22;
+    ui::separate_pathfinder(card, shown, 22, slots);
+    assert(card.groups.empty() && card.count == 4);
     assert(shown.canonical_bytes() == before); // UI-07: view/offer/packing leave publication bytes unchanged.
     fleets[0].members[0].pathfinder = false;
     assert(!ui::fleet_pathfinder(snapshot(), 1, 101, slots));

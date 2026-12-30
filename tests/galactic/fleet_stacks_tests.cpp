@@ -5,7 +5,9 @@
 #ifdef NDEBUG
 #undef NDEBUG
 #endif
+#include <array>
 #include <cassert>
+#include <span>
 #include <optional>
 #include <map>
 #include <limits>
@@ -82,7 +84,7 @@ int case_galactic_fleet_stacks_tests() {
         const std::vector<ui::FleetCellIcon> kept{{26,26,2,false}, {26,26,3,false}, {26,26,6,false}};
         const ui::FleetCellIcon moving{26,26,{},false};
         const auto join = fleet_member_cell_drop(cells, types, kept, moving, 471, 2);
-        assert(join && join->first == 2 && join->second);
+        assert(join == 2);
         const std::vector<EntityId> incoming{81,82,83}, matching{91,92};
         std::map<EntityId, std::int64_t> indices{{81,0},{82,4},{83,5},{91,2},{92,6},{93,3},{84,0}};
         remember_fleet_member_drop(indices, incoming, matching, *join);
@@ -109,32 +111,36 @@ int case_galactic_fleet_stacks_tests() {
         assert(projected.cards[1].groups[0].count == 1 && projected.cards[1].groups[0].gui_index == 0);
         assert(snapshot.canonical_bytes() == bytes);
         const auto free = fleet_member_cell_drop(cells, types, kept, moving, 471, 7);
-        assert(free && free->first == 7 && free->second); // explicit safe cell gathers destination type
-        const auto split = fleet_member_cell_drop(cells, types, kept, moving, 471, 3);
-        assert(split && split->first == 1 && !split->second); // unlike type: below, then above
+        assert(free == 7); // explicit safe cell gathers destination type
+        // GHUD-S105: an occupied target joins the existing stack, even on a full grid.
+        const auto blocked = fleet_member_cell_drop(cells, types, kept, moving, 471, 3);
+        assert(blocked == 2);
+        assert(fleet_member_cell_drop(cells, types, kept, moving, 999, 3) == 1); // new type: nearest free
+        const std::array<ui::FleetCellIcon, 2> full{{{26,26,0,false}, {26,26,1,false}}};
+        assert(fleet_member_cell_drop(std::span{cells}.first(2), std::span{types}.first(2), full, moving, 471, 1) == 0);
         indices = {{81,0},{91,2},{92,6},{93,3},{84,0}};
         const std::vector<EntityId> single{81};
-        remember_fleet_member_drop(indices, single, matching, *split);
-        assert(indices.at(81) == 1 && indices.at(91) == 2 && indices.at(92) == 6 && indices.at(84) == 0);
+        remember_fleet_member_drop(indices, single, matching, *blocked);
+        assert(indices.at(81) == 2 && indices.at(91) == 2 && indices.at(92) == 2 && indices.at(93) == 3 && indices.at(84) == 0);
         const std::vector<ui::FleetCellIcon> wide{{52,26,0,false}};
         const std::vector<std::optional<eawr::sim::galactic::TypeId>> wide_type{471};
         const auto anchor = fleet_member_cell_drop(cells, wide_type, wide, wide.front(), 471, 0);
-        assert(anchor && anchor->first == 0 && anchor->second);
+        assert(anchor == 0);
         const auto neighbour = fleet_member_cell_drop(cells, wide_type, wide, moving, 471, 1);
-        assert(neighbour && neighbour->first == 2 && !neighbour->second); // same-type footprint is reserved
+        assert(neighbour == 0); // same-type footprint is reserved
         // The right half of a visible wide stack is its native receive button,
         // not an explicit drop onto the hidden reserved authored neighbour.
         const std::array<ui::PixelRect,3> buttons{{{100,200,52,26},{},{152,200,26,26}}};
         const auto hit = fleet_member_target_cell(1, buttons, {139,213});
         assert(hit == 0);
         const auto linked_join = fleet_member_cell_drop(cells, wide_type, wide, wide.front(), 471, hit);
-        assert(linked_join && linked_join->first == 0 && linked_join->second);
+        assert(linked_join == 0);
         assert(fleet_member_target_cell(2, buttons, {165,213}) == 2); // other visible button
         assert(fleet_member_target_cell(3, buttons, {191,213}) == 3); // empty authored cell
         assert(fleet_member_target_cell(1, {}, {139,213}) == 1); // hidden linked button cannot receive
         assert(!fleet_member_cell_drop(cells, types, kept, moving, 471, cells.size()));
         const auto empty = fleet_member_cell_drop(cells, {}, {}, moving, 471, 5);
-        assert(empty && empty->first == 5 && empty->second);
+        assert(empty == 5);
     }
     // Ranking neither quantizes tiny authored values nor clamps large ones.
     // Integer comparisons agree with native finite binary32 comparisons.

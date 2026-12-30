@@ -51,10 +51,10 @@ struct CardScan {
     std::size_t card{};
     bool allied{};
     const PlanetKnowledge* knowledge{};
-    // One entry per published group, in group order: the (type, position) key,
+    // One entry per published group, in group order: the true type,
     // the representative member and the fleet owning it. The list is short (at
     // most the group capacity), so lookups scan it.
-    struct Entry { std::pair<TypeId, std::int64_t> key; const FleetMember* representative; FleetId owner; };
+    struct Entry { TypeId type; const FleetMember* representative; FleetId owner; };
     std::vector<Entry> entries;
     bool full{};
 };
@@ -158,22 +158,23 @@ FleetIntelligence observed_fleets(const GalacticSnapshot& snapshot,
             if (departing(member)) continue;
             if (scan.full) return;
             const auto type = true_type(snapshot, member);
-            // GHUD-S87: an individually positioned unit may split from its type
-            // stack. Hidden groups retain type-only grouping (no layout leak).
-            const auto gui = flat_find(gui_indices, member.id);
-            const auto position = scan.allied && gui != gui_indices.end() ? gui->second : std::int64_t{-1};
-            const auto key = std::pair{type, position};
-            auto index = std::find_if(scan.entries.begin(), scan.entries.end(), [&](const auto& entry) { return entry.key == key; });
+            // GHUD-S105: saved cells place a true-type stack, never split it after a merge.
+            auto index = std::find_if(scan.entries.begin(), scan.entries.end(), [&](const auto& entry) { return entry.type == type; });
             if (index == scan.entries.end()) {
                 // WGUI-72: reaching a new-type limit ends the scan, including
                 // later duplicates and later merged fleets. WGUI-U07 keeps the
                 // supplied membership order (fleet order, then member order).
                 if (card.groups.size() >= group_capacity) { scan.full = true; return; }
-                scan.entries.push_back({key, &member, fleet.id});
+                scan.entries.push_back({type, &member, fleet.id});
                 index = scan.entries.end() - 1;
                 card.groups.emplace_back();
             }
-            ++card.groups[static_cast<std::size_t>(index - scan.entries.begin())].count;
+            auto& group = card.groups[static_cast<std::size_t>(index - scan.entries.begin())];
+            ++group.count;
+            if (scan.allied && !group.gui_index) {
+                const auto gui = flat_find(gui_indices, member.id);
+                if (gui != gui_indices.end()) group.gui_index = gui->second;
+            }
         }
     };
     for (const auto& fleet : snapshot.fleets()) {
@@ -257,7 +258,7 @@ FleetIntelligence observed_fleets(const GalacticSnapshot& snapshot,
         for (const auto& entry : scan.entries) {
             const auto type = flat_find(types, entry.representative->type);
             if (type == types.end() || !type->second->damage) { best.complete = false; continue; }
-            if (*type->second->damage > best.greatest) { best.greatest = *type->second->damage; best.type = entry.key.first; }
+            if (*type->second->damage > best.greatest) { best.greatest = *type->second->damage; best.type = entry.type; }
         }
     }
     // GHUD-S104: the undisclosed types of each planet, numbered in the order they are met.
@@ -296,14 +297,13 @@ FleetIntelligence observed_fleets(const GalacticSnapshot& snapshot,
                     group.stealth = skip && skip.value();
                 } else group.stealth = observed_type && (observed_type->stealth_object || observed_type->stealth_hero);
                 group.fleet = entries[index].owner;
-                if (const auto gui = flat_find(gui_indices, member.id); gui != gui_indices.end()) group.gui_index = gui->second;
                 continue;
             }
             if (type == types.end() || !observed_type) continue; // a type without display facts names nothing
             const auto& display = *type->second;
             const bool superweapon = observed_type->superweapon;
             // Every fleet at the planet that holds the strongest type shows it: the original counts them in one cell.
-            const bool is_strongest = strongest == entries[index].key.first;
+            const bool is_strongest = strongest == entries[index].type;
             const bool details = allied || knowledge.fleet_contents || is_strongest || superweapon;
             auto live_observer = *observed_type;
             if (!snapshot.actor_records().empty()) {
@@ -316,7 +316,6 @@ FleetIntelligence observed_fleets(const GalacticSnapshot& snapshot,
             // member, stealth named heroes included, with their mark (GHUD-S102).
             if (!details) continue;
             group.type = true_type(snapshot, member); group.representative = member.id;
-            if (allied) if (const auto gui = flat_find(gui_indices, member.id); gui != gui_indices.end()) group.gui_index = gui->second;
             // Count-only knowledge names no fleet, as the card does (WGUI-29/42).
             if (allied || knowledge.fleet_contents) group.fleet = entries[index].owner;
             group.gui_slot = display.gui_slot == -1 ? 0 : display.gui_slot;
@@ -328,7 +327,7 @@ FleetIntelligence observed_fleets(const GalacticSnapshot& snapshot,
         if (!allied && !knowledge.fleet_contents) for (std::size_t index = 0; index < card.groups.size(); ++index) {
             auto& group = card.groups[index];
             if (group.type) continue;
-            const TypeId hidden = entries[index].key.first;
+            const TypeId hidden = entries[index].type;
             group.unknown = number_unknown(card.planet, hidden);
             if (unknown_look) group.look = unknown_look(hidden);
         }

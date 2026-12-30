@@ -44,7 +44,7 @@ struct ObservedFleetGroup {
     // GHUD-S102: the disclosed representative skips space combat, so its cell carries the stealth mark. A hidden
     // group stays false.
     bool stealth{};
-    // GHUD-S87: local presentation index, with the representative's disclosure permission.
+    // GHUD-S105: first remembered cell for this type, visible only to allies.
     std::optional<std::int64_t> gui_index;
     // GHUD-S104: set on a group the observer can count but not name. The number stands for its type among the planet's
     // undisclosed types (first seen first), so equal types of several fleets add up without naming the type.
